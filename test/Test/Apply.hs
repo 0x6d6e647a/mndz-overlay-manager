@@ -37,7 +37,7 @@ import Config.Loader (ConfigError (..), loadConfig)
 import Config.Types (OverlayConfig (..))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (mapConcurrently, race)
-import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, readMVar, tryPutMVar)
 import Control.Exception (SomeException, throwIO, try)
 import Control.Monad (forever, unless, void, when)
 import Data.Aeson (eitherDecodeStrict')
@@ -48,7 +48,8 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (nub, sort, sortBy)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isNothing)
+import Data.Maybe (isJust, isNothing, listToMaybe)
+import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
@@ -165,6 +166,7 @@ import Update.EbuildEdit
     writeVersionForPlannedPV,
   )
 import Update.Engines (parseEnginesMinimum)
+import Update.Gate (GateFailure (..), GateHandle (..), GateRequest (..), GateResult (..))
 import Update.Git (GitOps (..))
 import Update.GitHub (stripAndParse)
 import Update.Go.Lanes
@@ -231,6 +233,7 @@ import Update.GpgAgent
     teardownGpgHandle,
   )
 import Update.Hardcoded (lookupHardcoded, lookupPolicy)
+import Update.Held (HeldReason (..))
 import Update.Md5Cache
   ( EgencacheRequest (..),
     GencacheAction (..),
@@ -329,6 +332,10 @@ integrationTests =
       testCase "Apply Overlay Jobs1 Soft Hard Mix" testApplyOverlayJobs1SoftHardMix,
       testCase "queued overlay writer yields the only package slot" testQueuedWriter,
       testCase "one-slot disk admission starts a known provider before its consumer" testKnownProviderDiskOrder,
+      testCase "disk stall behind the image fails the gate key and its image waiters" testImageStall,
+      testCase "disk stall behind a delayed commit fails the gate key" testDelayedCommitStall,
+      testCase "failed gate key stops the image from blocking a disk waiter" testFailedGateKeyClearsImage,
+      testCase "disk waiter behind the image wakes once another unit releases space" testImageStallRelease,
       testCase "Apply Overlay Jobs Concurrent" testApplyOverlayJobsConcurrent,
       testCase "Git Mv Residual Soft Hard Dirty" testGitMvResidualSoftHardDirty,
       testCase "Atom-closure: usage commits before hk overlay write" testAtomClosureWaitUsageBeforeHk,
@@ -2751,6 +2758,209 @@ runClosureApply env overlayRoot entries plans = do
     plans
     (\_ _ _ -> pure [])
     emptyMutate
+
+-- | What A waits for in 'runImageStall'.
+data ImageBlocker
+  = -- | A unit held until the shared image is ensured.
+    ImageWaiter
+  | -- | bun-bin, whose signed commit is delayed until the image is ensured.
+    DelayedCommit
+  | -- | A unit held until the image is ensured, while another gate key fails
+    -- its file work, so the image will never be built. G asks for space only
+    -- once that failure is reported and before the held units are failed.
+    FailedGateKey
+
+-- | A waits at its gate for B, B is held until the shared image is ensured,
+-- and the image waits for G's file work. G needs more space than is free,
+-- and A's staging holds it. With @withRelease@, an independent unit D also
+-- holds a claim and frees enough space once G is asking.
+runImageStall :: ImageBlocker -> Bool -> IO ([ApplyOutcome], [T.Text])
+runImageStall blocker withRelease = withSystemTempDirectory "mndz-image-stall" $ \tmp -> do
+  let overlay = tmp </> "overlay"
+      workspace = tmp </> "work"
+      bigFile = tmp </> "staged" </> "big"
+      gKey = mkPackageKey "dev-lang" "deno-bin"
+      aKey = hkKeyA
+      failedKey = mkPackageKey "dev-util" "kiro-ide-bin"
+      bKey = case blocker of
+        ImageWaiter -> usageKeyA
+        DelayedCommit -> bunKeyA
+        FailedGateKey -> usageKeyA
+      dKey = mkPackageKey "dev-util" "kiro-cli-bin"
+      iKey = mkPackageKey "dev-lisp" "qlot"
+      failing = case blocker of
+        FailedGateKey -> True
+        _ -> False
+      keys = [gKey, aKey, bKey, iKey] <> [dKey | withRelease] <> [failedKey | failing]
+      seed key =
+        let (cat, rest) = T.breakOn "/" (unPackageKey key)
+            pn = T.drop 1 rest
+         in entryOf key pn "1.0.0" <$> seedPkgEbuild overlay cat pn "1.0.0" "EAPI=8\nKEYWORDS=\"~amd64\"\n"
+  entries <- mapM seed keys
+  createDirectoryIfMissing True (overlay </> "distfiles")
+  createDirectoryIfMissing True (takeDirectory bigFile)
+  createDirectoryIfMissing True (workspace </> "dev-util" </> "hk")
+  writeFile bigFile (replicate 50 'x')
+  writeFile (workspace </> "dev-util" </> "hk" </> "kept") (replicate 40 'x')
+  free <- newIORef (40 :: Integer)
+  probed <- newEmptyMVar
+  let probe =
+        DiskSpaceProbe
+          { dspFreeBytes = \_ -> void (tryPutMVar probed ()) >> Right <$> readIORef free,
+            dspDeviceId = const (pure (Right 1))
+          }
+      diskPlans = [unitPlan key ReusePath 0 0 | key <- [gKey, aKey] <> [dKey | withRelease]]
+  admission <- assertRight "disk admission" =<< newDiskAdmission probe noopMetrics overlay overlay workspace diskPlans
+  diskWait <- newIORef (\_ _ -> pure ())
+  aRegistered <- newEmptyMVar
+  bSettled <- newEmptyMVar
+  dHolding <- newEmptyMVar
+  failureSeen <- newEmptyMVar
+  let passed = pure (GatePassed [] [])
+      gate req
+        | grKey req == aKey = do
+            notify <- readIORef diskWait
+            notify aKey (Set.singleton bKey)
+            putMVar aRegistered ()
+            readMVar bSettled
+            notify aKey Set.empty
+            -- Finishing frees the staging G is waiting for.
+            when failing (writeIORef free 60)
+            passed
+        | grKey req == gKey = do
+            -- Ask only once A holds its claim and waits, and D holds its own.
+            readMVar aRegistered
+            when withRelease (readMVar dHolding)
+            when failing (readMVar failureSeen)
+            grStageCopy req bigFile (overlay </> "distfiles" </> "big") >>= \case
+              Left err -> pure (GateFailed (GateFailure HeldGate err [] []))
+              Right () -> passed
+        | withRelease && grKey req == dKey = do
+            putMVar dHolding ()
+            readMVar probed
+            writeIORef free 60
+            passed
+        | failing && grKey req == failedKey =
+            pure (GateFailed (GateFailure HeldGate "boom" [] []))
+        | otherwise = passed
+      fakeGate =
+        GateHandle
+          { ghGate = gate,
+            ghTerminal = \key -> when (key == bKey) (void (tryPutMVar bSettled ())),
+            ghWireSlots = \_ _ -> pure (),
+            ghWireDiskWait = writeIORef diskWait
+          }
+      git =
+        GitOps
+          { goIsWorkTree = const (pure True),
+            goPathsDirty = \_ _ -> pure (Right False),
+            goAddAndCommit = \_ _ _ -> pure (Right ()),
+            goPush = const (pure (Right ())),
+            goRevParseHead = const (pure (Right "test-head"))
+          }
+      plans = [PlanNeedsWork key (PlannedGitMv (parseEbuildVersion "1.1.0")) | key <- keys]
+  prerequisiteFailures <- newIORef []
+  lock <- newMVar ()
+  env <- mkClosureEnv git noopMultiHandle 5 lock
+  cfg <- mkDisabledProgressConfig
+  pool <- newReadyPool noopMetrics 5
+  let mutate =
+        emptyMutate
+          { meFullPathKeys = case blocker of
+              ImageWaiter -> [bKey]
+              DelayedCommit -> []
+              FailedGateKey -> [bKey],
+            meDelayCommit = case blocker of
+              ImageWaiter -> Nothing
+              DelayedCommit -> Just bKey
+              FailedGateKey -> Nothing,
+            meRunEnsure = case blocker of
+              ImageWaiter -> False
+              DelayedCommit -> True
+              FailedGateKey -> False,
+            meGateEnsureOnFiles = [gKey] <> [failedKey | failing],
+            -- Runs after the files result failed and before the held units
+            -- are failed. G's request is evaluated meanwhile.
+            meImagePrerequisiteFailed = \err -> do
+              modifyIORef' prerequisiteFailures (err :)
+              when failing (void (tryPutMVar failureSeen ()) >> readMVar probed)
+          }
+  result <-
+    race
+      (threadDelay 10_000_000)
+      ( applyOverlayFromPlan
+          pool
+          cfg
+          env {aeGate = fakeGate, aeDiskAdmission = Just admission}
+          overlay
+          entries
+          plans
+          (\_ _ _ -> pure [])
+          mutate
+      )
+  case result of
+    Left () -> fail "disk waiter was never admitted or refused"
+    Right outcomes -> (,) outcomes <$> readIORef prerequisiteFailures
+
+hardFailOf :: PackageKey -> [ApplyOutcome] -> Maybe T.Text
+hardFailOf key outcomes = listToMaybe [msg | ApplyHardFail k msg _ _ <- outcomes, k == key]
+
+testImageStall :: IO ()
+testImageStall = do
+  (outcomes, prerequisite) <- runImageStall ImageWaiter False
+  let gKey = mkPackageKey "dev-lang" "deno-bin"
+  case hardFailOf gKey outcomes of
+    Just msg ->
+      mapM_
+        (\piece -> assertTrue (T.unpack piece <> " in " <> T.unpack msg) (piece `T.isInfixOf` msg))
+        [ "disk admission stalled for dev-lang/deno-bin needed by the materialize image, dev-util/usage, dev-util/hk",
+          "retained 40 bytes (dev-util/hk 40 bytes)"
+        ]
+    Nothing -> fail ("the gate key did not fail: " <> show outcomes)
+  assertTrue "the image waiter failed with the stall" (maybe False ("disk admission stalled" `T.isInfixOf`) (hardFailOf usageKeyA outcomes))
+  assertEq "image prerequisite failure carries the stall" 1 (length [() | err <- prerequisite, "disk admission stalled" `T.isInfixOf` err])
+  let succeeded = sort [unPackageKey k | ApplySuccess k _ _ <- outcomes]
+  assertEq "A and the independent package complete" (sort (map unPackageKey [hkKeyA, mkPackageKey "dev-lisp" "qlot"])) succeeded
+
+testDelayedCommitStall :: IO ()
+testDelayedCommitStall = do
+  (outcomes, prerequisite) <- runImageStall DelayedCommit False
+  let gKey = mkPackageKey "dev-lang" "deno-bin"
+  case hardFailOf gKey outcomes of
+    Just msg ->
+      assertTrue
+        ("the chain names the delayed commit in " <> T.unpack msg)
+        ("dev-lang/deno-bin needed by the materialize image, dev-lang/bun-bin, dev-util/hk" `T.isInfixOf` msg)
+    Nothing -> fail ("the gate key did not fail: " <> show outcomes)
+  assertEq "image prerequisite failure carries the stall" 1 (length [() | err <- prerequisite, "disk admission stalled" `T.isInfixOf` err])
+  let succeeded = sort [unPackageKey k | ApplySuccess k _ _ <- outcomes]
+  assertEq
+    "the delayed commit, A and the independent package complete"
+    (sort (map unPackageKey [bunKeyA, hkKeyA, mkPackageKey "dev-lisp" "qlot"]))
+    succeeded
+
+-- | The image will never be built, so nothing waits on it any more: G's
+-- request waits for space and is admitted once A finishes, instead of being
+-- refused for a chain that no longer exists.
+testFailedGateKeyClearsImage :: IO ()
+testFailedGateKeyClearsImage = do
+  (outcomes, prerequisite) <- runImageStall FailedGateKey False
+  assertEq "image prerequisite failure is the failed gate key" 1 (length [() | err <- prerequisite, "boom" `T.isInfixOf` err])
+  assertTrue "the failing gate key failed" (maybe False ("boom" `T.isInfixOf`) (hardFailOf (mkPackageKey "dev-util" "kiro-ide-bin") outcomes))
+  assertTrue "the image waiter failed" (isJust (hardFailOf usageKeyA outcomes))
+  assertEq "G was not refused" Nothing (hardFailOf (mkPackageKey "dev-lang" "deno-bin") outcomes)
+  let succeeded = sort [unPackageKey k | ApplySuccess k _ _ <- outcomes]
+  assertEq
+    "G, A and the independent package complete"
+    (sort (map unPackageKey [mkPackageKey "dev-lang" "deno-bin", hkKeyA, mkPackageKey "dev-lisp" "qlot"]))
+    succeeded
+
+testImageStallRelease :: IO ()
+testImageStallRelease = do
+  (outcomes, prerequisite) <- runImageStall ImageWaiter True
+  assertTrue ("no hard fail: " <> show outcomes) (not (foldExitHardFail outcomes))
+  assertEq "no prerequisite failure" [] prerequisite
+  assertEq "every unit completed" 5 (length [() | ApplySuccess {} <- outcomes])
 
 testQueuedWriter :: IO ()
 testQueuedWriter = withSystemTempDirectory "mndz-queued-write" $ \overlay -> do

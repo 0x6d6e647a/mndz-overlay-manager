@@ -36,7 +36,7 @@ import CLI.Progress
   )
 import Control.Concurrent.Async (mapConcurrently_, wait, withAsync)
 import Control.Concurrent.Chan (newChan, readChan, writeChan)
-import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryTakeMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryTakeMVar)
 import Control.Concurrent.STM (atomically, check, modifyTVar', newTVarIO, readTVar)
 import Control.Exception (IOException, SomeAsyncException, SomeException, bracket_, catch, finally, mask, throwIO, try)
 import Control.Monad (join, replicateM_, unless, void, when)
@@ -78,7 +78,7 @@ import Update.AtomClosure
     wireAtomClosureSlots,
   )
 import Update.Check (PackageEntry (..))
-import Update.DiskSpace (copyWithDiskAdmission, diskGateWait, reserveDistFetch, seedWithDiskAdmission, settleManifestFetch, withDiskUnit)
+import Update.DiskSpace (AdmissionNode (..), copyWithDiskAdmission, diskBlockedOn, diskGateWait, reserveDistFetch, seedWithDiskAdmission, settleManifestFetch, withDiskUnit)
 import Update.Gate (GateHandle (..), md5CacheDependencies, md5CacheEntryPath)
 import Update.Gate.Staging (copyStagingFile)
 import Update.Git (GitOps (..))
@@ -415,12 +415,15 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
           delayKey
       isFileGateWork key work =
         key `elem` gateKeys && not (delayKey == Just key && isGitMvWork work)
-      nGates =
-        length
+      -- Gate keys whose file work the final ensure still waits on.
+      pendingGates0 =
+        Set.fromList
           [ k
           | k <- gateKeys,
             any (\(e, _) -> peKey e == k) readyWork
           ]
+      bootstrapMissing =
+        isJust (meNodeGypBootstrap mutate) && all ((/= nodeGypPackageKey) . peKey . fst) readyWork
   if panelCount == 0
     then pure []
     else do
@@ -440,6 +443,7 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
             | key `elem` gateKeys || key `elem` Map.elems withheld0 || Set.member key knownProviders = UnlocksWork
             | otherwise = OrdinaryStep
           publish = aePublish baseEnv
+          blockOn edges = for_ (aeDiskAdmission baseEnv) (`diskBlockedOn` edges)
           env =
             baseEnv
               { aeStageCopy = \key ->
@@ -477,7 +481,9 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
             waiting <- atomicModifyIORef' withheldRef $ \pending ->
               let (ready, rest) = Map.partition (== key) pending
                in (rest, Map.keys ready)
-            unless (null waiting) (writeChan chan (SettleConsumers key waiting failed))
+            unless (null waiting) $ do
+              blockOn [(NodePackage consumer, Set.empty) | consumer <- waiting]
+              writeChan chan (SettleConsumers key waiting failed)
           outsideSlot action = mask $ \restore -> do
             releaseReadyStep pool
             restore action
@@ -506,10 +512,20 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
       outcomesRef <- newIORef ([] :: [ApplyOutcome])
       filesReady <- newEmptyMVar
       pendingVar <- newEmptyMVar
-      remainingGates <- newIORef nGates
-      if isJust (meNodeGypBootstrap mutate) && all ((/= nodeGypPackageKey) . peKey . fst) readyWork
+      -- Guards the pending set and the image's registered blockers together,
+      -- so a late write cannot leave a finished gate key blocking the image.
+      pendingGates <- newMVar (if bootstrapMissing then Set.empty else pendingGates0)
+      if bootstrapMissing
         then putMVar filesReady (Left "node-gyp could not prepare the prerequisites for the final materialize image")
-        else when (nGates == 0) (putMVar filesReady (Right ()))
+        else when (Set.null pendingGates0) (putMVar filesReady (Right ()))
+      let blockImageOn gateKeysLeft = blockOn [(NodeImage, Set.map NodePackage gateKeysLeft)]
+          releaseImageWaiters = blockOn [(NodePackage (peKey e), Set.empty) | (e, _) <- ensureWork]
+      -- Disk admission must know what withholds each package before any
+      -- worker asks for space.
+      blockOn $
+        [(NodePackage (peKey e), Set.singleton NodeImage) | (e, _) <- ensureWork]
+          <> [(NodeImage, Set.map NodePackage (if bootstrapMissing then Set.empty else pendingGates0))]
+          <> [(NodePackage consumer, Set.singleton (NodePackage provider)) | (consumer, provider) <- Map.toList withheld0]
       let initialReady = sortOn (priority . peKey . fst) readyWork
       initialProviders <-
         newTVarIO (Set.fromList [peKey entry | (entry, _) <- initialReady, priority (peKey entry) == UnlocksWork])
@@ -551,6 +567,7 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
             queueConsumers key (any outcomeIsHardFail outs)
             finishOne
           failEnsureWork err = do
+            releaseImageWaiters
             for_ ensureWork $ \(e, _) -> do
               let k = peKey e
               mhFail mh k (shortApplyReason err)
@@ -561,11 +578,18 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
             delayKey == Just key && isGitMvWork work
           gatedFileWork = isFileGateWork
           signalFiles result = void $ tryPutMVar filesReady result
-          signalGateDone result = case result of
-            Left err -> signalFiles (Left err)
-            Right () -> do
-              n <- atomicModifyIORef' remainingGates (\x -> let x' = x - 1 in (x', x'))
-              when (n == 0) $ signalFiles (Right ())
+          -- A failure settles the files result for good and the image stops
+          -- waiting on every gate key; a success shrinks its blockers by one.
+          signalGateDone key = \case
+            Left err -> modifyMVar_ pendingGates $ \_ -> do
+              blockImageOn Set.empty
+              signalFiles (Left err)
+              pure Set.empty
+            Right () -> modifyMVar_ pendingGates $ \pending -> do
+              let rest = Set.delete key pending
+              blockImageOn rest
+              when (Set.null rest) $ signalFiles (Right ())
+              pure rest
           -- No unit starts once publishing halted or the gate's
           -- prerequisites failed.
           startStep :: PackageKey -> IO a -> IO (Either ApplyOutcome a)
@@ -616,12 +640,15 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
                           case either (Left . (\err -> ApplyHardFail key err False False)) id files of
                             Left outcome -> pure (Left outcome)
                             Right pending -> do
-                              when (key `elem` gateKeys) (signalGateDone (Right ()))
+                              -- Leave the image's blockers before waiting on it, so the
+                              -- two never wait on each other.
+                              when (key `elem` gateKeys) (signalGateDone key (Right ()))
+                              blockOn [(NodePackage key, Set.singleton NodeImage)]
                               Right <$> gatePendingGitMv env pending
                     case join started of
                       Left outcome -> do
                         presentApplyChrome mh key [outcome]
-                        when (key `elem` gateKeys) (signalGateDone (Left (outcomeMessage outcome)))
+                        when (key `elem` gateKeys) (signalGateDone key (Left (outcomeMessage outcome)))
                         putMVar pendingVar Nothing
                         handleDone key [outcome]
                       Right gateResult -> putMVar pendingVar (Just gateResult)
@@ -631,7 +658,7 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
                       Left stopped -> presentApplyChrome mh key [stopped] >> pure [stopped]
                       Right results -> pure results
                     when (gatedFileWork key work) $
-                      signalGateDone $ case [m | ApplyHardFail _ m _ _ <- outs] of
+                      signalGateDone key $ case [m | ApplyHardFail _ m _ _ <- outs] of
                         (m : _) -> Left m
                         [] -> Right ()
                     handleDone key outs
@@ -642,6 +669,7 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
               when delayInReady $ do
                 pending <- takeMVar pendingVar
                 for_ pending $ \gateResult -> do
+                  blockOn [(NodePackage bunKey, Set.empty)]
                   out <- either pure (withReadyStep pool (Just bunKey) UnlocksWork . commitPendingGitMv env overlayRoot) gateResult
                   presentApplyChrome mh bunKey [out]
                   handleDone bunKey [out]
@@ -664,7 +692,8 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
                 finishDelayedCommit
                 case result of
                   Left err -> failEnsureWork err
-                  Right () ->
+                  Right () -> do
+                    releaseImageWaiters
                     for_ ensureWork $ \(entry, work) -> writeChan chan (RunPackage entry work)
       inherit <- captureSpanContext (mhMetrics mh)
       withPackPool (aePackSlot baseEnv) pool $

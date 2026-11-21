@@ -86,6 +86,8 @@ module Update.DiskSpace
     diskFetchDone,
     diskUnitStaged,
     diskGateWait,
+    AdmissionNode (..),
+    diskBlockedOn,
   )
 where
 
@@ -750,12 +752,29 @@ data DiskClaim = DiskClaim
   { dcStart :: Map Integer Integer,
     dcCopy :: Map Integer Integer,
     dcFetch :: Map Integer Integer,
-    dcRetained :: Integer,
-    dcDependencies :: Set PackageKey
+    dcRetained :: Integer
   }
 
 emptyClaim :: DiskClaim
-emptyClaim = DiskClaim Map.empty Map.empty Map.empty 0 Set.empty
+emptyClaim = DiskClaim Map.empty Map.empty Map.empty 0
+
+-- | Something that can be blocked, or that blocks another: a package, or the
+-- shared materialize image.
+data AdmissionNode
+  = NodePackage PackageKey
+  | NodeImage
+  deriving (Eq, Ord, Show)
+
+-- | The package behind a node, if it is one.
+nodePackage :: AdmissionNode -> Maybe PackageKey
+nodePackage = \case
+  NodePackage key -> Just key
+  NodeImage -> Nothing
+
+renderNode :: AdmissionNode -> Text
+renderNode = \case
+  NodePackage key -> unPackageKey key
+  NodeImage -> "the materialize image"
 
 claimOutstanding :: DiskClaim -> Map Integer Integer
 claimOutstanding claim = Map.unionsWith (+) [dcStart claim, dcCopy claim, dcFetch claim]
@@ -764,7 +783,13 @@ data AdmissionState = AdmissionState
   { dasGeneration :: Integer,
     dasPlans :: Map PackageKey UnitDiskPlan,
     dasClaims :: Map PackageKey DiskClaim,
-    dasWaiting :: Set PackageKey
+    dasWaiting :: Set PackageKey,
+    -- | What a package waits for at its own gate or atom wait. Written by the
+    -- waiter, so it holds whether or not the package has a claim.
+    dasWaits :: Map AdmissionNode (Set AdmissionNode),
+    -- | Prerequisites the scheduler registers for nodes that have not started
+    -- or are held back. Written only through 'diskBlockedOn'.
+    dasBlocked :: Map AdmissionNode (Set AdmissionNode)
   }
 
 data DiskAdmission = DiskAdmission
@@ -793,7 +818,7 @@ newDiskAdmission probe metrics tempRoot distPath workspace units = do
     Left err -> pure (Left err)
     Right (tempDev, distDev) -> do
       lock <- newMVar ()
-      state <- newTVarIO (AdmissionState 0 (Map.fromList [(udpKey p, p) | p <- units]) Map.empty Set.empty)
+      state <- newTVarIO (AdmissionState 0 (Map.fromList [(udpKey p, p) | p <- units]) Map.empty Set.empty Map.empty Map.empty)
       let paths = Map.insert tempDev tempRoot (Map.singleton distDev distPath)
       pure (Right (DiskAdmission probe metrics workspace paths tempDev distDev lock state))
 
@@ -846,10 +871,43 @@ diskUnitStaged admission key = do
   adjustClaim admission key $ \claim ->
     claim {dcStart = Map.empty, dcCopy = Map.empty, dcFetch = Map.empty, dcRetained = retained}
 
+-- | Record what a package waits for at its gate or atom wait; the empty set
+-- ends the wait. The package needs no claim: a package that has finished its
+-- file work and holds no reservation still contributes its edges.
 diskGateWait :: DiskAdmission -> PackageKey -> Set PackageKey -> IO ()
 diskGateWait admission key deps =
   editAdmission admission $ \st ->
-    st {dasClaims = Map.adjust (\claim -> claim {dcDependencies = deps}) key (dasClaims st)}
+    st {dasWaits = replaceEdges (NodePackage key) (Set.map NodePackage deps) (dasWaits st)}
+
+-- | Replace the scheduler-registered blockers of each listed node in one edit;
+-- an empty set clears the node. Every call wakes the waiters for space, since
+-- a package that was blocked may now be able to run, or the reverse.
+diskBlockedOn :: DiskAdmission -> [(AdmissionNode, Set AdmissionNode)] -> IO ()
+diskBlockedOn admission edges =
+  editAdmission admission $ \st ->
+    st {dasBlocked = foldl' (\acc (node, blockers) -> replaceEdges node blockers acc) (dasBlocked st) edges}
+
+replaceEdges :: AdmissionNode -> Set AdmissionNode -> Map AdmissionNode (Set AdmissionNode) -> Map AdmissionNode (Set AdmissionNode)
+replaceEdges node targets
+  | Set.null targets = Map.delete node
+  | otherwise = Map.insert node targets
+
+-- | Everything a node waits for, from both writers.
+nodeEdges :: AdmissionState -> AdmissionNode -> Set AdmissionNode
+nodeEdges st node =
+  Set.union
+    (Map.findWithDefault Set.empty node (dasWaits st))
+    (Map.findWithDefault Set.empty node (dasBlocked st))
+
+-- | The nodes that wait for the requester, nearest first. Each appears once.
+dependentsOf :: AdmissionState -> AdmissionNode -> [AdmissionNode]
+dependentsOf st root = go (Set.singleton root) [root]
+  where
+    owners = Map.unionWith Set.union (dasWaits st) (dasBlocked st)
+    waitingOn nodes = Set.fromList [owner | (owner, targets) <- Map.toList owners, any (`Set.member` targets) nodes]
+    go seen frontier =
+      let next = Set.toList (waitingOn frontier `Set.difference` seen)
+       in if null next then [] else next <> go (Set.union seen (Set.fromList next)) next
 
 data DiskDecision
   = DiskGranted
@@ -868,7 +926,11 @@ withDiskUnit ::
   IO (Either Text a)
 withDiskUnit admission key status outsideSlot action = mask $ \restore ->
   let cleanup = editAdmission admission $ \st ->
-        st {dasClaims = Map.delete key (dasClaims st), dasWaiting = Set.delete key (dasWaiting st)}
+        st
+          { dasClaims = Map.delete key (dasClaims st),
+            dasWaiting = Set.delete key (dasWaiting st),
+            dasWaits = Map.delete (NodePackage key) (dasWaits st)
+          }
    in (awaitDisk admission key status outsideSlot StartDiskUnit >>= traverse (const (restore action)))
         `finally` cleanup
 
@@ -1014,12 +1076,14 @@ tryDiskAdmission admission key request =
             (dev, path, free, bytes, reserved) : _ -> do
               let waiting = Set.insert key (dasWaiting st)
                   claims = dasClaims st
-                  affected = Map.keys (Map.filter (Set.member key . dcDependencies) claims)
-                  runnable seen owner
-                    | Set.member owner seen || Set.member owner waiting = False
-                    | otherwise = maybe True (all (runnable (Set.insert owner seen)) . dcDependencies) (Map.lookup owner claims)
-                  canRelease = any (runnable Set.empty) (Map.keys claims)
-                  retained = if dev == daTempDevice admission then sum (map dcRetained (Map.elems claims)) else 0
+                  affected = dependentsOf st (NodePackage key)
+                  runnable seen node
+                    | Set.member node seen || maybe False (`Set.member` waiting) (nodePackage node) = False
+                    | otherwise = all (runnable (Set.insert node seen)) (nodeEdges st node)
+                  canRelease = any (runnable Set.empty . NodePackage) (Map.keys claims)
+                  onTemp = dev == daTempDevice admission
+                  retained = if onTemp then sum (map dcRetained (Map.elems claims)) else 0
+                  holders = [(holder, kept) | onTemp, (holder, owned) <- Map.toList claims, let kept = dcRetained owned, kept > 0]
                   persist = waiting /= dasWaiting st
                   generation = dasGeneration st + if persist then 1 else 0
               when persist (publishAdmission admission st st {dasWaiting = waiting})
@@ -1030,7 +1094,7 @@ tryDiskAdmission admission key request =
                     DiskRefused $
                       "disk admission stalled for "
                         <> unPackageKey key
-                        <> (if null affected then "" else " needed by " <> T.intercalate ", " (map unPackageKey affected))
+                        <> (if null affected then "" else " needed by " <> T.intercalate ", " (map renderNode affected))
                         <> " on "
                         <> T.pack path
                         <> " (device "
@@ -1042,6 +1106,10 @@ tryDiskAdmission admission key request =
                         <> ", retained "
                         <> T.pack (show retained)
                         <> " bytes"
+                        <> ( if null holders
+                               then ""
+                               else " (" <> T.intercalate ", " [unPackageKey holder <> " " <> T.pack (show kept) <> " bytes" | (holder, kept) <- holders] <> ")"
+                           )
                         <> ", outstanding "
                         <> T.pack (show reserved)
                         <> " bytes"

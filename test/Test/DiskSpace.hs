@@ -39,7 +39,8 @@ import Update.Assets.Release
     ReleaseOps (..),
   )
 import Update.DiskSpace
-  ( DiskAdmission,
+  ( AdmissionNode (..),
+    DiskAdmission,
     DiskGateOk (..),
     DiskSpaceProbe (..),
     FetchEstimate (..),
@@ -50,6 +51,7 @@ import Update.DiskSpace
     combineSameDeviceNeeds,
     concurrentSumNeed,
     copyWithDiskAdmission,
+    diskBlockedOn,
     diskCopyDone,
     diskFetchDone,
     diskGateWait,
@@ -58,6 +60,7 @@ import Update.DiskSpace
     estimateManifestFetch,
     estimateNeedBytes,
     evaluateDiskFeasibility,
+    extendDiskPlans,
     factorCargo,
     factorGoFull,
     factorNpmBun,
@@ -123,6 +126,16 @@ tests =
       testCase "cancelled copy ends its reservation and keeps the written file visible" testSeedBracketCancel,
       testCase "late gate dependency fails its disk waiter with device details" testLateDependencyAdmission,
       testCase "unrelated claim can still release space for a late dependency" testIndependentRelease,
+      testCase "gate wait without a reservation still blocks its dependents" testGateWaitWithoutReservation,
+      testCase "image waiter stalls when its pending gate key is the requester" testStallImageWaiter,
+      testCase "withheld consumer stalls its provider" testStallWithheldConsumer,
+      testCase "delayed commit blocked on the image stalls" testStallDelayedCommit,
+      testCase "stall report names a direct dependent and its retained bytes" testStallDirectDependent,
+      testCase "stall report lists each dependent once" testStallCycleOnce,
+      testCase "clearing a blocker wakes a sleeping waiter" testClearWakesWaiter,
+      testCase "registering a blocker wakes a sleeping waiter into a stall" testRegisterWakesWaiter,
+      testCase "queued package without blockers still releases capacity" testEligibleQueuedPackage,
+      testCase "independent package keeps a blocked chain from stalling" testIndependentPackageRelease,
       testCase "gate fails when free below max" testGateFailMax,
       testCase "gate fails when free below concurrent sum" testGateFailConcurrent,
       testCase "gate passes with ample free" testGatePass,
@@ -903,6 +916,177 @@ testIndependentRelease = do
           assertEq "independent package completed" (Right ()) =<< wait independent
           wait dependent
   assertEq "B waits for C to release space" (Just (Right (Right ()))) result
+
+-- | P finished its file work and holds no reservation. It waits at its gate
+-- for C, which waits for space, and A (which holds a claim) waits for P.
+testGateWaitWithoutReservation :: IO ()
+testGateWaitWithoutReservation = do
+  let probe = DiskSpaceProbe {dspFreeBytes = \_ -> pure (Right 40), dspDeviceId = const (pure (Right 1))}
+      a = mkPackageKey "dev-util" "a"
+      p = mkPackageKey "dev-util" "p"
+      c = mkPackageKey "dev-util" "c"
+      plans = [unitPlan a ReusePath 0 0, unitPlan c ReusePath 50 0]
+  admission <- assertRight "admission" =<< newDiskAdmission probe noopMetrics "/tmp" "/cache" "/absent" plans
+  result <- timeout 5000000 $
+    withDiskUnit admission a (const (pure ())) id $ do
+      diskGateWait admission a (Set.singleton p)
+      diskGateWait admission p (Set.singleton c)
+      withDiskUnit admission c (const (pure ())) id (pure ())
+  case result of
+    Just (Right (Left err)) ->
+      assertTrue "the chain names P then A" ("dev-util/c needed by dev-util/p, dev-util/a" `T.isInfixOf` err)
+    _ -> fail ("expected a stall for the gate wait without a reservation, got " <> show result)
+
+-- | A holds a claim and keeps 40 bytes of staging on a device with 40 free
+-- bytes. Q needs 50, so it waits for space. B is another package.
+stallFixture ::
+  (DiskAdmission -> IORef Integer -> PackageKey -> PackageKey -> PackageKey -> IO a) ->
+  IO a
+stallFixture k = withSystemTempDirectory "om-stall" $ \tmp -> do
+  free <- newIORef (40 :: Integer)
+  let a = mkPackageKey "dev-util" "a"
+      b = mkPackageKey "dev-util" "b"
+      q = mkPackageKey "dev-util" "q"
+      probe = DiskSpaceProbe {dspFreeBytes = \_ -> Right <$> readIORef free, dspDeviceId = const (pure (Right 1))}
+      plans = [unitPlan a ReusePath 0 0, unitPlan q ReusePath 50 0]
+  writeBytes (tmp </> "work" </> "dev-util" </> "a" </> "kept") 40
+  admission <- assertRight "admission" =<< newDiskAdmission probe noopMetrics tmp tmp (tmp </> "work") plans
+  k admission free a b q
+
+-- | A's staging is measured, then the request of Q is made under a bound.
+requestWhileHolding :: DiskAdmission -> PackageKey -> PackageKey -> IO () -> IO (Maybe (Either T.Text (Either T.Text ())))
+requestWhileHolding admission a q setup =
+  timeout 5000000 $
+    withDiskUnit admission a (const (pure ())) id $ do
+      diskUnitStaged admission a
+      setup
+      withDiskUnit admission q (const (pure ())) id (pure ())
+
+assertStall :: String -> [T.Text] -> Maybe (Either T.Text (Either T.Text ())) -> IO ()
+assertStall what pieces = \case
+  Just (Right (Left err)) ->
+    mapM_ (\piece -> assertTrue (what <> ": " <> T.unpack piece <> " in " <> T.unpack err) (piece `T.isInfixOf` err)) pieces
+  other -> fail (what <> ": expected a disk stall, got " <> show other)
+
+testStallImageWaiter :: IO ()
+testStallImageWaiter = stallFixture $ \admission _ a b q -> do
+  result <- requestWhileHolding admission a q $ do
+    diskGateWait admission a (Set.singleton b)
+    diskBlockedOn admission [(NodePackage b, Set.singleton NodeImage), (NodeImage, Set.singleton (NodePackage q))]
+  assertStall
+    "chain through the image"
+    [ "dev-util/q needed by the materialize image, dev-util/b, dev-util/a",
+      "retained 40 bytes (dev-util/a 40 bytes)",
+      "free 40 bytes",
+      "additional demand 50 bytes"
+    ]
+    result
+
+testStallWithheldConsumer :: IO ()
+testStallWithheldConsumer = stallFixture $ \admission _ a b q -> do
+  result <- requestWhileHolding admission a q $ do
+    diskGateWait admission a (Set.singleton b)
+    diskBlockedOn admission [(NodePackage b, Set.singleton (NodePackage q))]
+  assertStall "withheld consumer" ["dev-util/q needed by dev-util/b, dev-util/a"] result
+
+testStallDelayedCommit :: IO ()
+testStallDelayedCommit = stallFixture $ \admission _ a consumer q -> do
+  let bun = mkPackageKey "app-misc" "bun-bin"
+  result <- requestWhileHolding admission a q $ do
+    diskGateWait admission a (Set.singleton consumer)
+    diskBlockedOn
+      admission
+      [ (NodePackage consumer, Set.singleton (NodePackage bun)),
+        (NodePackage bun, Set.singleton NodeImage),
+        (NodeImage, Set.singleton (NodePackage q))
+      ]
+  assertStall
+    "delayed commit"
+    ["dev-util/q needed by the materialize image, app-misc/bun-bin, dev-util/b, dev-util/a"]
+    result
+
+testStallDirectDependent :: IO ()
+testStallDirectDependent = stallFixture $ \admission _ a _ q -> do
+  result <- requestWhileHolding admission a q (diskGateWait admission a (Set.singleton q))
+  assertStall "direct dependent" ["dev-util/q needed by dev-util/a on ", "retained 40 bytes (dev-util/a 40 bytes)"] result
+
+testStallCycleOnce :: IO ()
+testStallCycleOnce = stallFixture $ \admission _ a b q -> do
+  result <- requestWhileHolding admission a q $ do
+    diskGateWait admission a (Set.fromList [b, q])
+    diskGateWait admission b (Set.fromList [a, q])
+  assertStall "cyclic wait" ["dev-util/q needed by dev-util/a, dev-util/b on "] result
+
+-- | Q waits while A can still run, then the blocker clears and space appears
+-- without any other edit. Only the clearing wakes Q.
+testClearWakesWaiter :: IO ()
+testClearWakesWaiter = stallFixture $ \admission free a b q -> do
+  let gateKey = mkPackageKey "dev-util" "gate-key"
+  blocked <- newEmptyMVar
+  result <- timeout 5000000 $
+    withDiskUnit admission a (const (pure ())) id $ do
+      diskGateWait admission a (Set.singleton b)
+      diskBlockedOn admission [(NodePackage b, Set.singleton NodeImage), (NodeImage, Set.singleton (NodePackage gateKey))]
+      withAsync (withDiskUnit admission q (\_ -> void (tryPutMVar blocked ())) id (pure ())) $ \waiter -> do
+        takeMVar blocked
+        assertEq "Q waits while the pending gate key can still run" Nothing =<< timeout 200000 (wait waiter)
+        writeIORef free 60
+        diskBlockedOn admission [(NodeImage, Set.empty)]
+        wait waiter
+  assertEq "Q admitted after the blocker cleared" (Just (Right (Right ()))) result
+
+-- | Q sleeps while A can run. A late registration makes A unable to run, so
+-- Q must wake and report the stall instead of sleeping forever.
+testRegisterWakesWaiter :: IO ()
+testRegisterWakesWaiter = stallFixture $ \admission _ a b q -> do
+  blocked <- newEmptyMVar
+  result <- timeout 5000000 $
+    withDiskUnit admission a (const (pure ())) id $ do
+      diskGateWait admission a (Set.singleton b)
+      withAsync (withDiskUnit admission q (\_ -> void (tryPutMVar blocked ())) id (pure ())) $ \waiter -> do
+        takeMVar blocked
+        assertEq "Q waits while B can still run" Nothing =<< timeout 200000 (wait waiter)
+        diskBlockedOn admission [(NodePackage b, Set.singleton NodeImage), (NodeImage, Set.singleton (NodePackage q))]
+        wait waiter
+  assertStall "late registration" ["dev-util/q needed by the materialize image, dev-util/b, dev-util/a"] result
+
+-- | B is queued and held by nothing, so A can still finish through it.
+testEligibleQueuedPackage :: IO ()
+testEligibleQueuedPackage = stallFixture $ \admission free a b q -> do
+  blocked <- newEmptyMVar
+  result <- timeout 5000000 $
+    withDiskUnit admission a (const (pure ())) id $ do
+      diskGateWait admission a (Set.singleton b)
+      withAsync (withDiskUnit admission q (\_ -> void (tryPutMVar blocked ())) id (pure ())) $ \waiter -> do
+        takeMVar blocked
+        assertEq "Q waits for B and A" Nothing =<< timeout 200000 (wait waiter)
+        writeIORef free 60
+        diskGateWait admission a Set.empty
+        wait waiter
+  assertEq "Q admitted once B and A released their space" (Just (Right (Right ()))) result
+
+-- | A depends on a chain that is blocked, yet C holds a claim and can finish.
+testIndependentPackageRelease :: IO ()
+testIndependentPackageRelease = stallFixture $ \admission free a b q -> do
+  let c = mkPackageKey "dev-util" "c"
+  extendDiskPlans admission [unitPlan c ReusePath 0 0]
+  active <- newEmptyMVar
+  finish <- newEmptyMVar
+  blocked <- newEmptyMVar
+  result <- timeout 5000000 $
+    withDiskUnit admission a (const (pure ())) id $ do
+      diskGateWait admission a (Set.singleton b)
+      diskBlockedOn admission [(NodePackage b, Set.singleton NodeImage), (NodeImage, Set.singleton (NodePackage q))]
+      withAsync (withDiskUnit admission c (const (pure ())) id (putMVar active () >> takeMVar finish >> writeIORef free 60)) $ \independent -> do
+        -- C holds its claim before Q asks, or Q would find no one to wait for.
+        takeMVar active
+        withAsync (withDiskUnit admission q (\_ -> void (tryPutMVar blocked ())) id (pure ())) $ \waiter -> do
+          takeMVar blocked
+          assertEq "Q waits while C can still release space" Nothing =<< timeout 200000 (wait waiter)
+          putMVar finish ()
+          assertEq "independent package completed" (Right ()) =<< wait independent
+          wait waiter
+  assertEq "Q admitted after C released space" (Just (Right (Right ()))) result
 
 testManifestParse :: IO ()
 testManifestParse = do
