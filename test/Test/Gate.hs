@@ -3,10 +3,11 @@
 -- | Integration coverage for the @update@ smoke gate's overlay snapshot.
 module Test.Gate (tests) where
 
+import CLI.Jobs (StepPriority (OrdinaryStep), newPackSlot, newReadyPool, releaseReadyStep, resumeCleanupStep, withPackPool, withPackSlot, withReadyStep)
 import Control.Concurrent (forkIO, newQSem, signalQSem, threadDelay, waitQSem)
-import Control.Concurrent.Async (concurrently, mapConcurrently)
+import Control.Concurrent.Async (concurrently, mapConcurrently, wait, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Monad (forM_)
+import Control.Monad (forM_, when)
 import Data.Aeson (Value (..), (.=))
 import Data.Aeson.KeyMap qualified as KM
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
@@ -40,12 +41,13 @@ import Update.Gate
     GateHandle (..),
     GateRequest (..),
     GateResult (..),
+    GateWait (..),
     md5CacheDependencies,
     newGateScheduler,
   )
 import Update.Gate.Session (GateSessionCfg (..), UnitGateCfg (..), runUnitGate, withGateSession)
 import Update.Gate.Snapshot (buildUnitSnapshot, isCacheEntryOf)
-import Update.Gate.Staging (buildStagingDir)
+import Update.Gate.Staging (buildStagingDir, copyStagingFile)
 import Update.Held (HeldReason (..))
 import Update.Process (productionCommandRunner)
 import Update.Types (PackageKey, UpdateTechnique (..), mkPackageKey, packageKeyText)
@@ -65,10 +67,12 @@ tests =
         ],
       testGroup
         "scheduler"
-        [ testCase "a gated unit frees its job slot (jobs 1)" testSlotReleased,
-          testCase "ready gates run one at a time in arrival order" testLaneFifo,
+        [ testCase "an executing gate holds its job slot (jobs 1)" testSlotReleased,
+          testCase "independent gates overlap" testIndependentGates,
           testCase "dependent gates after its selected dependency is terminal" testDependencyWait,
           testCase "unselected dependency adds no wait" testUnselectedNoWait,
+          testCase "dependent snapshot sees provider commit and excludes failed work" testDependencySnapshot,
+          testCase "a gate and pack cannot overlap at one slot" testGatePackExclusion,
           testCase "failed dependency still lets the dependent gate" testFailedDependency,
           testCase "two-package cycle fails both; others continue" testCycle,
           testCase "unready prerequisites fail the gate" testUnready,
@@ -203,7 +207,7 @@ acpKey = mkPackageKey "dev-util" "codex-acp"
 hkKey = mkPackageKey "dev-util" "hk"
 
 req :: PackageKey -> GateRequest
-req k = GateRequest {grKey = k, grPv = "1.0", grStaged = [], grAssetsPrefix = "https://github.com/o/a/releases/download/", grStatus = \_ -> pure ()}
+req k = GateRequest {grKey = k, grPv = "1.0", grStaged = [], grStageCopy = copyStagingFile, grAssetsPrefix = "https://github.com/o/a/releases/download/", grStatus = \_ -> pure ()}
 
 baseCfg :: [PackageKey] -> (PackageKey -> [PackageKey]) -> (GateRequest -> IO GateResult) -> GateConfig
 baseCfg selected deps run =
@@ -218,45 +222,31 @@ baseCfg selected deps run =
 passed :: GateResult
 passed = GatePassed [] []
 
--- | With one job slot, B takes the slot while A is in its gated run.
 testSlotReleased :: IO ()
 testSlotReleased = do
   sem <- newQSem 1
-  bHadSlot <- newEmptyMVar
   let run _ = do
-        -- A's run finishes only once B has run in the slot.
-        r <- timeout 5000000 (takeMVar bHadSlot)
-        pure (maybe (GateFailed (GateFailure HeldGate "slot never freed" [] [])) (const passed) r)
+        acquired <- timeout 50000 (waitQSem sem)
+        assertEq "gate occupies the only slot" Nothing acquired
+        pure passed
   h <- newGateScheduler (baseCfg [hkKey] (const []) run)
   ghWireSlots h (signalQSem sem) (waitQSem sem)
   waitQSem sem
-  _ <- forkIO $ do
-    waitQSem sem
-    putMVar bHadSlot ()
-    signalQSem sem
-  got <- ghGate h (req hkKey)
+  assertEq "gate passes" passed =<< ghGate h (req hkKey)
   signalQSem sem
-  assertEq "A passed after B used the slot" passed got
 
-testLaneFifo :: IO ()
-testLaneFifo = do
-  order <- newIORef []
-  active <- newIORef (0 :: Int)
-  maxActive <- newIORef (0 :: Int)
+testIndependentGates :: IO ()
+testIndependentGates = do
+  a <- newEmptyMVar
+  b <- newEmptyMVar
   let run r = do
-        modifyIORef' active (+ 1)
-        readIORef active >>= \n -> modifyIORef' maxActive (max n)
-        modifyIORef' order (++ [grKey r])
-        threadDelay 50000
-        modifyIORef' active (subtract 1)
+        let (own, other) = if grKey r == hkKey then (a, b) else (b, a)
+        putMVar own ()
+        takeMVar other
         pure passed
   h <- newGateScheduler (baseCfg [] (const []) run)
-  _ <-
-    mapConcurrently
-      (\(i, k) -> threadDelay (i * 10000) >> ghGate h (req k))
-      (zip [0 ..] [codexKey, acpKey, hkKey])
-  assertEq "arrival order" [codexKey, acpKey, hkKey] =<< readIORef order
-  assertEq "one at a time" 1 =<< readIORef maxActive
+  outcomes <- timeout 5000000 (mapConcurrently (ghGate h . req) [hkKey, acpKey])
+  assertEq "independent gates overlap" (Just [passed, passed]) outcomes
 
 testDependencyWait :: IO ()
 testDependencyWait = do
@@ -274,6 +264,62 @@ testDependencyWait = do
   r <- timeout 5000000 (takeMVar done)
   assertEq "acp gated after codex is terminal" (Just passed) r
   assertEq "order" [codexKey, acpKey] =<< readIORef order
+
+testDependencySnapshot :: IO ()
+testDependencySnapshot =
+  withSystemTempDirectory "om-settled-snapshot" $ \tmp -> do
+    let repo = tmp </> "overlay"
+        provider = "dev-util/codex/Manifest"
+    createDirectoryIfMissing True repo
+    (write, git) <- seedOverlay repo
+    forM_ [False, True] $ \committed -> do
+      let dest = tmp </> if committed then "commit" else "failed"
+          run _ = do
+            assertRight "dependent snapshot" =<< buildUnitSnapshot productionCommandRunner repo acpKey dest
+            expected <- TIO.readFile (dest </> provider)
+            assertEq
+              "provider files come from settled HEAD"
+              (if committed then "DIST updated 2\n" else "DIST codex 1\n")
+              expected
+            pure passed
+      waiting <- newEmptyMVar
+      let cfg =
+            (baseCfg [codexKey, acpKey] (const [codexKey]) run)
+              { gcAroundWait = \_ waitKind action -> case waitKind of
+                  WaitDependency _ -> putMVar waiting () >> action
+                  WaitExecution -> action
+              }
+      h <- newGateScheduler cfg
+      result <- timeout 5000000 $ withAsync (ghGate h (req acpKey)) $ \dependent -> do
+        takeMVar waiting
+        write provider "DIST updated 2\n"
+        when committed (git ["commit", "-q", "-m", "provider", "--", provider])
+        ghTerminal h codexKey
+        wait dependent
+      assertEq "dependent ran after provider settled" (Just passed) result
+
+testGatePackExclusion :: IO ()
+testGatePackExclusion = do
+  pool <- newReadyPool noopMetrics 1
+  pack <- newPackSlot
+  packing <- newEmptyMVar
+  packed <- newEmptyMVar
+  let run _ = do
+        stillPacking <- timeout 20000 (takeMVar packed)
+        assertEq "compression finished before the gate" (Just ()) stillPacking
+        pure passed
+  h <- newGateScheduler (baseCfg [] (const []) run)
+  ghWireSlots h (releaseReadyStep pool) (resumeCleanupStep pool)
+  let exec :: PackageKey -> IO a -> IO a
+      exec key = withReadyStep pool (Just key) OrdinaryStep
+  result <- timeout 5000000 $
+    withPackPool pack pool $
+      withAsync (exec codexKey (withPackSlot pack (putMVar packing () >> threadDelay 100000 >> putMVar packed ()))) $ \compressor -> do
+        takeMVar packing
+        gated <- exec acpKey (ghGate h (req acpKey))
+        wait compressor
+        pure gated
+  assertEq "gate finishes after the pack" (Just passed) result
 
 testUnselectedNoWait :: IO ()
 testUnselectedNoWait = do
@@ -444,7 +490,7 @@ testWaitStatuses = do
   _ <- takeMVar done
   got <- readIORef seen
   assertTrue "names the dependency" ((acpKey, "waiting at gate for dev-util/codex") `elem` got)
-  assertTrue "names the lane wait" ((acpKey, "waiting for the smoke lane") `elem` got)
+  assertTrue "names the lane wait" ((acpKey, "waiting for an execution slot") `elem` got)
 
 testGateRunSpan :: IO ()
 testGateRunSpan = withDenoOverlay $ \tmp repo -> do

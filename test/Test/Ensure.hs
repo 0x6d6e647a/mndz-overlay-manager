@@ -65,6 +65,7 @@ import Update.Materialize
     encodeImageSidecar,
     ensureFailedMessage,
     ensureMaterializeImage,
+    ensureNodeGypBootstrap,
     ensureToolsImage,
     firstImageCacheNeedBytes,
     firstImageLayerNeedBytes,
@@ -146,6 +147,7 @@ unitTests =
       testCase "Newer stage3 rebuilds" testNewerStage3Rebuilds,
       testCase "Same stage3 resets the timer" testSameStage3ResetsTimer,
       testCase "Registry unreachable keeps the image" testRegistryUnreachable,
+      testCase "node-gyp bootstrap builds a separate Node image and reuses it" testNodeGypBootstrapImage,
       testCase "Override tag skips the base check" testOverrideSkipsBaseCheck,
       testCase "registry digest: token then HEAD manifest" testRegistryDigest,
       testCase "tools image reuses the recorded image" testToolsImageRecorded,
@@ -1392,6 +1394,28 @@ testRegistryUnreachable =
     assertTrue "warns" (any ("base check failed" `T.isInfixOf`) ws)
     side <- readSide sidecar
     assertEq "check stays due" (Just fourDaysBefore) (isLastBaseCheck side)
+
+testNodeGypBootstrapImage :: IO ()
+testNodeGypBootstrapImage =
+  withSystemTempDirectory "om-node-gyp-ensure" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        sidecar = tmp </> "side"
+        node = emptyFloors {nfNode = Just "22.0.0"}
+        tag = "mndz-overlay-manager/materialize-node-gyp:local"
+    seedBunOverlay overlay "1.1.0" "~amd64"
+    writeRuntimeEbuild (tmp </> "gentoo" </> "net-libs" </> "nodejs") "nodejs" "22.12.0" "~amd64"
+    builds <- mkLogRef
+    fake <- mkFakeDocker False "" builds
+    cfg <- mkCfg overlay sidecar fake plentyDisk Nothing
+    lock <- newTreeLock
+    assertEq "bootstrap tag" (Right tag) =<< ensureNodeGypBootstrap lock cfg node
+    df <- TIO.readFile (sidecar </> "node-gyp-bootstrap" </> "Dockerfile")
+    assertTrue "bootstrap installs Node" ("net-libs/nodejs" `T.isInfixOf` df)
+    assertTrue "bootstrap omits the overlay node-gyp layer" (not ("dev-build/node-gyp" `T.isInfixOf` df))
+    assertEq "final image sidecar untouched" False =<< doesFileExist (sidecar </> "image.json")
+    assertEq "bootstrap sidecar permits reuse" (Right tag) =<< ensureNodeGypBootstrap lock cfg node
+    recorded <- readIORef builds
+    assertEq "one bootstrap build" [[tag]] [take 1 (drop 1 (dropWhile (/= "-t") args)) | args <- recorded]
 
 testOverrideSkipsBaseCheck :: IO ()
 testOverrideSkipsBaseCheck =

@@ -29,6 +29,7 @@ module Update.Materialize.Ensure
     readOverlayQlotFloor,
     readOverlayNodeGypFloor,
     ensureMaterializeImage,
+    ensureNodeGypBootstrap,
     ensureToolsImage,
     prunePreviousMaterializeImage,
     defaultMaterializeSidecarDir,
@@ -39,7 +40,7 @@ module Update.Materialize.Ensure
 where
 
 import Control.Applicative ((<|>))
-import Control.Concurrent.MVar (MVar, modifyMVar, withMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.Text (Text)
@@ -290,6 +291,28 @@ ensureMaterializeImage lock cfg needed
         Just tag -> inspectOnly cfg tag needed
         Nothing -> ensureDefault lock cfg needed
 
+-- | Reuse a compatible image for node-gyp's own materialization. A cold
+-- build uses a separate tag and sidecar so the final image can still be
+-- ensured against the updated overlay.
+ensureNodeGypBootstrap :: TreeLock -> EnsureConfig -> NeededFloors -> IO (Either Text String)
+ensureNodeGypBootstrap lock cfg needed =
+  case ecOverrideTag cfg of
+    Just tag -> fmap (fmap (const tag)) (inspectOnly cfg tag needed)
+    Nothing -> do
+      current <- inspectImageId (ecRun cfg) defaultMaterializeImage
+      side <- readSidecar (ecSidecarDir cfg)
+      case (current, side) of
+        (Right iid, Just recorded)
+          | T.unpack (isId recorded) == iid,
+            isGenerator recorded == materializeGeneratorId,
+            floorsSatisfy (isSatisfies recorded) needed ->
+              pure (Right defaultMaterializeImage)
+        _ -> do
+          let tag = "mndz-overlay-manager/materialize-node-gyp:local"
+          previous <- newMVar Nothing
+          let bootstrap = cfg {ecSidecarDir = ecSidecarDir cfg </> "node-gyp-bootstrap", ecPrevImageId = previous}
+          fmap (fmap (const tag)) (ensureDefaultTag tag lock bootstrap needed)
+
 inspectOnly ::
   EnsureConfig ->
   String ->
@@ -315,9 +338,11 @@ ensureDefault ::
   EnsureConfig ->
   NeededFloors ->
   IO (Either Text EnsureOutcome)
-ensureDefault lock cfg needed = withMVar (ecBuildLock cfg) $ \() -> do
-  let tag = defaultMaterializeImage
-      sidecarDir = ecSidecarDir cfg
+ensureDefault = ensureDefaultTag defaultMaterializeImage
+
+ensureDefaultTag :: String -> TreeLock -> EnsureConfig -> NeededFloors -> IO (Either Text EnsureOutcome)
+ensureDefaultTag tag lock cfg needed = withMVar (ecBuildLock cfg) $ \() -> do
+  let sidecarDir = ecSidecarDir cfg
   eId <- inspectImageId (ecRun cfg) tag
   mSide <- readSidecar sidecarDir
   base <- materializeBaseCheck cfg mSide

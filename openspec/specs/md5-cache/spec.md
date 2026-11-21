@@ -188,3 +188,12 @@ Before cache mutation, `gencache` SHALL verify that `git`, `gpg`, and `docker` a
 
 - **WHEN** the user runs `gencache`, `egencache` is not on `PATH`, and `git`, `gpg`, and `docker` are
 - **THEN** preflight does not fail because `egencache` is missing
+
+### Requirement: Cache generator jobs
+
+Standalone gencache and package-scoped update cache regeneration SHALL forward resolved `--jobs` to egencache. Standalone gencache processes its selected packages sequentially.
+
+#### Scenario: Explicit generator count
+
+- **WHEN** `--jobs 4 gencache` selects several packages
+- **THEN** each generator invocation gets `--jobs 4`

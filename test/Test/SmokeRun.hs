@@ -4,8 +4,9 @@
 -- summary, exit decision, lock release, logs, and worktree state.
 module Test.SmokeRun (tests) where
 
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
 import Control.Monad (forM_)
-import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.List (sort)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
@@ -13,11 +14,12 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (addUTCTime, getCurrentTime)
+import Metrics.Core (noopMetrics)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (parseEbuildVersion)
 import Smoke.Check (SmokeDef)
 import Smoke.CompileCache (CacheReport (..), CacheUse (..), TrimCheck (..))
-import Smoke.Container (FailStage (..), RunOutcome (..), RunResult (..))
+import Smoke.Container (FailStage (..), RunOutcome (..), RunResult (..), runLogDir)
 import Smoke.Definitions (lookupSmokeDef, smokeDefinitions)
 import Smoke.Plan (HostCeilings (..), LaneRuntime (..), PackageInput (..), PlannedItem (..), RuntimeCap (..), SmokeRun (..), planSmokeRuns)
 import Smoke.Run
@@ -33,7 +35,7 @@ import Smoke.Run
     uncommittedPackages,
     withSmokeSession,
   )
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, listDirectory, setModificationTime)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, setModificationTime)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
@@ -51,6 +53,7 @@ tests =
   testGroup
     "SmokeRun"
     [ testCase "mixed results: lines, summary, failure exit, continuation" testMixed,
+      testCase "parallel packages preserve per-package PV and lane order" testParallelPackages,
       testCase "tree lock is released before the first run" testLockRelease,
       testCase "compile cache report is logged, stdout unchanged" testCacheReportLogged,
       testCase "probe failure stops before any run" testProbeFails,
@@ -122,7 +125,7 @@ testMixed = withSystemTempDirectory "om-smoke-mixed" $ \tmp -> do
         ("beads", Just _) | "1.3.4" == ebuildVersion (srEbuild run), isPlain run -> RunFail FailBuild "Fetch failed" "/logs/beads/build.log"
         _ -> RunPass
       isPlain run = fmap capTier (srCap run) == Just Plain
-  got <- runSmoke (fakeOps t runOne) defFor (tmp </> "r1") items
+  got <- runSmoke noopMetrics 1 (fakeOps t runOne) defFor (tmp </> "r1") items
   outLines <- readIORef (tLines t)
   assertEq
     "lines"
@@ -144,6 +147,58 @@ testMixed = withSystemTempDirectory "om-smoke-mixed" $ \tmp -> do
       assertTrue "uncommitted" ("dev-util/hk was tested with uncommitted changes" `elem` ls)
     Left err -> assertFailure (T.unpack err)
 
+testParallelPackages :: IO ()
+testParallelPackages = withSystemTempDirectory "om-smoke-parallel" $ \tmp -> do
+  t <- newTrace
+  denoStarted <- newEmptyMVar
+  beadsFinished <- newEmptyMVar
+  beadsOrder <- newIORef []
+  let body = "BDEPEND=\">=dev-lang/go-1.26.5:=\"\nKEYWORDS=\"~amd64\"\n"
+      beads =
+        PackageInput
+          (mkPackageKey "dev-util" "beads")
+          (DepsAndAssets (Go Nothing))
+          [(eb "dev-util" "beads" pv, body) | pv <- ["1.3.5", "1.3.4"]]
+      deno =
+        PackageInput
+          (mkPackageKey "dev-lang" "deno-bin")
+          GitMvAndManifest
+          [(eb "dev-lang" "deno-bin" "2.9.8", "KEYWORDS=\"~amd64\"\n")]
+      ceilings = Map.singleton RuntimeGo (HostCeilings (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion "1.27.4")))
+      ops =
+        (fakeOps t (const (pure RunPass)))
+          { soRun = \_ run _ logDir -> do
+              createDirectoryIfMissing True logDir
+              let logFile = logDir </> "build.log"
+                  pv = ebuildVersion (srEbuild run)
+                  lane = capTier <$> srCap run
+              TIO.writeFile logFile pv
+              result <-
+                if ebuildPackage (srEbuild run) == "deno-bin"
+                  then putMVar denoStarted () >> readMVar beadsFinished >> pure RunPass
+                  else do
+                    readMVar denoStarted
+                    atomicModifyIORef' beadsOrder (\order -> (order <> [(pv, lane)], ()))
+                    if (pv, lane) == ("1.3.5", Just Tilde)
+                      then putMVar beadsFinished () >> pure (RunFail FailBuild "fixture failure" logFile)
+                      else pure RunPass
+              pure (RunOutcome result Nothing),
+            soEmit = \line -> atomicModifyIORef' (tLines t) (\lines_ -> (line : lines_, ()))
+          }
+      planned = planSmokeRuns "amd64" ceilings [beads, deno]
+  result <- timeout 5000000 (runSmoke noopMetrics 2 ops defFor tmp planned)
+  assertEq "both packages ran concurrently" (Just (Right (SmokeSummary 3 1 0))) result
+  assertEq
+    "PV and lane order"
+    [("1.3.4", Just Plain), ("1.3.5", Just Plain), ("1.3.5", Just Tilde)]
+    =<< readIORef beadsOrder
+  errors <- readIORef (tErrors t)
+  assertTrue
+    "failed run is attributed to the later PV and its log"
+    (any (\err -> "beads-1.3.5" `T.isInfixOf` err && "build.log" `T.isInfixOf` err) errors)
+  forM_ [run | PlannedRun run <- planned] $ \run ->
+    assertTrue "each run has its own log" =<< doesFileExist (runLogDir tmp run </> "build.log")
+
 testCacheReportLogged :: IO ()
 testCacheReportLogged = withSystemTempDirectory "om-smoke-report" $ \tmp -> do
   t <- newTrace
@@ -158,7 +213,7 @@ testCacheReportLogged = withSystemTempDirectory "om-smoke-report" $ \tmp -> do
               modifyIORef' used (++ [cache])
               pure (RunOutcome RunPass (Just (report run)))
           }
-  _ <- runSmoke ops defFor (tmp </> "r1") items
+  _ <- runSmoke noopMetrics 1 ops defFor (tmp </> "r1") items
   outLines <- readIORef (tLines t)
   assertEq
     "stdout result lines unchanged"
@@ -198,7 +253,7 @@ testLockRelease =
                 mapM_ releaseFileLock ex
                 pure (RunOutcome RunPass Nothing)
             }
-    _ <- runSmoke ops defFor (tmp </> "logs") items
+    _ <- runSmoke noopMetrics 1 ops defFor (tmp </> "logs") items
     events <- readIORef (tEvents t)
     assertEq
       "order"
@@ -211,7 +266,7 @@ testProbeFails :: IO ()
 testProbeFails = do
   t <- newTrace
   let ops = (fakeOps t (\_ -> pure RunPass)) {soProbe = pure (Left "sandboxes cannot be enforced")}
-  got <- runSmoke ops defFor "/logs/r1" items
+  got <- runSmoke noopMetrics 1 ops defFor "/logs/r1" items
   assertEq "hard failure" (Left "sandboxes cannot be enforced") got
   events <- readIORef (tEvents t)
   assertTrue "no run" (not (any ("run " `T.isPrefixOf`) events))

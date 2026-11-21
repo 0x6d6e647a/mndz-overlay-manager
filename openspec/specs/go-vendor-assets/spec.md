@@ -89,7 +89,7 @@ From the go.mod directory the program SHALL: (1) populate a `go-mod` directory v
 #### Scenario: Go vendor pack uses extreme multi-thread xz
 
 - **WHEN** the manager packs a Go vendor tarball
-- **THEN** the pack process uses `XZ_OPT` containing `-T` equal to the resolved `--jobs` value and `-9e` (hermetic-asset-materialize) and member owners are numeric `0/0`
+- **THEN** the pack process uses `XZ_OPT` containing `-T` equal to the resolved `--xz-threads` value and `-9e` (hermetic-asset-materialize) and member owners are numeric `0/0`
 
 #### Scenario: Go vendor pack rejects non-xz body
 

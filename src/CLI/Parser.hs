@@ -17,7 +17,8 @@ module CLI.Parser
   )
 where
 
-import GHC.Conc (getNumProcessors)
+import Control.Monad (unless)
+import Data.Maybe (fromMaybe, isNothing)
 import Options.Applicative
 import Process.Priority
   ( IoClass,
@@ -84,6 +85,8 @@ data Options = Options
     optDistfilesPath :: Maybe FilePath,
     optVerbosity :: Verbosity,
     optJobs :: Maybe Int,
+    optMakeJobs :: Maybe Int,
+    optXzThreads :: Maybe Int,
     optNoProgress :: Bool,
     optNoColor :: Bool,
     -- | Turn off run metrics recording for this invocation.
@@ -102,7 +105,7 @@ data Options = Options
 -- | Shared footer for command-scoped help: globals live before the subcommand.
 globalsFooter :: String
 globalsFooter =
-  "Global options (e.g. --config, --overlay-path, --distfiles-path, --jobs) are \
+  "Global options (e.g. --config, --overlay-path, --distfiles-path) are \
   \accepted before the subcommand. See mndz-overlay-manager --help for the full list."
 
 -- | Map @-v@ count to verbosity starting from 'Warn'.
@@ -148,15 +151,12 @@ verbosityParser = do
         )
   pure (resolveVerbosity mLevel vCount)
 
-jobsParser :: Parser (Maybe Int)
-jobsParser =
-  optional $
-    option
-      auto
-      ( long "jobs"
-          <> metavar "N"
-          <> help "Max concurrent package jobs (default: host processor count)"
-      )
+countParser :: String -> String -> Parser (Maybe Int)
+countParser name description = optional $ option (eitherReader positive) (long name <> metavar "N" <> help description)
+  where
+    positive raw = case readMaybe raw :: Maybe Integer of
+      Just n | n > 0 && n <= toInteger (maxBound :: Int) -> Right (fromInteger n)
+      _ -> Left ("--" <> name <> " requires a positive integer")
 
 noProgressParser :: Parser Bool
 noProgressParser =
@@ -396,6 +396,7 @@ outdatedInfo =
             \discovered packages. Empty inventory is an error. Successful checks \
             \are cached briefly (see check-cache-ttl); use --refresh to force \
             \live network checks and a Gentoo tree sync. "
+              <> "--jobs limits concurrent checks (default host CPUs). "
               <> excludeFooter
               <> globalsFooter
           )
@@ -423,6 +424,7 @@ updateInfo =
             \the gate's smoke runs without the per-package compile cache. \
             \Needs Docker Engine 28.0 or newer with the containerd image store \
             \when any package needs work. "
+              <> "--jobs limits package slots (default up to two host CPUs). --make-jobs sets build workers and --xz-threads sets compression threads, each defaulting to CPUs divided by slots, at least one. "
               <> excludeFooter
               <> globalsFooter
           )
@@ -441,6 +443,7 @@ gencacheInfo =
             \With no PACKAGE arguments, regenerate cache for all packages that \
             \have ebuilds. Without --force, matching packages are skipped and \
             \_md5_ mismatches hard-fail (use --force to overwrite). "
+              <> "--jobs sets egencache workers (default host CPUs). "
               <> excludeFooter
               <> globalsFooter
           )
@@ -481,9 +484,9 @@ smokeInfo =
         <> footer
           ( "Install every on-disk version of each selected package in a fresh \
             \Docker container with Portage's sandboxes on, then run the \
-            \package's checks. Runs happen one at a time; --jobs sets the build \
-            \parallelism inside the container (MAKEOPTS), not the number of \
-            \runs. PACKAGE may be category/package or an unambiguous package \
+            \package's checks. Versions and lanes within a package run sequentially. --jobs \
+            \limits concurrent packages (default 1). --make-jobs sets build workers \
+            \(default host CPUs divided by jobs, at least one). PACKAGE may be category/package or an unambiguous package \
             \name. With no PACKAGE arguments, test all discovered packages. \
             \Prints one result line per run and exits 1 when any run fails. \
             \Builds reuse the package's compile cache (ccache, Go, configure, \
@@ -560,7 +563,9 @@ optionsParser = do
   optOverlayPath <- overlayPathParser
   optDistfilesPath <- distfilesPathParser
   optVerbosity <- verbosityParser
-  optJobs <- jobsParser
+  optJobs <- countParser "jobs" "Package execution slots (egencache workers for gencache)"
+  optMakeJobs <- countParser "make-jobs" "Build workers for update and smoke"
+  optXzThreads <- countParser "xz-threads" "Compression threads for update"
   optNoProgress <- noProgressParser
   optNoColor <- noColorParser
   optNoMetrics <- noMetricsParser
@@ -585,7 +590,7 @@ parserInfo =
 parseOptionsPure :: [String] -> ParserResult (Options, PriorityRequest)
 parseOptionsPure args =
   execParserPure defaultPrefs parserInfo args >>= \opts ->
-    case priorityRequest FromCommandLine (optNice opts) (optIoniceClass opts) (optIoniceLevel opts) of
+    case validateCounts opts >> priorityRequest FromCommandLine (optNice opts) (optIoniceClass opts) (optIoniceLevel opts) of
       Right request -> pure (opts, request)
       Left err -> Failure (parserFailure defaultPrefs parserInfo (ErrorMsg err) mempty)
 
@@ -616,9 +621,33 @@ resolveColorMode noColorFlag
         Just s | not (null s) -> ColorOff
         _ -> ColorOn
 
--- | Resolve jobs: explicit positive @--jobs N@, else host processor count.
-resolveJobs :: Maybe Int -> IO Int
-resolveJobs (Just n)
-  | n > 0 = pure n
-  | otherwise = pure 1
-resolveJobs Nothing = getNumProcessors
+validateCounts :: Options -> Either String ()
+validateCounts Options {..} = do
+  let update = case optCommand of
+        Just Update {} -> True
+        _ -> False
+      builds =
+        update || case optCommand of
+          Just Smoke {} -> True
+          _ -> False
+      packages =
+        builds || case optCommand of
+          Just Outdated {} -> True
+          Just Gencache {} -> True
+          _ -> False
+      check optionName setting applicable = unless (applicable || isNothing setting) (Left (optionName <> " does not apply to this command"))
+  check "--jobs" optJobs packages
+  check "--make-jobs" optMakeJobs builds
+  check "--xz-threads" optXzThreads update
+
+resolveJobs :: Int -> Command -> Options -> (Int, Int, Int)
+resolveJobs processors cmd Options {..} =
+  (jobs, fromMaybe toolDefault optMakeJobs, fromMaybe toolDefault optXzThreads)
+  where
+    cpus = max 1 processors
+    jobs = fromMaybe defaultJobs optJobs
+    defaultJobs = case cmd of
+      Update {} -> min 2 cpus
+      Smoke {} -> 1
+      _ -> cpus
+    toolDefault = max 1 (cpus `div` jobs)

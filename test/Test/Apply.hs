@@ -5,6 +5,7 @@ module Test.Apply (unitTests, integrationTests) where
 
 import CLI.Jobs
   ( mapConcurrentlyN,
+    newReadyPool,
     newWorkBudget,
     withWorkSlot,
     workBudgetCapacity,
@@ -36,9 +37,9 @@ import Config.Loader (ConfigError (..), loadConfig)
 import Config.Types (OverlayConfig (..))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (mapConcurrently, race)
-import Control.Concurrent.MVar (MVar, newMVar)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar)
 import Control.Exception (SomeException, throwIO, try)
-import Control.Monad (forever, unless, void)
+import Control.Monad (forever, unless, void, when)
 import Data.Aeson (eitherDecodeStrict')
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString qualified as BS
@@ -142,6 +143,7 @@ import Update.Cargo.Msrv
   )
 import Update.Check (PackageEntry (..), groupNewest)
 import Update.Deps.Plan (DepsPlanOps (..), productionDepsPlanOps)
+import Update.DiskSpace (DiskSpaceProbe (..), MaterializeClass (..), UnitDiskPlan (..), newDiskAdmission)
 import Update.EbuildEdit
   ( assetsSrcUriParameterized,
     ebuildHasDevLangGoBdepend,
@@ -325,6 +327,8 @@ integrationTests =
       testCase "Reuse Path Apply Progress Sequence" testReusePathApplyProgressSequence,
       testCase "Overlay Commit Lock" testOverlayCommitLock,
       testCase "Apply Overlay Jobs1 Soft Hard Mix" testApplyOverlayJobs1SoftHardMix,
+      testCase "queued overlay writer yields the only package slot" testQueuedWriter,
+      testCase "one-slot disk admission starts a known provider before its consumer" testKnownProviderDiskOrder,
       testCase "Apply Overlay Jobs Concurrent" testApplyOverlayJobsConcurrent,
       testCase "Git Mv Residual Soft Hard Dirty" testGitMvResidualSoftHardDirty,
       testCase "Atom-closure: usage commits before hk overlay write" testAtomClosureWaitUsageBeforeHk,
@@ -2650,6 +2654,8 @@ emptyMutate :: MutateEnsure
 emptyMutate =
   MutateEnsure
     { meFullPathKeys = [],
+      meNodeGypBootstrap = Nothing,
+      meImagePrerequisiteFailed = const (pure ()),
       meImageEnsure = \_ -> pure (Right ()),
       meDelayCommit = Nothing,
       meGateEnsureOnFiles = [],
@@ -2735,7 +2741,9 @@ runClosureApply ::
   IO [ApplyOutcome]
 runClosureApply env overlayRoot entries plans = do
   cfg <- mkDisabledProgressConfig
+  pool <- newReadyPool noopMetrics (aeJobs env)
   applyOverlayFromPlan
+    pool
     cfg
     env
     overlayRoot
@@ -2743,6 +2751,68 @@ runClosureApply env overlayRoot entries plans = do
     plans
     (\_ _ _ -> pure [])
     emptyMutate
+
+testQueuedWriter :: IO ()
+testQueuedWriter = withSystemTempDirectory "mndz-queued-write" $ \overlay -> do
+  let seed pn =
+        entryOf (mkPackageKey "dev-util" pn) pn "1.0.0"
+          <$> seedPkgEbuild overlay "dev-util" pn "1.0.0" "EAPI=8\nKEYWORDS=\"~amd64\"\n"
+  entries <- mapM seed ["usage", "hk"]
+  -- Release the overlay only after both manifests run. A writer that keeps
+  -- the sole execution slot while waiting for egencache deadlocks here.
+  lock <- newEmptyMVar
+  manifests <- newIORef (0 :: Int)
+  let git =
+        GitOps
+          { goIsWorkTree = const (pure True),
+            goPathsDirty = \_ _ -> pure (Right False),
+            goAddAndCommit = \_ _ _ -> pure (Right ()),
+            goPush = const (pure (Right ())),
+            goRevParseHead = const (pure (Right "test-head"))
+          }
+      manifest dir name = do
+        n <- atomicModifyIORef' manifests (\count -> (count + 1, count + 1))
+        when (n == 2) (putMVar lock ())
+        fakeManifestRun dir name
+      plans = [PlanNeedsWork (peKey entry) (PlannedGitMv (parseEbuildVersion "1.1.0")) | entry <- entries]
+  env <- mkClosureEnv git noopMultiHandle 1 lock
+  result <- race (threadDelay 5_000_000) (runClosureApply env {aeEbuildRunner = manifest} overlay entries plans)
+  case result of
+    Left () -> fail "overlay lock waiter occupied the only execution slot"
+    Right outcomes -> assertEq "both units completed" 2 (length [() | ApplySuccess {} <- outcomes])
+
+testKnownProviderDiskOrder :: IO ()
+testKnownProviderDiskOrder = withSystemTempDirectory "mndz-disk-provider" $ \overlay -> do
+  let seed key pn =
+        entryOf key pn "1.0.0"
+          <$> seedPkgEbuild overlay "dev-util" pn "1.0.0" "EAPI=8\nKEYWORDS=\"~amd64\"\n"
+  consumer <- seed hkKeyA "hk"
+  provider <- seed usageKeyA "usage"
+  TIO.appendFile (overlay </> "metadata/md5-cache/dev-util/hk-1.0.0") "RDEPEND=dev-util/usage\n"
+  manifests <- newIORef []
+  lock <- newMVar ()
+  let git =
+        GitOps
+          { goIsWorkTree = const (pure True),
+            goPathsDirty = \_ _ -> pure (Right False),
+            goAddAndCommit = \_ _ _ -> pure (Right ()),
+            goPush = const (pure (Right ())),
+            goRevParseHead = const (pure (Right "test-head"))
+          }
+      manifest dir name = do
+        modifyIORef' manifests (name :)
+        fakeManifestRun dir name
+      entries = [consumer, provider]
+      plans = [PlanNeedsWork (peKey entry) (PlannedGitMv (parseEbuildVersion "1.1.0")) | entry <- entries]
+      diskPlans = [UnitDiskPlan (peKey entry) GitMvFetch 0 60 | entry <- entries]
+      probe = DiskSpaceProbe (const (pure (Right 100))) (const (pure (Right 1)))
+  admitted <- assertRight "disk admission" =<< newDiskAdmission probe noopMetrics overlay overlay overlay diskPlans
+  env <- mkClosureEnv git noopMultiHandle 1 lock
+  result <- race (threadDelay 5_000_000) (runClosureApply env {aeEbuildRunner = manifest, aeDiskAdmission = Just admitted} overlay entries plans)
+  case result of
+    Left () -> fail "provider and consumer stalled with one slot"
+    Right outcomes -> assertEq "both units completed" 2 (length [() | ApplySuccess {} <- outcomes])
+  assertEq "provider admitted first" ["usage-1.1.0.ebuild", "hk-1.1.0.ebuild"] . reverse =<< readIORef manifests
 
 testAtomClosureWaitUsageBeforeHk :: IO ()
 testAtomClosureWaitUsageBeforeHk =

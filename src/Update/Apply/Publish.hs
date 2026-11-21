@@ -21,8 +21,9 @@ module Update.Apply.Publish
 where
 
 import CLI.Progress (MultiHandle (..))
-import Control.Concurrent.MVar (MVar, withMVar)
+import Control.Concurrent.MVar (withMVar)
 import Data.Either (fromRight)
+import Data.Foldable (for_)
 import Data.IORef (atomicModifyIORef', readIORef)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
@@ -32,6 +33,7 @@ import Update.Apply.Commit (CommitOutcome (..), commitAndPushOverlay)
 import Update.Apply.Env (ApplyEnv (..), HoldRequest (..), PublishControl (..))
 import Update.Apply.Errors (ApplyUnitError (..), applyUnitErrorMessage)
 import Update.Assets.Verify (assetsDownloadPrefix)
+import Update.DiskSpace (diskUnitStaged)
 import Update.Gate (GateFailure (..), GateHandle (..), GateRequest (..), GateResult (..))
 import Update.Git (gitRevParseHead)
 import Update.Held
@@ -133,6 +135,7 @@ gateUnitStep env ctx = do
       unitTail = ucTail ctx
   mhStatus (aeMulti env) key smokeTestingStatus
   registerInFlight env ctx
+  for_ (aeDiskAdmission env) (`diskUnitStaged` key)
   gate <-
     ghGate
       (aeGate env)
@@ -140,6 +143,7 @@ gateUnitStep env ctx = do
         { grKey = key,
           grPv = ucPv ctx,
           grStaged = utStaged unitTail,
+          grStageCopy = aeStageCopy env key,
           grAssetsPrefix = assetsDownloadPrefix (aeAssetsOwner env) (aeAssetsRepo env),
           grStatus = mhStatus (aeMulti env) key
         }
@@ -220,23 +224,28 @@ holdUnitAs ::
 holdUnitAs env ctx reason runs logs published detail = do
   let unitTail = ucTail ctx
       key = ucKey ctx
+      -- The interrupt sweep runs after package workers have been joined.
+      lockHold action
+        | reason == HeldInterrupted = withMVar (aeOverlayLock env) (const action)
+        | otherwise = pcWithRepoLock (aePublish env) (aeOverlayLock env) action
   held <-
-    aeHold
-      env
-      HoldRequest
-        { hrKey = key,
-          hrPv = ucPv ctx,
-          hrTechnique = utTechnique unitTail,
-          hrPath = utPath unitTail,
-          hrRuns = runs,
-          hrReason = reason,
-          hrDetail = detail,
-          hrRelease = utRelease unitTail,
-          hrAssets = [AssetRecord n published | n <- utAssetNames unitTail],
-          hrPaths = ucPaths ctx,
-          hrDistfiles = utStaged unitTail,
-          hrLogDirs = logs
-        }
+    lockHold $
+      aeHold
+        env
+        HoldRequest
+          { hrKey = key,
+            hrPv = ucPv ctx,
+            hrTechnique = utTechnique unitTail,
+            hrPath = utPath unitTail,
+            hrRuns = runs,
+            hrReason = reason,
+            hrDetail = detail,
+            hrRelease = utRelease unitTail,
+            hrAssets = [AssetRecord n published | n <- utAssetNames unitTail],
+            hrPaths = ucPaths ctx,
+            hrDistfiles = utStaged unitTail,
+            hrLogDirs = logs
+          }
   pure $ case held of
     Right entry -> ApplyHardFail key (detail <> "; held in " <> T.pack entry) False published
     Left err -> ApplyHardFail key (detail <> "; " <> err) False published
@@ -246,15 +255,14 @@ holdUnitAs env ctx reason runs logs published detail = do
 -- @HEAD@, capture the entry under @heldRoot@, and roll the unit back.
 mkHold ::
   CommandRunner ->
-  MVar () ->
   TreeLock ->
   FilePath ->
   FilePath ->
   Text ->
   HoldRequest ->
   IO (Either Text FilePath)
-mkHold run overlayLock treeLock overlayRoot heldRoot runId req =
-  withMVar overlayLock $ \() -> withOverlayTree treeLock $ \_ -> do
+mkHold run treeLock overlayRoot heldRoot runId req =
+  withOverlayTree treeLock $ \_ -> do
     base <- gitRevParseHead run overlayRoot
     now <- getCurrentTime
     let meta =

@@ -13,10 +13,14 @@ module Update.Apply.Commit
 where
 
 import CLI.Progress (MultiHandle (..))
-import Control.Concurrent.MVar (withMVar)
+import Control.Concurrent.Async (wait, withAsync)
+import Control.Exception (mask)
 import Data.Containers.ListUtils (nubOrd)
-import Data.IORef (readIORef, writeIORef)
+import Data.IORef (atomicModifyIORef', readIORef, writeIORef)
+import Data.Map.Strict qualified as Map
 import Data.Text (Text)
+import Data.Text qualified as T
+import Metrics.Core (captureSpanContext, trySync)
 import Update.Apply.Env (ApplyEnv (..), PublishControl (..))
 import Update.Git (GitOps (..))
 import Update.Md5Cache (runPackageEgencache)
@@ -31,7 +35,7 @@ signedOverlayCommit ::
   Text ->
   IO (Either Text ())
 signedOverlayCommit env overlayRoot paths msg =
-  withMVar (aeOverlayLock env) $ \() ->
+  pcWithRepoLock (aePublish env) (aeOverlayLock env) $
     goAddAndCommit (aeGitOps env) overlayRoot paths msg
 
 pushingOverlayStatus :: Text
@@ -60,24 +64,34 @@ commitAndPushOverlay ::
   Text ->
   IO CommitOutcome
 commitAndPushOverlay env overlayRoot key paths msg =
-  withMVar (aeOverlayLock env) $ \() -> do
+  pcWithRepoLock (aePublish env) (aeOverlayLock env) $ do
     let publish = aePublish env
     halted <- readIORef (pcHalted publish)
     case halted of
       Just cause -> pure (CommitHalted cause)
-      Nothing -> do
-        committed <- goAddAndCommit (aeGitOps env) overlayRoot paths msg
+      Nothing -> mask $ \restore -> do
+        committed <- restore (goAddAndCommit (aeGitOps env) overlayRoot paths msg)
         case committed of
           Left err -> pure (CommitFailed err)
           Right () -> do
-            mhStatus (aeMulti env) key pushingOverlayStatus
-            health <- aeGitOperationsHealth env
-            pushed <- either (pure . Left) (const (pcPushOverlay publish overlayRoot)) health
-            case pushed of
-              Right () -> pure Committed
-              Left err -> do
-                writeIORef (pcHalted publish) (Just ("the overlay push of \"" <> msg <> "\" failed: " <> err))
-                pure (PushFailed err)
+            atomicModifyIORef' (aeInFlight env) (\units -> (Map.delete key units, ()))
+            inherit <- captureSpanContext (mhMetrics (aeMulti env))
+            -- The push inherits the commit's execution slot and overlay lock.
+            -- The submitting thread only signals readiness and joins its worker.
+            withAsync (restore (inherit push)) $ \worker -> do
+              pcCommitted publish key
+              restore (wait worker)
+  where
+    push = do
+      mhStatus (aeMulti env) key pushingOverlayStatus
+      result <- trySync $ do
+        health <- aeGitOperationsHealth env
+        either (pure . Left) (const (pcPushOverlay (aePublish env) overlayRoot)) health
+      case either (Left . T.pack . show) id result of
+        Right () -> pure Committed
+        Left err -> do
+          writeIORef (pcHalted (aePublish env)) (Just ("the overlay push of \"" <> msg <> "\" failed: " <> err))
+          pure (PushFailed err)
 
 -- | Package-scoped @egencache@ under the overlay lock (no commit).
 -- Returns unit paths plus md5-cache pathspecs.
@@ -88,7 +102,7 @@ egencacheUnitPaths ::
   [FilePath] ->
   IO (Either Text [FilePath])
 egencacheUnitPaths env overlayRoot key unitPaths =
-  withMVar (aeOverlayLock env) $ \() -> do
+  pcWithRepoLock (aePublish env) (aeOverlayLock env) $ do
     cacheResult <-
       runPackageEgencache
         (aeEgencacheRunner env)

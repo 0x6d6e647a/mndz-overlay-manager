@@ -1,9 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | The @update@ smoke gate scheduler: dependency waits between units,
--- cycle detection, and the smoke lane that runs one unit's gated runs at a
--- time in arrival order. A unit releases its package job slot while it is
--- at its gate (waiting or running) and takes it back afterwards.
+-- | Dependency waits and cycle detection for gates sharing package job slots.
 module Update.Gate
   ( -- * Requests and results
     GateRequest (..),
@@ -20,7 +17,6 @@ module Update.Gate
     newGateScheduler,
 
     -- * Statuses
-    waitingForSmokeLane,
     waitingForDependency,
 
     -- * Dependencies
@@ -29,7 +25,6 @@ module Update.Gate
   )
 where
 
-import Control.Concurrent.MVar (newMVar, putMVar, takeMVar)
 import Control.Concurrent.STM
   ( STM,
     TVar,
@@ -40,7 +35,7 @@ import Control.Concurrent.STM
     retry,
     writeTVar,
   )
-import Control.Exception (bracket, bracket_)
+import Control.Exception (bracket_)
 import Control.Monad (join)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List (nub)
@@ -63,6 +58,7 @@ data GateRequest = GateRequest
     -- | Built, unpublished distfiles to stage (absolute). Empty for GitMv
     -- and reuse-path units.
     grStaged :: [FilePath],
+    grStageCopy :: FilePath -> FilePath -> IO (Either Text ()),
     -- | Assets repository release download prefix (the shim's prefix).
     grAssetsPrefix :: Text,
     -- | Show a status on the unit's package row.
@@ -87,13 +83,14 @@ data GateResult
   deriving (Eq, Show)
 
 data GateHandle = GateHandle
-  { -- | Wait for dependencies and the lane, then run the unit's gate.
+  { -- | Wait for dependencies and an execution slot, then run the unit's gate.
     ghGate :: GateRequest -> IO GateResult,
     -- | A selected package reached its outcome (committed, failed, held, or
     -- skipped); units waiting on it may gate.
     ghTerminal :: PackageKey -> IO (),
     -- | Release and re-acquire the caller's package job slot.
-    ghWireSlots :: IO () -> IO () -> IO ()
+    ghWireSlots :: IO () -> IO () -> IO (),
+    ghWireDiskWait :: (PackageKey -> Set PackageKey -> IO ()) -> IO ()
   }
 
 -- | A gate that passes at once (tests that do not exercise gating).
@@ -102,13 +99,14 @@ passThroughGate =
   GateHandle
     { ghGate = \_ -> pure (GatePassed [] []),
       ghTerminal = \_ -> pure (),
-      ghWireSlots = \_ _ -> pure ()
+      ghWireSlots = \_ _ -> pure (),
+      ghWireDiskWait = \_ -> pure ()
     }
 
 -- | What a unit at its gate is waiting for.
 data GateWait
   = WaitDependency PackageKey
-  | WaitLane
+  | WaitExecution
   deriving (Eq, Show)
 
 data GateConfig = GateConfig
@@ -119,7 +117,7 @@ data GateConfig = GateConfig
     gcDependencies :: GateRequest -> IO [PackageKey],
     -- | Wait until the smoke session is ready; 'Left' names what is missing.
     gcReady :: IO (Either Text ()),
-    -- | The unit's gated runs, holding the smoke lane.
+    -- | The unit's gated runs, holding a package slot.
     gcRun :: GateRequest -> IO GateResult,
     -- | Around each wait (status and @slot.wait@ span).
     gcAroundWait :: forall a. PackageKey -> GateWait -> IO a -> IO a
@@ -136,31 +134,29 @@ data SchedulerState = SchedulerState
 newGateScheduler :: GateConfig -> IO GateHandle
 newGateScheduler cfg = do
   st <- SchedulerState <$> newTVarIO Set.empty <*> newTVarIO Map.empty <*> newTVarIO Map.empty
-  lane <- newMVar ()
   release <- newIORef (pure ())
   acquire <- newIORef (pure ())
-  let outsideSlot :: IO a -> IO a
-      outsideSlot = bracket_ (join' release) (join' acquire)
-      gate req = outsideSlot $ do
+  diskWait <- newIORef (\_ _ -> pure ())
+  let gate req = do
         deps <- gcDependencies cfg req
-        waited <- awaitDependencies cfg st req deps
-        case waited of
-          Just failure -> pure (GateFailed failure)
-          Nothing -> do
-            ready <- gcReady cfg
-            case ready of
-              Left err ->
-                pure (GateFailed (GateFailure HeldGate ("smoke gate prerequisites are not ready: " <> err) [] []))
-              Right () ->
-                bracket
-                  (grStatus req waitingForSmokeLane >> gcAroundWait cfg (grKey req) WaitLane (takeMVar lane))
-                  (putMVar lane)
-                  (\() -> gcRun cfg req)
+        readiness <- bracket_ (join' release) (gcAroundWait cfg (grKey req) WaitExecution (join' acquire)) $ do
+          notify <- readIORef diskWait
+          failure <- awaitDependencies cfg st notify req deps
+          case failure of
+            Just reason -> pure (Left reason)
+            Nothing -> do
+              ready <- gcReady cfg
+              grStatus req "waiting for an execution slot"
+              pure $ case ready of
+                Left err -> Left (GateFailure HeldGate ("smoke gate prerequisites are not ready: " <> err) [] [])
+                Right () -> Right ()
+        either (pure . GateFailed) (const (gcRun cfg req)) readiness
   pure
     GateHandle
       { ghGate = gate,
         ghTerminal = atomically . modifyTVar' (ssTerminal st) . Set.insert,
-        ghWireSlots = \r a -> writeIORef release r >> writeIORef acquire a
+        ghWireSlots = \r a -> writeIORef release r >> writeIORef acquire a,
+        ghWireDiskWait = writeIORef diskWait
       }
   where
     join' :: IORef (IO ()) -> IO ()
@@ -169,8 +165,8 @@ newGateScheduler cfg = do
 -- | Add the unit's wait edges (failing every unit on a cycle the new edges
 -- close), then wait until each dependency is terminal. 'Just' is a cycle
 -- failure.
-awaitDependencies :: GateConfig -> SchedulerState -> GateRequest -> [PackageKey] -> IO (Maybe GateFailure)
-awaitDependencies cfg st req deps = do
+awaitDependencies :: GateConfig -> SchedulerState -> (PackageKey -> Set PackageKey -> IO ()) -> GateRequest -> [PackageKey] -> IO (Maybe GateFailure)
+awaitDependencies cfg st notify req deps = do
   let key = grKey req
       selectedDeps = Set.fromList [d | d <- nub deps, d /= key, d `Set.member` gcSelected cfg]
   pending <- atomically $ do
@@ -195,20 +191,21 @@ awaitDependencies cfg st req deps = do
       let waitOn = Set.toAscList open
       grStatus req (waitingForDependency (head' waitOn))
       outcome <-
-        gcAroundWait cfg key (WaitDependency (head' waitOn)) $
-          atomically $ do
-            cycles <- readTVar (ssCycles st)
-            case Map.lookup key cycles of
-              Just cycle' -> do
-                modifyTVar' (ssWaitFor st) (Map.delete key)
-                pure (Just cycle')
-              Nothing -> do
-                terminal <- readTVar (ssTerminal st)
-                if open `Set.isSubsetOf` terminal
-                  then do
-                    modifyTVar' (ssWaitFor st) (Map.delete key)
-                    pure Nothing
-                  else retry'
+        bracket_ (notify key open) (notify key Set.empty) $
+          gcAroundWait cfg key (WaitDependency (head' waitOn)) $
+            atomically $ do
+              cycles <- readTVar (ssCycles st)
+              case Map.lookup key cycles of
+                Just cycle' -> do
+                  modifyTVar' (ssWaitFor st) (Map.delete key)
+                  pure (Just cycle')
+                Nothing -> do
+                  terminal <- readTVar (ssTerminal st)
+                  if open `Set.isSubsetOf` terminal
+                    then do
+                      modifyTVar' (ssWaitFor st) (Map.delete key)
+                      pure Nothing
+                    else retry'
       pure (cycleFailure <$> outcome)
   where
     head' = \case
@@ -225,9 +222,6 @@ cycleFailure cycle' =
       gfRuns = [],
       gfLogDirs = []
     }
-
-waitingForSmokeLane :: Text
-waitingForSmokeLane = "waiting for the smoke lane"
 
 waitingForDependency :: PackageKey -> Text
 waitingForDependency dep = "waiting at gate for " <> packageKeyText dep

@@ -36,6 +36,7 @@ module Update.AtomClosure
     mkAtomClosureSession,
     plannedRemainingFromWork,
     wireAtomClosureSlots,
+    wireAtomClosureDiskWait,
     recordAtomClosureTerminal,
     AtomClosureObserve (..),
     observeAtomClosure,
@@ -55,6 +56,7 @@ import Control.Concurrent.MVar
     tryPutMVar,
     tryReadMVar,
   )
+import Control.Exception (bracket_)
 import Control.Monad (foldM, join, unless, void)
 import Data.Char (isAlphaNum)
 import Data.Containers.ListUtils (nubOrd)
@@ -152,7 +154,8 @@ data AtomClosureSession = AtomClosureSession
     acsGates :: Map PackageKey (MVar AtomClosureTerminal),
     acsWaiting :: MVar (Map PackageKey PackageKey),
     acsSlotRelease :: IORef (IO ()),
-    acsSlotAcquire :: IORef (IO ())
+    acsSlotAcquire :: IORef (IO ()),
+    acsDiskWait :: IORef (PackageKey -> Set PackageKey -> IO ())
   }
 
 ------------------------------------------------------------------------
@@ -1084,19 +1087,24 @@ mkAtomClosureSession remaining selected prefilled = do
   waiting <- newMVar Map.empty
   rel <- newIORef (pure ())
   acq <- newIORef (pure ())
+  diskWait <- newIORef (\_ _ -> pure ())
   pure
     AtomClosureSession
       { acsPlannedRemaining = remaining,
         acsGates = gates,
         acsWaiting = waiting,
         acsSlotRelease = rel,
-        acsSlotAcquire = acq
+        acsSlotAcquire = acq,
+        acsDiskWait = diskWait
       }
 
 wireAtomClosureSlots :: AtomClosureSession -> IO () -> IO () -> IO ()
 wireAtomClosureSlots session release acquire = do
   writeIORef (acsSlotRelease session) release
   writeIORef (acsSlotAcquire session) acquire
+
+wireAtomClosureDiskWait :: AtomClosureSession -> (PackageKey -> Set PackageKey -> IO ()) -> IO ()
+wireAtomClosureDiskWait session = writeIORef (acsDiskWait session)
 
 recordAtomClosureTerminal ::
   Maybe AtomClosureSession ->
@@ -1256,7 +1264,8 @@ waitForProvider (Just session) mh consumer provider =
             Right () -> do
               mhWait mh consumer (atomClosureWaitReason provider)
               join (readIORef (acsSlotRelease session))
-              term <- readMVar gate
+              notify <- readIORef (acsDiskWait session)
+              term <- bracket_ (notify consumer (Set.singleton provider)) (notify consumer Set.empty) (readMVar gate)
               join (readIORef (acsSlotAcquire session))
               modifyMVar (acsWaiting session) $ \w ->
                 pure (Map.delete consumer w, ())

@@ -11,10 +11,11 @@ module Metrics.Run
 where
 
 import Build.Info (buildInfo, exeSha256)
-import CLI.Parser (Command (..))
+import CLI.Parser (Command (..), Options (..))
 import Control.Exception (IOException, SomeException, bracket, mask, onException, throwIO, try)
 import Control.Monad (void)
 import Data.Aeson ((.=))
+import Data.Maybe (isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time.Format (defaultTimeLocale, formatTime)
@@ -100,8 +101,8 @@ withRunMetrics rs0 body = do
         either throwIO pure result
 
 -- | Header invocation for a parsed command and resolved @--jobs@.
-invocationFor :: Int -> Command -> Invocation
-invocationFor jobs cmd =
+invocationFor :: (Int, Int, Int) -> Options -> Command -> Invocation
+invocationFor (jobs, makeJobs, xzThreads) opts cmd =
   case cmd of
     Outdated refresh targets excludes -> inv (Just refresh) targets excludes
     Update refresh targets excludes _ -> inv (Just refresh) targets excludes
@@ -111,9 +112,20 @@ invocationFor jobs cmd =
     List -> inv Nothing [] []
     GitHubToken _ -> inv Nothing [] []
   where
+    make = Just (makeJobs, isJust (optMakeJobs opts))
+    (jobsExplicit, makeSetting, xzSetting) = case cmd of
+      Update {} -> (explicit, make, Just (xzThreads, isJust (optXzThreads opts)))
+      Smoke {} -> (explicit, make, Nothing)
+      Outdated {} -> (explicit, Nothing, Nothing)
+      Gencache {} -> (explicit, Nothing, Nothing)
+      _ -> (Nothing, Nothing, Nothing)
+    explicit = Just (isJust (optJobs opts))
     inv refresh targets excludes =
       Invocation
         { invJobs = jobs,
+          invJobsExplicit = jobsExplicit,
+          invMakeJobs = makeSetting,
+          invXzThreads = xzSetting,
           invRefresh = refresh,
           invTargets = map T.pack targets,
           invExcludes = map T.pack excludes

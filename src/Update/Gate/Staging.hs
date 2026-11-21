@@ -5,6 +5,8 @@
 -- manager @DISTDIR@ itself is never mounted into a container.
 module Update.Gate.Staging
   ( buildStagingDir,
+    buildStagingDirWith,
+    copyStagingFile,
   )
 where
 
@@ -21,7 +23,10 @@ import System.Posix.Files (createLink)
 -- or a copy when linking fails (for example across filesystems). Two
 -- distfiles with the same basename are an error.
 buildStagingDir :: FilePath -> [FilePath] -> IO (Either Text ())
-buildStagingDir dir files
+buildStagingDir = buildStagingDirWith copyStagingFile
+
+buildStagingDirWith :: (FilePath -> FilePath -> IO (Either Text ())) -> FilePath -> [FilePath] -> IO (Either Text ())
+buildStagingDirWith copy dir files
   | length (nub names) /= length names =
       pure (Left ("distfiles with the same name cannot be staged together: " <> T.intercalate ", " (map T.pack files)))
   | otherwise = do
@@ -36,11 +41,14 @@ buildStagingDir dir files
             linked <- try @IOException (createLink src dst)
             case linked of
               Right () -> pure (Right ())
-              Left _ -> do
-                copied <- try @IOException (copyFile src dst)
-                pure $ case copied of
-                  Right () -> Right ()
-                  Left err -> Left ("could not stage " <> T.pack src <> ": " <> T.pack (show err))
+              Left _ -> copy src dst
           pure (sequence_ results)
   where
     names = map takeFileName files
+
+copyStagingFile :: FilePath -> FilePath -> IO (Either Text ())
+copyStagingFile src dst = do
+  result <- try @IOException (copyFile src dst)
+  pure $ case result of
+    Right () -> Right ()
+    Left err -> Left ("could not stage " <> T.pack src <> ": " <> T.pack (show err))

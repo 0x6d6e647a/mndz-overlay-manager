@@ -27,28 +27,30 @@ module Update.Apply
   )
 where
 
-import CLI.Jobs (mapConcurrentlyN, withMeasuredSlot)
+import CLI.Jobs (ReadyPool, StepPriority (..), mapConcurrentlyN, releaseReadyStep, resumeCleanupStep, resumeReadyStep, withPackPool, withReadyStep, withReadyStepNotifying)
 import CLI.Progress
   ( MultiHandle (..),
     ProgressConfig,
     withMultiProgress,
   )
-import Control.Concurrent (newQSem, signalQSem, waitQSem)
 import Control.Concurrent.Async (mapConcurrently_, wait, withAsync)
 import Control.Concurrent.Chan (newChan, readChan, writeChan)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar)
-import Control.Exception (IOException, SomeAsyncException, SomeException, catch, throwIO, try)
-import Control.Monad (replicateM_, unless, void, when)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryTakeMVar)
+import Control.Concurrent.STM (atomically, check, modifyTVar', newTVarIO, readTVar)
+import Control.Exception (IOException, SomeAsyncException, SomeException, bracket_, catch, finally, mask, throwIO, try)
+import Control.Monad (join, replicateM_, unless, void, when)
 import Data.Either (partitionEithers)
 import Data.Foldable (for_)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import Data.List (sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (mapMaybe)
+import Data.Maybe (isJust, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Metrics.Core (captureSpanContext)
+import Overlay.Version (renderPV)
 import System.IO (hPutStrLn, stderr)
 import Update.Apply.Env (ApplyEnv (..), EbuildRunner, HoldRequest (..), PublishControl (..), mkEbuildRunner, newPublishControl, productionEbuildRunner)
 import Update.Apply.GitMv
@@ -71,22 +73,27 @@ import Update.AtomClosure
     mkAtomClosureSession,
     plannedRemainingFromWork,
     recordAtomClosureTerminal,
+    wireAtomClosureDiskWait,
     wireAtomClosureSlots,
   )
 import Update.Check (PackageEntry (..))
-import Update.Gate (GateHandle (..))
+import Update.DiskSpace (copyWithDiskAdmission, diskGateWait, reserveDistCopy, withDiskUnit)
+import Update.Gate (GateHandle (..), md5CacheDependencies, md5CacheEntryPath)
+import Update.Gate.Staging (copyStagingFile)
 import Update.Git (GitOps (..))
 import Update.Go.Lanes (RuntimeLanePlan (..))
 import Update.Hardcoded (lookupPolicy)
 import Update.Materialize (waitingOnMaterializeImage)
-import Update.OverlayTree (InTree, ioExceptionMessage, withOverlayTree)
+import Update.OverlayTree (InTree, ioExceptionMessage, readEbuildEither, withOverlayTree)
 import Update.OverlayWaves
   ( AdmitSets (..),
     OverlayPlanKind (..),
     classifyAdmit,
+    nodeGypPackageKey,
     overlayCeilingProviderForKey,
     overlayProviderCascadeMessage,
   )
+import Update.Process.Docker (MaterializeDockerCfg (mdcImage))
 import Update.TempWorkspace (cleanupRunSuccess)
 import Update.Types
   ( ApplyOutcome (..),
@@ -156,13 +163,15 @@ type WavePrepare =
   MultiHandle ->
   IO [PackagePlanResult]
 
--- | t0 image ensure: runs outside the package job limiter.
+-- | Ensure the shared image once its file prerequisites are ready.
 type ImageEnsure = MultiHandle -> IO (Either Text ())
 
 -- | Mutate-phase ensure / GitMv sequencing for bun-bin-before-docker.
 data MutateEnsure = MutateEnsure
   { meFullPathKeys :: [PackageKey],
     meImageEnsure :: ImageEnsure,
+    meNodeGypBootstrap :: Maybe (IO (Either Text String)),
+    meImagePrerequisiteFailed :: Text -> IO (),
     -- | GitMv key whose signed commit waits until ensure finishes.
     meDelayCommit :: Maybe PackageKey,
     -- | Overlay keys whose file work (GitMv or DepsAndAssets rewrite /
@@ -182,6 +191,7 @@ planKindOf = \case
 -- withheld until their in-run provider reaches a non-hard-fail terminal
 -- overlay outcome; they are not mutated on the start-of-run plan.
 applyOverlayFromPlan ::
+  ReadyPool PackageKey ->
   ProgressConfig ->
   ApplyEnv ->
   FilePath ->
@@ -190,7 +200,7 @@ applyOverlayFromPlan ::
   WavePrepare ->
   MutateEnsure ->
   IO [ApplyOutcome]
-applyOverlayFromPlan pcfg env overlayRoot entries planResults prepare mutate = do
+applyOverlayFromPlan pool pcfg env overlayRoot entries planResults prepare mutate = do
   isGit <- goIsWorkTree (aeGitOps env) overlayRoot
   if not isGit
     then
@@ -282,10 +292,12 @@ applyOverlayFromPlan pcfg env overlayRoot entries planResults prepare mutate = d
                 if panelTotal <= 0
                   then do
                     -- Ensure-only (no admitted/withheld rows): still run t0 ensure.
-                    void (meImageEnsure mutate mh)
+                    unless (isJust (meNodeGypBootstrap mutate)) $
+                      void (withReadyStep pool Nothing UnlocksWork (meImageEnsure mutate mh))
                     pure []
                   else
                     runAdmitPool
+                      pool
                       env'
                       overlayRoot
                       readyWork
@@ -371,7 +383,13 @@ mkApplyAtomClosureSession tree overlayRoot byEntry planByKey selectedKeys = do
       PlannedGitMv remote -> Right remote
       PlannedDeps _ _ plan _ _ _ _ -> Left (glpUniquePVs plan)
 
+data AdmissionWork
+  = RunPackage PackageEntry PlannedWork
+  | SettleConsumers PackageKey [PackageKey] Bool
+  | StopWorker
+
 runAdmitPool ::
+  ReadyPool PackageKey ->
   ApplyEnv ->
   FilePath ->
   [(PackageEntry, PlannedWork)] ->
@@ -381,13 +399,9 @@ runAdmitPool ::
   Map PackageKey PackageEntry ->
   WavePrepare ->
   IO [ApplyOutcome]
-runAdmitPool env overlayRoot readyWork ensureWork mutate withheld0 byEntry prepare = do
-  let jobs = max 1 (aeJobs env)
-      mh = aeMulti env
+runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEntry prepare = do
+  let mh = aeMulti baseEnv
       panelCount = length readyWork + length ensureWork + Map.size withheld0
-      -- Extra workers beyond --jobs so an overlay-write wait can yield its
-      -- occupancy slot while another package still has a thread to run.
-      nWorkers = max jobs panelCount
       delayKey = meDelayCommit mutate
       gateKeys = meGateEnsureOnFiles mutate
       isGitMvWork = \case
@@ -409,27 +423,89 @@ runAdmitPool env overlayRoot readyWork ensureWork mutate withheld0 byEntry prepa
   if panelCount == 0
     then pure []
     else do
-      sem <- newQSem jobs
-      case aeAtomClosure env of
-        Just session ->
-          wireAtomClosureSlots session (signalQSem sem) (waitQSem sem)
-        Nothing -> pure ()
-      ghWireSlots (aeGate env) (signalQSem sem) (waitQSem sem)
       chan <- newChan
+      withheldRef <- newIORef withheld0
+      knownProviders <-
+        withOverlayTree (aeTreeLock baseEnv) $ \tree ->
+          Set.fromList . concat
+            <$> traverse
+              ( \(entry, _) -> case md5CacheEntryPath overlayRoot (peKey entry) (renderPV (peLocal entry)) of
+                  Nothing -> pure []
+                  Just path -> either (const []) md5CacheDependencies <$> readEbuildEither tree path
+              )
+              (readyWork <> ensureWork)
+      let committedKeys = Set.fromList [peKey entry | (entry, PlannedGitMv {}) <- readyWork]
+          priority key
+            | key `elem` gateKeys || key `elem` Map.elems withheld0 || Set.member key knownProviders = UnlocksWork
+            | otherwise = OrdinaryStep
+          publish = aePublish baseEnv
+          env =
+            baseEnv
+              { aeStageCopy = \key ->
+                  case aeDiskAdmission baseEnv of
+                    Nothing -> copyStagingFile
+                    Just admission -> copyWithDiskAdmission admission key (mhStatus mh key) outsideSlot copyStagingFile,
+                aeReserveDistCopy = \key paths ->
+                  case aeDiskAdmission baseEnv of
+                    Nothing -> pure (Right ())
+                    Just admission -> reserveDistCopy admission key (mhStatus mh key) outsideSlot paths,
+                aeWithDiskUnit = \key action ->
+                  case aeDiskAdmission baseEnv of
+                    Nothing -> Right <$> action
+                    Just admission -> withDiskUnit admission key (mhStatus mh key) outsideSlot action,
+                aePublish =
+                  publish
+                    { pcWithRepoLock = withRepoLock,
+                      pcCommitted = \key -> when (Set.member key committedKeys) $ do
+                        markTerminal baseEnv key TerminalOverlayOk
+                        queueConsumers key False
+                    }
+              }
+          queueConsumers key failed = do
+            waiting <- atomicModifyIORef' withheldRef $ \pending ->
+              let (ready, rest) = Map.partition (== key) pending
+               in (rest, Map.keys ready)
+            unless (null waiting) (writeChan chan (SettleConsumers key waiting failed))
+          outsideSlot action = mask $ \restore -> do
+            releaseReadyStep pool
+            restore action
+            resumeReadyStep pool
+          -- Only take a lock while owning an execution slot. A contended
+          -- writer sleeps outside the slot and retries after the lock opens.
+          withRepoLock :: MVar () -> IO a -> IO a
+          withRepoLock lock action = mask $ \restore ->
+            let acquire =
+                  tryTakeMVar lock >>= \case
+                    Just () -> restore action `finally` putMVar lock ()
+                    Nothing -> do
+                      bracket_ (releaseReadyStep pool) (resumeReadyStep pool) (restore (readMVar lock))
+                      acquire
+             in acquire
+      case aeAtomClosure env of
+        Just session -> do
+          wireAtomClosureSlots session (releaseReadyStep pool) (resumeReadyStep pool)
+          for_ (aeDiskAdmission env) $ \admission ->
+            wireAtomClosureDiskWait session (diskGateWait admission)
+        Nothing -> pure ()
+      ghWireSlots (aeGate env) (releaseReadyStep pool) (resumeCleanupStep pool)
+      for_ (aeDiskAdmission env) $ \admission ->
+        ghWireDiskWait (aeGate env) (diskGateWait admission)
       remaining <- newIORef panelCount
       outcomesRef <- newIORef ([] :: [ApplyOutcome])
-      withheldRef <- newIORef withheld0
       filesReady <- newEmptyMVar
       pendingVar <- newEmptyMVar
       remainingGates <- newIORef nGates
-      when (nGates == 0) $
-        void $
-          tryPutMVar filesReady (Right ())
-      for_ readyWork $ \item -> writeChan chan (Just item)
+      if isJust (meNodeGypBootstrap mutate) && all ((/= nodeGypPackageKey) . peKey . fst) readyWork
+        then putMVar filesReady (Left "node-gyp could not prepare the prerequisites for the final materialize image")
+        else when (nGates == 0) (putMVar filesReady (Right ()))
+      let initialReady = sortOn (priority . peKey . fst) readyWork
+      initialProviders <-
+        newTVarIO (Set.fromList [peKey entry | (entry, _) <- initialReady, priority (peKey entry) == UnlocksWork])
+      for_ initialReady $ \(entry, work) -> writeChan chan (RunPackage entry work)
       let finishOne = do
             n <- atomicModifyIORef' remaining (\x -> let x' = x - 1 in (x', x'))
             when (n == 0) $
-              replicateM_ nWorkers (writeChan chan Nothing)
+              replicateM_ panelCount (writeChan chan StopWorker)
           recordOutcomes os =
             atomicModifyIORef' outcomesRef (\acc -> (acc <> os, ()))
           cascade provider consumers = do
@@ -445,7 +521,7 @@ runAdmitPool env overlayRoot readyWork ensureWork mutate withheld0 byEntry prepa
               case Map.lookup c byPlan of
                 Just (PlanNeedsWork _ work)
                   | Just e <- Map.lookup c byEntry ->
-                      writeChan chan (Just (e, work))
+                      writeChan chan (RunPackage e work)
                 Just (PlanSoftSkip _ reason) -> do
                   mhSkip mh c (shortApplyReason reason)
                   recordOutcomes [ApplySoftSkip c reason]
@@ -460,20 +536,8 @@ runAdmitPool env overlayRoot readyWork ensureWork mutate withheld0 byEntry prepa
           handleDone key outs = do
             recordOutcomes outs
             markTerminal env key (terminalFromApplyOutcomes outs)
-            waiting <-
-              Map.keys . Map.filter (== key) <$> readIORef withheldRef
-            if null waiting
-              then finishOne
-              else do
-                atomicModifyIORef'
-                  withheldRef
-                  (\m -> (foldl' (flip Map.delete) m waiting, ()))
-                finishOne
-                if any outcomeIsHardFail outs
-                  then cascade key waiting
-                  else do
-                    results <- prepare key waiting mh
-                    admitResults key waiting results
+            queueConsumers key (any outcomeIsHardFail outs)
+            finishOne
           failEnsureWork err = do
             for_ ensureWork $ \(e, _) -> do
               let k = peKey e
@@ -492,103 +556,109 @@ runAdmitPool env overlayRoot readyWork ensureWork mutate withheld0 byEntry prepa
               when (n == 0) $ signalFiles (Right ())
           -- No unit starts once publishing halted or the gate's
           -- prerequisites failed.
-          unlessStopped entry onStop k = do
-            stop <- pcStopStarting (aePublish env)
-            case stop of
-              Just reason -> do
-                let out = ApplyHardFail (peKey entry) reason False False
-                presentApplyChrome mh (peKey entry) [out]
-                onStop reason
-                handleDone (peKey entry) [out]
-              Nothing -> k
-          worker = do
-            item <- readChan chan
-            case item of
-              Nothing -> pure ()
-              Just (entry, work)
-                | delayedGitMv (peKey entry) work -> do
-                    unlessStopped entry (signalGateDone . Left) $ do
-                      -- The gate overlaps ensure; the commit waits for both.
-                      result <-
-                        withMeasuredSlot
-                          (mhMetrics mh)
-                          "jobs"
-                          jobs
-                          sem
-                          ( runDelayedGitMvFiles env overlayRoot entry work >>= \case
-                              Left outcome -> pure (Left outcome)
-                              Right pending -> do
-                                signalGateDone (Right ())
-                                Right <$> gatePendingGitMv env pending
-                          )
-                      case result of
-                        Left outcome -> do
-                          presentApplyChrome mh (peKey entry) [outcome]
-                          signalGateDone (Left (outcomeMessage outcome))
-                          handleDone (peKey entry) [outcome]
-                        Right gateResult -> putMVar pendingVar gateResult
-                    worker
-                | gatedFileWork (peKey entry) work -> do
-                    unlessStopped entry (signalGateDone . Left) $ do
-                      outs <-
-                        withMeasuredSlot
-                          (mhMetrics mh)
-                          "jobs"
-                          jobs
-                          sem
-                          (applyNeedsWorkTracked env overlayRoot entry work)
-                      signalGateDone $
-                        case [m | ApplyHardFail _ m _ _ <- outs] of
-                          (m : _) -> Left m
-                          [] -> Right ()
-                      handleDone (peKey entry) outs
-                    worker
-                | otherwise -> do
-                    unlessStopped entry (const (pure ())) $ do
-                      outs <-
-                        withMeasuredSlot
-                          (mhMetrics mh)
-                          "jobs"
-                          jobs
-                          sem
-                          (applyNeedsWorkTracked env overlayRoot entry work)
-                      handleDone (peKey entry) outs
-                    worker
+          startStep :: PackageKey -> IO a -> IO (Either ApplyOutcome a)
+          startStep key action = do
+            -- Dequeuing comes before the STM grant. Let initial providers
+            -- register before an ordinary worker can race ahead of them.
+            when (priority key == OrdinaryStep) $
+              atomically (readTVar initialProviders >>= check . Set.null)
+            withReadyStepNotifying pool (Just key) (priority key) (modifyTVar' initialProviders (Set.delete key)) $
+              pcStopStarting (aePublish env) >>= \case
+                Just reason -> pure (Left (ApplyHardFail key reason False False))
+                Nothing -> Right <$> action
+          applyWithImage entry work
+            | peKey entry == nodeGypPackageKey,
+              Just ensureBootstrap <- meNodeGypBootstrap mutate = do
+                mhWait mh nodeGypPackageKey "ensuring node-gyp bootstrap image"
+                ensureBootstrap >>= \case
+                  Left err -> do
+                    let failure = ApplyHardFail nodeGypPackageKey err False False
+                    presentApplyChrome mh nodeGypPackageKey [failure]
+                    pure [failure]
+                  Right tag ->
+                    let docker = fmap (\(cfg, runner) -> (cfg {mdcImage = tag}, runner)) (aeMaterializeDocker env)
+                     in applyNeedsWorkTracked env {aeMaterializeDocker = docker} overlayRoot entry work
+            | otherwise = applyNeedsWorkTracked env overlayRoot entry work
+          worker =
+            readChan chan >>= \case
+              StopWorker -> pure ()
+              SettleConsumers provider consumers failed -> do
+                if failed
+                  then cascade provider consumers
+                  else do
+                    results <-
+                      withReadyStep pool Nothing UnlocksWork $
+                        pcStopStarting (aePublish env) >>= \case
+                          Just cause -> pure [PlanHardFail consumer cause | consumer <- consumers]
+                          Nothing -> prepare provider consumers mh
+                    admitResults provider consumers results
+                worker
+              RunPackage entry work -> do
+                let key = peKey entry
+                if delayedGitMv key work
+                  then do
+                    started <-
+                      startStep key $
+                        do
+                          files <- aeWithDiskUnit env key (runDelayedGitMvFiles env overlayRoot entry work)
+                          case either (Left . (\err -> ApplyHardFail key err False False)) id files of
+                            Left outcome -> pure (Left outcome)
+                            Right pending -> do
+                              when (key `elem` gateKeys) (signalGateDone (Right ()))
+                              Right <$> gatePendingGitMv env pending
+                    case join started of
+                      Left outcome -> do
+                        presentApplyChrome mh key [outcome]
+                        when (key `elem` gateKeys) (signalGateDone (Left (outcomeMessage outcome)))
+                        putMVar pendingVar Nothing
+                        handleDone key [outcome]
+                      Right gateResult -> putMVar pendingVar (Just gateResult)
+                  else do
+                    started <- startStep key (applyWithImage entry work)
+                    outs <- case started of
+                      Left stopped -> presentApplyChrome mh key [stopped] >> pure [stopped]
+                      Right results -> pure results
+                    when (gatedFileWork key work) $
+                      signalGateDone $ case [m | ApplyHardFail _ m _ _ <- outs] of
+                        (m : _) -> Left m
+                        [] -> Right ()
+                    handleDone key outs
+                worker
           gated = not (null gateKeys)
+          finishDelayedCommit =
+            for_ (meDelayCommit mutate) $ \bunKey ->
+              when delayInReady $ do
+                pending <- takeMVar pendingVar
+                for_ pending $ \gateResult -> do
+                  out <- either pure (withReadyStep pool (Just bunKey) UnlocksWork . commitPendingGitMv env overlayRoot) gateResult
+                  presentApplyChrome mh bunKey [out]
+                  handleDone bunKey [out]
           runEnsure = do
             filesBefore <-
               if gated
                 then takeMVar filesReady
                 else pure (Right ())
             case filesBefore of
-              Left err ->
+              Left err -> do
+                meImagePrerequisiteFailed mutate err
                 when (meRunEnsure mutate || not (null ensureWork)) $
                   failEnsureWork err
+                finishDelayedCommit
               Right () -> do
                 result <-
                   if meRunEnsure mutate || not (null ensureWork)
-                    then meImageEnsure mutate mh
+                    then withReadyStep pool Nothing UnlocksWork (meImageEnsure mutate mh)
                     else pure (Right ())
-                filesAfter <-
-                  if delayInReady && not gated
-                    then takeMVar filesReady
-                    else pure filesBefore
-                case (meDelayCommit mutate, filesAfter) of
-                  (Just bunKey, Right ())
-                    | delayInReady -> do
-                        pending <- takeMVar pendingVar
-                        out <- either pure (commitPendingGitMv env overlayRoot) pending
-                        presentApplyChrome mh bunKey [out]
-                        handleDone bunKey [out]
-                  _ -> pure ()
+                finishDelayedCommit
                 case result of
                   Left err -> failEnsureWork err
                   Right () ->
-                    for_ ensureWork $ \item -> writeChan chan (Just item)
+                    for_ ensureWork $ \(entry, work) -> writeChan chan (RunPackage entry work)
       inherit <- captureSpanContext (mhMetrics mh)
-      withAsync (inherit runEnsure) $ \ea -> do
-        mapConcurrently_ (const (inherit worker)) [1 .. nWorkers]
-        wait ea
+      withPackPool (aePackSlot baseEnv) pool $
+        withAsync (inherit runEnsure) $ \ea -> do
+          mapConcurrently_ (const (inherit worker)) [1 .. panelCount]
+          wait ea
       readIORef outcomesRef
 
 runDelayedGitMvFiles ::
@@ -695,17 +765,14 @@ applyNeedsWork ::
   IO [ApplyOutcome]
 applyNeedsWork env overlayRoot entry = \case
   PlannedGitMv remote ->
-    case lookupPolicy (peKey entry) of
-      Just policy ->
-        (: [])
-          <$> applyGitMvWithRemote
-            env
-            overlayRoot
-            entry
-            (policySource policy)
-            remote
+    case lookupPolicy key of
+      Just policy -> do
+        result <-
+          aeWithDiskUnit env key $
+            applyGitMvWithRemote env overlayRoot entry (policySource policy) remote
+        pure [either (\err -> ApplyHardFail key err False False) id result]
       Nothing ->
-        pure [ApplySoftSkip (peKey entry) "no hardcoded policy for package"]
+        pure [ApplySoftSkip key "no hardcoded policy for package"]
   PlannedDeps eco src plan localPVs contentFix forceFull mHypo ->
     applyDepsAndAssetsFromPlan
       env
@@ -719,6 +786,8 @@ applyNeedsWork env overlayRoot entry = \case
       forceFull
       mHypo
       0
+  where
+    key = peKey entry
 
 applyPackagePhase1Tracked ::
   ApplyEnv ->

@@ -110,23 +110,9 @@ In a gated run, a fetch of a URL under the assets repository's release download 
 - **WHEN** a reuse-path unit is gated
 - **THEN** nothing is staged and its assets distfiles are downloaded from the published release
 
-### Requirement: Gated runs go through one smoke lane
-
-At most one gated run SHALL be active at a time in an `update` command. Units SHALL be served in the order their gates became ready. A unit waiting for the smoke lane SHALL NOT hold a package job slot. Materialize and other phase-1 work of other units MAY continue while a gated run is active.
-
-#### Scenario: Two units ready together
-
-- **WHEN** two units reach their gates at the same time
-- **THEN** one unit's runs complete before the other's first run starts
-
-#### Scenario: Materialize overlaps a gate
-
-- **WHEN** one unit's gated run is active and another admitted unit is materializing
-- **THEN** the materialize continues
-
 ### Requirement: Gates wait for overlay dependencies updated in the same run
 
-A unit's gate SHALL wait while any other package that is selected in this run, still has work in progress, and is named by an atom in the `DEPEND`, `BDEPEND`, `RDEPEND`, `IDEPEND`, or `PDEPEND` of the unit's rewritten ebuild. Work in progress means not yet committed, failed, held, or soft-skipped. Only the gate waits; earlier steps SHALL NOT. A waiting unit SHALL NOT hold a package job slot or the smoke lane.
+A unit's gate SHALL wait while any other package that is selected in this run, still has work in progress, and is named by an atom in the `DEPEND`, `BDEPEND`, `RDEPEND`, `IDEPEND`, or `PDEPEND` of the unit's rewritten ebuild. Work in progress means not yet committed, failed, held, or soft-skipped. Only the gate waits; earlier steps SHALL NOT. A waiting unit SHALL NOT hold a package job slot.
 
 #### Scenario: Dependent waits at its gate
 
@@ -253,3 +239,12 @@ When a unit publishes more than one assets distfile, all of them SHALL be staged
 - **WHEN** a Codex full-path unit builds `codex-0.164.0-crates.tar.xz` and `rusty-v8-150.5.0-with-submodules.tar.xz`
 - **THEN** both are staged for its gate
 - **AND** neither publish cycle starts until the gate passes
+
+### Requirement: Independent gates share package slots
+
+Independent gates SHALL be eligible concurrently within the command’s slots. All versions and lanes of one package SHALL remain sequential. An executing gate holds one slot. Preserve per-unit snapshots, dependency settlement, cycle failures, holds, gate-before-publish ordering and per-unit cancellation cleanup.
+
+#### Scenario: Two eligible gates
+
+- **WHEN** two slots are free and unrelated packages reach their gates
+- **THEN** both can test concurrently, each against its own snapshot; at one slot only one can run

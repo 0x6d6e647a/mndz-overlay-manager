@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
 
 -- | Apply environment and ebuild runner shared by apply submodules.
 module Update.Apply.Env
@@ -14,7 +15,7 @@ where
 
 import CLI.Jobs (PackSlot)
 import CLI.Progress (MultiHandle)
-import Control.Concurrent.MVar (MVar)
+import Control.Concurrent.MVar (MVar, withMVar)
 import Data.IORef (IORef, newIORef, readIORef)
 import Data.Map.Strict (Map)
 import Data.Text (Text)
@@ -27,6 +28,7 @@ import Update.Bun.Cache (BunCacheOps)
 import Update.Cargo.Crates (CargoOps)
 import Update.CheckCache (CheckCacheHandle)
 import Update.Deps.Plan (DepsPlanOps)
+import Update.DiskSpace (DiskAdmission)
 import Update.Distfiles
   ( ebuildManifestEnv,
     enrichEbuildManifestError,
@@ -112,6 +114,7 @@ data ApplyEnv = ApplyEnv
     -- | Overlay ebuild observation and the publish that follows from it.
     aeTreeLock :: TreeLock,
     aeJobs :: Int,
+    aeXzThreads :: Int,
     -- | Capacity-1 lock shared by this update's DepsAndAssets tar/xz packs.
     aePackSlot :: PackSlot,
     aeMulti :: MultiHandle,
@@ -135,11 +138,15 @@ data ApplyEnv = ApplyEnv
     -- | Smoke gate for each unit before it publishes or commits.
     aeGate :: GateHandle,
     -- | Save a unit's uncommitted work and roll it back; 'Right' is the held
-    -- entry. Takes the overlay critical section itself.
+    -- entry. The caller holds the overlay critical section.
     aeHold :: HoldRequest -> IO (Either Text FilePath),
     aePublish :: PublishControl,
     -- | Units past their gate's start and not yet finished, with the action
     -- that holds each as interrupted.
+    aeDiskAdmission :: Maybe DiskAdmission,
+    aeStageCopy :: PackageKey -> FilePath -> FilePath -> IO (Either Text ()),
+    aeReserveDistCopy :: PackageKey -> [FilePath] -> IO (Either Text ()),
+    aeWithDiskUnit :: forall a. PackageKey -> IO a -> IO (Either Text a),
     aeInFlight :: IORef (Map PackageKey (IO ApplyOutcome))
   }
 
@@ -168,6 +175,10 @@ data PublishControl = PublishControl
     pcHalted :: IORef (Maybe Text),
     -- | Push the overlay's current branch to its upstream.
     pcPushOverlay :: FilePath -> IO (Either Text ()),
+    -- | Acquire a repository lock without charging a slot for a queued writer.
+    pcWithRepoLock :: forall a. MVar () -> IO a -> IO a,
+    -- | Notify admission once a signed commit exists, before waiting for its push.
+    pcCommitted :: PackageKey -> IO (),
     -- | Verify a unit's published assets (download prefix, overlay root,
     -- package, PVR, asset names) at the URLs its ebuild names; 'Left' is
     -- the URL and mismatch.
@@ -188,6 +199,8 @@ newPublishControl push verify = do
     PublishControl
       { pcHalted = halted,
         pcPushOverlay = push,
+        pcWithRepoLock = \lock action -> withMVar lock (const action),
+        pcCommitted = const (pure ()),
         pcVerify = verify,
         pcStopStarting = fmap (fmap ("publishing halted because " <>)) (readIORef halted)
       }

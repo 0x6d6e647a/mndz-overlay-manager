@@ -237,6 +237,9 @@ data HostFacts = HostFacts
 
 data Invocation = Invocation
   { invJobs :: Int,
+    invJobsExplicit :: Maybe Bool,
+    invMakeJobs :: Maybe (Int, Bool),
+    invXzThreads :: Maybe (Int, Bool),
     -- | @--refresh@ for commands that take it.
     invRefresh :: Maybe Bool,
     invTargets :: [Text],
@@ -289,6 +292,9 @@ runHeaderPairs hi =
             "targets" .= invTargets inv,
             "excludes" .= invExcludes inv
           ]
+            <> maybe [] (\explicit -> ["jobs_source" .= source explicit]) (invJobsExplicit inv)
+            <> settingPairs "make_jobs" "make_jobs_source" (invMakeJobs inv)
+            <> settingPairs "xz_threads" "xz_threads_source" (invXzThreads inv)
             <> maybe [] (\r -> ["refresh" .= r]) (invRefresh inv)
         ),
     "time" .= object ["path" .= hiTimePath hi, "version" .= hiTimeVersion hi],
@@ -298,6 +304,11 @@ runHeaderPairs hi =
     b = hiBuild hi
     h = hiHost hi
     inv = hiInvocation hi
+    settingPairs countKey sourceKey = maybe [] $ \(count, explicit) ->
+      [countKey .= count, sourceKey .= source explicit]
+    source :: Bool -> Text
+    source True = "explicit"
+    source False = "default"
 
 writeRunHeader :: Recorder -> HeaderInputs -> IO ()
 writeRunHeader rec hi = writeLine (recWriter rec) (runHeaderPairs hi)

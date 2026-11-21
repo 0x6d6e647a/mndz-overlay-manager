@@ -148,6 +148,7 @@ import Update.EbuildEdit
   )
 import Update.Engines (parseEnginesMinimum)
 import Update.Gate (passThroughGate)
+import Update.Gate.Staging (copyStagingFile)
 import Update.Git (GitOps (..))
 import Update.GitHub (stripAndParse)
 import Update.Go.Lanes
@@ -339,6 +340,7 @@ mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLo
         aeOverlayLock = overlayLock,
         aeTreeLock = treeLock,
         aeJobs = 1,
+        aeXzThreads = 1,
         aePackSlot = compressSlot,
         aeMulti = noopMultiHandle,
         aePlanOps = planOps,
@@ -352,6 +354,10 @@ mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLo
         aeGate = passThroughGate,
         aeHold = \_ -> pure (Right "/held/test-entry"),
         aePublish = publish,
+        aeDiskAdmission = Nothing,
+        aeStageCopy = const copyStagingFile,
+        aeReserveDistCopy = \_ _ -> pure (Right ()),
+        aeWithDiskUnit = \_ action -> Right <$> action,
         aeInFlight = inFlight
       }
 

@@ -9,28 +9,34 @@ import CLI.Progress (ProgressConfig, mkProgressConfig)
 import Colog (LogAction (..))
 import Config.Types (CheckCacheTtl (..))
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (cancel, race, waitCatch, withAsync)
+import Control.Concurrent.Async (cancel, poll, race, wait, withAsync)
+import Control.Concurrent.Chan (newChan, readChan, writeChan)
 import Control.Concurrent.MVar
   ( modifyMVar_,
     newEmptyMVar,
     newMVar,
     putMVar,
     takeMVar,
+    tryPutMVar,
   )
-import Control.Monad (forever, when)
+import Control.Monad (forM_, void, when)
 import Data.ByteString qualified as BS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (elemIndex)
+import Data.List (elemIndex, sort)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
 import Logging.Bootstrap (mkLogHold)
+import Metrics.Container (productionCgroupRoots)
+import Metrics.Core (noopMetrics)
 import Network.HTTP.Client (newManager)
 import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (EbuildVersion, parseEbuildVersion, prettyVersion)
 import Process.Priority (defaultEffectivePriority)
 import Smoke.CompileCache (CacheUse (..))
+import Smoke.Container (OverlayMount (..), SmokeContainerCfg (..), smokeContainerName, withSmokeContainer)
+import Smoke.Plan (SmokeRun (..))
 import Smoke.Run (SmokeOps (..))
 import System.Directory
   ( createDirectoryIfMissing,
@@ -39,9 +45,10 @@ import System.Directory
     renameFile,
   )
 import System.Exit (ExitCode (..))
-import System.FilePath (takeBaseName, (</>))
+import System.FilePath (takeBaseName, takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
+import System.Timeout (timeout)
 import Test.Assert (assertEq, assertTrue)
 import Test.Support
   ( dualArchGoCeilings,
@@ -81,6 +88,7 @@ import Update.GpgAgent
   )
 import Update.Held (HeldReason (..))
 import Update.Materialize (EnsureOutcome (..), NeededFloors (..))
+import Update.Md5Cache (EgencacheRequest (erJobs))
 import Update.OverlayTree (TreeLock, withNewTreeLock)
 import Update.Preflight (AssetsPreflight (..))
 import Update.Process
@@ -97,6 +105,7 @@ import Update.Spine
     runUpdatePhases,
   )
 import Update.SshAgent (SshAgentOps (..))
+import Update.TempWorkspace (newRunId)
 import Update.Types
   ( ApplyOutcome (..),
     EcosystemSpec (..),
@@ -122,6 +131,7 @@ integrationTests =
       testCase
         "jobs=1 bun-bin runs while ralph waits"
         testJobs1BunBinWhileRalphWaits,
+      testCase "one slot charges a failed push and stops consumer admission" testSingleSlotPushHalt,
       testCase
         "t0 skip then re-plan; docker fail keeps bun-bin commit"
         testReplanDockerFailKeepsCommit,
@@ -147,7 +157,7 @@ integrationTests =
         "smoke prerequisites fail before any mutation"
         testGatePrereqsFail,
       testCase
-        "interrupt during a gated run holds the unit"
+        "interrupt cleans both gate containers and holds both units"
         testInterruptHolds,
       testCase
         "GitMv-only work prepares SSH and syncs only the overlay"
@@ -218,6 +228,12 @@ integrationTests =
       testCase
         "ensure waits for qlot Manifest; qlot commit is not delayed"
         testEnsureWaitsForQlotManifestCommitNotDelayed,
+      testCase
+        "cold full-path node-gyp prepares on one slot before final ensure"
+        (testNodeGypImageStages 1 EnsureBuilt),
+      testCase
+        "warm full-path node-gyp prepares with two slots before final ensure"
+        (testNodeGypImageStages 2 EnsureSkipped),
       testCase
         "leftover node-gyp dirt fails ralph without ensure"
         testDirtyNodeGypFailsRalph
@@ -461,6 +477,8 @@ baseSpine overlay assets dist gitOps releaseOps jobs preflight = do
   pure
     UpdateSpineDeps
       { usdJobs = jobs,
+        usdMakeJobs = jobs,
+        usdXzThreads = jobs,
         usdPriority = defaultEffectivePriority,
         usdRunId = "20260810T154207-0700-4242.a8f3",
         usdProgress = pcfg,
@@ -493,6 +511,7 @@ baseSpine overlay assets dist gitOps releaseOps jobs preflight = do
         usdEbuildRunner = fakeEbuildRun,
         usdEgencacheRunner = mockEgencacheWriteMatching,
         usdPreflightTools = preflight,
+        usdEnsureNodeGypBootstrap = \_ _ -> pure (Left "unexpected node-gyp bootstrap"),
         usdEnsureImage = \_ _ -> pure (Right EnsureSkipped),
         usdPruneMaterialize = pure (),
         usdSweepMaterialize = pure (),
@@ -502,7 +521,7 @@ baseSpine overlay assets dist gitOps releaseOps jobs preflight = do
         usdUpstreamSync = \_ -> pure (Right SyncInSync),
         usdPushOverlay = \_ -> pure (Right ()),
         usdVerifyAsset = \_ _ _ _ _ -> pure (Right ()),
-        usdWithGate = \_ k -> k passThroughGate (pure Nothing),
+        usdWithGate = \_ _ k -> k passThroughGate (pure Nothing),
         usdGatePrereqs = pure (Right ()),
         usdHeldRoot = overlay </> ".." </> "held",
         usdGitRunner = productionCommandRunner,
@@ -599,6 +618,43 @@ testJobs1BunBinWhileRalphWaits =
         exists <- doesFileExist (overlay </> "dev-lang" </> "bun-bin" </> "bun-bin-1.2.0.ebuild")
         assertTrue "bun-bin renamed while ralph waited" exists
 
+testSingleSlotPushHalt :: IO ()
+testSingleSlotPushHalt = withSystemTempDirectory "om-wave-push-halt" $ \tmp -> do
+  let overlay = tmp </> "ov"
+      assets = tmp </> "assets"
+      dist = tmp </> "dist"
+  bunPath <- seedBunBin overlay "1.1.0"
+  ralphPath <- seedRalph overlay
+  initGitDir assets
+  createDirectoryIfMissing True dist
+  let (entries, ebuilds) = mkEntries bunPath ralphPath
+  committed <- newIORef False
+  prepared <- newEmptyMVar
+  let git =
+        cleanGit
+          { goAddAndCommit = \root paths msg -> do
+              result <- goAddAndCommit cleanGit root paths msg
+              writeIORef committed True
+              pure result
+          }
+      preflight cfg = do
+        signed <- readIORef committed
+        when signed (void (tryPutMVar prepared ()))
+        preflightOk cfg
+      push _ = do
+        overlapping <- timeout 100000 (takeMVar prepared)
+        assertEq "the active push owns the only slot" Nothing overlapping
+        pure (Left "test upstream rejected push")
+  deps <- baseSpine overlay assets dist git releaseRalphReuse 1 preflight
+  result <- timeout 5000000 (runUpdatePhases deps {usdPushOverlay = push} entries ebuilds entries)
+  case result of
+    Just (Right res) -> do
+      let failures = [(packageKeyText key, msg) | ApplyHardFail key msg _ _ <- usrOutcomes res]
+      assertTrue "provider reports its push failure" (any (\(key, msg) -> key == "dev-lang/bun-bin" && "test upstream rejected push" `T.isInfixOf` msg) failures)
+      assertTrue "consumer cannot publish" (any ((== "dev-util/ralph-tui") . fst) failures)
+      assertTrue "consumer files preserved" =<< doesFileExist ralphPath
+    _ -> assertFailure "single-slot run did not drain the failed push"
+
 testReplanDockerFailKeepsCommit :: IO ()
 testReplanDockerFailKeepsCommit =
   withSystemTempDirectory "om-wave-docker" $ \tmp -> do
@@ -655,10 +711,50 @@ testSameRunBunThenRalph =
                 <> "\n"
             )
           pure (Right ())
-    deps0 <-
-      baseSpine overlay assets dist cleanGit releaseRalphReuse 2 preflightOk
-    let deps = deps0 {usdEbuildRunner = ebuildReuse}
-    result <- runUpdatePhases deps entries ebuilds entries
+    providerCommitted <- newIORef False
+    consumerPrepared <- newEmptyMVar
+    finalPush <- newEmptyMVar
+    finishPush <- newEmptyMVar
+    pushes <- newIORef (0 :: Int)
+    let git =
+          cleanGit
+            { goAddAndCommit = \root paths msg -> do
+                result <- goAddAndCommit cleanGit root paths msg
+                when ("dev-lang/bun-bin:" `T.isPrefixOf` msg) (writeIORef providerCommitted True)
+                pure result
+            }
+        preflight cfg = do
+          committed <- readIORef providerCommitted
+          when committed (void (tryPutMVar consumerPrepared ()))
+          preflightOk cfg
+        push _ = do
+          n <- atomicModifyIORef' pushes (\v -> (v + 1, v))
+          if n == 0
+            then do
+              prepared <- timeout 5000000 (takeMVar consumerPrepared)
+              pure $ maybe (Left "consumer could not prepare during provider push") (const (Right ())) prepared
+            else putMVar finalPush () >> takeMVar finishPush >> pure (Right ())
+    deps0 <- baseSpine overlay assets dist git releaseRalphReuse 2 preflight
+    let deps =
+          deps0
+            { usdEbuildRunner = ebuildReuse,
+              usdPushOverlay = push,
+              usdEgencacheRunner = \request -> do
+                assertEq "update passes package jobs to egencache" (Just 2) (erJobs request)
+                mockEgencacheWriteMatching request
+            }
+    result <- withAsync (runUpdatePhases deps entries ebuilds entries) $ \running -> do
+      let drain =
+            race (wait running) (takeMVar finalPush) >>= \case
+              Left completed -> pure completed
+              Right () -> do
+                state <- poll running
+                assertTrue "update awaits each remaining push" (case state of Nothing -> True; Just _ -> False)
+                putMVar finishPush ()
+                drain
+      timeout 10000000 drain >>= maybe (fail "run did not drain its overlay pushes") pure
+    nPushes <- readIORef pushes
+    assertTrue "consumer pushed after the provider" (nPushes >= 2)
     case result of
       Left err -> assertFailure $ "spine failed: " <> T.unpack err
       Right res -> do
@@ -760,7 +856,7 @@ testBunGatePassEnsureFails =
     ev <- newIORef []
     let (entries, ebuilds) = mkEntries bunPath ralphPath
     deps0 <- baseSpine overlay assets dist (commitRecorder ev) releaseMissing 2 preflightOk
-    let deps = deps0 {usdEnsureImage = failingEnsure, usdWithGate = \_ k -> k (recordingGate ev []) (pure Nothing)}
+    let deps = deps0 {usdEnsureImage = failingEnsure, usdWithGate = \_ _ k -> k (recordingGate ev []) (pure Nothing)}
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
       Left err -> assertFailure $ "spine failed: " <> T.unpack err
@@ -785,7 +881,7 @@ testBunGateFails =
     ev <- newIORef []
     let (entries, ebuilds) = mkEntries bunPath ralphPath
     deps0 <- baseSpine overlay assets dist (commitRecorder ev) releaseMissing 2 preflightOk
-    let deps = deps0 {usdWithGate = \_ k -> k (recordingGate ev [bunKey]) (pure Nothing)}
+    let deps = deps0 {usdWithGate = \_ _ k -> k (recordingGate ev [bunKey]) (pure Nothing)}
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
       Left err -> assertFailure $ "spine failed: " <> T.unpack err
@@ -811,7 +907,7 @@ testBunGitMvOnlyGate =
         entries = groupNewest ebuilds
     nEnsure <- newIORef (0 :: Int)
     deps0 <- baseSpine overlay assets dist (commitRecorder ev) releaseMissing 2 preflightOk
-    let deps = deps0 {usdEnsureImage = countingEnsure nEnsure, usdWithGate = \_ k -> k (recordingGate ev []) (pure Nothing)}
+    let deps = deps0 {usdEnsureImage = countingEnsure nEnsure, usdWithGate = \_ _ k -> k (recordingGate ev []) (pure Nothing)}
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
       Left err -> assertFailure $ "spine failed: " <> T.unpack err
@@ -872,7 +968,15 @@ testProbeFailsHeld =
               gscAroundWait = \_ _ act -> act
             }
     deps0 <- baseSpine overlay assets dist (commitRecorder ev) releaseMissing 2 preflightOk
-    let deps = deps0 {usdWithGate = withGateSession session, usdHeldRoot = held}
+    let withSession ::
+          (IO (Either T.Text ()) -> IO (Either T.Text ())) ->
+          [PackageKey] ->
+          (GateHandle -> IO (Maybe T.Text) -> IO a) ->
+          IO a
+        withSession withImageSlot keys action =
+          let ops = gscSmokeOps session
+           in withGateSession session {gscSmokeOps = ops {soEnsureImage = withImageSlot (soEnsureImage ops)}} keys action
+        deps = deps0 {usdWithGate = withSession, usdHeldRoot = held}
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
       Left err -> assertFailure $ "spine failed: " <> T.unpack err
@@ -898,37 +1002,75 @@ testInterruptHolds =
         dist = tmp </> "dist"
         held = tmp </> "held"
     bunPath <- seedBunBin overlay "1.1.0"
+    grokPath <- seedGrok overlay "0.2.99"
+    runId <- newRunId
     let git args = callProcess "git" (["-C", overlay, "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false"] <> args)
     git ["init", "-q"]
     git ["add", "."]
     git ["commit", "-q", "-m", "seed"]
     initGitDir assets
     createDirectoryIfMissing True dist
-    started <- newEmptyMVar
+    started <- newChan
+    blocked <- newEmptyMVar
+    removed <- newIORef []
     ev <- newIORef []
-    let ebuilds = [Ebuild "dev-lang" "bun-bin" "1.1.0" bunPath]
+    let ebuilds =
+          [ Ebuild "dev-lang" "bun-bin" "1.1.0" bunPath,
+            Ebuild "dev-util" "grok-build-bin" "0.2.99" grokPath
+          ]
         entries = groupNewest ebuilds
+        smokeCfg =
+          SmokeContainerCfg
+            runId
+            "1"
+            "ci:smoke"
+            "ci:tree"
+            (SnapshotMount overlay Nothing)
+            Nothing
+            1000
+            1
+            []
+            CacheOff
+            defaultEffectivePriority
+        docker request = do
+          out <- case prMode request of
+            ExecCmd "docker" ["rm", "-f", name] ->
+              atomicModifyIORef' removed (\names -> (name : names, "" :: String))
+            ExecCmd "docker" ("inspect" : _) -> pure "true\n"
+            _ -> pure ""
+          pure (ProcessResult ExitSuccess out "")
         blocking =
           passThroughGate
-            { ghGate = \_ -> do
-                putMVar started ()
-                forever (threadDelay 1000000)
+            { ghGate = \request -> do
+                let key = grKey request
+                    eb =
+                      if key == mkPackageKey "dev-lang" "bun-bin"
+                        then Ebuild "dev-lang" "bun-bin" "1.1.0" bunPath
+                        else Ebuild "dev-util" "grok-build-bin" "0.2.99" grokPath
+                    run = SmokeRun key eb (parseEbuildVersion (grPv request)) "amd64" Nothing Nothing
+                result <- withSmokeContainer noopMetrics productionCgroupRoots docker smokeCfg run $ \_ -> do
+                  writeChan started (smokeContainerName smokeCfg run)
+                  takeMVar blocked
+                either (fail . T.unpack) pure result
             }
+        fetch src = case src of
+          Http {} -> pure (Right (parseEbuildVersion "0.2.101"))
+          _ -> fetchBunLatest src
     deps0 <- baseSpine overlay assets dist (commitRecorder ev) releaseMissing 2 preflightOk
-    let deps = deps0 {usdWithGate = \_ k -> k blocking (pure Nothing), usdHeldRoot = held}
+    let deps = deps0 {usdRunId = runId, usdFetcher = fetch, usdWithGate = \_ _ k -> k blocking (pure Nothing), usdHeldRoot = held}
     withAsync (runUpdatePhases deps entries ebuilds entries) $ \running -> do
-      takeMVar started
-      cancel running
-      _ <- waitCatch running
-      pure ()
+      starts <- timeout 5000000 ((,) <$> readChan started <*> readChan started)
+      case starts of
+        Nothing -> assertFailure "both gate containers should start"
+        Just (a, b) -> do
+          cancel running
+          assertEq "both containers cleaned" (sort [a, b]) . sort =<< readIORef removed
     assertEq "no commit" [] =<< readIORef ev
-    entriesHeld <- doesDirectoryExist (held </> "20260810T154207-0700-4242.a8f3" </> "dev-lang" </> "bun-bin-1.2.0")
-    assertTrue "held entry written" entriesHeld
-    meta <- TIO.readFile (held </> "20260810T154207-0700-4242.a8f3" </> "dev-lang" </> "bun-bin-1.2.0" </> "held.json")
-    assertTrue "reason interrupted" ("\"interrupted\"" `T.isInfixOf` meta)
-    oldBack <- doesFileExist bunPath
-    newGone <- not <$> doesFileExist (overlay </> "dev-lang" </> "bun-bin" </> "bun-bin-1.2.0.ebuild")
-    assertTrue "package directory clean" (oldBack && newGone)
+    forM_ [("dev-lang", "bun-bin-1.2.0", bunPath), ("dev-util", "grok-build-bin-0.2.101", grokPath)] $ \(category, atom, original) -> do
+      meta <- TIO.readFile (held </> runId </> category </> atom </> "held.json")
+      assertTrue "reason interrupted" ("\"interrupted\"" `T.isInfixOf` meta)
+      assertTrue "original ebuild restored" =<< doesFileExist original
+      assertEq "proposed ebuild removed" False =<< doesFileExist (takeDirectory original </> atom <> ".ebuild")
 
 testGatePrereqsFail :: IO ()
 testGatePrereqsFail =
@@ -1938,6 +2080,89 @@ fetchRalphLatest src = case src of
   GitHub "subsy" "ralph-tui" _ ->
     pure (Right (parseEbuildVersion "1.5.0"))
   _ -> fetchBunLatest src
+
+testNodeGypImageStages :: Int -> EnsureOutcome -> IO ()
+testNodeGypImageStages jobs finalImage = withSystemTempDirectory "om-node-gyp-bootstrap" $ \tmp -> do
+  let overlay = tmp </> "ov"
+      assets = tmp </> "assets"
+      dist = tmp </> "dist"
+      key = mkPackageKey "dev-build" "node-gyp"
+      old = "13.0.0"
+      new = "13.1.0"
+      buildTag = case finalImage of
+        EnsureBuilt -> "ci/bootstrap:node"
+        EnsureSkipped -> "ci/materialize:current"
+      archiveBytes = BS.pack [253, 55, 122, 88, 90, 0]
+  ebuild <- seedNodeGyp overlay old
+  TIO.appendFile
+    ebuild
+    "BDEPEND=\">=net-libs/nodejs-22.0.0[npm]\"\nSRC_URI=\"https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/node-gyp-${PV}/node-gyp-${PV}-deps.tar.xz\"\n"
+  writeMatchingCachesForPackage overlay "dev-build" "node-gyp" (takeDirectory ebuild)
+  initGitDir assets
+  createDirectoryIfMissing True dist
+  runId <- newRunId
+  events <- newIORef ([] :: [String])
+  let note event = atomicModifyIORef' events (\seen -> (seen <> [event], ()))
+      result out = pure ProcessResult {prExitCode = ExitSuccess, prStdout = out, prStderr = ""}
+      docker request = case prMode request of
+        ExecCmd "docker" ("create" : args) -> do
+          assertTrue "node-gyp uses bootstrap tag" (buildTag `elem` args)
+          note "materialize"
+          result "container-id\n"
+        ExecCmd "docker" ("inspect" : _) -> result "true\n"
+        ExecCmd "docker" args
+          | "node" `elem` args && "--version" `elem` args -> result "v22.12.0\n"
+          | "pack" `elem` args,
+            work : _ <- drop 1 (dropWhile (/= "--pack-destination") args) ->
+              BS.writeFile (work </> "node-gyp.tgz") "fixture" >> result ""
+          | archive : _ <- drop 1 (dropWhile (/= "-cJf") args) ->
+              BS.writeFile archive archiveBytes >> result ""
+        _ -> result ""
+      release = releaseMissing {roCreateReleaseWithAssets = \_ _ -> note "publish" >> pure (Right ())}
+      ebuilds = [Ebuild "dev-build" "node-gyp" old ebuild]
+  deps <- baseSpine overlay assets dist cleanGit release jobs preflightOk
+  let plan = usdDepsPlanOps deps
+      ceilings = (dualArchGoCeilings (Just "22.12.0") (Just "23.1.0")) {rcAtom = "net-libs/nodejs"}
+  modifyMVar_ (dpoNodeCeilingsCache plan) (const (pure (Just ceilings)))
+  let settings =
+        deps
+          { usdRunId = runId,
+            usdFetcher = \_ -> pure (Right (parseEbuildVersion new)),
+            usdDepsPlanOps =
+              plan
+                { dpoListVersions = \_ -> pure (Right (map parseEbuildVersion [old, new])),
+                  dpoFetchNpmEngines = \_ _ -> pure (Right "22.0.0")
+                },
+            usdEnsureNodeGypBootstrap = \_ floors -> do
+              assertEq "bootstrap only requires node" Nothing (nfNodeGyp floors)
+              note "bootstrap"
+              pure (Right buildTag),
+            usdEnsureImage = \_ floors -> do
+              assertEq "final image requires rewritten node-gyp" (Just new) (nfNodeGyp floors)
+              assertTrue "updated md5-cache exists"
+                =<< doesFileExist
+                  (overlay </> "metadata" </> "md5-cache" </> "dev-build" </> "node-gyp-13.1.0")
+              note "final"
+              pure (Right finalImage),
+            usdEbuildRunner = \dir _ -> do
+              TIO.writeFile
+                (dir </> "Manifest")
+                ("DIST node-gyp-13.1.0-deps.tar.xz 6 SHA512 " <> digestSHA512 (hashBytes archiveBytes) <> "\n")
+              pure (Right ()),
+            usdMaterializeDockerRunner = Just docker
+          }
+      entries = groupNewest ebuilds
+  completed <- timeout 5000000 (runUpdatePhases settings entries ebuilds entries)
+  case completed of
+    Just (Right done) ->
+      assertTrue
+        ("expected node-gyp success, got " <> show (usrOutcomes done))
+        (any (\case ApplySuccess k _ _ -> k == key; _ -> False) (usrOutcomes done))
+    _ -> assertFailure "node-gyp bootstrap did not complete"
+  assertEq
+    "provider publishes before final image can fetch its distfile"
+    ["bootstrap", "materialize", "publish", "final"]
+    =<< readIORef events
 
 testDirtyNodeGypFailsRalph :: IO ()
 testDirtyNodeGypFailsRalph =

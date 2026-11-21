@@ -2,13 +2,19 @@
 
 module Test.DiskSpace (tests) where
 
-import Data.IORef (modifyIORef', newIORef, readIORef)
+import Control.Concurrent.Async (wait, withAsync)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar, tryReadMVar)
+import Control.Monad (void)
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Ratio ((%))
+import Data.Set qualified as Set
 import Data.Text qualified as T
+import Metrics.Core (noopMetrics)
 import Overlay.Version (EbuildVersion, parseEbuildVersion)
 import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
+import System.Timeout (timeout)
 import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
@@ -36,6 +42,9 @@ import Update.DiskSpace
     UnitDiskPlan (..),
     combineSameDeviceNeeds,
     concurrentSumNeed,
+    copyWithDiskAdmission,
+    diskGateWait,
+    diskUnitStaged,
     estimateNeedBytes,
     evaluateDiskFeasibility,
     factorCargo,
@@ -58,10 +67,13 @@ import Update.DiskSpace
     lookupManifestBaselineForClass,
     materializeClassForEcosystem,
     maxNeed,
+    newDiskAdmission,
     parseManifestDistEntries,
     presentDistfileNeed,
+    reserveDistCopy,
     runDiskSpaceGate,
     safetyMarginBytes,
+    withDiskUnit,
   )
 import Update.Go.Lanes
   ( PlannedEbuild (..),
@@ -71,6 +83,7 @@ import Update.Types
   ( EcosystemSpec (..),
     PackageKey (..),
     UpdateSource (..),
+    mkPackageKey,
   )
 
 tests :: TestTree
@@ -81,6 +94,12 @@ tests =
       testCase "baseline times factors" testFactors,
       testCase "max and concurrent sum jobs 1 and 2" testMaxAndConcurrent,
       testCase "same-device combined needs" testSameDeviceCombine,
+      testCase "same-device gates probe free bytes once" testSameDeviceProbe,
+      testCase "concurrent reservations yield and reconcile staged bytes" testConcurrentAdmission,
+      testCase "cross-device admission is atomic and retained storage still counts" testCrossDeviceAdmission,
+      testCase "actual archive copies reserve space on their destination" testArchiveCopyAdmission,
+      testCase "late gate dependency fails its disk waiter with device details" testLateDependencyAdmission,
+      testCase "unrelated claim can still release space for a late dependency" testIndependentRelease,
       testCase "gate fails when free below max" testGateFailMax,
       testCase "gate fails when free below concurrent sum" testGateFailConcurrent,
       testCase "gate passes with ample free" testGatePass,
@@ -216,8 +235,20 @@ testGatePass = do
   DiskGateOk warns <- assertRight "gate pass" ok
   assertEq "no warnings" [] warns
 
--- | A nearly full host Portage DISTDIR filesystem is never probed or warned
--- about: only the temp root and manager distfiles are measured.
+testSameDeviceProbe :: IO ()
+testSameDeviceProbe = do
+  probed <- newIORef []
+  let probe =
+        DiskSpaceProbe
+          { dspDeviceId = const (pure (Right 1)),
+            dspFreeBytes = \path -> do
+              modifyIORef' probed (path :)
+              pure (Right (20 * giB))
+          }
+  _ <- assertRight "combined budget is sufficient" =<< runDiskSpaceGate probe 2 "/tmp" "/cache/dist" sampleUnits
+  assertEq "one measurement for the shared device" ["/tmp"] =<< readIORef probed
+
+-- | The host Portage DISTDIR is outside the manager's disk gate.
 testPortageNotMeasured :: IO ()
 testPortageNotMeasured = do
   probed <- newIORef []
@@ -233,6 +264,136 @@ testPortageNotMeasured = do
   assertEq "no warnings" [] warns
   paths <- readIORef probed
   assertTrue "host Portage DISTDIR not probed" ("/var/cache/distfiles" `notElem` paths)
+
+testConcurrentAdmission :: IO ()
+testConcurrentAdmission = do
+  free <- newIORef (100 :: Integer)
+  let probe = DiskSpaceProbe {dspFreeBytes = \_ -> Right <$> readIORef free, dspDeviceId = const (pure (Right 1))}
+      a = mkPackageKey "dev-util" "a"
+      b = mkPackageKey "dev-util" "b"
+      plans = [UnitDiskPlan a ReusePath 35 25, UnitDiskPlan b ReusePath 41 0]
+  admission <- assertRight "same-device admission" =<< newDiskAdmission probe noopMetrics "/tmp" "/cache" "/absent" plans
+  blocked <- newEmptyMVar
+  done <- newEmptyMVar
+  result <- timeout 5000000 $
+    withDiskUnit admission a (const (pure ())) id $
+      withAsync (withDiskUnit admission b (\_ -> void (tryPutMVar blocked ())) id (putMVar done ())) $ \second -> do
+        -- Simulate additional external pressure while A still needs its reservation.
+        writeIORef free 99
+        takeMVar blocked
+        assertEq "B did not enter while A reserved both roots" Nothing =<< tryReadMVar done
+        writeIORef free 41
+        diskUnitStaged admission a
+        wait second
+  assertEq "physical free space subtracts staged data once" (Just (Right (Right ()))) result
+
+testCrossDeviceAdmission :: IO ()
+testCrossDeviceAdmission = do
+  distFree <- newIORef (5 :: Integer)
+  let probe =
+        DiskSpaceProbe
+          { dspFreeBytes = \path -> if path == "/tmp" then pure (Right 70) else Right <$> readIORef distFree,
+            dspDeviceId = \path -> pure (Right (if path == "/tmp" then 1 else 2))
+          }
+      a = mkPackageKey "dev-util" "a"
+      b = mkPackageKey "dev-util" "b"
+      plans = [UnitDiskPlan a ReusePath 60 10, UnitDiskPlan b ReusePath 60 0]
+  admission <- assertRight "two device admission" =<< newDiskAdmission probe noopMetrics "/tmp" "/cache" "/absent" plans
+  failed <- withDiskUnit admission a (const (pure ())) id (pure ())
+  assertTrue "reports dist device" (either (T.isInfixOf "/cache (device 2)") (const False) failed)
+  assertEq "denied dist reservation leaves temp available" (Right ()) =<< withDiskUnit admission b (const (pure ())) id (pure ())
+  writeIORef distFree 12
+  _ <- withDiskUnit admission a (const (pure ())) id (writeIORef distFree 2)
+  retained <- withDiskUnit admission a (const (pure ())) id (pure ())
+  assertTrue "failed or persistent files remain in free-space readings" (either (T.isInfixOf "free 2 bytes") (const False) retained)
+
+testArchiveCopyAdmission :: IO ()
+testArchiveCopyAdmission = withSystemTempDirectory "om-copy-admission" $ \tmp -> do
+  let archive = tmp </> "asset"
+      distPath = tmp </> "dist"
+      key = mkPackageKey "dev-util" "a"
+  writeFile archive (replicate 10 'x')
+  createDirectoryIfMissing True distPath
+  dist <- newIORef (9 :: Integer)
+  let probe =
+        DiskSpaceProbe
+          { dspFreeBytes = \p -> if p == tmp then pure (Right 100) else Right <$> readIORef dist,
+            dspDeviceId = \p -> pure (Right (if p == tmp then 1 else 2))
+          }
+      plans = [UnitDiskPlan key ReusePath 60 0]
+  admission <- assertRight "admission" =<< newDiskAdmission probe noopMetrics tmp distPath tmp plans
+  let status = const (pure ())
+      copy _ dst = writeFile dst (replicate 10 'x') >> writeIORef dist 1 >> pure (Right ())
+      sourceCopy = copyWithDiskAdmission admission key status id copy archive (distPath </> "asset")
+  result <-
+    assertRight "initial temp reservation"
+      =<< withDiskUnit
+        admission
+        key
+        status
+        id
+        ( do
+            blocked <- sourceCopy
+            assertTrue
+              "fallback reports measured cross-device copy demand"
+              (either (\err -> "device 2" `T.isInfixOf` err && "additional demand 10 bytes" `T.isInfixOf` err) (const False) blocked)
+            writeIORef dist 11
+            sourceCopy
+        )
+  assertEq "fallback fits after space is available" (Right ()) result
+  later <- withDiskUnit admission key status id (reserveDistCopy admission key status id [archive])
+  case later of
+    Right (Left err) -> assertTrue "next PV sees the previous persistent copy" ("free 1 bytes" `T.isInfixOf` err)
+    _ -> fail ("expected the next PV to require additional distfiles space, got " <> show later)
+
+testLateDependencyAdmission :: IO ()
+testLateDependencyAdmission = do
+  free <- newIORef (100 :: Integer)
+  let probe = DiskSpaceProbe {dspFreeBytes = \_ -> Right <$> readIORef free, dspDeviceId = const (pure (Right 8))}
+      a = mkPackageKey "dev-util" "a"
+      b = mkPackageKey "dev-util" "b"
+      plans = [UnitDiskPlan a ReusePath 60 0, UnitDiskPlan b ReusePath 60 0]
+  admission <- assertRight "admission" =<< newDiskAdmission probe noopMetrics "/tmp" "/cache" "/absent" plans
+  result <- timeout 5000000 $ withDiskUnit admission a (const (pure ())) id $ do
+    writeIORef free 40
+    diskUnitStaged admission a
+    diskGateWait admission a (Set.singleton b)
+    withDiskUnit admission b (const (pure ())) id (pure ())
+  case result of
+    Just (Right (Left err)) ->
+      mapM_
+        (\piece -> assertTrue (T.unpack piece) (piece `T.isInfixOf` err))
+        ["dev-util/b needed by dev-util/a", "device 8", "free 40 bytes", "additional demand 60 bytes"]
+    _ -> fail ("expected an actionable disk stall, got " <> show result)
+
+testIndependentRelease :: IO ()
+testIndependentRelease = do
+  free <- newIORef (100 :: Integer)
+  let probe = DiskSpaceProbe {dspFreeBytes = \_ -> Right <$> readIORef free, dspDeviceId = const (pure (Right 1))}
+      a = mkPackageKey "dev-util" "a"
+      b = mkPackageKey "dev-util" "b"
+      c = mkPackageKey "dev-util" "c"
+      plans = [UnitDiskPlan a ReusePath 40 0, UnitDiskPlan b ReusePath 60 0, UnitDiskPlan c ReusePath 30 0]
+  admission <- assertRight "admission" =<< newDiskAdmission probe noopMetrics "/tmp" "/cache" "/absent" plans
+  active <- newEmptyMVar
+  finish <- newEmptyMVar
+  blocked <- newEmptyMVar
+  let hold :: PackageKey -> IO a -> IO (Either T.Text a)
+      hold key = withDiskUnit admission key (const (pure ())) id
+  result <- timeout 5000000 $
+    hold a $
+      withAsync (hold c (putMVar active () >> takeMVar finish >> writeIORef free 60)) $ \independent -> do
+        takeMVar active
+        writeIORef free 30
+        diskUnitStaged admission a
+        diskUnitStaged admission c
+        diskGateWait admission a (Set.singleton b)
+        withAsync (withDiskUnit admission b (\_ -> void (tryPutMVar blocked ())) id (pure ())) $ \dependent -> do
+          takeMVar blocked
+          putMVar finish ()
+          assertEq "independent package completed" (Right ()) =<< wait independent
+          wait dependent
+  assertEq "B waits for C to release space" (Just (Right (Right ()))) result
 
 testManifestParse :: IO ()
 testManifestParse = do

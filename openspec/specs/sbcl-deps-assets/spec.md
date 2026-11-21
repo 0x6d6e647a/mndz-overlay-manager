@@ -96,7 +96,7 @@ When full-path materialize for `DepsAndAssets Sbcl` packs `{pn}-{pv}-deps.tar.xz
 #### Scenario: Sbcl deps pack uses extreme multi-thread xz
 
 - **WHEN** the manager packs an Sbcl/Autolith deps tarball
-- **THEN** the pack process uses `XZ_OPT` containing `-T` equal to the resolved `--jobs` value and `-9e` (hermetic-asset-materialize)
+- **THEN** the pack process uses `XZ_OPT` containing `-T` equal to the resolved `--xz-threads` value and `-9e` (hermetic-asset-materialize)
 
 #### Scenario: Sbcl deps pack rejects non-xz body
 

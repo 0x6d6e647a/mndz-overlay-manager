@@ -1748,7 +1748,7 @@ testGenerateLockfileCommand =
     res <-
       assertRight "command generate"
         =<< buildCargoCratesTarball
-          (mkCargoOps 1 slot run)
+          (mkCargoOps 1 1 slot run)
           noopCargoProgress
           "taiki-e"
           "cargo-llvm-cov"
@@ -2078,6 +2078,7 @@ testCargoStagingProgress =
     assertRight "staged pack"
       =<< packCratesTarballWith
         1
+        1
         slot
         productionCommandRunner
         (logEv . crateStageEvent)
@@ -2198,6 +2199,7 @@ testCrateStagingMissingListed =
       assertLeft "two missing"
         =<< packCratesTarballWith
           4
+          4
           slot
           run
           (\_ -> fail "staging hook should not run")
@@ -2238,6 +2240,7 @@ testCrateStagingOneInvocation =
     assertRight "batched pack"
       =<< packCratesTarballWith
         4
+        1
         slot
         run
         (logEv . crateStageEvent)
@@ -2331,6 +2334,7 @@ testCrateStagingNoDirectory =
     err <-
       assertLeft "no directory"
         =<< packCratesTarballWith
+          1
           1
           slot
           run
@@ -2556,6 +2560,7 @@ testCrateStagingProgressNone =
     let logEv event = atomicModifyIORef' events (\es -> (event : es, ()))
     assertRight "empty registry"
       =<< packCratesTarballWith
+        1
         1
         slot
         productionCommandRunner
@@ -3802,7 +3807,7 @@ pycargoFailureSummary =
       createDirectoryIfMissing True distDir
       result <-
         coPycargoebuild
-          (mkCargoOps 1 slot (scripted code out err))
+          (mkCargoOps 1 1 slot (scripted code out err))
           (work </> "pkg.ebuild")
           (work </> "src")
           (unit </> "out" </> "pkg-crates.tar.xz")
@@ -3926,6 +3931,7 @@ pycargoFailureSummary =
             coPycargoebuild
               ( mkCargoOps
                   1
+                  1
                   slot
                   ( scripted
                       (ExitFailure 1)
@@ -4006,7 +4012,7 @@ testCargoMkCommandRunner =
     res <-
       assertRight "cargo mk success"
         =<< buildCargoCratesTarball
-          (mkCargoOps 1 slot successRun)
+          (mkCargoOps 1 1 slot successRun)
           noopCargoProgress
           "owner"
           "repo"
@@ -4027,7 +4033,7 @@ testCargoMkCommandRunner =
     assertTrue "crates tarball" exists
     cargoFail <-
       buildCargoCratesTarball
-        (mkCargoOps 1 slot failRun)
+        (mkCargoOps 1 1 slot failRun)
         noopCargoProgress
         "o"
         "r"

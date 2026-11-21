@@ -18,6 +18,7 @@ module Smoke.Plan
     runLabel,
     runAtom,
     itemAtom,
+    itemEbuild,
     ebuildPV,
   )
 where
@@ -145,11 +146,12 @@ planSmokeRuns arch ceilings inputs =
 planPvRuns :: Text -> Map LaneRuntime HostCeilings -> PackageInput -> Text -> [PlannedItem]
 planPvRuns arch ceilings pkg pvr =
   filter ((== pvr) . ebuildVersion . itemEbuild) (planPackage arch ceilings pkg)
-  where
-    itemEbuild = \case
-      PlannedRun run -> srEbuild run
-      PlannedSkip e _ -> e
-      PlannedFail e _ -> e
+
+itemEbuild :: PlannedItem -> Ebuild
+itemEbuild = \case
+  PlannedRun run -> srEbuild run
+  PlannedSkip e _ -> e
+  PlannedFail e _ -> e
 
 -- | One package's ebuilds and their texts under the overlay @root@.
 readPackageInput :: FilePath -> PackageKey -> UpdateTechnique -> IO (Either Text PackageInput)

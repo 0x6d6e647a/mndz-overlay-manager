@@ -150,15 +150,6 @@ A lane-gated ebuild that serves no lane SHALL have exactly one run. The runtime 
 - **THEN** that ebuild is reported as failed with a reason naming `1.28.0` and `1.27.4`
 - **AND** no container is created for it
 
-### Requirement: Runs are sequential in a stable order
-
-`smoke` SHALL perform one run at a time. Runs SHALL be ordered by package key, then by ascending version, then plain lane before tilde lane. `--jobs` SHALL NOT make runs concurrent (see `cli-concurrency`).
-
-#### Scenario: Jobs does not parallelize runs
-
-- **WHEN** the operator runs `--jobs 8 smoke`
-- **THEN** at most one smoke container exists at any time
-
 ### Requirement: A failed run does not stop the command
 
 When a run fails, `smoke` SHALL record the failure and continue with the next run. Only failures before the first run (spine, selection, preflight, tree, image, snapshot, sandbox probe) SHALL stop the command.
@@ -270,3 +261,12 @@ Before any tree, image, or container work, `smoke` SHALL verify that `git`, `gpg
 
 - **WHEN** the operator runs `smoke --no-compile-cache --reset-compile-cache crush`
 - **THEN** option parsing succeeds and only `dev-util/crush` is selected
+
+### Requirement: Stable order within each package
+
+Smoke SHALL run up to the resolved jobs count of distinct packages concurrently. Within each package all PVs and lanes run sequentially in ascending version order and plain before tilde. With one slot preserve package-key order. Each emerge runs one package job.
+
+#### Scenario: Only one selected package
+
+- **WHEN** four slots are available for one package with two versions and multiple lanes
+- **THEN** at most one of its runs executes at any time

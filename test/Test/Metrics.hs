@@ -38,7 +38,7 @@ import Control.Concurrent (forkIO, threadDelay, throwTo)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Exception (AsyncException (..), IOException, SomeException, fromException, throwIO, try)
 import Control.Monad (join, void, when)
-import Data.Aeson (Value (..), decodeStrict, (.=))
+import Data.Aeson (Value (..), decodeStrict, object, toJSON, (.=))
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString qualified as BS
@@ -113,6 +113,7 @@ import Network.HTTP.Client
     requestHeaders,
   )
 import Network.HTTP.Client.Internal (makeConnection)
+import Options.Applicative (getParseResult)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (parseEbuildVersion)
 import Process.Priority (EffectivePriority (..), IoPriority (..), defaultEffectivePriority)
@@ -709,7 +710,7 @@ fakeHeader =
           },
       hiExeSha256 = "ab",
       hiHost = HostFacts {hfCpus = 8, hfKernel = "6.18.0", hfMachine = "x86_64", hfMemTotalKb = Just 1024},
-      hiInvocation = Invocation {invJobs = 4, invRefresh = Just True, invTargets = ["dev-util/foo"], invExcludes = []},
+      hiInvocation = Invocation {invJobs = 4, invJobsExplicit = Just True, invMakeJobs = Just (2, False), invXzThreads = Just (2, False), invRefresh = Just True, invTargets = ["dev-util/foo"], invExcludes = []},
       hiTimePath = "/usr/bin/time",
       hiTimeVersion = "time (GNU Time) 1.9",
       hiCapabilities = 8
@@ -729,19 +730,35 @@ testHeaderKeys = do
   assertEq "schema" (Just (Number 1)) (lookup (Key.fromText "schema") kvs)
   assertEq "build keys" ["exe_sha256", "flavor", "ghc", "git_dirty", "git_rev", "version"] (sub "build")
   assertEq "host keys" ["cpus", "kernel", "machine", "mem_total_kb"] (sub "host")
-  assertEq "invocation keys" ["excludes", "jobs", "refresh", "targets"] (sub "invocation")
+  assertEq "invocation keys" ["excludes", "jobs", "jobs_source", "make_jobs", "make_jobs_source", "refresh", "targets", "xz_threads", "xz_threads_source"] (sub "invocation")
   assertEq "time keys" ["path", "version"] (sub "time")
 
 testInvocationFor :: IO ()
 testInvocationFor = do
   assertEq
     "update --jobs 4 --refresh dev-util/foo"
-    Invocation {invJobs = 4, invRefresh = Just True, invTargets = ["dev-util/foo"], invExcludes = []}
-    (invocationFor 4 (Cmd.Update True ["dev-util/foo"] [] False))
+    Invocation {invJobs = 4, invJobsExplicit = Just True, invMakeJobs = Just (2, False), invXzThreads = Just (2, False), invRefresh = Just True, invTargets = ["dev-util/foo"], invExcludes = []}
+    (invocationFrom 8 (Cmd.Update True ["dev-util/foo"] [] False) ["--jobs", "4", "update", "--refresh", "dev-util/foo"])
+  let update = invocationFrom 8 (Cmd.Update False [] [] False) ["update"]
+      smoke = invocationFrom 64 (Cmd.Smoke [] [] False False) ["--jobs", "4", "smoke"]
+  assertEq
+    "eight-CPU update settings"
+    (2, Just False, Just (4, False), Just (4, False))
+    (invJobs update, invJobsExplicit update, invMakeJobs update, invXzThreads update)
+  assertEq
+    "64-CPU smoke settings"
+    (4, Just True, Just (16, False), Nothing)
+    (invJobs smoke, invJobsExplicit smoke, invMakeJobs smoke, invXzThreads smoke)
   assertEq
     "eclean has no refresh"
     Nothing
-    (invRefresh (invocationFor 2 Cmd.Eclean))
+    (invRefresh (invocationFrom 2 Cmd.Eclean ["eclean"]))
+
+invocationFrom :: Int -> Command -> [String] -> Invocation
+invocationFrom cpus cmd args =
+  case getParseResult (Cmd.parseOptionsPure args) of
+    Just (opts, _) -> invocationFor (Cmd.resolveJobs cpus cmd opts) opts cmd
+    Nothing -> error "invalid invocation fixture"
 
 -- | 'withRunMetrics' over a temp run dir; returns the body result and events.
 runRecorded :: (Metrics -> IO ()) -> IO (Either ExitCodeOrInterrupt (), [Event])
@@ -759,7 +776,7 @@ runRecordedWith sampler body =
               rsRunId = sampleRunId,
               rsCommand = "update",
               rsTimeVersion = "time (GNU Time) 1.9",
-              rsInvocation = invocationFor 1 (Cmd.Update False ["nope"] [] False),
+              rsInvocation = invocationFrom 1 (Cmd.Update False ["nope"] [] False) ["update", "nope"],
               rsWarn = \_ -> pure (),
               rsStartSampler = sampler
             }
@@ -1374,6 +1391,8 @@ testSessionRecordedPriority =
       let execs = [args | ProcessRequest {prMode = ExecCmd "docker" args@("exec" : _)} <- reqs]
           wrapped = filter ("mndz-priority" `elem`) execs
       assertEq "only the workload is wrapped" 1 (length wrapped)
+      let setupScripts = [T.pack script | ["exec", "--user", "0:0", _, "sh", "-c", script] <- execs]
+      assertTrue "materialize session overrides jobs on the supplied image" (any (T.isInfixOf "(jobs=4;") setupScripts)
       assertTrue "setup execs unchanged" (all (\a -> "mndz-priority" `notElem` a) (filter (`notElem` wrapped) execs))
       assertTrue "GNU time follows the prelude" (take 2 (dropWhile (/= "mndz-priority") (concat wrapped)) == ["mndz-priority", "/usr/bin/time"])
       parent <- firstId "container.exec" evs
@@ -1572,15 +1591,15 @@ testGateWaitSpans = do
   let key = mkPackageKey "dev-util" "codex-acp"
   (_, evs) <- withRecorded $ \m ->
     withSpan m "package" ["package" .= ("dev-util/codex-acp" :: T.Text)] $ do
-      gateWaitSpan m key (WaitDependency (mkPackageKey "dev-util" "codex")) (pure ())
-      gateWaitSpan m key WaitLane (pure ())
+      gateWaitSpan m 1 key (WaitDependency (mkPackageKey "dev-util" "codex")) (pure ())
+      gateWaitSpan m 1 key WaitExecution (pure ())
   pkg <- firstId "package" evs
   let waits = [a | (_, Just p, "slot.wait", a) <- spanStarts evs, p == pkg]
   assertEq "two waits under the package" 2 (length waits)
   assertTrue
     "dependency wait names codex"
     (any (\a -> KM.lookup "kind" a == Just (String "gate-dependency") && KM.lookup "dependency" a == Just (String "dev-util/codex")) waits)
-  assertTrue "smoke lane wait" (any (\a -> KM.lookup "kind" a == Just (String "smoke")) waits)
+  assertTrue "execution slot wait" (any (\a -> KM.lookup "kind" a == Just (String "jobs")) waits)
 
 testDiskReportParse :: IO ()
 testDiskReportParse = do
@@ -1588,6 +1607,7 @@ testDiskReportParse = do
   assertEq "build dirs" [("dev-libs/foo-1.0", 8608), ("dev-util/hk-2.13.0", 14444)] (drBuildDirs r)
   assertEq "distfiles" (Right 2512) (drDistfilesKb r)
   assertEq "layer" (Right 262967296) (drWritableLayer r)
+  assertEq "older reports omit filesystem observations" [] (drFreeKb r)
   let bad = parseDiskReport (Right "---\n\n") (Left "no such container")
   assertTrue "distfiles reason" (either (const True) (const False) (drDistfilesKb bad))
   assertEq "layer reason" (Left "no such container") (drWritableLayer bad)
@@ -1599,7 +1619,7 @@ testDiskRecorded =
     let ok out = pure ProcessResult {prExitCode = ExitSuccess, prStdout = out, prStderr = ""}
         run req = case prMode req of
           ExecCmd "docker" ("exec" : _ : "sh" : "-c" : script : _)
-            | "mndz-builddir-sizes" `T.isInfixOf` T.pack script -> ok "dev-util/crush-0.101.0 14444\n---\n2512\n"
+            | "mndz-builddir-sizes" `T.isInfixOf` T.pack script -> ok "dev-util/crush-0.101.0 14444\n---\n2512\n---\n/ 52\n/var/cache/distfiles 80\n"
           ExecCmd "docker" ("container" : "inspect" : "--size" : _) -> ok "262967296\n"
           _ -> base req
     (_, evs) <- withRecorded $ \m ->
@@ -1609,6 +1629,8 @@ testDiskRecorded =
         assertEq "distfiles" (Just (Number 2512)) (field "distfiles_kb" e)
         assertEq "writable layer" (Just (Number 262967296)) (field "writable_layer_bytes" e)
         assertTrue "build dirs" (isJust (field "build_dirs" e))
+        assertEq "package" (Just (String "dev-util/crush")) (field "package" e)
+        assertEq "filesystem values use bytes" (Just (toJSON [object ["path" .= ("/" :: T.Text), "available_bytes" .= (53248 :: Integer)], object ["path" .= ("/var/cache/distfiles" :: T.Text), "available_bytes" .= (81920 :: Integer)]])) (field "filesystems" e)
       other -> assertFailure ("expected one smoke.disk event, got " <> show (length other))
 
 testDiskNoHook :: IO ()

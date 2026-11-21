@@ -44,6 +44,7 @@ import Data.Text.IO qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (getCurrentTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
+import GHC.Conc (getNumProcessors)
 import Logging.Bootstrap (LogHold, mkLogHold, mkLogger)
 import Metrics.Container (productionCgroupRoots)
 import Metrics.Core (Metrics (..), setCount, withSpan)
@@ -176,7 +177,7 @@ import Update.GpgAgent
 import Update.Hardcoded (lookupPolicy)
 import Update.Held (defaultHeldRoot)
 import Update.Http (httpLbsEither, newMetricsManager)
-import Update.Materialize (EnsureConfig (..), RecipeArch (..), defaultMaterializeSidecarDir, ensureMaterializeImage, ensureToolsImage, hostMachineArch, lookupRecipeArch, productionEnsureNow, prunePreviousMaterializeImage, stage3DigestWith)
+import Update.Materialize (EnsureConfig (..), RecipeArch (..), defaultMaterializeSidecarDir, ensureMaterializeImage, ensureNodeGypBootstrap, ensureToolsImage, hostMachineArch, lookupRecipeArch, productionEnsureNow, prunePreviousMaterializeImage, stage3DigestWith)
 import Update.Md5Cache
   ( checkLayoutCacheFormats,
     gencachePackages,
@@ -218,6 +219,8 @@ import Update.Types qualified as U
 data Runtime = Runtime
   { rtOptions :: Options,
     rtJobs :: Int,
+    rtMakeJobs :: Int,
+    rtXzThreads :: Int,
     rtColor :: ColorMode,
     rtLogger :: LogAction IO Message,
     rtHold :: LogHold,
@@ -241,7 +244,6 @@ runProgram :: IO ()
 runProgram = do
   (opts, cliPriority) <- parseOptions
   color <- resolveColorMode (optNoColor opts)
-  jobs <- resolveJobs (optJobs opts)
   hold <- mkLogHold
   let logger = mkLogger (optVerbosity opts) color hold
   enabled <- progressEnabled (optNoProgress opts)
@@ -249,6 +251,8 @@ runProgram = do
   case optCommand opts of
     Nothing -> showTopLevelHelpExit1
     Just cmd -> do
+      cpus <- getNumProcessors
+      let counts@(jobs, makeJobs, xzThreads) = resolveJobs cpus cmd opts
       runId <- newRunId
       gate <-
         metricsGate
@@ -261,6 +265,8 @@ runProgram = do
             Runtime
               { rtOptions = opts,
                 rtJobs = jobs,
+                rtMakeJobs = makeJobs,
+                rtXzThreads = xzThreads,
                 rtColor = color,
                 rtLogger = logger,
                 rtHold = hold,
@@ -284,7 +290,7 @@ runProgram = do
                 rsRunId = runId,
                 rsCommand = commandName cmd,
                 rsTimeVersion = timeVersion,
-                rsInvocation = invocationFor jobs cmd,
+                rsInvocation = invocationFor counts opts cmd,
                 rsWarn = usingLoggerT logger . logWarning,
                 rsStartSampler = \rec -> do
                   cfg <- productionSamplerConfig
@@ -571,6 +577,8 @@ runUpdate rt refresh pkgArgs excludeArgs noCompileCache = do
                     deps =
                       UpdateSpineDeps
                         { usdJobs = rtJobs rt,
+                          usdMakeJobs = rtMakeJobs rt,
+                          usdXzThreads = rtXzThreads rt,
                           usdPriority = priority,
                           usdRunId = rtRunId rt,
                           usdProgress = pcfg,
@@ -596,6 +604,7 @@ runUpdate rt refresh pkgArgs excludeArgs noCompileCache = do
                           usdEbuildRunner = productionEbuildRunner tools distDir,
                           usdEgencacheRunner = productionEgencacheRunner tools,
                           usdPreflightTools = preflightUpdateTools,
+                          usdEnsureNodeGypBootstrap = (`ensureNodeGypBootstrap` ensureCfg),
                           usdEnsureImage = (`ensureMaterializeImage` ensureCfg),
                           usdPruneMaterialize =
                             prunePreviousMaterializeImage ensureCfg,
@@ -705,7 +714,10 @@ withRunToolsSession ::
   (ToolsSession -> IO a) ->
   IO a
 withRunToolsSession rt run ensureCfg tree mDist priority k = do
-  cfg <- resolveToolsContainerCfg (rtJobs rt) (rtRunId rt) (gentooTreePath tree) (ecOverlayRoot ensureCfg) mDist priority
+  let workers = case optCommand (rtOptions rt) of
+        Just Cmd.Update {} -> rtMakeJobs rt
+        _ -> rtJobs rt
+  cfg <- resolveToolsContainerCfg workers (rtRunId rt) (gentooTreePath tree) (ecOverlayRoot ensureCfg) mDist priority
   baseLock <- newTreeLock
   withToolsSession run cfg (ensureToolsImage baseLock ensureCfg) k
 
@@ -841,6 +853,8 @@ runSmokeCommand rt pkgArgs excludeArgs noCompileCache resetCompileCache = do
     liftIO $
       withStepProgress (rtProgress rt) (length items) $ \step ->
         runSmoke
+          m
+          (rtJobs rt)
           ( smokeOpsFor
               rt
               senv
@@ -902,7 +916,7 @@ mkSmokeEnv rt cfg run overlay tree ebuilds priority = do
               sccOverlay = WorktreeMount overlay,
               sccTimeDir = if mEnabled m then mTimeDir m else Nothing,
               sccOperatorUid = fromIntegral uid,
-              sccJobs = rtJobs rt,
+              sccJobs = rtMakeJobs rt,
               sccOverlayNames = nubOrd [ebuildCategory e <> "/" <> ebuildPackage e | e <- ebuilds],
               sccCache = CacheOff,
               sccPriority = priority
@@ -1027,10 +1041,11 @@ productionGateSession ::
   T.Text ->
   -- | @--no-compile-cache@
   Bool ->
+  (IO (Either T.Text ()) -> IO (Either T.Text ())) ->
   [PackageKey] ->
   (GateHandle -> IO (Maybe T.Text) -> IO a) ->
   IO a
-productionGateSession rt senv run overlay tree arch noCompileCache keys k = do
+productionGateSession rt senv run overlay tree arch noCompileCache withImageSlot keys k = do
   gateRoot <- rrPath <$> openRunRootWith (rtRunId rt <> "-gate")
   let workDir = gateRoot </> "gate"
   let prepareCfg = smokePrepareCfg senv (map packageKeyText keys) [] (not noCompileCache)
@@ -1050,14 +1065,14 @@ productionGateSession rt senv run overlay tree arch noCompileCache keys k = do
           }
   withGateSession
     GateSessionCfg
-      { gscSmokeOps = ops,
+      { gscSmokeOps = ops {soEnsureImage = withImageSlot (soEnsureImage ops)},
         gscRunUnit = runUnitGate unitCfg ops,
         gscDependencies = \req -> case md5CacheEntryPath overlay (grKey req) (grPv req) of
           Nothing -> pure []
           Just path -> do
             body <- try @IOException (TIO.readFile path)
             pure (either (const []) md5CacheDependencies body),
-        gscAroundWait = gateWaitSpan (rtMetrics rt)
+        gscAroundWait = gateWaitSpan (rtMetrics rt) (rtJobs rt)
       }
     keys
     k

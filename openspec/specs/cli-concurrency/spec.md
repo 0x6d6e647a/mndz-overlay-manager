@@ -8,57 +8,17 @@ Bounded package-level job pool (`--jobs`) shared by concurrent check and apply p
 
 ### Requirement: Global jobs flag
 
-The CLI SHALL accept a global `--jobs N` option where `N` is a positive integer specifying the maximum number of concurrent package-level jobs. The option SHALL appear in top-level help.
+The CLI SHALL accept positive integer parallelism options before the subcommand. `--jobs` applies to outdated, update, smoke and gencache. `--make-jobs` applies to update and smoke. `--xz-threads` applies only to update. Explicit inapplicable flags and nonpositive counts SHALL fail as usage errors before workload setup.
 
 #### Scenario: Explicit jobs limit
 
-- **WHEN** the user runs a concurrent command with `--jobs 2`
-- **THEN** at most two package-level jobs run at the same time
+- **WHEN** an operator runs `--jobs 2 outdated`
+- **THEN** at most two package checks run concurrently
 
-### Requirement: Default jobs is host processor count
+#### Scenario: Invalid combination
 
-When `--jobs` is omitted, the program SHALL use a default concurrency equal to the host processor count (equivalent to `nproc` / `getNumProcessors`).
-
-#### Scenario: Default without flag
-
-- **WHEN** the user runs `outdated` or `update` without `--jobs`
-- **THEN** package-level concurrency is capped at the detected host processor count
-
-### Requirement: Job pool applies to package checks and apply phase one
-
-The jobs limit SHALL bound concurrent per-package work for `outdated` checks and for `update` phase-1 apply of **admitted** packages. The limit SHALL NOT require every selected package to be admitted at the start of mutate; overlay wait-edge consumers withheld as specified by `overlay-apply-waves` SHALL NOT count as in-flight phase-1 jobs while waiting. Packages waiting on materialize image ensure as specified by `ensure-materialize-image` SHALL NOT count as in-flight phase-1 jobs while waiting. Image ensure itself SHALL NOT occupy a package job slot. Units waiting for the smoke lane, waiting at their gate for an overlay dependency, or running their gated smoke runs, as specified by `update-smoke-gate`, SHALL NOT count as in-flight phase-1 jobs. The limit SHALL NOT force preflight steps, image ensure, gated runs, or signed commits to run concurrently as package jobs; overlay commits remain sequential.
-
-#### Scenario: Commits remain sequential
-
-- **WHEN** multiple packages succeed in update phase 1
-- **THEN** signed commits still run one after another regardless of `--jobs`
-
-#### Scenario: Outdated checks are concurrent under the limit
-
-- **WHEN** the user runs `outdated` with multiple packages and `--jobs 4`
-- **THEN** package update checks may proceed concurrently with at most four in flight
-
-#### Scenario: Withheld consumer does not take a job slot
-
-- **WHEN** `--jobs 1`, bun-bin needs work, and ralph-tui is withheld on bun-bin
-- **THEN** bun-bin may run phase-1 while ralph-tui is waiting
-- **AND** ralph-tui is not occupying the single job slot solely by waiting
-
-#### Scenario: Ensure does not take a job slot
-
-- **WHEN** `--jobs 1`, bun-bin needs work, and a full-path package waits on image ensure
-- **THEN** bun-bin may run phase-1 while ensure runs
-- **AND** neither ensure nor the waiting full-path package occupies the single job slot solely by waiting
-
-#### Scenario: Gate does not take a job slot
-
-- **WHEN** `--jobs 1`, unit A is in its gated run, and unit B is admitted
-- **THEN** B may run phase-1 while A's gated run is active
-
-#### Scenario: Dependency wait does not take a job slot
-
-- **WHEN** `--jobs 1` and `codex-acp` waits at its gate for `codex`
-- **THEN** `codex` is not blocked from a job slot by `codex-acp`'s wait
+- **WHEN** an operator invokes `--xz-threads 2 smoke`
+- **THEN** the CLI reports the inapplicable option and starts no container
 
 ### Requirement: Work budget for nested Go planning work
 
@@ -99,27 +59,29 @@ The executable SHOULD enable multi-capability RTS defaults (for example `-with-r
 - **WHEN** the user runs `outdated` against more packages than one, with `--jobs` greater than 1 (or the default host processor count when that value is greater than 1), and at least one package performs long blocking network work (for example many go.mod probes)
 - **THEN** more than one package-level check may be in flight at once, subject to the jobs limit, rather than only a single package progressing until its network work completes
 
-### Requirement: Jobs sets build parallelism for smoke
+### Requirement: Command defaults and independent tool counts
 
-For `smoke` and the gated runs of `update`, the resolved jobs value SHALL configure build parallelism as specified by `portage-build-parallelism`. Each smoke emerge SHALL run one package job at a time. Within one command, smoke runs and their workload containers SHALL remain sequential regardless of the jobs value.
+Resolve counts once at startup. Let C be the detected processor count, at least one. Default jobs SHALL be min(2,C) for update, one for smoke and C for outdated and gencache. Each applicable omitted tool count SHALL be max(1,floor(C/jobs)). Each explicit positive count wins independently, including above C.
 
-#### Scenario: Explicit jobs
+#### Scenario: Defaults and overrides
 
-- **WHEN** the operator runs `--jobs 8 smoke crush`
-- **THEN** the emerges in the container run with `MAKEOPTS="-j8 -l9"`
-- **AND** each emerge runs with one package job
+- **WHEN** a host reports eight processors
+- **THEN** plain update resolves to 2/4/4 jobs/make jobs/xz threads, and `--jobs 1 --xz-threads 12 update` resolves to 1/8/12
 
-#### Scenario: Default jobs
+### Requirement: Package execution slots
 
-- **WHEN** the operator runs `smoke` without `--jobs` on a host with 16 processors
-- **THEN** the emerges run with `MAKEOPTS="-j16 -l17"`
+The manager SHALL bound concurrent package checks, planning, and executing package steps by resolved jobs. Each package executes at most one step at once. Update SHALL count preparation, pack, gate, publication, repository mutation, executing push and shared image build (once). Waiting for a dependency, disk admission, image, packer, lock or execution slot SHALL consume no slot.
 
-#### Scenario: Runs stay sequential
+#### Scenario: Single slot through push completion
 
-- **WHEN** the operator runs `--jobs 4 smoke` with many packages selected
-- **THEN** at most one smoke container exists at any time
+- **WHEN** an update with one slot has a running pack, gate, image build or background push
+- **THEN** another package step starts only after the active work releases the slot
 
-#### Scenario: Update gates stay sequential
+### Requirement: Ready step selection
 
-- **WHEN** the operator runs `--jobs 4 update` and several units reach their gates
-- **THEN** at most one smoke container of that `update` exists at any time
+The manager SHALL dispatch work only when required execution and exclusive resources are available. Update SHALL prioritize ready work that unlocks selected dependents or releases needed storage and choose the oldest ready step among equally eligible work. Repository writes and pack compression retain their existing serialization.
+
+#### Scenario: Ready provider progresses
+
+- **WHEN** a ready provider commit unlocks consumers and an independent package can also start
+- **THEN** the scheduler dispatches the provider commit first when both are eligible

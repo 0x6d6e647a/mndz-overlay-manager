@@ -174,25 +174,6 @@ Each recorded run SHALL have a root span for the command. Command phases (for `u
 - **THEN** each of those steps appears as a span whose attrs name `dev-util/foo`
 - **AND** a soft-skipped package's span ends with outcome `skip`
 
-### Requirement: Waits for parallel slots are spans
-
-Each wait for a package job slot, a nested work-budget slot, the shared pack compression slot, the `update` smoke lane, or an overlay dependency at a gate SHALL be recorded as a span named `slot.wait`. Its attrs SHALL name the slot kind and its capacity, and the span SHALL end when the slot is acquired or the wait ends. The kinds for the smoke lane and dependency waits SHALL be `smoke` and `gate-dependency`. A `gate-dependency` wait SHALL name the dependency package.
-
-#### Scenario: Pack slot contention is visible
-
-- **WHEN** two units are ready to pack at the same time during `update`
-- **THEN** one unit has a `slot.wait` span with kind `pack` whose duration covers the other unit's compression
-
-#### Scenario: Smoke lane wait is visible
-
-- **WHEN** two units reach their gates at the same time during `update`
-- **THEN** one unit has a `slot.wait` span with kind `smoke` whose duration covers the other unit's gated runs
-
-#### Scenario: Dependency wait is visible
-
-- **WHEN** `codex-acp` waits at its gate for `dev-util/codex`
-- **THEN** `codex-acp` has a `slot.wait` span with kind `gate-dependency` that names `dev-util/codex`
-
 ### Requirement: HTTP requests are spans
 
 Each HTTP request the program makes SHALL be recorded as a span with attrs for method, host, path, response status, and response body size. For `api.github.com`, the path SHALL be a route template with owner, repository, tag, and asset identifiers replaced by placeholders. Query strings, request headers, and tokens SHALL NOT be recorded.
@@ -484,3 +465,31 @@ When the manager applies its effective priority, a recorded run SHALL contain on
 
 - **WHEN** the operator runs `update` with no priority options or keys from a shell at nice 0
 - **THEN** the `priority` event records no requested values and effective nice 0
+
+### Requirement: Shared scheduler waits are spans
+
+Execution, nested work, pack, disk admission and gate dependency waits SHALL emit slot.wait spans with kind and capacity, ending on acquisition or termination of the wait. Use jobs for execution slots, pack for compression, disk with device and byte demand for admission, and gate-dependency with the dependency package for gate waits.
+
+#### Scenario: Pack slot contention is visible
+
+- **WHEN** two units are ready to pack at the same time during `update`
+- **THEN** one unit has a `slot.wait` span with kind `pack` whose duration covers the other unit's compression
+
+#### Scenario: Gate slot wait is visible
+
+- **WHEN** two units reach their gates at the same time during `--jobs 1 update`
+- **THEN** one unit has a `slot.wait` span with kind `jobs` whose duration covers the other unit's gated runs
+
+#### Scenario: Dependency wait is visible
+
+- **WHEN** `codex-acp` waits at its gate for `dev-util/codex`
+- **THEN** `codex-acp` has a `slot.wait` span with kind `gate-dependency` that names `dev-util/codex`
+
+### Requirement: Smoke storage observations
+
+Smoke and update SHALL record relevant filesystem free space and per-gate storage observations when available. Runtime smoke snapshots and builds remain outside the hard staging estimate. Attribute ENOSPC to the package and gate or standalone run.
+
+#### Scenario: Concurrent smoke consumes storage
+
+- **WHEN** a gated build exhausts container storage
+- **THEN** the affected package’s gate reports its disk failure and recorded observations remain available

@@ -17,7 +17,7 @@ where
 
 import Control.Concurrent.Async (wait, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryReadMVar)
-import Control.Exception (SomeException, displayException, try)
+import Control.Exception (IOException, SomeException, displayException, finally, try)
 import Control.Monad (void, when)
 import Data.Aeson ((.=))
 import Data.Map.Strict (Map)
@@ -54,7 +54,7 @@ import Update.Gate
     newGateScheduler,
   )
 import Update.Gate.Snapshot (buildUnitSnapshot)
-import Update.Gate.Staging (buildStagingDir)
+import Update.Gate.Staging (buildStagingDirWith)
 import Update.Held (GateRunRecord (..), HeldReason (..))
 import Update.Process (CommandRunner)
 import Update.Types (PackageKey, UpdateTechnique, packageKeyText)
@@ -115,13 +115,12 @@ withGateSession cfg selected k = do
     _ <- try @SomeException (wait running)
     pure result
 
--- | A wait at a gate as a @slot.wait@ span: kind @smoke@ (capacity 1) for
--- the smoke lane, kind @gate-dependency@ naming the dependency.
-gateWaitSpan :: Metrics -> PackageKey -> GateWait -> IO a -> IO a
-gateWaitSpan m _ = \case
-  WaitLane -> withSpan m "slot.wait" ["kind" .= ("smoke" :: Text), "capacity" .= (1 :: Int)]
+-- | Attribute gate waits to execution capacity or the provider dependency.
+gateWaitSpan :: Metrics -> Int -> PackageKey -> GateWait -> IO a -> IO a
+gateWaitSpan m jobs _ = \case
+  WaitExecution -> withSpan m "slot.wait" ["kind" .= ("jobs" :: Text), "capacity" .= jobs]
   WaitDependency dep ->
-    withSpan m "slot.wait" ["kind" .= ("gate-dependency" :: Text), "dependency" .= packageKeyText dep]
+    withSpan m "slot.wait" ["kind" .= ("gate-dependency" :: Text), "capacity" .= (1 :: Int), "dependency" .= packageKeyText dep]
 
 ------------------------------------------------------------------------
 -- One unit
@@ -159,30 +158,30 @@ runUnitGate cfg ops cache req = do
   stale <- doesDirectoryExist dir
   when stale (removeDirectoryRecursive dir)
   createDirectoryIfMissing True dir
-  result <- case (ugTechnique cfg key, ugDefinition cfg key) of
-    (Nothing, _) -> failWith ("no update policy for " <> packageKeyText key)
-    (_, Nothing) -> failWith ("no smoke definition for " <> packageKeyText key)
-    (Just technique, Just def) -> do
-      snap <- buildUnitSnapshot (ugRunner cfg) (ugOverlay cfg) key overlayDir
-      staged <- case grStaged req of
-        [] -> pure (Right Nothing)
-        files -> fmap (const (Just (StagedFetch stagingDir (grAssetsPrefix req)))) <$> buildStagingDir stagingDir files
-      case (snap, staged) of
-        (Left err, _) -> failWith err
-        (_, Left err) -> failWith err
-        (Right (), Right mStaged) -> do
-          input <- readPackageInput overlayDir key technique
-          case input of
-            Left err -> failWith err
-            Right pkg -> do
-              ceilings <- ugCeilings cfg overlayDir (maybeToList (laneRuntimeFor (piTechnique pkg)))
-              case ceilings of
-                Left err -> failWith err
-                Right cs -> case planPvRuns (ugArch cfg) cs pkg (grPv req) of
-                  [] -> failWith ("no ebuild for " <> packageKeyText key <> "-" <> grPv req <> " in the gate snapshot")
-                  items -> runItems (SnapshotMount overlayDir mStaged) def items []
-  _ <- try @SomeException (removeDirectoryRecursive overlayDir)
-  pure result
+  ( case (ugTechnique cfg key, ugDefinition cfg key) of
+      (Nothing, _) -> failWith ("no update policy for " <> packageKeyText key)
+      (_, Nothing) -> failWith ("no smoke definition for " <> packageKeyText key)
+      (Just technique, Just def) -> do
+        snap <- buildUnitSnapshot (ugRunner cfg) (ugOverlay cfg) key overlayDir
+        staged <- case grStaged req of
+          [] -> pure (Right Nothing)
+          files -> fmap (const (Just (StagedFetch stagingDir (grAssetsPrefix req)))) <$> buildStagingDirWith (grStageCopy req) stagingDir files
+        case (snap, staged) of
+          (Left err, _) -> failWith err
+          (_, Left err) -> failWith err
+          (Right (), Right mStaged) -> do
+            input <- readPackageInput overlayDir key technique
+            case input of
+              Left err -> failWith err
+              Right pkg -> do
+                ceilings <- ugCeilings cfg overlayDir (maybeToList (laneRuntimeFor (piTechnique pkg)))
+                case ceilings of
+                  Left err -> failWith err
+                  Right cs -> case planPvRuns (ugArch cfg) cs pkg (grPv req) of
+                    [] -> failWith ("no ebuild for " <> packageKeyText key <> "-" <> grPv req <> " in the gate snapshot")
+                    items -> runItems (SnapshotMount overlayDir mStaged) def items []
+    )
+    `finally` void (try @IOException (removeDirectoryRecursive dir))
   where
     runItems _ _ [] done = pure (GatePassed (map fst done) [d | (_, Just d) <- done])
     runItems mount def (item : rest) done = do

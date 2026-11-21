@@ -139,7 +139,7 @@ import Update.Process.Docker
     waitUntilRunning,
   )
 import Update.Runtime.Ceilings (KeywordTier (..))
-import Update.Types (PackageKey)
+import Update.Types (PackageKey, packageKeyText)
 
 data SmokeContainerCfg = SmokeContainerCfg
   { sccRunId :: String,
@@ -362,17 +362,25 @@ diskHookSetupLines =
     "MNDZ_DISK"
   ]
 
--- | Root script: the hook's lines, a separator, then the package step's
--- distfiles size in KiB.
+-- | Root script: build and distfiles sizes followed by free-space observations.
 diskReportScript :: Text
 diskReportScript =
-  "cat " <> diskMarkerDir <> "/sizes 2>/dev/null; echo ---; du -sk " <> T.pack smokeDistDir <> " 2>/dev/null | cut -f1"
+  T.unlines
+    [ "cat " <> diskMarkerDir <> "/sizes 2>/dev/null",
+      "echo ---",
+      "du -sk " <> T.pack smokeDistDir <> " 2>/dev/null | cut -f1",
+      "echo ---",
+      "for path in / /var/tmp /var/cache/binpkgs /var/cache/distfiles /var/db/repos/mndz " <> T.pack smokeDistDir <> "; do",
+      "  df -Pk \"$path\" 2>/dev/null | awk -v path=\"$path\" 'NR == 2 { print path, $4 }'",
+      "done"
+    ]
 
 data DiskReport = DiskReport
   { -- | Build directory size per package built, in KiB.
     drBuildDirs :: [(Text, Integer)],
     drDistfilesKb :: Either Text Integer,
-    drWritableLayer :: Either Text Integer
+    drWritableLayer :: Either Text Integer,
+    drFreeKb :: [(Text, Integer)]
   }
   deriving (Eq, Show)
 
@@ -383,17 +391,20 @@ parseDiskReport script sizeRw =
   DiskReport
     { drBuildDirs = either (const []) builds script,
       drDistfilesKb = script >>= distfiles,
-      drWritableLayer = sizeRw >>= number "writable layer size"
+      drWritableLayer = sizeRw >>= number "writable layer size",
+      drFreeKb = either (const []) (sizes . afterSeparator . afterSeparator) script
     }
   where
     split = T.breakOn "---"
-    builds out =
+    afterSeparator = T.drop 3 . snd . split
+    builds = sizes . fst . split
+    sizes out =
       [ (pkg, kb)
-      | l <- T.lines (fst (split out)),
+      | l <- T.lines out,
         [pkg, n] <- [T.words l],
         Right kb <- [number "" n]
       ]
-    distfiles out = case T.words (T.drop 3 (snd (split out))) of
+    distfiles out = case T.words (fst (split (afterSeparator out))) of
       n : _ -> number "distfiles size" n
       [] -> Left "the package step's distfiles size could not be read"
     number what raw = case reads (T.unpack (T.strip raw)) of
@@ -404,7 +415,8 @@ diskReportAttrs :: DiskReport -> [Pair]
 diskReportAttrs r =
   [ "build_dirs" .= [object ["package" .= p, "kb" .= kb] | (p, kb) <- drBuildDirs r],
     either ("distfiles_error" .=) ("distfiles_kb" .=) (drDistfilesKb r),
-    either ("writable_layer_error" .=) ("writable_layer_bytes" .=) (drWritableLayer r)
+    either ("writable_layer_error" .=) ("writable_layer_bytes" .=) (drWritableLayer r),
+    "filesystems" .= [object ["path" .= p, "available_bytes" .= (kb * 1024)] | (p, kb) <- drFreeKb r]
   ]
 
 ------------------------------------------------------------------------
@@ -660,7 +672,20 @@ withSmokeContainer m roots run cfg smokeRun k = do
       sizeRw <- trySync (dockerE Timed run ["container", "inspect", "--size", "--format", "{{.SizeRw}}", name])
       let flat = either (Left . T.pack . show) (fmap T.pack)
       void . trySync $
-        mEvent m "smoke.disk" (("container" .= name) : diskReportAttrs (parseDiskReport (flat script) (flat sizeRw)))
+        mEvent
+          m
+          "smoke.disk"
+          ( [ "container" .= name,
+              "package" .= packageKeyText (srKey smokeRun),
+              "run" .= runSlug smokeRun,
+              "scope" .= scope
+            ]
+              <> diskReportAttrs (parseDiskReport (flat script) (flat sizeRw))
+          )
+    scope :: Text
+    scope = case sccOverlay cfg of
+      SnapshotMount {} -> "gate"
+      WorktreeMount {} -> "standalone"
 
 ------------------------------------------------------------------------
 -- One run
@@ -777,11 +802,13 @@ performRun session cfg goChecks key def run logDir progress = do
     logged label exec = do
       let file = logDir </> (label <> ".log")
       res <- exec
-      TIO.writeFile file (T.pack (prStdout res) <> T.pack (prStderr res))
+      let output = T.pack (prStdout res <> prStderr res)
+          diskError = if "no space left on device" `T.isInfixOf` T.toCaseFold output then ": no space left on device" else ""
+      TIO.writeFile file output
       pure $
         if prExitCode res == ExitSuccess
           then Right ()
-          else Left (exitText (prExitCode res) <> tailNote res, file)
+          else Left (exitText (prExitCode res) <> diskError <> tailNote res, file)
     emerge label args env = case args of
       c : as -> step label AsRoot (ExecCmd c as) env "" >>= either (fmap Left . configureNote) (pure . Right)
       [] -> pure (Right ())

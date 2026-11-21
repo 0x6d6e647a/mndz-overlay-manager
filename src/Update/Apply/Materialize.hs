@@ -20,7 +20,6 @@ where
 
 import CLI.Progress (MultiHandle (..))
 import Control.Applicative ((<|>))
-import Control.Concurrent.MVar (withMVar)
 import Control.Monad (void, when)
 import Data.Containers.ListUtils (nubOrd)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
@@ -733,19 +732,21 @@ materializeDepsPlan env overlayRoot entry src eco plan localPVs contentFix force
   where
     materializeUntilFail _ [] = pure []
     materializeUntilFail stepsDoneRef remaining@(pe : rest) = do
-      r <-
-        materializeOneDeps
-          env
-          overlayRoot
-          entry
-          src
-          eco
-          localPVs
-          plan
-          forceFull
-          pe
-          stepsDoneRef
-          (length remaining)
+      admitted <-
+        aeWithDiskUnit env (peKey entry) $
+          materializeOneDeps
+            env
+            overlayRoot
+            entry
+            src
+            eco
+            localPVs
+            plan
+            forceFull
+            pe
+            stepsDoneRef
+            (length remaining)
+      let r = either (\err -> ApplyHardFail (peKey entry) err False False) id admitted
       case r of
         ApplyHardFail {} -> pure [r]
         _ -> do
@@ -1317,7 +1318,10 @@ fullDepsPublishAndOverlay
                 -- seeded into DISTDIR since nothing is published yet.
                 distDigests <- mapM (\p -> (takeFileName p,) <$> hashFile p) paths
                 mhStatus mh key "regenerating manifest"
-                seeded <- aeSeedDistfiles env staged
+                seeded <-
+                  aeReserveDistCopy env key staged >>= \case
+                    Left err -> pure (Left err)
+                    Right () -> aeSeedDistfiles env staged
                 outcome <- case seeded of
                   Left err -> pure (ApplyHardFail key err False False)
                   Right () ->
@@ -1844,13 +1848,13 @@ withFullPathMaterializeSession env unit category pn pv action =
         ( \runner ->
             action
               ( env
-                  { aeVendorOps = mkVendorOps (aeJobs env) (aePackSlot env) runner,
-                    aeNpmCacheOps = mkNpmCacheOps (aeJobs env) (aePackSlot env) runner,
-                    aeBunCacheOps = mkBunCacheOps (aeJobs env) (aePackSlot env) runner,
-                    aeCargoOps = mkCargoOps (aeJobs env) (aePackSlot env) runner,
-                    aeSbclDepsOps = mkSbclDepsOps (aeJobs env) (aePackSlot env) runner,
-                    aeUvDepsOps = mkUvDepsOps (aeJobs env) (aePackSlot env) runner,
-                    aePdmDepsOps = mkPdmDepsOps (aeJobs env) (aePackSlot env) runner
+                  { aeVendorOps = mkVendorOps (aeXzThreads env) (aePackSlot env) runner,
+                    aeNpmCacheOps = mkNpmCacheOps (aeXzThreads env) (aePackSlot env) runner,
+                    aeBunCacheOps = mkBunCacheOps (aeXzThreads env) (aePackSlot env) runner,
+                    aeCargoOps = mkCargoOps (aeJobs env) (aeXzThreads env) (aePackSlot env) runner,
+                    aeSbclDepsOps = mkSbclDepsOps (aeXzThreads env) (aePackSlot env) runner,
+                    aeUvDepsOps = mkUvDepsOps (aeXzThreads env) (aePackSlot env) runner,
+                    aePdmDepsOps = mkPdmDepsOps (aeXzThreads env) (aePackSlot env) runner
                   }
               )
         )
@@ -1953,134 +1957,84 @@ reuseDepsReleaseAsset
             )
             False
             True
-      Right localPaths -> do
-        distDigests <- mapM (\p -> (takeFileName p,) <$> hashFile p) localPaths
-        markMaterializeStep stepsDoneRef mh key "reusing release assets"
-        mhStatus mh key verifyLabel
-        sideCheck <- checkAllSidecars assetsRoot category pn distDigests
-        case sideCheck of
-          Left err ->
-            pure $
-              ApplyHardFail key (retainUnitError unit err) False True
+      Right localPaths ->
+        aeReserveDistCopy env key localPaths >>= \case
+          Left err -> pure (ApplyHardFail key (retainUnitError unit err) False True)
           Right () -> do
-            reqResult <- case eco of
-              Go mSub ->
-                fmap Right $ case src of
-                  GitHub owner repo prefix ->
-                    fetchGoModVersion env owner repo prefix pvNoRev mSub
-                  _ -> pure Nothing
-              Cargo {} -> do
-                eDonor <-
-                  readDonorEbuild
-                    env
-                    (takeDirectory (pePath entry))
-                    (pePN entry)
-                    targetVer
-                    (pePath entry)
-                case eDonor of
-                  Left err -> pure (Left (ApplyHardFail key err False True))
-                  Right (Left donorPath) ->
-                    pure $
-                      Left $
-                        applyUnitHardFail
-                          key
-                          ( ApplyMissingDonorTemplate
-                              key
-                              (renderPV targetVer)
-                              donorPath
-                          )
-                          False
-                          True
-                  Right (Right (_donorPath, donorContent)) -> do
-                    let mTag = fromMaybe Nothing (lookupDirectTagFloor plan targetVer)
-                        mTemplate = parseRustMinVerFromEbuild donorContent
-                    pure (Right (cargoReuseWriteFloor mTag mTemplate))
-              Sbcl ->
-                case src of
-                  GitHub owner repo prefix -> do
-                    eres <-
-                      dpoFetchSbclVersion
-                        (aeDepsPlanOps env)
-                        owner
-                        repo
-                        prefix
-                        pvNoRev
-                    pure $
-                      Right $
-                        case eres of
-                          Right body -> parseSbclVersionFloor body
-                          Left _ -> Nothing
-                  _ -> pure (Right Nothing)
-              Uv _ ->
-                pure (Right (plannedRuntimeReq plan (parseEbuildVersion pvNoRev)))
-              Pdm _ ->
-                pure (Right (plannedRuntimeReq plan (parseEbuildVersion pvNoRev)))
-              NpmEco -> do
-                mAtom <-
-                  case plannedRuntimeReq plan (parseEbuildVersion pvNoRev) of
-                    Just ver -> pure (Just (nodejsBdependAtom ver))
-                    Nothing -> fetchRequiredBdependAtom env eco src key pvNoRev
-                pure (Right (nodeOrBunAtomVersion mAtom))
-              Bun -> do
-                mAtom <- fetchRequiredBdependAtom env eco src key pvNoRev
-                pure (Right (nodeOrBunAtomVersion mAtom))
-            case reqResult of
-              Left failOutcome -> do
-                -- Donor-template hard-fail is structured; attach unit path.
-                case failOutcome of
-                  ApplyHardFail k failMsg half assetsPub ->
-                    pure $
-                      ApplyHardFail
-                        k
-                        (retainUnitError unit failMsg)
-                        half
-                        assetsPub
-                  other -> pure other
-              Right mReq -> do
-                markMaterializeStep stepsDoneRef mh key verifyLabel
-                mhStatus mh key "regenerating manifest"
-                eCheckout <- gastownReuseCheckout env src key pvNoRev (udWork unit)
-                case eCheckout of
-                  Left err ->
-                    pure $
-                      ApplyHardFail
-                        key
-                        (retainUnitError unit err)
-                        False
-                        True
-                  Right mCheckout -> do
-                    outcome <-
-                      overlayAfterAssets
+            distDigests <- mapM (\p -> (takeFileName p,) <$> hashFile p) localPaths
+            markMaterializeStep stepsDoneRef mh key "reusing release assets"
+            mhStatus mh key verifyLabel
+            sideCheck <- checkAllSidecars assetsRoot category pn distDigests
+            case sideCheck of
+              Left err ->
+                pure $
+                  ApplyHardFail key (retainUnitError unit err) False True
+              Right () -> do
+                reqResult <- case eco of
+                  Go mSub ->
+                    fmap Right $ case src of
+                      GitHub owner repo prefix ->
+                        fetchGoModVersion env owner repo prefix pvNoRev mSub
+                      _ -> pure Nothing
+                  Cargo {} -> do
+                    eDonor <-
+                      readDonorEbuild
                         env
-                        overlayRoot
-                        entry
-                        eco
-                        keywords
-                        reusedLines
+                        (takeDirectory (pePath entry))
+                        (pePN entry)
                         targetVer
-                        distDigests
-                        mReq
-                        (lookupUvRawTag plan targetVer)
-                        Nothing
-                        Nothing
-                        mCheckout
-                        UnitTail
-                          { utTechnique = depsTechniqueText eco,
-                            utPath = Just "reuse",
-                            utStaged = [],
-                            utRelease = Just (releaseTag pn pvNoRev),
-                            utAssetNames = map (T.pack . fst) namedUrls,
-                            utPublishedBefore = True,
-                            utAfterGate = pure (Right ()),
-                            utStepDone = markMaterializeStep stepsDoneRef mh key
-                          }
-                    case outcome of
-                      ApplySuccess k sls paths -> do
-                        deleteUnit unit
-                        pure (ApplySuccess k sls paths)
-                      ApplySoftSkip k reason -> do
-                        deleteUnit unit
-                        pure (ApplySoftSkip k reason)
+                        (pePath entry)
+                    case eDonor of
+                      Left err -> pure (Left (ApplyHardFail key err False True))
+                      Right (Left donorPath) ->
+                        pure $
+                          Left $
+                            applyUnitHardFail
+                              key
+                              ( ApplyMissingDonorTemplate
+                                  key
+                                  (renderPV targetVer)
+                                  donorPath
+                              )
+                              False
+                              True
+                      Right (Right (_donorPath, donorContent)) -> do
+                        let mTag = fromMaybe Nothing (lookupDirectTagFloor plan targetVer)
+                            mTemplate = parseRustMinVerFromEbuild donorContent
+                        pure (Right (cargoReuseWriteFloor mTag mTemplate))
+                  Sbcl ->
+                    case src of
+                      GitHub owner repo prefix -> do
+                        eres <-
+                          dpoFetchSbclVersion
+                            (aeDepsPlanOps env)
+                            owner
+                            repo
+                            prefix
+                            pvNoRev
+                        pure $
+                          Right $
+                            case eres of
+                              Right body -> parseSbclVersionFloor body
+                              Left _ -> Nothing
+                      _ -> pure (Right Nothing)
+                  Uv _ ->
+                    pure (Right (plannedRuntimeReq plan (parseEbuildVersion pvNoRev)))
+                  Pdm _ ->
+                    pure (Right (plannedRuntimeReq plan (parseEbuildVersion pvNoRev)))
+                  NpmEco -> do
+                    mAtom <-
+                      case plannedRuntimeReq plan (parseEbuildVersion pvNoRev) of
+                        Just ver -> pure (Just (nodejsBdependAtom ver))
+                        Nothing -> fetchRequiredBdependAtom env eco src key pvNoRev
+                    pure (Right (nodeOrBunAtomVersion mAtom))
+                  Bun -> do
+                    mAtom <- fetchRequiredBdependAtom env eco src key pvNoRev
+                    pure (Right (nodeOrBunAtomVersion mAtom))
+                case reqResult of
+                  Left failOutcome -> do
+                    -- Donor-template hard-fail is structured; attach unit path.
+                    case failOutcome of
                       ApplyHardFail k failMsg half assetsPub ->
                         pure $
                           ApplyHardFail
@@ -2088,6 +2042,59 @@ reuseDepsReleaseAsset
                             (retainUnitError unit failMsg)
                             half
                             assetsPub
+                      other -> pure other
+                  Right mReq -> do
+                    markMaterializeStep stepsDoneRef mh key verifyLabel
+                    mhStatus mh key "regenerating manifest"
+                    eCheckout <- gastownReuseCheckout env src key pvNoRev (udWork unit)
+                    case eCheckout of
+                      Left err ->
+                        pure $
+                          ApplyHardFail
+                            key
+                            (retainUnitError unit err)
+                            False
+                            True
+                      Right mCheckout -> do
+                        outcome <-
+                          overlayAfterAssets
+                            env
+                            overlayRoot
+                            entry
+                            eco
+                            keywords
+                            reusedLines
+                            targetVer
+                            distDigests
+                            mReq
+                            (lookupUvRawTag plan targetVer)
+                            Nothing
+                            Nothing
+                            mCheckout
+                            UnitTail
+                              { utTechnique = depsTechniqueText eco,
+                                utPath = Just "reuse",
+                                utStaged = [],
+                                utRelease = Just (releaseTag pn pvNoRev),
+                                utAssetNames = map (T.pack . fst) namedUrls,
+                                utPublishedBefore = True,
+                                utAfterGate = pure (Right ()),
+                                utStepDone = markMaterializeStep stepsDoneRef mh key
+                              }
+                        case outcome of
+                          ApplySuccess k sls paths -> do
+                            deleteUnit unit
+                            pure (ApplySuccess k sls paths)
+                          ApplySoftSkip k reason -> do
+                            deleteUnit unit
+                            pure (ApplySoftSkip k reason)
+                          ApplyHardFail k failMsg half assetsPub ->
+                            pure $
+                              ApplyHardFail
+                                k
+                                (retainUnitError unit failMsg)
+                                half
+                                assetsPub
 
 downloadNamedAssets ::
   ReleaseOps ->
@@ -2465,41 +2472,39 @@ publishAssetCycle env key assetsRoot paths sidecarFn relSidecars msg mkMeta step
             writeSidecars p digests (spSha256 sp) (spSha512 sp) (spB3 sp)
         )
         distDigests
-      withMVar (aeAssetsLock env) $ \() -> do
-        -- Publishing may have halted while the sidecars were written.
-        halted <- readIORef (pcHalted (aePublish env))
-        case halted of
-          Just cause -> pure (Left (StopHalted cause))
-          Nothing ->
-            either (Left . StopPublishFailed) Right
-              <$> commitPushRelease distDigests
+      pcWithRepoLock (aePublish env) (aeAssetsLock env) (commitPushRelease distDigests)
   where
+    whilePublishing action =
+      readIORef (pcHalted (aePublish env)) >>= \case
+        Just cause -> pure (Left (StopHalted cause))
+        Nothing -> either (Left . StopPublishFailed) Right <$> action
     commitPushRelease distDigests = do
-      committed <- goAddAndCommit (aeGitOps env) assetsRoot relSidecars msg
+      committed <- whilePublishing (goAddAndCommit (aeGitOps env) assetsRoot relSidecars msg)
       case committed of
         Left err -> pure (Left err)
         Right () -> do
           sha <- goRevParseHead (aeGitOps env) assetsRoot
           case sha of
-            Left err -> pure (Left err)
+            Left err -> pure (Left (StopPublishFailed err))
             Right commitSha -> do
               markMaterializeStep stepsDoneRef mh key "committing assets"
               mhStatus mh key "pushing assets"
               gitOpsOk <- aeGitOperationsHealth env
               pushed <-
                 case gitOpsOk of
-                  Left err -> pure (Left err)
-                  Right () -> goPush (aeGitOps env) assetsRoot
+                  Left err -> pure (Left (StopPublishFailed err))
+                  Right () -> whilePublishing (goPush (aeGitOps env) assetsRoot)
               case pushed of
                 Left err -> pure (Left err)
                 Right () -> do
                   markMaterializeStep stepsDoneRef mh key "pushing assets"
                   mhStatus mh key "uploading release asset"
                   uploaded <-
-                    roCreateReleaseWithAssets
-                      (aeReleaseOps env)
-                      (mkMeta commitSha)
-                      paths
+                    whilePublishing $
+                      roCreateReleaseWithAssets
+                        (aeReleaseOps env)
+                        (mkMeta commitSha)
+                        paths
                   case uploaded of
                     Left err -> pure (Left err)
                     Right () -> do

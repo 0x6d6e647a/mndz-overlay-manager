@@ -1,0 +1,53 @@
+# Design
+
+## Context
+
+Today Main resolves one jobs count before dispatch. Update.Spine uses it for planning, preflight, materializers and tool startup. Update.Apply lets waits yield occupancy, but its package workers span multiple stages. Update.Gate releases occupancy through smoke execution and serializes gates. The original overlay commit path ran the push synchronously under the overlay lock. Changing a semaphore size alone would leave several execution paths uncounted.
+
+## Goals / Non-Goals
+
+Bound executing steps across packages, separate CPU-intensive tool settings from admission, and keep retained files within device capacity. Preserve command barriers, per-package order, cache integrity, existing publication halt rules and interrupt recovery. Tool counts request internal parallelism and do not enforce host-wide CPU or memory quotas.
+
+## Decisions
+
+1. **Resolve once after parsing the command.** Carry applicable counts and whether each was explicit into runtime and metrics. Validate before config, image, or workload setup, retaining config-free help. Continue using existing target resolution and positive-integer validation. Keep Go planning and crate extraction tied to package jobs. Route make jobs to workload MAKEOPTS at container startup, including reused images, and xz threads to the common pack helper across all ecosystems. Keep egencache’s own jobs count on the package setting. Independent overrides avoid coupling staging pressure to tool speed.
+2. **Dispatch ready steps.** Keep planning → conditional preflight → classify → disk gate → mutation barriers. Track each package’s next step, prerequisites, readiness age, reservations and terminal outcome. Grant an execution slot together with the step’s exclusive resources. Keep one compressor, existing shared assets and overlay write exclusions, signed commit order and branch push order. Charge shared setup once during execution. A worker awaiting a prerequisite or queued push must yield. After signing, hand the occupied slot and overlay exclusion to a scoped push worker. Notify eligible consumers at the signed commit and join the worker before reporting unit success or allowing another overlay commit. Avoid reacquiring a second slot inside an already charged step. Wake scheduling on readiness, cleanup, failure or cancellation. Prefer providers or work that releases needed capacity, then oldest eligible. FIFO alone stranded ready consumers in replay.
+3. **Dispatch distinct package keys.** For standalone smoke, prepare the session and caches once, group runs by key, and execute each group in existing PV/lane order. Preserve failures, per-run results, logs and exit status even when packages finish out of order. For update, settle dependency outcomes before creating the gate snapshot. Keep strict planned-provider ordering distinct from a gate dependency that settles on failure or hold and then tests HEAD. Preserve cycle handling and gate-before-publish. Track every in-flight unit on interruption and release permits in exception-safe cleanup. Concurrent cache writers use the existing isolated containers and shared Portage dependency caches.
+4. **Separate execution capacity from disk lifetime.** Reuse the per-package, per-device demand estimates, same-device merging and sequential-PV peaks. At admission compare live free bytes with outstanding additional estimated bytes across all affected filesystems as one decision. Reconcile after allocation and cleanup, including staging copy fallbacks, persistent DIST files and retained failed work. Bytes already reflected in free-space measurements must not be subtracted twice. A yielded slot does not free files. Admit known prerequisites before dependents when constrained. An A→B gate discovered after A staged can leave neither package able to advance. Check all running and eligible work for a possible release before reporting a stall. Fail only affected work with actionable byte counts; skip speculative eviction and unbounded retries.
+5. **Observe container storage separately.** Sample free space on the relevant backing filesystems and retain package/run attribution for container observations and ENOSPC. Keep image-build preflight. Runtime smoke snapshots, shared caches and writable layers have different lifetimes; endpoint observations cannot establish a hard staging bound.
+
+## Risks / Trade-offs
+
+A cold full-path node-gyp update uses a separate bootstrap tag and sidecar with only the Node toolchain. A compatible current image or a usable operator override can supply that toolchain. Allow node-gyp to complete its gate and publish its assets before ensuring the final image so the final recipe can fetch the new distfiles through the normal Portage path. The single-slot case runs bootstrap, provider work, and final ensure in sequence.
+
+- **Incomplete occupancy accounting.** Test pack, active smoke, cold image builds and asynchronously executed pushes at one slot. Also verify that required overlay file preparation can finish before a shared image build without waiting for the provider’s delayed commit.
+- **Concurrent cache writers and interrupts.** Exercise a shared cold dependency, kill one builder, and verify a third offline consumer can install the resulting binary. Verify scoped cleanup leaves other active runs usable.
+- **Sizing and contention.** On an eight-CPU host two small independent offline builds averaged 32.75 s serial and 27.46 s concurrent at two make jobs each. The retained pack took 131.14/86.40/82.54 s at 2/4/8 threads. The November 18 fixed-duration trace model estimated 7,329 s at two shared slots with independent gates versus 8,484 s with one gate. It included a failed build and omitted contention feedback. Use these results to select trials; use successful full updates to validate defaults.
+- **Disk uncertainty.** The two largest observed writable-layer endpoints from different packages summed to 16.53 GiB. Concurrent peaks can differ. Disk diagnostics and observable storage pressure are essential even when staging preflight passes.
+
+On Docker Engine 29.9.0 with the btrfs driver, two offline builders used the local smoke image and disposable shared Portage binpkg and distfiles volumes. A fresh offline consumer installed the binary after both builds completed. In a second cold-volume trial, the consumer installed the survivor's binary after the other builder was killed during compilation. An integration test also interrupted two active update gates and verified both container removals and both held entries.
+
+## Shipping Evidence
+
+Successful full updates ran November 20–21, 2026, on an i7-1185G7 (8 logical CPUs, 62 GB RAM), Linux 6.18.62, Docker 29.9.0 with the containerd image store on btrfs and GHC 9.10.3. Each trial used a disposable worktree, local bare remotes as upstreams, a passphrase-less benchmark signing key and a local release store. Overlay `1b01e1a` and assets `d54f619` are from October 29. The Gentoo tree was pinned at `e6255fd9`, and a seeded check cache fixed the planned versions. `dev-util/autolith`, `dev-util/codex` and `dev-db/dolt` were excluded as known broken. The independent batch was crush (reuse lane and full lane), beads, kiro-ide-bin, witen-warden-bin, openspec, rulesync, claude-agent-acp and pdfcraft. The dependency batch was usage, hk and mise; hk and mise gate on usage. A cold trial removed the manager's images, containers and BuildKit cache but kept the smoke binpkg, compile-cache and distfiles volumes, so one-time dependency compiles were excluded. Every trial exited 0. Every package succeeded. Every overlay and assets commit had a good signature and was pushed, and every published asset was verified.
+
+| Slots/make/xz | Source | Independent wall (s) | Dependency wall (s) |
+|---|---|---|---|
+| 1/4/4 | fixed | 3,956 (warm) | 5,605 (cold), 5,180 (warm) |
+| 1/8/8 | `--jobs 1` | 4,071 | — |
+| 2/4/4 | default | 3,635; 3,406 | 4,998 |
+| 4/4/4 | fixed | 3,272 | 4,787 |
+| 4/2/2 | `--jobs 4` | 4,080 | — |
+| 8/1/1 | fixed | 5,842 | — |
+
+The final push ended within 7 s of exit in every trial. On the independent batch, the time the compressor was idle while a pack waited fell from 3,053 s at one slot to 879–1,141 s at two and 115–181 s at four. The two default repetitions differed by about 6.5%. The dependency batch is bound by the two mise gates (1,557–2,173 s each). Gate-dependency waits on usage totaled 764–774 s at two and four slots and were absent at one, where the execution slot already serialized the gates. Peak growth on the home device, which holds the temp workspace, worktrees and distfiles, was 6.7–7.7 GiB for the independent batch and 2.8–3.2 GiB for the dependency batch. It was 2.3–7.4 GiB on the containerd store and at most 0.1 GiB on the Docker root, and at least 86 GiB stayed free on the containerd store.
+
+Keep the two-slot default. It beat the shipped `--jobs 1` and `--jobs 4` defaults by about 15% each. The one faster point, fixed 4/4/4, was 7% faster, which is near repetition noise; it oversubscribes make jobs to 16 on 8 CPUs and is not a shipped default. The shipped `--jobs 4` derivation (CPUs ÷ slots, giving 4/2/2) was 25% slower than 4/4/4, and eight slots with one make job each were the slowest. This suggests that derived tool counts are too conservative above two slots. It is outside this change and recorded for a follow-up.
+
+Failures seen during setup were inspected separately and excluded. A first pilot's asset gates failed because the benchmark's temporary URL redirection did not match the ebuilds' release URLs; that was a harness fault, not a product fault. The known-broken packages also failed there: dolt's Go smoke build and autolith's `qlot install`.
+
+Limitations: one repetition per point except the default; cold and warm images compared only on the dependency batch at one slot; one host; desktop responsiveness under load not measured; releases and asset downloads served locally instead of by GitHub; and 1-slot pilots that recompiled nodejs and mesa excluded from the comparison. The full tables are in the wiki report `computing/projects/mndz-overlay-manager/reports/schedule-package-steps-benchmark.typ`.
+
+## Migration Plan
+
+Ship the new interpretation immediately. A 64-CPU host running `--jobs 4 smoke` gets four package slots and sixteen make jobs. Use `--jobs 1 --make-jobs 4 smoke` for serial packages and four make jobs. Use `--jobs 1 --make-jobs 1 --xz-threads 1 update` to request one of each. Help, README and release notes ship together. Rollback uses the prior executable and its documented single-flag syntax; keep retained work and historical metrics readable.

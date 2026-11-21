@@ -8,7 +8,7 @@ module Update.Spine
   )
 where
 
-import CLI.Jobs (newPackSlot, packSlotWithMetrics)
+import CLI.Jobs (StepPriority (..), newPackSlot, newReadyPool, packSlotWithMetrics, withReadyStep)
 import CLI.Progress
   ( MultiHandle (..),
     ProgressConfig (..),
@@ -69,11 +69,14 @@ import Update.Deps.Plan (DepsPlanOps (..), toGoPlanOps)
 import Update.DiskSpace
   ( DiskGateOk (..),
     DiskSpaceProbe,
+    extendDiskPlans,
+    newDiskAdmission,
     resolveTempRoot,
     runDiskSpaceGate,
   )
 import Update.Distfiles (seedManagerDistfiles)
 import Update.Gate (GateHandle, passThroughGate)
+import Update.Gate.Staging (copyStagingFile)
 import Update.Git (GitOps (..), UpstreamSync, upstreamSyncError)
 import Update.GitHub (GitHubLatch, gitHubAbortLog, parseGitHubOrigin, peekGitHubLatch)
 import Update.Go.Vendor (mkVendorOps)
@@ -82,6 +85,7 @@ import Update.Http (httpLbsEither, newMetricsManager)
 import Update.Materialize
   ( EnsureOutcome (..),
     NeededFloors (..),
+    emptyFloors,
     ensuringMaterializeImageStatus,
     floorsIsEmpty,
     fullPathKeysFromClassify,
@@ -129,7 +133,7 @@ import Update.SshAgent
     prepareSshIdentity,
     teardownSshSession,
   )
-import Update.TempWorkspace (RunRoot (..), openRunRootWith)
+import Update.TempWorkspace (RunRoot (..), openRunRootWith, runRootPath)
 import Update.Types
   ( ApplyOutcome (..),
     Fetcher,
@@ -142,6 +146,8 @@ import Update.Uv.Deps (mkUvDepsOps)
 -- | Injectable dependencies for the update spine (tests override probes/ops).
 data UpdateSpineDeps = UpdateSpineDeps
   { usdJobs :: Int,
+    usdMakeJobs :: Int,
+    usdXzThreads :: Int,
     -- | The manager's effective priority; materialize workloads follow it.
     usdPriority :: EffectivePriority,
     -- | Invocation run id (temp run root, metrics directory, container labels).
@@ -176,6 +182,7 @@ data UpdateSpineDeps = UpdateSpineDeps
     usdEgencacheRunner :: EgencacheRunner,
     usdPreflightTools :: AssetsPreflight -> IO (Either Text ()),
     -- | Ensure the materialize image for these floors (fake in tests).
+    usdEnsureNodeGypBootstrap :: TreeLock -> NeededFloors -> IO (Either Text String),
     usdEnsureImage :: TreeLock -> NeededFloors -> IO (Either Text EnsureOutcome),
     -- | After mutate: rmi previous default-tag id if unused, then prune -f.
     usdPruneMaterialize :: IO (),
@@ -196,7 +203,7 @@ data UpdateSpineDeps = UpdateSpineDeps
     usdVerifyAsset :: Text -> FilePath -> PackageKey -> Text -> [Text] -> IO (Either (Text, Text) ()),
     -- | Run mutate with the smoke gate for these packages with work, and a
     -- check that returns why no further unit may start.
-    usdWithGate :: forall a. [PackageKey] -> (GateHandle -> IO (Maybe Text) -> IO a) -> IO a,
+    usdWithGate :: forall a. (IO (Either Text ()) -> IO (Either Text ())) -> [PackageKey] -> (GateHandle -> IO (Maybe Text) -> IO a) -> IO a,
     -- | Smoke prerequisites (Docker 28, containerd store), checked before
     -- mutation when a unit has work.
     usdGatePrereqs :: IO (Either Text ()),
@@ -396,15 +403,20 @@ runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot dis
             withStepProgress pcfg 1 $ \step -> do
               shStep step "Checking free disk space"
               tempRoot <- resolveTempRoot
-              runDiskSpaceGate
-                (usdDiskProbe deps)
-                jobs
-                tempRoot
-                distDir
-                units
+              runDiskSpaceGate (usdDiskProbe deps) jobs tempRoot distDir units >>= \case
+                Left err -> pure (Left err)
+                Right (DiskGateOk warns) ->
+                  fmap (warns,)
+                    <$> newDiskAdmission
+                      (usdDiskProbe deps)
+                      (pcMetrics pcfg)
+                      tempRoot
+                      distDir
+                      (runRootPath tempRoot (usdRunId deps))
+                      units
           case diskGate of
             Left err -> pure (Left err)
-            Right (DiskGateOk warns) -> do
+            Right (warns, admission) -> do
               enterPhase "mutate"
               mSetCounter (pcMetrics pcfg) "image" (String "not-needed")
               t0EnsureOutcome <- newIORef (Nothing :: Maybe (Either Text ()))
@@ -468,6 +480,10 @@ runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot dis
                               )
                             ]
                         ]
+                      bootstrapNodeGyp =
+                        nodeGypPackageKey `elem` gateEnsure && nodeGypPackageKey `elem` t0FullKeys
+                      imageWaitKeys =
+                        if bootstrapNodeGyp then filter (/= nodeGypPackageKey) t0FullKeys else t0FullKeys
                       recordEnsure outcome = do
                         writeIORef t0EnsureOutcome (Just outcome)
                         pure outcome
@@ -514,9 +530,11 @@ runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot dis
                                 tempRoot
                                 distDir
                                 newUnits
-                            pure $ case disk of
-                              Left err -> Left err
-                              Right (DiskGateOk _) -> Right planned'
+                            case disk of
+                              Left err -> pure (Left err)
+                              Right (DiskGateOk _) -> do
+                                extendDiskPlans admission newUnits
+                                pure (Right planned')
                       prepare _provider consumers mh = do
                         -- Admit withheld consumers on the t0 hypo plan (no disk re-plan).
                         let planned =
@@ -600,15 +618,18 @@ runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot dis
                               ]
                           Right () ->
                             mutateSigned assetsLock overlayLock tempRun
-                      -- The smoke session exists only when a unit has work.
-                      mutateSigned assetsLock overlayLock tempRun
-                        | maySign =
+                      mutateSigned assetsLock overlayLock tempRun = do
+                        pool <- newReadyPool (pcMetrics pcfg) jobs
+                        let mutate = mutateGated pool assetsLock overlayLock tempRun
+                        if maySign
+                          then
                             usdWithGate
                               deps
+                              (withReadyStep pool Nothing UnlocksWork)
                               [k | PlanNeedsWork k _ <- planResults']
-                              (mutateGated assetsLock overlayLock tempRun)
-                        | otherwise = mutateGated assetsLock overlayLock tempRun passThroughGate (pure Nothing)
-                      mutateGated assetsLock overlayLock tempRun gate gateStop = do
+                              mutate
+                          else mutate passThroughGate (pure Nothing)
+                      mutateGated pool assetsLock overlayLock tempRun gate gateStop = do
                         unless (null t0FullKeys) $
                           usdSweepMaterialize deps
                         mMatDocker <-
@@ -617,7 +638,7 @@ runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot dis
                             Just inner
                               | null t0FullKeys -> pure Nothing
                               | otherwise -> do
-                                  cfg <- resolveMaterializeDockerCfg (usdJobs deps) (rrRunId tempRun) (mTimeDir (pcMetrics pcfg)) (dpoGentooTree (usdDepsPlanOps deps)) (usdPriority deps)
+                                  cfg <- resolveMaterializeDockerCfg (usdMakeJobs deps) (rrRunId tempRun) (mTimeDir (pcMetrics pcfg)) (dpoGentooTree (usdDepsPlanOps deps)) (usdPriority deps)
                                   pure (Just (cfg, inner))
                         httpMgr <- newMetricsManager (pcMetrics pcfg)
                         inFlight <- newIORef Map.empty
@@ -645,13 +666,13 @@ runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot dis
                                   aeEbuildRunner = usdEbuildRunner deps,
                                   aeSeedDistfiles = seedManagerDistfiles distDir,
                                   aeEgencacheRunner = usdEgencacheRunner deps,
-                                  aeVendorOps = mkVendorOps jobs compressSlot closedRun,
-                                  aeNpmCacheOps = mkNpmCacheOps jobs compressSlot closedRun,
-                                  aeBunCacheOps = mkBunCacheOps jobs compressSlot closedRun,
-                                  aeCargoOps = mkCargoOps jobs compressSlot closedRun,
-                                  aeSbclDepsOps = mkSbclDepsOps jobs compressSlot closedRun,
-                                  aeUvDepsOps = mkUvDepsOps jobs compressSlot closedRun,
-                                  aePdmDepsOps = mkPdmDepsOps jobs compressSlot closedRun,
+                                  aeVendorOps = mkVendorOps (usdXzThreads deps) compressSlot closedRun,
+                                  aeNpmCacheOps = mkNpmCacheOps (usdXzThreads deps) compressSlot closedRun,
+                                  aeBunCacheOps = mkBunCacheOps (usdXzThreads deps) compressSlot closedRun,
+                                  aeCargoOps = mkCargoOps jobs (usdXzThreads deps) compressSlot closedRun,
+                                  aeSbclDepsOps = mkSbclDepsOps (usdXzThreads deps) compressSlot closedRun,
+                                  aeUvDepsOps = mkUvDepsOps (usdXzThreads deps) compressSlot closedRun,
+                                  aePdmDepsOps = mkPdmDepsOps (usdXzThreads deps) compressSlot closedRun,
                                   aeReleaseOps = releaseOps,
                                   aeAssetsRoot = mAssetsRoot,
                                   aeGitHubToken = resolvedToken,
@@ -661,6 +682,7 @@ runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot dis
                                   aeOverlayLock = overlayLock,
                                   aeTreeLock = treeLock,
                                   aeJobs = jobs,
+                                  aeXzThreads = usdXzThreads deps,
                                   aePackSlot = compressSlot,
                                   aeMulti = noopMultiHandle,
                                   aePlanOps = toGoPlanOps (usdDepsPlanOps deps),
@@ -672,20 +694,26 @@ runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot dis
                                   aeGitOperationsHealth = usdGitOperationsHealth deps,
                                   aeReleaseSigningSession = usdReleaseSigning deps,
                                   aeGate = gate,
-                                  aeHold = mkHold (usdGitRunner deps) overlayLock treeLock overlayRoot (usdHeldRoot deps) (T.pack (rrRunId tempRun)),
+                                  aeHold = mkHold (usdGitRunner deps) treeLock overlayRoot (usdHeldRoot deps) (T.pack (rrRunId tempRun)),
                                   aePublish = publishControl,
+                                  aeDiskAdmission = Just admission,
+                                  aeStageCopy = const copyStagingFile,
+                                  aeReserveDistCopy = \_ _ -> pure (Right ()),
+                                  aeWithDiskUnit = \_ action -> Right <$> action,
                                   aeInFlight = inFlight
                                 }
                             overlapReady =
                               [ r
                               | r@(PlanNeedsWork k _) <- admittedAfter,
-                                k `notElem` t0FullKeys
+                                k `notElem` imageWaitKeys
                               ]
                             t0Ensure = runEnsure classifyResults planResults'
                             emptyMutate =
                               MutateEnsure
                                 { meFullPathKeys = [],
                                   meImageEnsure = \_ -> pure (Right ()),
+                                  meNodeGypBootstrap = Nothing,
+                                  meImagePrerequisiteFailed = const (pure ()),
                                   meDelayCommit = Nothing,
                                   meGateEnsureOnFiles = [],
                                   meRunEnsure = False
@@ -693,6 +721,7 @@ runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot dis
                         if null t0FullKeys
                           then
                             applyOverlayFromPlan
+                              pool
                               pcfg
                               env
                               overlayRoot
@@ -701,9 +730,10 @@ runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot dis
                               prepare
                               emptyMutate
                           else
-                            if not (null overlapReady)
+                            if bootstrapNodeGyp || not (null overlapReady)
                               then
                                 applyOverlayFromPlan
+                                  pool
                                   pcfg
                                   env
                                   overlayRoot
@@ -711,8 +741,13 @@ runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot dis
                                   planResults'
                                   prepare
                                   MutateEnsure
-                                    { meFullPathKeys = t0FullKeys,
+                                    { meFullPathKeys = imageWaitKeys,
                                       meImageEnsure = t0Ensure,
+                                      meNodeGypBootstrap =
+                                        if bootstrapNodeGyp
+                                          then Just (usdEnsureNodeGypBootstrap deps treeLock emptyFloors {nfNode = nfNode t0Floors})
+                                          else Nothing,
+                                      meImagePrerequisiteFailed = void . recordEnsure . Left,
                                       meDelayCommit = delayCommit,
                                       meGateEnsureOnFiles = gateEnsure,
                                       meRunEnsure = True
@@ -724,7 +759,7 @@ runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot dis
                                     else withStepProgress pcfg 1 $ \step -> do
                                       shStep step "Ensuring materialize image"
                                       preLock <- newTreeLock
-                                      usdEnsureImage deps preLock t0Floors >>= \case
+                                      withReadyStep pool Nothing UnlocksWork (usdEnsureImage deps preLock t0Floors) >>= \case
                                         Left err -> do
                                           void (recordEnsure (Left err))
                                           pure (Left err)
@@ -735,6 +770,7 @@ runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot dis
                                 case eEns of
                                   Right _ ->
                                     applyOverlayFromPlan
+                                      pool
                                       pcfg
                                       env
                                       overlayRoot
@@ -744,6 +780,7 @@ runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot dis
                                       emptyMutate
                                   Left err ->
                                     applyOverlayFromPlan
+                                      pool
                                       pcfg
                                       env
                                       overlayRoot
@@ -753,6 +790,8 @@ runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot dis
                                       MutateEnsure
                                         { meFullPathKeys = t0FullKeys,
                                           meImageEnsure = \_ -> pure (Left err),
+                                          meNodeGypBootstrap = Nothing,
+                                          meImagePrerequisiteFailed = const (pure ()),
                                           meDelayCommit = Nothing,
                                           meGateEnsureOnFiles = [],
                                           meRunEnsure = True

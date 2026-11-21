@@ -167,21 +167,21 @@ data CargoProgress = CargoProgress
 -- compress lock.
 -- Crate staging is one @xargs -P N@ invocation and does not take it.
 -- @N@ is @threads@ (values below 1 become 1, matching @xzOptValue@).
-mkCargoOps :: Int -> PackSlot -> CommandRunner -> CargoOps
-mkCargoOps threads slot run =
+mkCargoOps :: Int -> Int -> PackSlot -> CommandRunner -> CargoOps
+mkCargoOps jobs threads slot run =
   CargoOps
     { coClone = gitCloneTag run,
       coFetchUnpackCrate = fetchAndUnpackCrate run,
       coGenerateLockfile = runGenerateLockfile run,
       coPycargoebuild = runPycargoebuild run,
-      coPackCrates = packCratesTarballWith threads slot run,
+      coPackCrates = packCratesTarballWith jobs threads slot run,
       coCloneRecursiveSubmodules = gitCloneRecursiveSubmodules run,
       coPackTree = packRustyV8Tree threads slot run
     }
 
 -- | Fallback ops. An update passes the resolved @--jobs@ count and its slot.
 productionCargoOps :: PackSlot -> CargoOps
-productionCargoOps slot = mkCargoOps 1 slot productionCommandRunner
+productionCargoOps slot = mkCargoOps 1 1 slot productionCommandRunner
 
 -- | Clone-or-fetch @tag@/@published crate@, run pycargoebuild with
 -- @--use-crate-tarball@, pack crates, return tarball + MSRV + ebuild body.
@@ -612,12 +612,13 @@ packCratesTarball ::
   FilePath ->
   IO (Either Text ())
 packCratesTarball threads slot run =
-  packCratesTarballWith threads slot run (\_ -> pure ()) (pure ())
+  packCratesTarballWith threads threads slot run (\_ -> pure ()) (pure ())
 
 -- | Like 'packCratesTarball' with a staging-count hook and an archive-start hook.
 -- The staging hook runs once, with the registry crate count, and only when
 -- that count is at least 1.
 packCratesTarballWith ::
+  Int ->
   Int ->
   PackSlot ->
   CommandRunner ->
@@ -628,7 +629,7 @@ packCratesTarballWith ::
   FilePath ->
   FilePath ->
   IO (Either Text ())
-packCratesTarballWith threads slot run onStage onArchiveStart lockRoot distDir stageDir outPath = do
+packCratesTarballWith jobs threads slot run onStage onArchiveStart lockRoot distDir stageDir outPath = do
   let lockPath = lockRoot </> "Cargo.lock"
   hasLock <- doesFileExist lockPath
   if not hasLock
@@ -638,9 +639,10 @@ packCratesTarballWith threads slot run onStage onArchiveStart lockRoot distDir s
       case parseRegistryPackages body of
         Left err -> pure $ Left ("cargo crates pack failed: " <> err)
         Right pkgs ->
-          stageAndArchive threads slot run onStage onArchiveStart pkgs distDir stageDir outPath
+          stageAndArchive jobs threads slot run onStage onArchiveStart pkgs distDir stageDir outPath
 
 stageAndArchive ::
+  Int ->
   Int ->
   PackSlot ->
   CommandRunner ->
@@ -651,7 +653,7 @@ stageAndArchive ::
   FilePath ->
   FilePath ->
   IO (Either Text ())
-stageAndArchive threads slot run onStage onArchiveStart pkgs distDir stageDir outPath = do
+stageAndArchive jobs threads slot run onStage onArchiveStart pkgs distDir stageDir outPath = do
   let gentooDir = stageDir </> "cargo_home" </> "gentoo"
       errDir = takeDirectory stageDir </> "crate-errors"
       unitDir = takeDirectory (takeDirectory stageDir)
@@ -667,7 +669,7 @@ stageAndArchive threads slot run onStage onArchiveStart pkgs distDir stageDir ou
           createDirectoryIfMissing True errDir
           cratePaths <-
             traverse (\pkg -> makeAbsolute (distDir </> crateFilename pkg)) pkgs
-          res <- runCrateExtract run threads gentooDir errDir cratePaths
+          res <- runCrateExtract run jobs gentooDir errDir cratePaths
           scanned <- traverse (scanStaged gentooDir errDir) pkgs
           -- No @.err@ file means the invocation never reported a crate
           -- (xargs or the container failed). A zero exit with a missing

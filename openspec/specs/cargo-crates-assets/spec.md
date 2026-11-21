@@ -586,7 +586,7 @@ For full-path Cargo materialize after successful pycargoebuild with `--use-crate
 #### Scenario: Compression uses multi-threaded extreme xz
 
 - **WHEN** the manager packs a crates tarball
-- **THEN** the pack process uses system `tar` with `XZ_OPT` containing `-T` equal to the resolved `--jobs` value and `-9e` (hermetic-asset-materialize)
+- **THEN** the pack process uses system `tar` with `XZ_OPT` containing `-T` equal to the resolved `--xz-threads` value and `-9e` (hermetic-asset-materialize)
 
 #### Scenario: Atomic temp still compresses as xz
 

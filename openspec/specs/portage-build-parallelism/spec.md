@@ -18,17 +18,17 @@ Every manager-built image that runs Portage SHALL set `MAKEOPTS="-jN -l(N+1)"` i
 
 ### Requirement: Managed Portage workloads use the command jobs count
 
-Before handing control to the workload in any manager-started container that runs Portage, the manager SHALL set `MAKEOPTS="-jN -l(N+1)"` in the container's `/etc/portage/make.conf`, where N is the command's resolved jobs count. The assignment SHALL supersede the inherited value while preserving unrelated configuration. Changing the command's jobs count SHALL NOT by itself require rebuilding the image.
+Before handing control to the workload in any manager-started container that runs Portage, the manager SHALL set `MAKEOPTS="-jN -l(N+1)"` in the container's `/etc/portage/make.conf`, where N is the resolved make-job count for update and smoke. For a Portage tools session of a command without a make-job option, retain its existing container startup default. The assignment SHALL supersede the inherited value while preserving unrelated configuration. Changing the command's jobs count SHALL NOT by itself require rebuilding the image.
 
 #### Scenario: Reused image gets the current jobs limit
 
-- **WHEN** smoke, a materialize session, or a Portage tools session starts with `--jobs 4` from an image containing `MAKEOPTS="-j8 -l9"`
+- **WHEN** smoke, a materialize session, or an update Portage tools session starts with `--make-jobs 4` from an image containing `MAKEOPTS="-j8 -l9"`
 - **THEN** the workload sees `MAKEOPTS="-j4 -l5"` in `/etc/portage/make.conf`
 - **AND** the source image still contains `MAKEOPTS="-j8 -l9"`
 
 #### Scenario: Jobs flag is omitted
 
-- **WHEN** a Portage workload container starts on a 16-processor host and the operator omits `--jobs`
+- **WHEN** a standalone smoke container starts on a 16-processor host with both counts omitted
 - **THEN** the workload sees `MAKEOPTS="-j16 -l17"`
 
 #### Scenario: Operator-supplied materialize image is used

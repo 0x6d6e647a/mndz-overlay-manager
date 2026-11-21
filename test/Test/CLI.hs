@@ -4,8 +4,14 @@
 module Test.CLI (tests) where
 
 import CLI.Jobs
-  ( mapConcurrentlyN,
+  ( StepPriority (..),
+    mapConcurrentlyN,
+    newPackSlot,
+    newReadyPool,
     newWorkBudget,
+    withPackPool,
+    withPackSlot,
+    withReadyStep,
     withWorkSlot,
     workBudgetCapacity,
   )
@@ -45,10 +51,11 @@ import Colog qualified as C
 import Config.Loader (ConfigError (..), loadConfig)
 import Config.Types (OverlayConfig (..))
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (mapConcurrently, race)
-import Control.Concurrent.MVar (MVar, newMVar)
+import Control.Concurrent.Async (cancel, mapConcurrently, race, wait, withAsync)
+import Control.Concurrent.Chan (newChan, readChan, writeChan)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, takeMVar)
 import Control.Exception (SomeException, bracket_, throwIO, try)
-import Control.Monad (forever, unless, void)
+import Control.Monad (forever, replicateM, unless, void)
 import Data.Aeson (eitherDecodeStrict')
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString qualified as BS
@@ -69,7 +76,7 @@ import Logging.Bootstrap
     showSeverityColored,
     verbosityToSeverity,
   )
-import Metrics.Core (noopMetrics)
+import Metrics.Core (Metrics (..), SpanId (..), noopMetrics)
 import Options.Applicative
   ( ParseError (ShowHelpText),
     ParserResult (..),
@@ -299,6 +306,8 @@ tests =
       testCase "Severity Colors" testSeverityColors,
       testCase "No Color Strips Escapes" testNoColorStripsEscapes,
       testCase "Jobs Bound" testJobsBound,
+      testCase "Ready steps prioritize providers, preserve age and recover from cancellation" testReadyOrder,
+      testCase "Pending pack yields and retains the package key" testReadyPack,
       testCase "Jobs One Serial" testJobsOneSerial,
       testCase "Work Budget Bound" testWorkBudgetBound,
       testCase "Resolve Color Mode" testResolveColorMode,
@@ -369,6 +378,59 @@ testNoColorStripsEscapes = do
   assertTrue "fmt no esc" (not ("\ESC[" `T.isInfixOf` formatted))
   assertTrue "fmt has warning" ("[Warning]" `T.isInfixOf` formatted)
   assertTrue "fmt has body" ("hello" `T.isInfixOf` formatted)
+
+testReadyOrder :: IO ()
+testReadyOrder = do
+  queued <- newChan
+  order <- newChan
+  release <- newEmptyMVar
+  let metrics = noopMetrics {mEnabled = True, mSpanStart = \_ _ -> writeChan queued () >> pure (SpanId 0)}
+  pool <- newReadyPool metrics 1
+  let step key = withReadyStep pool (Just (key :: String))
+      mark key priority = step key priority (writeChan order key)
+  result <- race (threadDelay 5_000_000) $
+    withAsync (step "running" OrdinaryStep (takeMVar release)) $ \running -> do
+      readChan queued
+      withAsync (mark "oldest" OrdinaryStep) $ \oldest -> do
+        readChan queued
+        withAsync (mark "cancelled" UnlocksWork) $ \cancelled -> do
+          readChan queued
+          cancel cancelled
+          withAsync (mark "younger" OrdinaryStep) $ \younger -> do
+            readChan queued
+            withAsync (mark "provider" UnlocksWork) $ \provider -> do
+              readChan queued
+              putMVar release ()
+              mapM_ wait [running, oldest, younger, provider]
+              replicateM 3 (readChan order)
+  assertEq "eligible provider first, then oldest ready" (Right ["provider", "oldest", "younger"]) result
+
+testReadyPack :: IO ()
+testReadyPack = do
+  queued <- newChan
+  order <- newChan
+  entered <- newEmptyMVar
+  release <- newEmptyMVar
+  let metrics = noopMetrics {mEnabled = True, mSpanStart = \_ _ -> writeChan queued () >> pure (SpanId 0)}
+  pool <- newReadyPool metrics 2
+  pack <- newPackSlot
+  let step key = withReadyStep pool (Just (key :: String)) OrdinaryStep
+  result <- race (threadDelay 5_000_000) $
+    withPackPool pack pool $
+      withAsync (step "packing" (withPackSlot pack (putMVar entered () >> takeMVar release))) $ \packing -> do
+        readChan queued
+        readChan queued
+        takeMVar entered
+        withAsync (step "second" (withPackSlot pack (writeChan order ("pack" :: String)))) $ \second -> do
+          readChan queued
+          readChan queued
+          withAsync (step "second" (writeChan order "same key")) $ \same -> do
+            readChan queued
+            step "third" (writeChan order "independent")
+            putMVar release ()
+            mapM_ wait [packing, second, same]
+            replicateM 3 (readChan order)
+  assertEq "only eligible work runs while the pack is busy" (Right ["independent", "pack", "same key"]) result
 
 testJobsBound :: IO ()
 testJobsBound = do
@@ -461,12 +523,19 @@ withNoColorEnv mVal action = do
 
 testResolveJobs :: IO ()
 testResolveJobs = do
-  assertEq "explicit positive" 4 =<< resolveJobs (Just 4)
-  assertEq "explicit one" 1 =<< resolveJobs (Just 1)
-  assertEq "zero becomes one" 1 =<< resolveJobs (Just 0)
-  assertEq "negative becomes one" 1 =<< resolveJobs (Just (-3))
-  host <- resolveJobs Nothing
-  assertTrue "default host jobs positive" (host > 0)
+  let counts cpus args = do
+        (opts, _) <- getParseResult (CLI.parseOptionsPure args)
+        cmd <- optCommand opts
+        pure (resolveJobs cpus cmd opts)
+  assertEq "update defaults" (Just (2, 4, 4)) (counts 8 ["update"])
+  assertEq "one CPU" (Just (1, 1, 1)) (counts 1 ["update"])
+  assertEq "independent overrides" (Just (1, 8, 12)) (counts 8 (words "--jobs 1 --xz-threads 12 update"))
+  assertEq "smoke workers" (Just (4, 16, 16)) (counts 64 (words "--jobs 4 smoke"))
+  mapM_ (\cmd -> assertEq cmd Nothing (counts 8 ["--jobs", "1", cmd])) ["list", "github-token", "eclean"]
+  mapM_ (\cmd -> assertEq cmd (Just (8, 1, 1)) (counts 8 [cmd])) ["outdated", "gencache"]
+  mapM_
+    (\args -> assertEq args Nothing (counts 8 (words args)))
+    ["--jobs 0 update", "--make-jobs -1 smoke", "--xz-threads 0 update", "--xz-threads 2 smoke", "--make-jobs 2 outdated", "--make-jobs 2 gencache"]
 
 -- | @list@, @eclean@, and @github-token@ never resolve the tree;
 -- @outdated --refresh@ and @update --refresh@ force a sync.
@@ -537,7 +606,7 @@ testParserPureCommands = do
     Nothing -> do
       hPutStrLn stderr "parse gencache --force failed"
       exitFailure
-  case parse ["--config", "/tmp/om.toml", "--overlay-path", "/tmp/ov", "--distfiles-path", "/tmp/df", "--jobs", "8", "--no-progress", "--no-color", "-v", "list"] of
+  case parse ["--config", "/tmp/om.toml", "--overlay-path", "/tmp/ov", "--distfiles-path", "/tmp/df", "--jobs", "8", "--no-progress", "--no-color", "-v", "outdated"] of
     Just opts -> do
       assertEq "global config" (Just "/tmp/om.toml") (optConfig opts)
       assertEq "global overlay" (Just "/tmp/ov") (optOverlayPath opts)
@@ -547,9 +616,9 @@ testParserPureCommands = do
       assertEq "global no-color" True (optNoColor opts)
       assertEq "global no-metrics default" False (optNoMetrics opts)
       assertEq "global -v" V.Info (optVerbosity opts)
-      assertEq "global + list" (Just CLI.List) (optCommand opts)
+      assertEq "global + outdated" (Just (CLI.Outdated False [] [])) (optCommand opts)
     Nothing -> do
-      hPutStrLn stderr "parse globals + list failed"
+      hPutStrLn stderr "parse globals + outdated failed"
       exitFailure
   case parse ["eclean"] of
     Just opts -> assertEq "eclean cmd" (Just CLI.Eclean) (optCommand opts)
@@ -827,7 +896,7 @@ testParserSmoke = do
   assertEq "smoke help exits 0 without config" ExitSuccess code
   mapM_
     (\needle -> assertTrue ("smoke help mentions " <> needle) (needle `isInfixOf` unwords (words msg)))
-    ["PACKAGE...", "test all discovered packages", "--exclude", "whitespace-separated", "--jobs", "build", "one at a time", "fresh", "containerd image store", "accepted before the subcommand", "--no-compile-cache", "--reset-compile-cache", "mndz-smoke-compile-cache"]
+    ["PACKAGE...", "test all discovered packages", "--exclude", "whitespace-separated", "--jobs", "build", "--make-jobs", "sequentially", "fresh", "containerd image store", "accepted before the subcommand", "--no-compile-cache", "--reset-compile-cache", "mndz-smoke-compile-cache"]
   assertTrue "smoke help has no --refresh" (not ("--refresh" `isInfixOf` msg))
   (topMsg, topCode) <- helpOf ["--help"]
   assertEq "top help exits 0" ExitSuccess topCode
@@ -916,7 +985,7 @@ testParserGitHubToken = do
       assertTrue "mentions force" ("force" `isInfixOf` msg)
       assertTrue "mentions wrap" ("password" `isInfixOf` msg || "wrap" `isInfixOf` msg)
       assertTrue "mentions fine-grained" ("fine-grained" `isInfixOf` msg || "github_pat_" `isInfixOf` msg)
-      assertTrue "globals before subcommand" ("before the subcommand" `isInfixOf` msg)
+      assertTrue "globals before subcommand" ("before the subcommand" `isInfixOf` unwords (words msg))
     Success _ -> do
       hPutStrLn stderr "expected github-token --help Failure, got Success"
       exitFailure

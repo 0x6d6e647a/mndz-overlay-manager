@@ -21,7 +21,7 @@ For `DepsAndAssets Bun` full-path materialization of PV for packages that use **
 #### Scenario: Bun deps pack uses extreme multi-thread xz
 
 - **WHEN** the manager packs a BunCache deps tarball
-- **THEN** the pack process uses `XZ_OPT` containing `-T` equal to the resolved `--jobs` value and `-9e` (hermetic-asset-materialize)
+- **THEN** the pack process uses `XZ_OPT` containing `-T` equal to the resolved `--xz-threads` value and `-9e` (hermetic-asset-materialize)
 
 #### Scenario: Bun deps pack rejects non-xz body
 
@@ -229,7 +229,7 @@ For `dev-util/opencode` full-path materialization of PV, after a successful imag
 #### Scenario: InstallTree deps pack uses extreme multi-thread xz
 
 - **WHEN** the manager packs an InstallTree deps tarball for opencode
-- **THEN** the pack process uses `XZ_OPT` containing `-T` equal to the resolved `--jobs` value and `-9e` (hermetic-asset-materialize)
+- **THEN** the pack process uses `XZ_OPT` containing `-T` equal to the resolved `--xz-threads` value and `-9e` (hermetic-asset-materialize)
 
 ### Requirement: Opencode Portage compile is offline for dependency install
 

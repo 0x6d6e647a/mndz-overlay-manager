@@ -64,29 +64,49 @@ module Update.DiskSpace
     postCloneRemainingEstimate,
     presentDistfileNeed,
     readManifestMaybe,
+    DiskAdmission,
+    newDiskAdmission,
+    extendDiskPlans,
+    withDiskUnit,
+    reserveDistCopy,
+    copyWithDiskAdmission,
+    diskUnitStaged,
+    diskGateWait,
   )
 where
 
-import Control.Exception (try)
+import Control.Concurrent.MVar (MVar, newMVar, withMVar)
+import Control.Concurrent.STM (TVar, atomically, check, newTVarIO, readTVar, readTVarIO, writeTVar)
+import Control.Exception (finally, mask, try)
+import Control.Monad (when)
+import Data.Aeson ((.=))
+import Data.Either (fromRight)
 import Data.List (sortBy)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (mapMaybe)
 import Data.Ord (Down (..), comparing)
 import Data.Ratio (denominator, numerator, (%))
+import Data.Set (Set)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
+import Metrics.Core (Metrics, withSpan)
 import System.Directory
   ( doesDirectoryExist,
     doesFileExist,
+    getFileSize,
     getTemporaryDirectory,
     listDirectory,
   )
 import System.Environment (lookupEnv)
-import System.FilePath ((</>))
+import System.FilePath (takeDirectory, (</>))
 import System.Posix.Files
   ( deviceID,
     fileSize,
     getFileStatus,
+    getSymbolicLinkStatus,
     isDirectory,
     isRegularFile,
     isSymbolicLink,
@@ -386,7 +406,7 @@ directoryTreeBytes root = do
       names <- listDirectory dir
       foldl' (\acc n -> (+) <$> acc <*> entry (dir </> n)) (pure 0) names
     entry p = do
-      st <- getFileStatus p
+      st <- getSymbolicLinkStatus p
       if isSymbolicLink st
         then pure 0
         else
@@ -584,25 +604,256 @@ runDiskSpaceGate probe jobs tempRoot distPath units = do
   if null units
     then pure (Right (DiskGateOk []))
     else do
-      eTempFree <- dspFreeBytes probe tempRoot
-      eDistFree <- dspFreeBytes probe distPath
       eTempDev <- dspDeviceId probe tempRoot
       eDistDev <- dspDeviceId probe distPath
-      pure $ do
-        tempFree <- eTempFree
-        distFree <- eDistFree
-        tempDev <- eTempDev
-        distDev <- eDistDev
-        evaluateDiskFeasibility
-          jobs
-          tempRoot
-          tempFree
-          tempDev
-          distPath
-          distFree
-          distDev
-          (tempDev == distDev)
-          units
+      case (,) <$> eTempDev <*> eDistDev of
+        Left err -> pure (Left err)
+        Right (tempDev, distDev) -> do
+          eTempFree <- dspFreeBytes probe tempRoot
+          let sameDevice = tempDev == distDev
+          eDistFree <- if sameDevice then pure eTempFree else dspFreeBytes probe distPath
+          pure $ do
+            tempFree <- eTempFree
+            distFree <- eDistFree
+            evaluateDiskFeasibility
+              jobs
+              tempRoot
+              tempFree
+              tempDev
+              distPath
+              distFree
+              distDev
+              sameDevice
+              units
+
+------------------------------------------------------------------------
+-- Mutation admission
+
+data DiskClaim = DiskClaim
+  { dcOutstanding :: Map Integer Integer,
+    dcRetained :: Integer,
+    dcDependencies :: Set PackageKey
+  }
+
+data AdmissionState = AdmissionState
+  { dasGeneration :: Integer,
+    dasPlans :: Map PackageKey UnitDiskPlan,
+    dasClaims :: Map PackageKey DiskClaim,
+    dasWaiting :: Set PackageKey
+  }
+
+data DiskAdmission = DiskAdmission
+  { daProbe :: DiskSpaceProbe,
+    daMetrics :: Metrics,
+    daWorkspace :: FilePath,
+    daPaths :: Map Integer FilePath,
+    daTempDevice :: Integer,
+    daDistDevice :: Integer,
+    daLock :: MVar (),
+    daState :: TVar AdmissionState
+  }
+
+newDiskAdmission ::
+  DiskSpaceProbe ->
+  Metrics ->
+  FilePath ->
+  FilePath ->
+  FilePath ->
+  [UnitDiskPlan] ->
+  IO (Either Text DiskAdmission)
+newDiskAdmission probe metrics tempRoot distPath workspace units = do
+  temp <- dspDeviceId probe tempRoot
+  dist <- dspDeviceId probe distPath
+  case (,) <$> temp <*> dist of
+    Left err -> pure (Left err)
+    Right (tempDev, distDev) -> do
+      lock <- newMVar ()
+      state <- newTVarIO (AdmissionState 0 (Map.fromList [(udpKey p, p) | p <- units]) Map.empty Set.empty)
+      let paths = Map.insert tempDev tempRoot (Map.singleton distDev distPath)
+      pure (Right (DiskAdmission probe metrics workspace paths tempDev distDev lock state))
+
+editAdmission :: DiskAdmission -> (AdmissionState -> AdmissionState) -> IO ()
+editAdmission admission edit =
+  withMVar (daLock admission) $ \() -> do
+    previous <- readTVarIO (daState admission)
+    publishAdmission admission previous (edit previous)
+
+publishAdmission :: DiskAdmission -> AdmissionState -> AdmissionState -> IO ()
+publishAdmission admission previous next =
+  atomically (writeTVar (daState admission) next {dasGeneration = dasGeneration previous + 1})
+
+extendDiskPlans :: DiskAdmission -> [UnitDiskPlan] -> IO ()
+extendDiskPlans admission plans =
+  editAdmission admission $ \st ->
+    st {dasPlans = Map.union (Map.fromList [(udpKey p, p) | p <- plans]) (dasPlans st)}
+
+-- | The current PV has finished materializing and writing manager distfiles.
+-- Those bytes are now reflected in the filesystem probe, including any
+-- output that will stay on disk until the gate settles.
+diskUnitStaged :: DiskAdmission -> PackageKey -> IO ()
+diskUnitStaged admission key = do
+  measured <- directoryTreeBytes (daWorkspace admission </> T.unpack (unPackageKey key))
+  let retained = fromRight 0 measured
+  editAdmission admission $ \st ->
+    st {dasClaims = Map.adjust (\claim -> claim {dcOutstanding = Map.empty, dcRetained = retained}) key (dasClaims st)}
+
+diskGateWait :: DiskAdmission -> PackageKey -> Set PackageKey -> IO ()
+diskGateWait admission key deps =
+  editAdmission admission $ \st ->
+    st {dasClaims = Map.adjust (\claim -> claim {dcDependencies = deps}) key (dasClaims st)}
+
+data DiskDecision
+  = DiskGranted
+  | DiskWait Integer Integer FilePath Integer Integer
+  | DiskRefused Text
+
+-- | Hold reservations for one PV's lifetime. A suspended slot never
+-- releases a disk claim. Final cleanup (including retention on failure)
+-- ends the claim, and subsequent admissions measure the resulting free space.
+withDiskUnit ::
+  DiskAdmission ->
+  PackageKey ->
+  (Text -> IO ()) ->
+  (IO () -> IO ()) ->
+  IO a ->
+  IO (Either Text a)
+withDiskUnit admission key status outsideSlot action = mask $ \restore ->
+  let cleanup = editAdmission admission $ \st ->
+        st {dasClaims = Map.delete key (dasClaims st), dasWaiting = Set.delete key (dasWaiting st)}
+   in (awaitDisk admission key status outsideSlot StartDiskUnit >>= traverse (const (restore action)))
+        `finally` cleanup
+
+-- | Reserve the copy to the manager DISTDIR from the staged artifacts.
+-- The source bytes are already reflected in live free space, even when
+-- source and destination share a device.
+reserveDistCopy :: DiskAdmission -> PackageKey -> (Text -> IO ()) -> (IO () -> IO ()) -> [FilePath] -> IO (Either Text ())
+reserveDistCopy admission key status outsideSlot paths = do
+  measured <- try @IOError (sum <$> traverse getFileSize paths)
+  case measured of
+    Left err -> pure (Left ("could not measure staged distfiles for " <> unPackageKey key <> ": " <> T.pack (show err)))
+    Right bytes -> do
+      diskUnitStaged admission key
+      awaitDisk admission key status outsideSlot (CopyToDevice (daDistDevice admission) bytes)
+
+-- | Reserve only actual hard-link fallback copies on a managed device.
+copyWithDiskAdmission ::
+  DiskAdmission ->
+  PackageKey ->
+  (Text -> IO ()) ->
+  (IO () -> IO ()) ->
+  (FilePath -> FilePath -> IO (Either Text ())) ->
+  FilePath ->
+  FilePath ->
+  IO (Either Text ())
+copyWithDiskAdmission admission key status outsideSlot copy source target = do
+  device <- dspDeviceId (daProbe admission) (takeDirectory target)
+  case device of
+    Left err -> pure (Left err)
+    Right dev
+      | Map.member dev (daPaths admission) -> do
+          measured <- try @IOError (getFileSize source)
+          case measured of
+            Left err -> pure (Left ("could not measure staged distfile " <> T.pack source <> ": " <> T.pack (show err)))
+            Right bytes ->
+              awaitDisk admission key status outsideSlot (CopyToDevice dev bytes) >>= \case
+                Left err -> pure (Left err)
+                Right () -> copy source target `finally` diskUnitStaged admission key
+      | otherwise -> copy source target
+
+data DiskRequest = StartDiskUnit | CopyToDevice Integer Integer
+
+awaitDisk :: DiskAdmission -> PackageKey -> (Text -> IO ()) -> (IO () -> IO ()) -> DiskRequest -> IO (Either Text ())
+awaitDisk admission key status outsideSlot request =
+  tryDiskAdmission admission key request >>= \case
+    DiskGranted -> pure (Right ())
+    DiskRefused err -> pure (Left err)
+    DiskWait generation dev path free need -> do
+      status ("waiting for free space on " <> T.pack path)
+      outsideSlot
+        $ withSpan
+          (daMetrics admission)
+          "slot.wait"
+          [ "kind" .= ("disk" :: Text),
+            "capacity" .= free,
+            "device" .= dev,
+            "path" .= path,
+            "additional_bytes" .= need,
+            "package" .= unPackageKey key
+          ]
+        $ atomically
+        $ do
+          st <- readTVar (daState admission)
+          check (dasGeneration st /= generation)
+      awaitDisk admission key status outsideSlot request
+
+tryDiskAdmission :: DiskAdmission -> PackageKey -> DiskRequest -> IO DiskDecision
+tryDiskAdmission admission key request =
+  withMVar (daLock admission) $ \() -> do
+    st <- readTVarIO (daState admission)
+    let demands = case request of
+          StartDiskUnit ->
+            (\p -> [(daTempDevice admission, udpTempNeed p), (daDistDevice admission, udpDistNeed p)]) <$> Map.lookup key (dasPlans st)
+          CopyToDevice dev bytes -> Just [(dev, bytes)]
+    case demands of
+      Nothing -> pure DiskGranted
+      Just amounts -> do
+        let need = Map.filter (> 0) (Map.fromListWith (+) amounts)
+            previous = Map.findWithDefault (DiskClaim Map.empty 0 Set.empty) key (dasClaims st)
+            outstanding = Map.unionsWith (+) (map dcOutstanding (Map.elems (Map.delete key (dasClaims st))))
+            probe dev (path, bytes) = do
+              free <- dspFreeBytes (daProbe admission) path
+              pure ((dev,path,,bytes,Map.findWithDefault 0 dev outstanding) <$> free)
+        sampled <- Map.traverseWithKey probe (Map.intersectionWith (,) (daPaths admission) need)
+        case sequence sampled of
+          Left err -> pure (DiskRefused err)
+          Right devices -> case filter (\(_, _, free, bytes, reserved) -> free < bytes + reserved) (Map.elems devices) of
+            [] -> do
+              let claim = previous {dcOutstanding = need}
+              publishAdmission
+                admission
+                st
+                st
+                  { dasClaims = Map.insert key claim (dasClaims st),
+                    dasWaiting = Set.delete key (dasWaiting st)
+                  }
+              pure DiskGranted
+            (dev, path, free, bytes, reserved) : _ -> do
+              let waiting = Set.insert key (dasWaiting st)
+                  claims = dasClaims st
+                  affected = Map.keys (Map.filter (Set.member key . dcDependencies) claims)
+                  runnable seen owner
+                    | Set.member owner seen || Set.member owner waiting = False
+                    | otherwise = maybe True (all (runnable (Set.insert owner seen)) . dcDependencies) (Map.lookup owner claims)
+                  canRelease = any (runnable Set.empty) (Map.keys claims)
+                  retained = if dev == daTempDevice admission then sum (map dcRetained (Map.elems claims)) else 0
+                  persist = waiting /= dasWaiting st
+                  generation = dasGeneration st + if persist then 1 else 0
+              when persist (publishAdmission admission st st {dasWaiting = waiting})
+              if canRelease
+                then pure (DiskWait generation dev path free bytes)
+                else
+                  pure $
+                    DiskRefused $
+                      "disk admission stalled for "
+                        <> unPackageKey key
+                        <> (if null affected then "" else " needed by " <> T.intercalate ", " (map unPackageKey affected))
+                        <> " on "
+                        <> T.pack path
+                        <> " (device "
+                        <> T.pack (show dev)
+                        <> ")"
+                        <> ", free "
+                        <> T.pack (show free)
+                        <> " bytes"
+                        <> ", retained "
+                        <> T.pack (show retained)
+                        <> " bytes"
+                        <> ", outstanding "
+                        <> T.pack (show reserved)
+                        <> " bytes"
+                        <> ", additional demand "
+                        <> T.pack (show bytes)
+                        <> " bytes"
 
 ------------------------------------------------------------------------
 -- Unit-level rechecks

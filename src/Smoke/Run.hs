@@ -32,16 +32,20 @@ module Smoke.Run
   )
 where
 
+import CLI.Jobs (mapConcurrentlyN)
 import Control.Exception (SomeException, try)
 import Control.Monad (filterM, forM, forM_, join)
-import Data.List (sortOn)
+import Data.Function (on)
+import Data.List (groupBy, sortOn)
 import Data.Ord (Down (..))
 import Data.Text (Text)
 import Data.Text qualified as T
+import Metrics.Core (Metrics)
+import Overlay.Types (Ebuild (..))
 import Smoke.Check (SmokeDef)
 import Smoke.CompileCache (CacheUse, reportLine, reportWarning)
 import Smoke.Container (RunOutcome (..), RunResult (..), renderFailStage, runLogDir)
-import Smoke.Plan (PlannedItem (..), SmokeRun (..), itemAtom)
+import Smoke.Plan (PlannedItem (..), SmokeRun (..), itemAtom, itemEbuild)
 import System.Directory
   ( createDirectoryIfMissing,
     doesDirectoryExist,
@@ -132,15 +136,29 @@ runItem ops defFor logsDir cache item = case item of
 -- | The pipeline from the sweep to the last run. 'Left' is a hard failure
 -- before the first run. @logsDir@ is this command's log directory.
 runSmoke ::
+  Metrics ->
+  Int ->
   SmokeOps ->
   (PackageKey -> SmokeDef) ->
   FilePath ->
   [PlannedItem] ->
   IO (Either Text SmokeSummary)
-runSmoke ops defFor logsDir items =
+runSmoke metrics jobs ops defFor logsDir items =
   withSmokeSession ops $ \cache -> do
     createDirectoryIfMissing True logsDir
-    results <- forM (zip [1 ..] items) $ \(i, item) -> do
+    let groups = groupBy ((==) `on` (key . snd)) (zip [1 ..] items)
+        runGroup = mapM (execute cache)
+    results <- concat <$> if jobs == 1 then mapM runGroup groups else mapConcurrentlyN metrics jobs runGroup groups
+    pure
+      SmokeSummary
+        { ssPassed = length [() | Passed <- results],
+          ssFailed = length [() | Failed {} <- results],
+          ssSkipped = length [() | Skipped _ <- results]
+        }
+  where
+    key item = let eb = itemEbuild item in (ebuildCategory eb, ebuildPackage eb)
+    total = length items
+    execute cache (i, item) = do
       soProgress ops i total (itemAtom item)
       outcome <- runItem ops defFor logsDir cache item
       soEmit ops (resultLine item outcome)
@@ -153,14 +171,6 @@ runSmoke ops defFor logsDir items =
               <> maybe "" (\f -> " (log: " <> T.pack f <> ")") mFile
         _ -> pure ()
       pure outcome
-    pure
-      SmokeSummary
-        { ssPassed = length [() | Passed <- results],
-          ssFailed = length [() | Failed {} <- results],
-          ssSkipped = length [() | Skipped _ <- results]
-        }
-  where
-    total = length items
 
 -- | One item's outcome.
 data ItemOutcome

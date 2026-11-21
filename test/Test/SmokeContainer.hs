@@ -117,6 +117,7 @@ tests =
           testCase "Priority tool check leads the setup script" testSetupPriorityCheck,
           testCase "Missing priority tool fails setup" testSetupPriorityToolMissing,
           testCase "build failure runs no check" testBuildFailure,
+          testCase "build reports ENOSPC even before trailing output" testBuildDiskFailure,
           testCase "build failure reason is Portage's ERROR line" testErrorNote,
           testCase "network detach after installs, attach around a network check" testNetworkOrder,
           testCase "check user, timeout wrapper, failed check named" testCheckExec,
@@ -660,6 +661,21 @@ testBuildFailure =
       other -> assertFailure ("expected build failure, got " <> show other)
     reqs <- seen
     assertTrue "no check command" (null [() | (AsCheckUser, _) <- reqs])
+
+testBuildDiskFailure :: IO ()
+testBuildDiskFailure =
+  withSystemTempDirectory "om-smoke-disk-failure" $ \tmp -> do
+    (session, _) <- scriptedSession $ \(_, req) -> case prMode req of
+      ExecCmd "emerge" as
+        | "--usepkg=n" `elem` as ->
+            Just (ProcessResult (ExitFailure 1) "" ("No space left on device\n" <> concat (replicate 20 "build cleanup\n")))
+      _ -> Nothing
+    result <- runPlain session cfg (srKey crushTilde) defOneCheck crushTilde tmp (\_ -> pure ())
+    case result of
+      RunFail FailBuild why file -> do
+        assertTrue "storage exhaustion is named" ("no space left on device" `T.isInfixOf` why)
+        assertEq "attributed to build log" (tmp </> "build.log") file
+      other -> assertFailure ("expected a build failure, got " <> show other)
 
 testErrorNote :: IO ()
 testErrorNote =
