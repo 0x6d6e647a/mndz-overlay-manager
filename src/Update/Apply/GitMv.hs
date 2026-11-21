@@ -441,7 +441,7 @@ finishGitMvManifest ::
   IO (Either ApplyOutcome PendingGitMvCommit)
 finishGitMvManifest env key local remote pkgDir overlayRoot ebuildRel wrote = do
   let mh = aeMulti env
-      ebuildRun = aeEbuildRunner env
+      ebuildRun = aeEbuildRunner env key
       newName = gwNewName wrote
       newPath = gwNewPath wrote
   mhStatus mh key regeneratingManifestStatus

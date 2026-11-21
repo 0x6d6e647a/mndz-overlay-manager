@@ -508,7 +508,7 @@ baseSpine overlay assets dist gitOps releaseOps jobs preflight = do
         usdOverlayRoot = overlay,
         usdSshOps = sshOk,
         usdSshIdentity = Just "/tmp/configured-ssh-key",
-        usdEbuildRunner = fakeEbuildRun,
+        usdEbuildRunner = const fakeEbuildRun,
         usdEgencacheRunner = mockEgencacheWriteMatching,
         usdPreflightTools = preflight,
         usdEnsureNodeGypBootstrap = \_ _ -> pure (Left "unexpected node-gyp bootstrap"),
@@ -556,7 +556,7 @@ testProviderHardFailCascade =
         (entries, ebuilds) = mkEntries bunPath ralphPath
     deps0 <-
       baseSpine overlay assets dist cleanGit releaseMissing 2 preflightNoDocker
-    let deps = deps0 {usdEbuildRunner = failBunManifest}
+    let deps = deps0 {usdEbuildRunner = const failBunManifest}
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
       Left err -> assertFailure $ "spine failed: " <> T.unpack err
@@ -737,7 +737,7 @@ testSameRunBunThenRalph =
     deps0 <- baseSpine overlay assets dist git releaseRalphReuse 2 preflight
     let deps =
           deps0
-            { usdEbuildRunner = ebuildReuse,
+            { usdEbuildRunner = const ebuildReuse,
               usdPushOverlay = push,
               usdEgencacheRunner = \request -> do
                 assertEq "update passes package jobs to egencache" (Just 2) (erJobs request)
@@ -1654,7 +1654,7 @@ testEnsureWaitsForBunBinManifest =
       baseSpine overlay assets dist cleanGit releaseMissing 2 preflightOk
     let deps =
           deps0
-            { usdEbuildRunner = delayedEbuild,
+            { usdEbuildRunner = const delayedEbuild,
               usdEnsureImage = gatedEnsure
             }
     result <- runUpdatePhases deps entries ebuilds entries
@@ -1705,7 +1705,7 @@ testGrokBuildBinOverlapsEnsure =
     let deps =
           deps0
             { usdFetcher = fetchMix,
-              usdEbuildRunner = blockGrok,
+              usdEbuildRunner = const blockGrok,
               usdEnsureImage = overlappingEnsure
             }
     raced <-
@@ -1809,7 +1809,7 @@ testSafetyAssertMismatch =
         (entries, ebuilds) = mkEntries bunPath ralphPath
     deps0 <-
       baseSpine overlay assets dist gitOps releaseRalphReuse 2 preflightOk
-    let deps = deps0 {usdEbuildRunner = ebuildReuse}
+    let deps = deps0 {usdEbuildRunner = const ebuildReuse}
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
       Left err -> assertFailure $ "spine failed: " <> T.unpack err
@@ -2049,7 +2049,7 @@ testEnsureWaitsForQlotManifestCommitNotDelayed =
       baseSpine overlay assets dist gitOps releaseMissing 2 preflightOk
     let deps =
           deps0
-            { usdEbuildRunner = delayedQlot,
+            { usdEbuildRunner = const delayedQlot,
               usdEnsureImage = gatedEnsure,
               usdFetcher = fetchAutolithAndQlot,
               usdDepsPlanOps = ops
@@ -2144,7 +2144,7 @@ testNodeGypImageStages jobs finalImage = withSystemTempDirectory "om-node-gyp-bo
                   (overlay </> "metadata" </> "md5-cache" </> "dev-build" </> "node-gyp-13.1.0")
               note "final"
               pure (Right finalImage),
-            usdEbuildRunner = \dir _ -> do
+            usdEbuildRunner = \_ dir _ -> do
               TIO.writeFile
                 (dir </> "Manifest")
                 ("DIST node-gyp-13.1.0-deps.tar.xz 6 SHA512 " <> digestSHA512 (hashBytes archiveBytes) <> "\n")

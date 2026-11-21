@@ -268,5 +268,7 @@ gitMvUnit overlayRoot distDir key = do
             { udpKey = key,
               udpClass = GitMvFetch,
               udpTempNeed = 0,
-              udpDistNeed = distNeed
+              udpDistNeed = distNeed,
+              udpDistFetch = distNeed,
+              udpWarnings = []
             }

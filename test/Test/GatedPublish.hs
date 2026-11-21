@@ -8,19 +8,24 @@ module Test.GatedPublish (tests) where
 
 import CLI.Jobs (newWorkBudget)
 import CLI.Progress (MultiHandle (..), noopMultiHandle)
+import Control.Concurrent.Async (wait, withAsync)
 import Control.Concurrent.MVar (newMVar)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
-import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
+import Metrics.Core (noopMetrics)
 import Overlay.Version (parseEbuildVersion)
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getFileSize, listDirectory)
 import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
+import System.Timeout (timeout)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse)
 import Test.Support
@@ -39,7 +44,15 @@ import Update.Apply
     newPublishControl,
   )
 import Update.Apply.Errors (ApplyUnitError (..), applyUnitErrorMessage)
-import Update.Apply.TestSupport (applyPackagePhase1, goPublishAndOverlay)
+import Update.Apply.TestSupport
+  ( AtomClosureTerminal (..),
+    applyPackagePhase1,
+    awaitAtomProvider,
+    goPublishAndOverlay,
+    mkAtomClosureSession,
+    recordAtomClosureTerminal,
+    wireAtomClosureDiskWait,
+  )
 import Update.Assets.Hash (digestSHA512, hashBytes)
 import Update.Assets.Layout (vendorTarballName)
 import Update.Assets.Release (ReleaseAsset (..), ReleaseInfo (..), ReleaseOps (..))
@@ -51,6 +64,7 @@ import Update.Assets.Verify
     verifyUnitAssets,
   )
 import Update.Check (PackageEntry (..))
+import Update.DiskSpace (DiskSpaceProbe (..), MaterializeClass (..), diskGateWait, newDiskAdmission, seedWithDiskAdmission, unitPlan, withDiskUnit)
 import Update.Distfiles (seedManagerDistfiles)
 import Update.Gate (GateFailure (..), GateHandle (..), GateRequest (..), GateResult (..), passThroughGate)
 import Update.Git (GitOps (..))
@@ -74,6 +88,7 @@ tests =
         "gate"
         [ testCase "GitMv gate failure: no commit, held" testGitMvGateFailureHeld,
           testCase "full path: nothing published before the gate" testFullPathNothingBeforeGate,
+          testCase "full path: a finished DISTDIR copy does not block the provider it waits for" testFullPathCopyHandoff,
           testCase "full path gate failure publishes nothing and holds" testFullPathGateFailure,
           testCase "reuse gate failure is held with assets published" testReuseGateFailureHeld,
           testCase "verification failure is held as verify" testVerifyFailureHeld
@@ -372,7 +387,7 @@ withFullPath k =
     writeMatchingCachesForPackage overlayRoot "app-misc" "crush" pkgDir
     k overlayRoot assetsRoot entry $ \ev gateFn releaseOps -> do
       env <- gatedEnv ev overlayRoot assetsRoot ebuildRun releaseOps vendorOps gateFn
-      pure env {aeSeedDistfiles = seedManagerDistfiles distDir}
+      pure env {aeSeedDistfiles = const (seedManagerDistfiles distDir)}
 
 -- | The manager @DISTDIR@ of a 'withFullPath' fixture.
 fullPathDistDir :: FilePath -> FilePath
@@ -463,6 +478,50 @@ testFullPathNothingBeforeGate = withFullPath $ \overlayRoot assetsRoot entry mkE
   assertTrue "the Manifest hashed the seeded distfile, fetching nothing" (not fetched)
   seededBytes <- BS.readFile (fullPathDistDir overlayRoot </> "crush-0.84.0-vendor.tar.xz")
   assertEq "DISTDIR holds the built tarball" fullPathAssetBytes seededBytes
+
+-- | The unit's DISTDIR copy lowers free space, then the unit waits for
+-- provider B before its manifest run. B must be admitted: the copy has
+-- finished and live free space already reflects it.
+testFullPathCopyHandoff :: IO ()
+testFullPathCopyHandoff = withFullPath $ \overlayRoot _ entry mkEnv -> do
+  ev <- newIORef []
+  let a = peKey entry
+      b = mkPackageKey "dev-util" "b"
+      size = fromIntegral (BS.length fullPathAssetBytes) :: Integer
+      tmp = takeDirectory overlayRoot
+      quiet = const (pure ())
+  free <- newIORef (2 * size + 10)
+  let probe = DiskSpaceProbe {dspFreeBytes = \_ -> Right <$> readIORef free, dspDeviceId = const (pure (Right 1))}
+      plans = [unitPlan a ReusePath 0 0, unitPlan b ReusePath (size + 5) 0]
+  admission <- assertRight "admission" =<< newDiskAdmission probe noopMetrics tmp (fullPathDistDir overlayRoot) (tmp </> "work") plans
+  session <- mkAtomClosureSession Map.empty (Set.singleton b) Map.empty
+  wireAtomClosureDiskWait session (diskGateWait admission)
+  admittedB <- newIORef Nothing
+  env0 <- mkEnv ev passGate (recordingRelease ev)
+  let manifest = aeEbuildRunner env0 a
+      seed paths = do
+        seeded <- aeSeedDistfiles env0 a paths
+        written <- sum <$> mapM getFileSize paths
+        modifyIORef' free (subtract written)
+        pure seeded
+      -- The provider wait that follows the copy and precedes the manifest run.
+      waitThenManifest pkgDir name =
+        withAsync (awaitAtomProvider (Just session) noopMultiHandle a b) $ \waiter -> do
+          timeout 5000000 (withDiskUnit admission b quiet id (pure ())) >>= writeIORef admittedB
+          recordAtomClosureTerminal (Just session) b TerminalOverlayOk
+          assertEq "provider wait ended" (Right ()) =<< wait waiter
+          manifest pkgDir name
+      env =
+        env0
+          { aeDiskAdmission = Just admission,
+            aeSeedDistfiles = \key -> seedWithDiskAdmission admission key quiet id seed,
+            aeEbuildRunner = const waitThenManifest
+          }
+  outcome <- withDiskUnit admission a quiet id (runFullPath env overlayRoot entry)
+  assertEq "provider admitted while the unit waited" (Just (Right ())) =<< readIORef admittedB
+  case outcome of
+    Right o -> assertTrue "unit succeeded" (isSuccess o)
+    Left err -> assertFailure ("unit was not admitted: " <> T.unpack err)
 
 testFullPathGateFailure :: IO ()
 testFullPathGateFailure = withFullPath $ \overlayRoot assetsRoot entry mkEnv -> do

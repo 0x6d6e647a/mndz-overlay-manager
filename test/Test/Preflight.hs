@@ -444,7 +444,9 @@ cargoFullPathClassify =
                 cpuPV = pv,
                 cpuEco = Cargo Nothing Nothing CargoGitTag,
                 cpuClass = FullCargo,
-                cpuTempBaseline = Just (5 * 1024 * 1024)
+                cpuTempBaseline = Just (5 * 1024 * 1024),
+                cpuDistFetch = 0,
+                cpuFetchWarnings = []
               }
           ]
       ]
@@ -461,7 +463,9 @@ cargoReuseOnlyClassify =
                 cpuPV = pv,
                 cpuEco = Cargo Nothing Nothing CargoGitTag,
                 cpuClass = ReusePath,
-                cpuTempBaseline = Just (5 * 1024 * 1024)
+                cpuTempBaseline = Just (5 * 1024 * 1024),
+                cpuDistFetch = 0,
+                cpuFetchWarnings = []
               }
           ]
       ]
@@ -579,7 +583,9 @@ testAssetsPfReuseOnlyGo = do
                   cpuPV = pv,
                   cpuEco = Go Nothing,
                   cpuClass = ReusePath,
-                  cpuTempBaseline = Just (10 * 1024 * 1024)
+                  cpuTempBaseline = Just (10 * 1024 * 1024),
+                  cpuDistFetch = 0,
+                  cpuFetchWarnings = []
                 }
             ]
         ]
@@ -614,7 +620,9 @@ testAssetsPfCargo = do
                   cpuPV = pv,
                   cpuEco = Cargo Nothing Nothing CargoGitTag,
                   cpuClass = ReusePath,
-                  cpuTempBaseline = Just (5 * 1024 * 1024)
+                  cpuTempBaseline = Just (5 * 1024 * 1024),
+                  cpuDistFetch = 0,
+                  cpuFetchWarnings = []
                 }
             ]
         ]

@@ -4068,10 +4068,10 @@ testSimpleRunnersMk =
           _ -> pure (failResult ("unexpected ebuild req: " <> show req))
         ebuildFail _ = pure (failResult "ebuild died")
     assertRight "ebuild ok"
-      =<< mkEbuildRunner (tmp </> "distfiles") ebuildOk overlay "pkg-1.0.ebuild"
+      =<< mkEbuildRunner (tmp </> "distfiles") ebuildOk (PackageKey "dev-util/pkg") overlay "pkg-1.0.ebuild"
     ebuildErr <-
       assertLeft "ebuild fail"
-        =<< mkEbuildRunner (tmp </> "distfiles") ebuildFail overlay "pkg-1.0.ebuild"
+        =<< mkEbuildRunner (tmp </> "distfiles") ebuildFail (PackageKey "dev-util/pkg") overlay "pkg-1.0.ebuild"
     assertTrue "ebuild err" ("ebuild manifest failed" `T.isInfixOf` ebuildErr)
     -- egencache: managed tree location + egencache argv
     let egenOk req = case execCmd req of

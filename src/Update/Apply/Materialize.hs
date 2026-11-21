@@ -900,7 +900,7 @@ pruneExtras env overlayRoot entry plan = do
           -- Manifest after deletions.
           manResult <-
             case keptNames of
-              (keepName : _) -> aeEbuildRunner env pkgDir keepName
+              (keepName : _) -> aeEbuildRunner env key pkgDir keepName
               [] -> pure (Right ())
           case manResult of
             Left err -> pure (Left err)
@@ -1318,10 +1318,7 @@ fullDepsPublishAndOverlay
                 -- seeded into DISTDIR since nothing is published yet.
                 distDigests <- mapM (\p -> (takeFileName p,) <$> hashFile p) paths
                 mhStatus mh key "regenerating manifest"
-                seeded <-
-                  aeReserveDistCopy env key staged >>= \case
-                    Left err -> pure (Left err)
-                    Right () -> aeSeedDistfiles env staged
+                seeded <- aeSeedDistfiles env key staged
                 outcome <- case seeded of
                   Left err -> pure (ApplyHardFail key err False False)
                   Right () ->
@@ -1958,7 +1955,7 @@ reuseDepsReleaseAsset
             False
             True
       Right localPaths ->
-        aeReserveDistCopy env key localPaths >>= \case
+        aeReserveDistFetch env key localPaths >>= \case
           Left err -> pure (ApplyHardFail key (retainUnitError unit err) False True)
           Right () -> do
             distDigests <- mapM (\p -> (takeFileName p,) <$> hashFile p) localPaths

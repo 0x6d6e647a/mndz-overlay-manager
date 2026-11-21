@@ -49,9 +49,16 @@ module Update.DiskSpace
     getDeviceId,
     directoryTreeBytes,
 
+    -- * Manifest fetch estimate
+    FetchFile (..),
+    FetchEstimate (..),
+    manifestFetchFiles,
+    estimateManifestFetch,
+
     -- * Unit plans and gate
     FsRole (..),
     UnitDiskPlan (..),
+    unitPlan,
     DiskSpaceProbe (..),
     productionDiskSpaceProbe,
     DiskGateOk (..),
@@ -64,12 +71,19 @@ module Update.DiskSpace
     postCloneRemainingEstimate,
     presentDistfileNeed,
     readManifestMaybe,
+    readMd5CacheSrcUri,
     DiskAdmission,
     newDiskAdmission,
     extendDiskPlans,
     withDiskUnit,
     reserveDistCopy,
+    reserveDistFetch,
+    seedWithDiskAdmission,
+    settleManifestFetch,
     copyWithDiskAdmission,
+    diskStaged,
+    diskCopyDone,
+    diskFetchDone,
     diskUnitStaged,
     diskGateWait,
   )
@@ -80,11 +94,12 @@ import Control.Concurrent.STM (TVar, atomically, check, newTVarIO, readTVar, rea
 import Control.Exception (finally, mask, try)
 import Control.Monad (when)
 import Data.Aeson ((.=))
+import Data.Containers.ListUtils (nubOrd)
 import Data.Either (fromRight)
 import Data.List (sortBy)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (mapMaybe)
+import Data.Maybe (isJust, mapMaybe)
 import Data.Ord (Down (..), comparing)
 import Data.Ratio (denominator, numerator, (%))
 import Data.Set (Set)
@@ -432,10 +447,20 @@ data UnitDiskPlan = UnitDiskPlan
     udpClass :: MaterializeClass,
     -- | Peak temp reservation for this unit (0 if none).
     udpTempNeed :: Integer,
-    -- | Peak manager DISTDIR reservation (0 if present / none).
-    udpDistNeed :: Integer
+    -- | Peak manager DISTDIR need the command-level gate counts (0 if present / none).
+    udpDistNeed :: Integer,
+    -- | Peak manager DISTDIR bytes admission reserves at unit start, without
+    -- the gate's safety margin. Settled when the unit's manifest run ends.
+    udpDistFetch :: Integer,
+    -- | Fallbacks the estimate used, reported by the gate.
+    udpWarnings :: [Text]
   }
   deriving (Eq, Show)
+
+-- | A plan whose admission reservation equals its gate need on the distfiles
+-- side and which carries no warnings.
+unitPlan :: PackageKey -> MaterializeClass -> Integer -> Integer -> UnitDiskPlan
+unitPlan key cls temp dist = UnitDiskPlan key cls temp dist dist []
 
 -- | Injectable free-space / device probes for tests.
 data DiskSpaceProbe = DiskSpaceProbe
@@ -478,6 +503,95 @@ readManifestMaybe dir = do
         Right t -> Just t
 
 ------------------------------------------------------------------------
+-- Manifest fetch estimate (DepsAndAssets)
+------------------------------------------------------------------------
+
+-- | One upstream distfile the manifest run fetches: its name in the newest
+-- local PV's cache (the Manifest records that name) and under the target PV.
+data FetchFile = FetchFile
+  { ffOld :: Text,
+    ffNew :: Text
+  }
+  deriving (Eq, Show)
+
+-- | Bytes the manifest run is expected to fetch, and why the estimate fell
+-- back, when it did.
+data FetchEstimate = FetchEstimate
+  { feBytes :: Integer,
+    feFallback :: Maybe Text
+  }
+  deriving (Eq, Show)
+
+-- | Upstream distfiles named by an md5-cache @SRC_URI@: assets-repository
+-- URLs are dropped, @->@ names win over the URL basename, and USE-group
+-- tokens are ignored because the manifest run fetches every group. Names map
+-- from the newest local PV to the target PV.
+manifestFetchFiles :: Text -> Text -> Text -> Text -> [FetchFile]
+manifestFetchFiles assetsPrefix oldPv newPv srcUri =
+  nubOrd' (go (T.words srcUri))
+  where
+    go = \case
+      [] -> []
+      (tok : rest)
+        | grouping tok -> go rest
+      (url : "->" : name : rest) -> keep url name <> go rest
+      (url : rest) -> keep url (urlBasename url) <> go rest
+    grouping tok = tok `elem` ["(", ")", "||"] || "?" `T.isSuffixOf` tok
+    keep url name
+      | assetsPrefix `T.isPrefixOf` url = []
+      | not ("://" `T.isInfixOf` url) = []
+      | T.null name = []
+      | otherwise = [FetchFile {ffOld = name, ffNew = T.replace oldPv newPv name}]
+    urlBasename = T.takeWhileEnd (/= '/') . T.takeWhile (\c -> c /= '?' && c /= '#')
+    nubOrd' = foldr (\f acc -> f : filter (/= f) acc) []
+
+-- | Names of the unit's own assets, which are not upstream fetches.
+isAssetDistName :: Text -> Bool
+isAssetDistName name = any (`T.isSuffixOf` name) ["-vendor.tar.xz", "-deps.tar.xz", "-crates.tar.xz"]
+
+-- | Estimate the manifest fetch from the Manifest and the listed files, each
+-- with whether its target name is already present in the manager distfiles.
+-- 'Nothing' means the md5-cache entry was unavailable. Sizes the Manifest
+-- lacks fall back to its largest non-asset @DIST@ size, then to the distfile
+-- fetch floor; measured sizes scale with the distfile fetch factor.
+estimateManifestFetch :: [ManifestDistEntry] -> Maybe [(FetchFile, Bool)] -> FetchEstimate
+estimateManifestFetch entries = \case
+  Nothing -> fallbackAll "md5-cache entry unavailable"
+  Just files ->
+    let sized = map (sizeOf . fst) (filter (not . snd) files)
+        missing = [name | (name, Nothing) <- sized]
+        measured = sum [n | (_, Just n) <- sized]
+        fallbacks = [n | (_, Nothing) <- sized, Just n <- [largest]]
+        floors = if null missing || isJust largest then 0 else floorGitMvDist
+        reason =
+          if null missing
+            then Nothing
+            else Just ("no Manifest size for " <> T.intercalate ", " missing)
+     in FetchEstimate
+          { feBytes = scaleUp (measured + sum fallbacks) factorDistDirFetch + floors,
+            feFallback = reason
+          }
+  where
+    sizes = Map.fromList [(mdeName e, mdeSize e) | e <- entries]
+    largest = case [mdeSize e | e <- entries, mdeSize e > 0, not (isAssetDistName (mdeName e))] of
+      [] -> Nothing
+      xs -> Just (maximum xs)
+    sizeOf f = (ffOld f, Map.lookup (ffOld f) sizes)
+    fallbackAll why =
+      FetchEstimate
+        { feBytes = maybe floorGitMvDist (`scaleUp` factorDistDirFetch) largest,
+          feFallback = Just why
+        }
+
+-- | The @SRC_URI@ of an md5-cache entry file, 'Nothing' when it cannot be read.
+readMd5CacheSrcUri :: FilePath -> IO (Maybe Text)
+readMd5CacheSrcUri path = do
+  result <- try @IOError (TIO.readFile path)
+  pure $ case result of
+    Left _ -> Nothing
+    Right body -> Just (T.unwords [T.drop (T.length "SRC_URI=") l | l <- T.lines body, "SRC_URI=" `T.isPrefixOf` l])
+
+------------------------------------------------------------------------
 -- Feasibility evaluation
 ------------------------------------------------------------------------
 
@@ -511,7 +625,7 @@ evaluateDiskFeasibility
   units =
     let tempNeeds = map udpTempNeed units
         distNeeds = map udpDistNeed units
-        warnings = []
+        warnings = nubOrd (concatMap udpWarnings units)
      in if sameDevice || tempDev == distDev
           then
             let combined = combineSameDeviceNeeds tempNeeds distNeeds
@@ -629,11 +743,22 @@ runDiskSpaceGate probe jobs tempRoot distPath units = do
 ------------------------------------------------------------------------
 -- Mutation admission
 
+-- | One package's reservation. Outstanding demand is kept per device in
+-- three buckets, each cleared by its own step: the unit's start demand, the
+-- DISTDIR copy, and the manifest fetch.
 data DiskClaim = DiskClaim
-  { dcOutstanding :: Map Integer Integer,
+  { dcStart :: Map Integer Integer,
+    dcCopy :: Map Integer Integer,
+    dcFetch :: Map Integer Integer,
     dcRetained :: Integer,
     dcDependencies :: Set PackageKey
   }
+
+emptyClaim :: DiskClaim
+emptyClaim = DiskClaim Map.empty Map.empty Map.empty 0 Set.empty
+
+claimOutstanding :: DiskClaim -> Map Integer Integer
+claimOutstanding claim = Map.unionsWith (+) [dcStart claim, dcCopy claim, dcFetch claim]
 
 data AdmissionState = AdmissionState
   { dasGeneration :: Integer,
@@ -687,15 +812,39 @@ extendDiskPlans admission plans =
   editAdmission admission $ \st ->
     st {dasPlans = Map.union (Map.fromList [(udpKey p, p) | p <- plans]) (dasPlans st)}
 
+measureRetained :: DiskAdmission -> PackageKey -> IO Integer
+measureRetained admission key =
+  fromRight 0 <$> directoryTreeBytes (daWorkspace admission </> T.unpack (unPackageKey key))
+
+adjustClaim :: DiskAdmission -> PackageKey -> (DiskClaim -> DiskClaim) -> IO ()
+adjustClaim admission key edit =
+  editAdmission admission $ \st -> st {dasClaims = Map.adjust edit key (dasClaims st)}
+
+-- | The unit has finished its temp-side work. Its start demand ends and the
+-- staging it keeps on disk is measured again; a reserved copy or fetch stays.
+diskStaged :: DiskAdmission -> PackageKey -> IO ()
+diskStaged admission key = do
+  retained <- measureRetained admission key
+  adjustClaim admission key $ \claim -> claim {dcStart = Map.empty, dcRetained = retained}
+
+-- | The DISTDIR copy has ended, whether it finished, failed or was cancelled.
+-- Written bytes are reflected in the filesystem probe.
+diskCopyDone :: DiskAdmission -> PackageKey -> IO ()
+diskCopyDone admission key = adjustClaim admission key $ \claim -> claim {dcCopy = Map.empty}
+
+-- | The manifest run has ended, whether it finished or failed. Fetched bytes
+-- are reflected in the filesystem probe.
+diskFetchDone :: DiskAdmission -> PackageKey -> IO ()
+diskFetchDone admission key = adjustClaim admission key $ \claim -> claim {dcFetch = Map.empty}
+
 -- | The current PV has finished materializing and writing manager distfiles.
 -- Those bytes are now reflected in the filesystem probe, including any
--- output that will stay on disk until the gate settles.
+-- output that will stay on disk until the gate settles. Clears every bucket.
 diskUnitStaged :: DiskAdmission -> PackageKey -> IO ()
 diskUnitStaged admission key = do
-  measured <- directoryTreeBytes (daWorkspace admission </> T.unpack (unPackageKey key))
-  let retained = fromRight 0 measured
-  editAdmission admission $ \st ->
-    st {dasClaims = Map.adjust (\claim -> claim {dcOutstanding = Map.empty, dcRetained = retained}) key (dasClaims st)}
+  retained <- measureRetained admission key
+  adjustClaim admission key $ \claim ->
+    claim {dcStart = Map.empty, dcCopy = Map.empty, dcFetch = Map.empty, dcRetained = retained}
 
 diskGateWait :: DiskAdmission -> PackageKey -> Set PackageKey -> IO ()
 diskGateWait admission key deps =
@@ -725,15 +874,47 @@ withDiskUnit admission key status outsideSlot action = mask $ \restore ->
 
 -- | Reserve the copy to the manager DISTDIR from the staged artifacts.
 -- The source bytes are already reflected in live free space, even when
--- source and destination share a device.
+-- source and destination share a device. The caller ends the reservation
+-- with 'diskCopyDone' once the copy has finished, failed or been cancelled.
 reserveDistCopy :: DiskAdmission -> PackageKey -> (Text -> IO ()) -> (IO () -> IO ()) -> [FilePath] -> IO (Either Text ())
-reserveDistCopy admission key status outsideSlot paths = do
+reserveDistCopy = reserveStaged CopyToDevice
+
+-- | Reserve, run and settle the copy of a unit's staged artifacts into the
+-- manager DISTDIR as one bracket, so a copy that fails part way or is
+-- cancelled still ends its reservation. Files it wrote stay visible through
+-- live free space. The wait for space remains interruptible under the mask.
+seedWithDiskAdmission ::
+  DiskAdmission ->
+  PackageKey ->
+  (Text -> IO ()) ->
+  (IO () -> IO ()) ->
+  ([FilePath] -> IO (Either Text ())) ->
+  [FilePath] ->
+  IO (Either Text ())
+seedWithDiskAdmission admission key status outsideSlot seed paths = mask $ \restore ->
+  reserveDistCopy admission key status outsideSlot paths >>= \case
+    Left err -> pure (Left err)
+    Right () -> restore (seed paths) `finally` diskCopyDone admission key
+
+-- | Run a unit's @ebuild … manifest@ and end its fetch reservation when the
+-- run ends, however it ends. The fetched bytes are then in live free space.
+settleManifestFetch :: DiskAdmission -> PackageKey -> IO a -> IO a
+settleManifestFetch admission key run = run `finally` diskFetchDone admission key
+
+-- | Reserve the manifest run's write of the given staged artifacts into the
+-- manager DISTDIR. The bytes are written after the reservation, so it stays
+-- until 'diskFetchDone', including while the package waits for a provider.
+reserveDistFetch :: DiskAdmission -> PackageKey -> (Text -> IO ()) -> (IO () -> IO ()) -> [FilePath] -> IO (Either Text ())
+reserveDistFetch = reserveStaged FetchToDevice
+
+reserveStaged :: (Integer -> Integer -> DiskRequest) -> DiskAdmission -> PackageKey -> (Text -> IO ()) -> (IO () -> IO ()) -> [FilePath] -> IO (Either Text ())
+reserveStaged request admission key status outsideSlot paths = do
   measured <- try @IOError (sum <$> traverse getFileSize paths)
   case measured of
     Left err -> pure (Left ("could not measure staged distfiles for " <> unPackageKey key <> ": " <> T.pack (show err)))
     Right bytes -> do
-      diskUnitStaged admission key
-      awaitDisk admission key status outsideSlot (CopyToDevice (daDistDevice admission) bytes)
+      diskStaged admission key
+      awaitDisk admission key status outsideSlot (request (daDistDevice admission) bytes)
 
 -- | Reserve only actual hard-link fallback copies on a managed device.
 copyWithDiskAdmission ::
@@ -760,7 +941,7 @@ copyWithDiskAdmission admission key status outsideSlot copy source target = do
                 Right () -> copy source target `finally` diskUnitStaged admission key
       | otherwise -> copy source target
 
-data DiskRequest = StartDiskUnit | CopyToDevice Integer Integer
+data DiskRequest = StartDiskUnit | CopyToDevice Integer Integer | FetchToDevice Integer Integer
 
 awaitDisk :: DiskAdmission -> PackageKey -> (Text -> IO ()) -> (IO () -> IO ()) -> DiskRequest -> IO (Either Text ())
 awaitDisk admission key status outsideSlot request =
@@ -790,25 +971,38 @@ tryDiskAdmission :: DiskAdmission -> PackageKey -> DiskRequest -> IO DiskDecisio
 tryDiskAdmission admission key request =
   withMVar (daLock admission) $ \() -> do
     st <- readTVarIO (daState admission)
-    let demands = case request of
+    let previous = Map.findWithDefault emptyClaim key (dasClaims st)
+        positive = Map.filter (> 0) . Map.fromListWith (+)
+        -- The bytes the request adds and the claim a grant leaves behind.
+        granting = case request of
           StartDiskUnit ->
-            (\p -> [(daTempDevice admission, udpTempNeed p), (daDistDevice admission, udpDistNeed p)]) <$> Map.lookup key (dasPlans st)
-          CopyToDevice dev bytes -> Just [(dev, bytes)]
-    case demands of
+            ( \p ->
+                let start = positive [(daTempDevice admission, udpTempNeed p)]
+                    fetch = positive [(daDistDevice admission, udpDistFetch p)]
+                 in (previous {dcStart = start, dcCopy = Map.empty, dcFetch = fetch}, Map.unionWith (+) start fetch)
+            )
+              <$> Map.lookup key (dasPlans st)
+          CopyToDevice dev bytes ->
+            let copy = positive [(dev, bytes)]
+             in Just (previous {dcCopy = copy}, copy)
+          FetchToDevice dev bytes ->
+            let fetch = positive [(dev, bytes)]
+             in Just (previous {dcFetch = Map.unionWith (+) (dcFetch previous) fetch}, fetch)
+    case granting of
       Nothing -> pure DiskGranted
-      Just amounts -> do
-        let need = Map.filter (> 0) (Map.fromListWith (+) amounts)
-            previous = Map.findWithDefault (DiskClaim Map.empty 0 Set.empty) key (dasClaims st)
-            outstanding = Map.unionsWith (+) (map dcOutstanding (Map.elems (Map.delete key (dasClaims st))))
+      Just (claim, need) -> do
+        let outstanding = Map.unionsWith (+) (map claimOutstanding (Map.elems (Map.delete key (dasClaims st))))
+            -- What this package already holds on the device, beside the request.
+            own = Map.unionWith (-) (claimOutstanding claim) need
+            held dev = Map.findWithDefault 0 dev outstanding + Map.findWithDefault 0 dev own
             probe dev (path, bytes) = do
               free <- dspFreeBytes (daProbe admission) path
-              pure ((dev,path,,bytes,Map.findWithDefault 0 dev outstanding) <$> free)
+              pure ((dev,path,,bytes,held dev) <$> free)
         sampled <- Map.traverseWithKey probe (Map.intersectionWith (,) (daPaths admission) need)
         case sequence sampled of
           Left err -> pure (DiskRefused err)
           Right devices -> case filter (\(_, _, free, bytes, reserved) -> free < bytes + reserved) (Map.elems devices) of
             [] -> do
-              let claim = previous {dcOutstanding = need}
               publishAdmission
                 admission
                 st

@@ -238,7 +238,9 @@ testBunOnlyOmitsSbcl = do
                   cpuPV = parseEbuildVersion "1.0.0",
                   cpuEco = Bun,
                   cpuClass = FullNpmBun,
-                  cpuTempBaseline = Nothing
+                  cpuTempBaseline = Nothing,
+                  cpuDistFetch = 0,
+                  cpuFetchWarnings = []
                 }
             ]
         ]
@@ -386,7 +388,9 @@ testFullPathFloorIgnoresReuseSibling = do
                   cpuPV = pvFull,
                   cpuEco = Go Nothing,
                   cpuClass = FullGo,
-                  cpuTempBaseline = Nothing
+                  cpuTempBaseline = Nothing,
+                  cpuDistFetch = 0,
+                  cpuFetchWarnings = []
                 },
               ClassifiedPvUnit
                 { cpuKey = key,
@@ -394,7 +398,9 @@ testFullPathFloorIgnoresReuseSibling = do
                   cpuPV = pvReuse,
                   cpuEco = Go Nothing,
                   cpuClass = ReusePath,
-                  cpuTempBaseline = Nothing
+                  cpuTempBaseline = Nothing,
+                  cpuDistFetch = 0,
+                  cpuFetchWarnings = []
                 }
             ]
         ]
@@ -434,7 +440,9 @@ testCargoDeclaredTagFloorFeedsEnsure = do
                   cpuPV = pv,
                   cpuEco = Cargo Nothing (Just "cli") CargoGitTag,
                   cpuClass = FullCargo,
-                  cpuTempBaseline = Nothing
+                  cpuTempBaseline = Nothing,
+                  cpuDistFetch = 0,
+                  cpuFetchWarnings = []
                 }
             ]
         ]
@@ -467,7 +475,9 @@ testCargoAbsenceNotImageFloor = do
                   cpuPV = pv,
                   cpuEco = Cargo Nothing Nothing CargoGitTag,
                   cpuClass = FullCargo,
-                  cpuTempBaseline = Nothing
+                  cpuTempBaseline = Nothing,
+                  cpuDistFetch = 0,
+                  cpuFetchWarnings = []
                 }
             ]
         ]
@@ -1702,7 +1712,9 @@ testUvRecipePythonAndUv = do
                   cpuPV = pv,
                   cpuEco = Uv Nothing,
                   cpuClass = FullUv,
-                  cpuTempBaseline = Nothing
+                  cpuTempBaseline = Nothing,
+                  cpuDistFetch = 0,
+                  cpuFetchWarnings = []
                 }
             ]
         ]
@@ -1798,7 +1810,9 @@ testPdmRecipePythonAndPdm = do
                   cpuPV = pv,
                   cpuEco = Pdm Nothing,
                   cpuClass = FullPdm,
-                  cpuTempBaseline = Nothing
+                  cpuTempBaseline = Nothing,
+                  cpuDistFetch = 0,
+                  cpuFetchWarnings = []
                 }
             ]
         ]

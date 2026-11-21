@@ -38,6 +38,11 @@ module Update.Apply.TestSupport
     asSlotZero,
     pvsSatisfyNeed,
     GitMvRenamePlan (..),
+    AtomClosureTerminal (..),
+    awaitAtomProvider,
+    mkAtomClosureSession,
+    recordAtomClosureTerminal,
+    wireAtomClosureDiskWait,
   )
 where
 
@@ -60,21 +65,26 @@ import Update.Apply.Materialize
 import Update.Apply.OverlayWrite (overlayAfterAssets)
 import Update.Apply.Publish (UnitTail (..), noPublish)
 import Update.AtomClosure
-  ( DepNeed (..),
+  ( AtomClosureTerminal (..),
+    DepNeed (..),
     GitMvRenamePlan (..),
     OverlayAtom (..),
     ProviderVer (..),
     VersionOp (..),
     asSlotZero,
     atomMatchesPV,
+    awaitAtomProvider,
     extrasBeyondKeep,
     keepProviderPVs,
+    mkAtomClosureSession,
     parseConsumerNeeds,
     prettyOverlayAtom,
     prettyWaitCycle,
     pvsSatisfyNeed,
+    recordAtomClosureTerminal,
     renameAwayUnsatisfied,
     waitCycleWithEdge,
+    wireAtomClosureDiskWait,
   )
 
 -- | A reuse-path tail: assets already published, nothing to publish after

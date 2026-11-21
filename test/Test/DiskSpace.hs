@@ -2,17 +2,21 @@
 
 module Test.DiskSpace (tests) where
 
-import Control.Concurrent.Async (wait, withAsync)
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.Async (cancel, wait, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar, tryReadMVar)
+import Control.Exception (ErrorCall (..), throwIO, try)
 import Control.Monad (void)
-import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
+import Data.Maybe (listToMaybe)
 import Data.Ratio ((%))
 import Data.Set qualified as Set
 import Data.Text qualified as T
+import Data.Text.IO qualified as TIO
 import Metrics.Core (noopMetrics)
 import Overlay.Version (EbuildVersion, parseEbuildVersion)
-import System.Directory (createDirectoryIfMissing, doesFileExist)
-import System.FilePath ((</>))
+import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile)
+import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertRight, assertTrue)
@@ -35,16 +39,23 @@ import Update.Assets.Release
     ReleaseOps (..),
   )
 import Update.DiskSpace
-  ( DiskGateOk (..),
+  ( DiskAdmission,
+    DiskGateOk (..),
     DiskSpaceProbe (..),
+    FetchEstimate (..),
+    FetchFile (..),
     ManifestDistEntry (..),
     MaterializeClass (..),
     UnitDiskPlan (..),
     combineSameDeviceNeeds,
     concurrentSumNeed,
     copyWithDiskAdmission,
+    diskCopyDone,
+    diskFetchDone,
     diskGateWait,
+    diskStaged,
     diskUnitStaged,
+    estimateManifestFetch,
     estimateNeedBytes,
     evaluateDiskFeasibility,
     factorCargo,
@@ -65,14 +76,19 @@ import Update.DiskSpace
     getFreeBytes,
     lookupManifestBaselineBySuffix,
     lookupManifestBaselineForClass,
+    manifestFetchFiles,
     materializeClassForEcosystem,
     maxNeed,
     newDiskAdmission,
     parseManifestDistEntries,
     presentDistfileNeed,
     reserveDistCopy,
+    reserveDistFetch,
     runDiskSpaceGate,
     safetyMarginBytes,
+    seedWithDiskAdmission,
+    settleManifestFetch,
+    unitPlan,
     withDiskUnit,
   )
 import Update.Go.Lanes
@@ -98,6 +114,13 @@ tests =
       testCase "concurrent reservations yield and reconcile staged bytes" testConcurrentAdmission,
       testCase "cross-device admission is atomic and retained storage still counts" testCrossDeviceAdmission,
       testCase "actual archive copies reserve space on their destination" testArchiveCopyAdmission,
+      testCase "settle steps clear only their own bucket" testSettleBuckets,
+      testCase "finished copy is not counted while its package waits for a provider" testCopyHandoff,
+      testCase "split devices reconcile only the distfiles device" testCopyHandoffSplitDevice,
+      testCase "request above live free space still waits or fails" testAboveLiveFree,
+      testCase "fetch reservation survives dependency registration" testFetchReservationPersists,
+      testCase "failed copy ends its reservation and keeps the written file visible" testSeedBracketFailure,
+      testCase "cancelled copy ends its reservation and keeps the written file visible" testSeedBracketCancel,
       testCase "late gate dependency fails its disk waiter with device details" testLateDependencyAdmission,
       testCase "unrelated claim can still release space for a late dependency" testIndependentRelease,
       testCase "gate fails when free below max" testGateFailMax,
@@ -114,7 +137,18 @@ tests =
       testCase "classify asset+size → reuse" testClassifyReuseWithSize,
       testCase "classify no asset → full" testClassifyFullMissing,
       testCase "classify probe error → hard-fail" testClassifyProbeError,
-      testCase "gate needs-work only not full inventory" testGateNeedsWorkOnly
+      testCase "gate needs-work only not full inventory" testGateNeedsWorkOnly,
+      testCase "fetch estimate lists upstream files of a Cargo-like SRC_URI" testFetchFilesCargoLike,
+      testCase "fetch estimate maps names, sizes and present files" testFetchEstimateMapped,
+      testCase "fetch estimate falls back with a warning" testFetchEstimateFallbacks,
+      testCase "classified unit carries the estimate with its warning" testClassifyFetchEstimate,
+      testCase "several PVs take the largest fetch" testFetchLargestPv,
+      testCase "gate counts the fetch with one margin, admission without" testFetchGateAndAdmission,
+      testCase "failed manifest run ends the fetch reservation and its bytes stay visible" testManifestSettleFailure,
+      testCase "manifest run that throws ends the fetch reservation" testManifestSettleThrows,
+      testCase "GitMv planned fetch ends right after its manifest run" testManifestSettleGitMv,
+      testCase "full-path fetch reservation persists through a provider wait" testFetchPersistsFullPath,
+      testCase "reuse fetch reservation persists through a provider wait" testFetchPersistsReuse
     ]
 
 giB :: Integer
@@ -176,9 +210,9 @@ testSameDeviceCombine = do
 
 sampleUnits :: [UnitDiskPlan]
 sampleUnits =
-  [ UnitDiskPlan (PackageKey "a/a") FullGo (3 * giB) 0,
-    UnitDiskPlan (PackageKey "b/b") FullGo (2 * giB) 0,
-    UnitDiskPlan (PackageKey "c/c") FullGo (1 * giB) 0
+  [ unitPlan (PackageKey "a/a") FullGo (3 * giB) 0,
+    unitPlan (PackageKey "b/b") FullGo (2 * giB) 0,
+    unitPlan (PackageKey "c/c") FullGo (1 * giB) 0
   ]
 
 testGateFailMax :: IO ()
@@ -271,7 +305,7 @@ testConcurrentAdmission = do
   let probe = DiskSpaceProbe {dspFreeBytes = \_ -> Right <$> readIORef free, dspDeviceId = const (pure (Right 1))}
       a = mkPackageKey "dev-util" "a"
       b = mkPackageKey "dev-util" "b"
-      plans = [UnitDiskPlan a ReusePath 35 25, UnitDiskPlan b ReusePath 41 0]
+      plans = [unitPlan a ReusePath 35 25, unitPlan b ReusePath 41 0]
   admission <- assertRight "same-device admission" =<< newDiskAdmission probe noopMetrics "/tmp" "/cache" "/absent" plans
   blocked <- newEmptyMVar
   done <- newEmptyMVar
@@ -297,7 +331,7 @@ testCrossDeviceAdmission = do
           }
       a = mkPackageKey "dev-util" "a"
       b = mkPackageKey "dev-util" "b"
-      plans = [UnitDiskPlan a ReusePath 60 10, UnitDiskPlan b ReusePath 60 0]
+      plans = [unitPlan a ReusePath 60 10, unitPlan b ReusePath 60 0]
   admission <- assertRight "two device admission" =<< newDiskAdmission probe noopMetrics "/tmp" "/cache" "/absent" plans
   failed <- withDiskUnit admission a (const (pure ())) id (pure ())
   assertTrue "reports dist device" (either (T.isInfixOf "/cache (device 2)") (const False) failed)
@@ -320,7 +354,7 @@ testArchiveCopyAdmission = withSystemTempDirectory "om-copy-admission" $ \tmp ->
           { dspFreeBytes = \p -> if p == tmp then pure (Right 100) else Right <$> readIORef dist,
             dspDeviceId = \p -> pure (Right (if p == tmp then 1 else 2))
           }
-      plans = [UnitDiskPlan key ReusePath 60 0]
+      plans = [unitPlan key ReusePath 60 0]
   admission <- assertRight "admission" =<< newDiskAdmission probe noopMetrics tmp distPath tmp plans
   let status = const (pure ())
       copy _ dst = writeFile dst (replicate 10 'x') >> writeIORef dist 1 >> pure (Right ())
@@ -346,13 +380,488 @@ testArchiveCopyAdmission = withSystemTempDirectory "om-copy-admission" $ \tmp ->
     Right (Left err) -> assertTrue "next PV sees the previous persistent copy" ("free 1 bytes" `T.isInfixOf` err)
     _ -> fail ("expected the next PV to require additional distfiles space, got " <> show later)
 
+-- | Whether a unit with no other work is admitted now (it waits otherwise).
+admitsNow :: DiskAdmission -> PackageKey -> IO Bool
+admitsNow admission key =
+  (== Just (Right ())) <$> timeout 200000 (withDiskUnit admission key (const (pure ())) id (pure ()))
+
+writeBytes :: FilePath -> Int -> IO ()
+writeBytes path n = createDirectoryIfMissing True (takeDirectory path) >> writeFile path (replicate n 'x')
+
+testSettleBuckets :: IO ()
+testSettleBuckets = withSystemTempDirectory "om-buckets" $ \tmp -> do
+  let a = mkPackageKey "dev-util" "a"
+      onTemp = mkPackageKey "dev-util" "on-temp"
+      onDist = mkPackageKey "dev-util" "on-dist"
+      probe =
+        DiskSpaceProbe
+          { dspFreeBytes = \_ -> pure (Right 100),
+            dspDeviceId = \p -> pure (Right (if p == tmp </> "dist" then 2 else 1))
+          }
+      plans = [unitPlan a ReusePath 40 30, unitPlan onTemp ReusePath 70 0, unitPlan onDist ReusePath 0 80]
+      distCopy = tmp </> "stage" </> "copy"
+  writeBytes distCopy 20
+  admission <- assertRight "admission" =<< newDiskAdmission probe noopMetrics tmp (tmp </> "dist") (tmp </> "work") plans
+  let waits what key = admitsNow admission key >>= assertTrue what . not
+      admits what key = admitsNow admission key >>= assertTrue what
+  result <- withDiskUnit admission a (const (pure ())) id $ do
+    waits "start demand holds the temp device" onTemp
+    waits "planned fetch holds the distfiles device" onDist
+    diskStaged admission a
+    admits "staged step clears the start bucket" onTemp
+    waits "staged step keeps the fetch bucket" onDist
+    assertEq "copy reserved beside the fetch" (Right ()) =<< reserveDistCopy admission a (const (pure ())) id [distCopy]
+    waits "copy and fetch both hold the distfiles device" onDist
+    diskCopyDone admission a
+    waits "copy step keeps the fetch bucket" onDist
+    diskFetchDone admission a
+    admits "fetch step clears the last bucket" onDist
+  assertEq "unit ran" (Right ()) result
+
+-- | A copied 60 bytes (free 140 → 80) and now waits for B, which needs 50.
+testCopyHandoff :: IO ()
+testCopyHandoff = withSystemTempDirectory "om-handoff" $ \tmp -> do
+  free <- newIORef (140 :: Integer)
+  let a = mkPackageKey "dev-util" "a"
+      b = mkPackageKey "dev-util" "b"
+      probe = DiskSpaceProbe {dspFreeBytes = \_ -> Right <$> readIORef free, dspDeviceId = const (pure (Right 1))}
+      plans = [unitPlan a ReusePath 0 0, unitPlan b ReusePath 50 0]
+      staged = tmp </> "staged"
+  writeBytes staged 60
+  admission <- assertRight "admission" =<< newDiskAdmission probe noopMetrics tmp tmp (tmp </> "work") plans
+  result <- withDiskUnit admission a (const (pure ())) id $ do
+    assertEq "copy reserved" (Right ()) =<< reserveDistCopy admission a (const (pure ())) id [staged]
+    writeIORef free 80
+    diskGateWait admission a (Set.singleton b)
+    before <- withDiskUnit admission b (const (pure ())) id (pure ())
+    case before of
+      Left err ->
+        mapM_
+          (\piece -> assertTrue (T.unpack piece) (piece `T.isInfixOf` err))
+          ["dev-util/b needed by dev-util/a", "free 80 bytes", "outstanding 60 bytes", "additional demand 50 bytes"]
+      Right () -> fail "B was admitted while the finished copy still counted"
+    diskCopyDone admission a
+    withDiskUnit admission b (const (pure ())) id (pure ())
+  assertEq "B admitted once the copy settled" (Right (Right ())) result
+
+testCopyHandoffSplitDevice :: IO ()
+testCopyHandoffSplitDevice = withSystemTempDirectory "om-handoff-split" $ \tmp -> do
+  distFree <- newIORef (140 :: Integer)
+  let a = mkPackageKey "dev-util" "a"
+      b = mkPackageKey "dev-util" "b"
+      c = mkPackageKey "dev-util" "c"
+      distPath = tmp </> "dist"
+      probe =
+        DiskSpaceProbe
+          { dspFreeBytes = \p -> if p == distPath then Right <$> readIORef distFree else pure (Right 100),
+            dspDeviceId = \p -> pure (Right (if p == distPath then 2 else 1))
+          }
+      plans = [unitPlan a ReusePath 0 0, unitPlan b ReusePath 0 50, unitPlan c ReusePath 120 0]
+      staged = tmp </> "staged"
+  writeBytes staged 60
+  writeBytes (tmp </> "work" </> "dev-util" </> "a" </> "kept") 25
+  admission <- assertRight "admission" =<< newDiskAdmission probe noopMetrics tmp distPath (tmp </> "work") plans
+  result <- withDiskUnit admission a (const (pure ())) id $ do
+    assertEq "copy reserved" (Right ()) =<< reserveDistCopy admission a (const (pure ())) id [staged]
+    writeIORef distFree 80
+    diskGateWait admission a (Set.singleton b)
+    before <- withDiskUnit admission b (const (pure ())) id (pure ())
+    assertTrue "B refused on the distfiles device while the copy counts" (either (T.isInfixOf "device 2") (const False) before)
+    diskCopyDone admission a
+    admitted <- withDiskUnit admission b (const (pure ())) id (pure ())
+    diskGateWait admission a (Set.singleton c)
+    tempFull <- withDiskUnit admission c (const (pure ())) id (pure ())
+    pure (admitted, tempFull)
+  case result of
+    Right (admitted, Left err) -> do
+      assertEq "B admitted after the copy settled" (Right ()) admitted
+      mapM_
+        (\piece -> assertTrue (T.unpack piece) (piece `T.isInfixOf` err))
+        ["device 1", "free 100 bytes", "retained 25 bytes", "outstanding 0 bytes"]
+    _ -> fail ("expected the temp device to keep its retained staging, got " <> show result)
+
+testAboveLiveFree :: IO ()
+testAboveLiveFree = withSystemTempDirectory "om-above-free" $ \tmp -> do
+  free <- newIORef (40 :: Integer)
+  let a = mkPackageKey "dev-util" "a"
+      b = mkPackageKey "dev-util" "b"
+      probe = DiskSpaceProbe {dspFreeBytes = \_ -> Right <$> readIORef free, dspDeviceId = const (pure (Right 1))}
+      plans = [unitPlan a ReusePath 0 0, unitPlan b ReusePath 50 0]
+      staged = tmp </> "staged"
+  writeBytes staged 10
+  admission <- assertRight "admission" =<< newDiskAdmission probe noopMetrics tmp tmp (tmp </> "work") plans
+  result <- withDiskUnit admission a (const (pure ())) id $ do
+    assertEq "copy reserved" (Right ()) =<< reserveDistCopy admission a (const (pure ())) id [staged]
+    diskCopyDone admission a
+    -- A runs on, so B waits for space instead of failing.
+    waiting <- timeout 200000 (withDiskUnit admission b (const (pure ())) id (pure ()))
+    assertEq "B waits while A can still release space" Nothing waiting
+    -- Nothing can release space for A's provider.
+    diskGateWait admission a (Set.singleton b)
+    withDiskUnit admission b (const (pure ())) id (pure ())
+  case result of
+    Right (Left err) ->
+      mapM_
+        (\piece -> assertTrue (T.unpack piece) (piece `T.isInfixOf` err))
+        ["dev-util/b needed by dev-util/a", "free 40 bytes", "outstanding 0 bytes", "additional demand 50 bytes"]
+    _ -> fail ("expected a disk stall once nothing could release space, got " <> show result)
+
+-- | A reuse unit reserved 60 bytes the manifest run has yet to write. Waiting
+-- for a provider writes nothing, so the reservation must keep counting.
+testFetchReservationPersists :: IO ()
+testFetchReservationPersists = withSystemTempDirectory "om-fetch-persists" $ \tmp -> do
+  let a = mkPackageKey "dev-util" "a"
+      b = mkPackageKey "dev-util" "b"
+      probe = DiskSpaceProbe {dspFreeBytes = \_ -> pure (Right 100), dspDeviceId = const (pure (Right 1))}
+      plans = [unitPlan a ReusePath 0 0, unitPlan b ReusePath 50 0]
+      staged = tmp </> "staged"
+  writeBytes staged 60
+  admission <- assertRight "admission" =<< newDiskAdmission probe noopMetrics tmp tmp (tmp </> "work") plans
+  result <- withDiskUnit admission a (const (pure ())) id $ do
+    assertEq "fetch reserved" (Right ()) =<< reserveDistFetch admission a (const (pure ())) id [staged]
+    waiting <- timeout 200000 (withDiskUnit admission b (const (pure ())) id (pure ()))
+    assertEq "B waits while the fetch is reserved" Nothing waiting
+    diskGateWait admission a (Set.singleton b)
+    withDiskUnit admission b (const (pure ())) id (pure ())
+  case result of
+    Right (Left err) ->
+      mapM_
+        (\piece -> assertTrue (T.unpack piece) (piece `T.isInfixOf` err))
+        ["dev-util/b needed by dev-util/a", "free 100 bytes", "outstanding 60 bytes"]
+    _ -> fail ("expected registering the dependency to keep the reservation, got " <> show result)
+
+-- | Two staged files of 30 bytes copy into a 140-byte DISTDIR; the first one
+-- lands (free 110) and the copy then ends early. B needs 100, C needs 120.
+seedBracketFixture ::
+  (DiskAdmission -> PackageKey -> PackageKey -> PackageKey -> IORef Integer -> [FilePath] -> IO a) ->
+  IO a
+seedBracketFixture k = withSystemTempDirectory "om-seed-bracket" $ \tmp -> do
+  free <- newIORef (140 :: Integer)
+  let a = mkPackageKey "dev-util" "a"
+      b = mkPackageKey "dev-util" "b"
+      c = mkPackageKey "dev-util" "c"
+      probe = DiskSpaceProbe {dspFreeBytes = \_ -> Right <$> readIORef free, dspDeviceId = const (pure (Right 1))}
+      plans = [unitPlan a ReusePath 0 0, unitPlan b ReusePath 100 0, unitPlan c ReusePath 120 0]
+      staged = [tmp </> "staged" </> "one", tmp </> "staged" </> "two"]
+  mapM_ (`writeBytes` 30) staged
+  admission <- assertRight "admission" =<< newDiskAdmission probe noopMetrics tmp tmp (tmp </> "work") plans
+  k admission a b c free staged
+
+landedPath :: [FilePath] -> FilePath
+landedPath staged = maybe "landed" ((</> "landed") . takeDirectory) (listToMaybe staged)
+
+firstFileLands :: IORef Integer -> FilePath -> IO ()
+firstFileLands free dist = writeBytes dist 30 >> modifyIORef' free (subtract 30)
+
+testSeedBracketFailure :: IO ()
+testSeedBracketFailure = seedBracketFixture $ \admission a b c free staged -> do
+  let dist = landedPath staged
+      seed _ = firstFileLands free dist >> pure (Left "no space left on device")
+      quiet = const (pure ())
+  result <- withDiskUnit admission a quiet id $ do
+    seeded <- seedWithDiskAdmission admission a quiet id seed staged
+    landed <- doesFileExist dist
+    admitted <- timeout 200000 (withDiskUnit admission b quiet id (pure ()))
+    above <- timeout 200000 (withDiskUnit admission c quiet id (pure ()))
+    pure (seeded, landed, admitted, above)
+  assertEq
+    "the failed copy no longer counts, the written file still does"
+    (Right (Left "no space left on device", True, Just (Right ()), Nothing))
+    result
+  assertEq "free space reflects the first file" 110 =<< readIORef free
+
+testSeedBracketCancel :: IO ()
+testSeedBracketCancel = seedBracketFixture $ \admission a b c free staged -> do
+  started <- newEmptyMVar
+  let dist = landedPath staged
+      seed _ = firstFileLands free dist >> putMVar started () >> threadDelay maxBound >> pure (Right ())
+      quiet = const (pure ())
+  result <- withDiskUnit admission a quiet id $ do
+    withAsync (seedWithDiskAdmission admission a quiet id seed staged) $ \copying -> do
+      takeMVar started
+      cancel copying
+    landed <- doesFileExist dist
+    admitted <- timeout 200000 (withDiskUnit admission b quiet id (pure ()))
+    above <- timeout 200000 (withDiskUnit admission c quiet id (pure ()))
+    pure (landed, admitted, above)
+  assertEq
+    "the cancelled copy no longer counts, the written file still does"
+    (Right (True, Just (Right ()), Nothing))
+    result
+  assertEq "free space reflects the first file" 110 =<< readIORef free
+  assertEq "nothing outlives the unit" (Just (Right ())) =<< timeout 200000 (withDiskUnit admission b (const (pure ())) id (pure ()))
+
+-- | An md5-cache @SRC_URI@ modeled on a Cargo package: a source tarball,
+-- git-crate tarballs under @->@ names, the assets crates tarball, and a
+-- USE-conditional group.
+cargoLikeSrcUri :: T.Text
+cargoLikeSrcUri =
+  T.unwords
+    [ "https://h.example/wordcraft-0.18.1.tar.gz",
+      "https://g.example/a.tar.gz -> craft-libs-a.tar.gz",
+      "https://g.example/b.tar.gz -> craft-libs-b.tar.gz",
+      "https://g.example/c.tar.gz -> egui-c.tar.gz",
+      "https://github.com/owner/repo/releases/download/wordcraft-0.18.1/wordcraft-0.18.1-vendor.tar.xz",
+      "foo? ( https://x.example/extra-0.18.1.dat )"
+    ]
+
+cargoLikeManifest :: T.Text
+cargoLikeManifest =
+  T.unlines
+    [ "DIST wordcraft-0.18.1.tar.gz 1000 BLAKE2B x",
+      "DIST craft-libs-a.tar.gz 800 BLAKE2B x",
+      "DIST craft-libs-b.tar.gz 600 BLAKE2B x",
+      "DIST egui-c.tar.gz 400 BLAKE2B x",
+      "DIST extra-0.18.1.dat 100 BLAKE2B x",
+      "DIST wordcraft-0.18.1-vendor.tar.xz 5000 BLAKE2B x"
+    ]
+
+assetsPrefixFixture :: T.Text
+assetsPrefixFixture = "https://github.com/owner/repo/releases/download/"
+
+testFetchFilesCargoLike :: IO ()
+testFetchFilesCargoLike =
+  assertEq
+    "upstream files only, names mapped to the target PV"
+    [ FetchFile "wordcraft-0.18.1.tar.gz" "wordcraft-0.19.0.tar.gz",
+      FetchFile "craft-libs-a.tar.gz" "craft-libs-a.tar.gz",
+      FetchFile "craft-libs-b.tar.gz" "craft-libs-b.tar.gz",
+      FetchFile "egui-c.tar.gz" "egui-c.tar.gz",
+      FetchFile "extra-0.18.1.dat" "extra-0.19.0.dat"
+    ]
+    (manifestFetchFiles assetsPrefixFixture "0.18.1" "0.19.0" cargoLikeSrcUri)
+
+testFetchEstimateMapped :: IO ()
+testFetchEstimateMapped = do
+  let entries = parseManifestDistEntries cargoLikeManifest
+      files = manifestFetchFiles assetsPrefixFixture "0.18.1" "0.19.0" cargoLikeSrcUri
+      estimate present = estimateManifestFetch entries (Just [(f, ffNew f `elem` present) | f <- files])
+  -- 1000 + 800 + 600 + 400 + 100, scaled by the 1.1 distfile factor.
+  assertEq "all files, USE group included, asset excluded" (FetchEstimate 3190 Nothing) (estimate [])
+  -- The mapped name is the one checked for presence; zero bytes for it.
+  assertEq "present mapped name counts zero" (FetchEstimate 2090 Nothing) (estimate ["wordcraft-0.19.0.tar.gz"])
+  assertEq "everything present" (FetchEstimate 0 Nothing) (estimate (map ffNew files))
+
+testFetchEstimateFallbacks :: IO ()
+testFetchEstimateFallbacks = do
+  let entries = parseManifestDistEntries cargoLikeManifest
+      files = [FetchFile "wordcraft-0.18.1.tar.gz" "w", FetchFile "unlisted.tar.gz" "u"]
+      listed = Just [(f, False) | f <- files]
+  -- No md5-cache entry: the largest non-asset DIST size (1000, not the 5000 asset), scaled.
+  assertEq "no md5-cache" (FetchEstimate 1100 (Just "md5-cache entry unavailable")) (estimateManifestFetch entries Nothing)
+  -- A listed name without a DIST line uses the same figure for that file.
+  assertEq
+    "name without DIST line"
+    (FetchEstimate (1100 + 1100) (Just "no Manifest size for unlisted.tar.gz"))
+    (estimateManifestFetch entries listed)
+  -- No Manifest at all: the distfile fetch floor, once.
+  assertEq "no Manifest" (FetchEstimate floorGitMvDist (Just "md5-cache entry unavailable")) (estimateManifestFetch [] Nothing)
+  assertEq
+    "listed names, no Manifest"
+    (FetchEstimate floorGitMvDist (Just "no Manifest size for wordcraft-0.18.1.tar.gz, unlisted.tar.gz"))
+    (estimateManifestFetch [] listed)
+
+-- | The real reads: md5-cache of the newest local PV, Manifest, and DISTDIR.
+testClassifyFetchEstimate :: IO ()
+testClassifyFetchEstimate =
+  withSystemTempDirectory "mndz-fetch-estimate-" $ \tmp -> do
+    let key = PackageKey "dev-util/wordcraft"
+        pkgDir = tmp </> "dev-util" </> "wordcraft"
+        cacheDir = tmp </> "metadata" </> "md5-cache" </> "dev-util"
+        distDir = tmp </> "dist"
+        old = parseEbuildVersion "0.18.1"
+        new = parseEbuildVersion "0.19.0"
+        classify local = do
+          result <-
+            classifyPackageUnits
+              (fakeReleaseOps (pure (Right Nothing)))
+              "owner"
+              "repo"
+              tmp
+              distDir
+              key
+              "wordcraft"
+              ((mkDepsWork (Go Nothing) [new]) {pdLocalPVs = local})
+          case result of
+            ClassifyOk _ [u] -> pure u
+            other -> fail ("unexpected: " <> show other)
+    createDirectoryIfMissing True pkgDir
+    createDirectoryIfMissing True cacheDir
+    createDirectoryIfMissing True distDir
+    TIO.writeFile (pkgDir </> "Manifest") cargoLikeManifest
+    TIO.writeFile (cacheDir </> "wordcraft-0.18.1") ("EAPI=8\nSRC_URI=" <> cargoLikeSrcUri <> "\n")
+    TIO.writeFile (distDir </> "wordcraft-0.19.0.tar.gz") "present"
+    withCache <- classify [old]
+    assertEq "estimate from the cache, present name zero" 2090 (cpuDistFetch withCache)
+    assertEq "no warning" [] (cpuFetchWarnings withCache)
+    -- Without a local PV there is no cache to read.
+    fallback <- classify []
+    assertEq "fallback uses the largest non-asset DIST" 1100 (cpuDistFetch fallback)
+    assertTrue
+      "warning names the package"
+      (any (\w -> "dev-util/wordcraft" `T.isInfixOf` w && "md5-cache entry unavailable" `T.isInfixOf` w) (cpuFetchWarnings fallback))
+    -- A new package without a Manifest: the floor.
+    removeFile (pkgDir </> "Manifest")
+    bare <- classify []
+    assertEq "no Manifest uses the floor" floorGitMvDist (cpuDistFetch bare)
+    let plans = buildUnitPlansFromClassified [bare]
+    case plans of
+      [p] -> do
+        assertEq "gate need is the fetch plus one margin" (floorGitMvDist + safetyMarginBytes) (udpDistNeed p)
+        assertEq "admission reserves the fetch alone" floorGitMvDist (udpDistFetch p)
+        assertEq "plan carries the warning" (cpuFetchWarnings bare) (udpWarnings p)
+      other -> fail ("expected one plan, got " <> show other)
+
+testFetchLargestPv :: IO ()
+testFetchLargestPv = do
+  let unit n =
+        ClassifiedPvUnit
+          { cpuKey = PackageKey "dev-util/crush",
+            cpuPN = "crush",
+            cpuPV = parseEbuildVersion (T.pack (show n) <> ".0.0"),
+            cpuEco = Go Nothing,
+            cpuClass = FullGo,
+            cpuTempBaseline = Nothing,
+            cpuDistFetch = n * 100,
+            cpuFetchWarnings = []
+          }
+  case buildUnitPlansFromClassified [unit 1, unit 3, unit 2] of
+    [p] -> do
+      assertEq "largest fetch, not the sum" 300 (udpDistFetch p)
+      assertEq "one margin" (300 + safetyMarginBytes) (udpDistNeed p)
+    other -> fail ("expected one plan, got " <> show other)
+
+testFetchGateAndAdmission :: IO ()
+testFetchGateAndAdmission = do
+  let key = mkPackageKey "dev-util" "wordcraft"
+      fetch = 30 * 1024 * 1024
+      plan = UnitDiskPlan key FullGo 0 (fetch + safetyMarginBytes) fetch ["fallback"]
+  -- The gate refuses a distfiles device that fits the fetch but not the margin, and says where.
+  case evaluateDiskFeasibility 1 "/tmp" (100 * giB) 1 "/cache/dist" (fetch + 1024) 2 False [plan] of
+    Left err -> assertTrue "names the manager distfiles path" ("manager distfiles /cache/dist" `T.isInfixOf` err)
+    Right _ -> fail "gate should refuse without room for the margin"
+  case evaluateDiskFeasibility 1 "/tmp" (100 * giB) 1 "/cache/dist" (fetch + safetyMarginBytes) 2 False [plan] of
+    Left err -> fail ("gate should pass: " <> T.unpack err)
+    Right (DiskGateOk warns) -> assertEq "warnings reach the gate result" ["fallback"] warns
+  -- Admission reserves the fetch without the margin.
+  let probe =
+        DiskSpaceProbe
+          { dspFreeBytes = \p -> pure (Right (if p == "/tmp" then 100 * giB else fetch + 1024)),
+            dspDeviceId = \p -> pure (Right (if p == "/tmp" then 1 else 2))
+          }
+  admission <- assertRight "admission" =<< newDiskAdmission probe noopMetrics "/tmp" "/cache/dist" "/absent" [plan]
+  assertEq "fetch fits without the margin" (Right ()) =<< withDiskUnit admission key (const (pure ())) id (pure ())
+
+-- | A unit planned 60 fetch bytes on a 100-byte device; B needs 60 and C 80.
+manifestFixture ::
+  (DiskAdmission -> PackageKey -> PackageKey -> PackageKey -> IORef Integer -> IO a) ->
+  IO a
+manifestFixture k = do
+  free <- newIORef (100 :: Integer)
+  let a = mkPackageKey "dev-util" "a"
+      b = mkPackageKey "dev-util" "b"
+      c = mkPackageKey "dev-util" "c"
+      probe = DiskSpaceProbe {dspFreeBytes = \_ -> Right <$> readIORef free, dspDeviceId = const (pure (Right 1))}
+      plans = [unitPlan a GitMvFetch 0 60, unitPlan b ReusePath 60 0, unitPlan c ReusePath 80 0]
+  admission <- assertRight "admission" =<< newDiskAdmission probe noopMetrics "/tmp" "/cache" "/absent" plans
+  k admission a b c free
+
+manifestFetched :: IORef Integer -> Either T.Text () -> IO (Either T.Text ())
+manifestFetched free result = modifyIORef' free (subtract 30) >> pure result
+
+testManifestSettleFailure :: IO ()
+testManifestSettleFailure = manifestFixture $ \admission a b c free -> do
+  let quiet = const (pure ())
+  result <- withDiskUnit admission a quiet id $ do
+    held <- timeout 200000 (withDiskUnit admission b quiet id (pure ()))
+    assertEq "the planned fetch holds the device" Nothing held
+    ran <- settleManifestFetch admission a (manifestFetched free (Left "ebuild manifest failed"))
+    admitted <- timeout 200000 (withDiskUnit admission b quiet id (pure ()))
+    above <- timeout 200000 (withDiskUnit admission c quiet id (pure ()))
+    pure (ran, admitted, above)
+  assertEq
+    "the failed run no longer counts, the fetched bytes still do"
+    (Right (Left "ebuild manifest failed", Just (Right ()), Nothing))
+    result
+
+testManifestSettleThrows :: IO ()
+testManifestSettleThrows = manifestFixture $ \admission a b _ free -> do
+  let quiet = const (pure ())
+  result <- withDiskUnit admission a quiet id $ do
+    _ <- try @ErrorCall (settleManifestFetch admission a (modifyIORef' free (subtract 30) >> throwIO (ErrorCall "killed")))
+    timeout 200000 (withDiskUnit admission b quiet id (pure ()))
+  assertEq "a run that throws ends the reservation" (Right (Just (Right ()))) result
+
+testManifestSettleGitMv :: IO ()
+testManifestSettleGitMv = manifestFixture $ \admission a b c free -> do
+  let quiet = const (pure ())
+  result <- withDiskUnit admission a quiet id $ do
+    _ <- settleManifestFetch admission a (manifestFetched free (Right ()))
+    -- The unit is still running (its gate has not started), yet its plan no longer counts.
+    admitted <- timeout 200000 (withDiskUnit admission b quiet id (pure ()))
+    above <- timeout 200000 (withDiskUnit admission c quiet id (pure ()))
+    pure (admitted, above)
+  assertEq "released after the run, before the gate" (Right (Just (Right ()), Nothing)) result
+
+-- | A unit with a planned 40-byte fetch waits for provider B on a device
+-- with 100 free bytes. Nothing has been fetched yet, so the plan still counts.
+persistFixture ::
+  Integer ->
+  (DiskAdmission -> PackageKey -> PackageKey -> IORef Integer -> FilePath -> IO a) ->
+  IO a
+persistFixture providerNeed k = withSystemTempDirectory "om-persist" $ \tmp -> do
+  free <- newIORef (100 :: Integer)
+  let a = mkPackageKey "dev-util" "a"
+      b = mkPackageKey "dev-util" "b"
+      probe = DiskSpaceProbe {dspFreeBytes = \_ -> Right <$> readIORef free, dspDeviceId = const (pure (Right 1))}
+      plans = [unitPlan a ReusePath 0 40, unitPlan b ReusePath providerNeed 0]
+  admission <- assertRight "admission" =<< newDiskAdmission probe noopMetrics tmp tmp (tmp </> "work") plans
+  k admission a b free tmp
+
+testFetchPersistsFullPath :: IO ()
+testFetchPersistsFullPath = persistFixture 70 $ \admission a b free tmp -> do
+  let quiet = const (pure ())
+      staged = tmp </> "staged"
+  writeBytes staged 20
+  result <- withDiskUnit admission a quiet id $ do
+    -- The copy lands and settles; the manifest fetch has not started.
+    assertEq "copy" (Right ()) =<< seedWithDiskAdmission admission a quiet id (\_ -> modifyIORef' free (subtract 20) >> pure (Right ())) [staged]
+    diskGateWait admission a (Set.singleton b)
+    waiting <- withDiskUnit admission b quiet id (pure ())
+    _ <- settleManifestFetch admission a (pure (Right ()))
+    admitted <- withDiskUnit admission b quiet id (pure ())
+    pure (waiting, admitted)
+  case result of
+    Right (Left err, admitted) -> do
+      assertTrue "planned fetch still outstanding" ("outstanding 40 bytes" `T.isInfixOf` err)
+      assertEq "admitted once the manifest run ended" (Right ()) admitted
+    _ -> fail ("expected the planned fetch to hold across the wait, got " <> show result)
+
+testFetchPersistsReuse :: IO ()
+testFetchPersistsReuse = persistFixture 40 $ \admission a b _ tmp -> do
+  let quiet = const (pure ())
+      assetFile = tmp </> "asset"
+  writeBytes assetFile 30
+  result <- withDiskUnit admission a quiet id $ do
+    assertEq "reserved" (Right ()) =<< reserveDistFetch admission a quiet id [assetFile]
+    diskGateWait admission a (Set.singleton b)
+    waiting <- withDiskUnit admission b quiet id (pure ())
+    _ <- settleManifestFetch admission a (pure (Right ()))
+    admitted <- withDiskUnit admission b quiet id (pure ())
+    pure (waiting, admitted)
+  case result of
+    Right (Left err, admitted) -> do
+      assertTrue "planned fetch and downloaded assets outstanding" ("outstanding 70 bytes" `T.isInfixOf` err)
+      assertEq "admitted once the manifest run ended" (Right ()) admitted
+    _ -> fail ("expected the reservation to hold across the wait, got " <> show result)
+
 testLateDependencyAdmission :: IO ()
 testLateDependencyAdmission = do
   free <- newIORef (100 :: Integer)
   let probe = DiskSpaceProbe {dspFreeBytes = \_ -> Right <$> readIORef free, dspDeviceId = const (pure (Right 8))}
       a = mkPackageKey "dev-util" "a"
       b = mkPackageKey "dev-util" "b"
-      plans = [UnitDiskPlan a ReusePath 60 0, UnitDiskPlan b ReusePath 60 0]
+      plans = [unitPlan a ReusePath 60 0, unitPlan b ReusePath 60 0]
   admission <- assertRight "admission" =<< newDiskAdmission probe noopMetrics "/tmp" "/cache" "/absent" plans
   result <- timeout 5000000 $ withDiskUnit admission a (const (pure ())) id $ do
     writeIORef free 40
@@ -373,7 +882,7 @@ testIndependentRelease = do
       a = mkPackageKey "dev-util" "a"
       b = mkPackageKey "dev-util" "b"
       c = mkPackageKey "dev-util" "c"
-      plans = [UnitDiskPlan a ReusePath 40 0, UnitDiskPlan b ReusePath 60 0, UnitDiskPlan c ReusePath 30 0]
+      plans = [unitPlan a ReusePath 40 0, unitPlan b ReusePath 60 0, unitPlan c ReusePath 30 0]
   admission <- assertRight "admission" =<< newDiskAdmission probe noopMetrics "/tmp" "/cache" "/absent" plans
   active <- newEmptyMVar
   finish <- newEmptyMVar
@@ -448,9 +957,9 @@ testMultiPvMaxUnit :: IO ()
 testMultiPvMaxUnit = do
   let key = PackageKey "dev-util/crush"
       estimates =
-        [ PvDiskEstimate FullGo (1 * giB) 0,
-          PvDiskEstimate FullGo (2 * giB) 0,
-          PvDiskEstimate FullGo (3 * giB) 0
+        [ PvDiskEstimate FullGo (1 * giB) 0 0 [],
+          PvDiskEstimate FullGo (2 * giB) 0 0 [],
+          PvDiskEstimate FullGo (3 * giB) 0 0 []
         ]
   case buildUnitPlanFromPvEstimates key estimates of
     Nothing -> fail "expected unit plan"
@@ -468,8 +977,8 @@ testMixedReuseFullConcurrent = do
   let reuseNeed = estimateNeedBytes ReusePath (Just (100 * 1024 * 1024))
       fullNeed = estimateNeedBytes FullGo (Just (100 * 1024 * 1024))
       units =
-        [ UnitDiskPlan (PackageKey "a/a") ReusePath reuseNeed 0,
-          UnitDiskPlan (PackageKey "b/b") FullGo fullNeed 0
+        [ unitPlan (PackageKey "a/a") ReusePath reuseNeed 0,
+          unitPlan (PackageKey "b/b") FullGo fullNeed 0
         ]
       needs = map udpTempNeed units
   assertTrue "full > reuse" (fullNeed > reuseNeed)
@@ -513,7 +1022,9 @@ testClassifiedOmitEmpty = do
             cpuPV = pv,
             cpuEco = Go Nothing,
             cpuClass = FullGo,
-            cpuTempBaseline = Just (10 * 1024 * 1024)
+            cpuTempBaseline = Just (10 * 1024 * 1024),
+            cpuDistFetch = 0,
+            cpuFetchWarnings = []
           }
       plans = buildUnitPlansFromClassified [unit]
   case plans of
@@ -587,6 +1098,7 @@ testClassifyReuseWithSize =
         "owner"
         "repo"
         tmp
+        (tmp </> "dist")
         key
         pn
         (mkDepsWork (Go Nothing) [pv])
@@ -610,6 +1122,7 @@ testClassifyFullMissing =
         "owner"
         "repo"
         tmp
+        (tmp </> "dist")
         key
         pn
         (mkDepsWork (Go Nothing) [pv])
@@ -630,6 +1143,7 @@ testClassifyProbeError =
         "owner"
         "repo"
         tmp
+        (tmp </> "dist")
         key
         pn
         (mkDepsWork (Go Nothing) [pv])
@@ -644,10 +1158,10 @@ testGateNeedsWorkOnly :: IO ()
 testGateNeedsWorkOnly = do
   let oneNeed = estimateNeedBytes FullGo (Just (100 * 1024 * 1024))
       needsWorkUnits =
-        [UnitDiskPlan (PackageKey "dev-util/crush") FullGo oneNeed 0]
+        [unitPlan (PackageKey "dev-util/crush") FullGo oneNeed 0]
       inventoryUnits =
         needsWorkUnits
-          <> [ UnitDiskPlan (PackageKey ("dev-util/pkg" <> T.pack (show n))) FullGo oneNeed 0
+          <> [ unitPlan (PackageKey ("dev-util/pkg" <> T.pack (show n))) FullGo oneNeed 0
              | n <- [1 .. 5 :: Int]
              ]
       free = oneNeed + (10 * 1024 * 1024) -- fits one, not six concurrent

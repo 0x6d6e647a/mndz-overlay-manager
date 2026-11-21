@@ -391,6 +391,7 @@ runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot dis
               assetsOwner
               assetsRepo
               overlayRoot
+              distDir
               (admittedPlans ++ withheldNeedsWork)
           let planResults' = mergeClassifyHardFails planResults classifyResults
               admittedAfter =
@@ -549,6 +550,7 @@ runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot dis
                             assetsOwner
                             assetsRepo
                             overlayRoot
+                            distDir
                             needWork
                         let planned' = mergeClassifyHardFails planned classifyR
                             rePf =
@@ -664,7 +666,7 @@ runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot dis
                                   aeHttpLbs = httpLbsEither httpMgr,
                                   aeGitOps = usdGitOps deps,
                                   aeEbuildRunner = usdEbuildRunner deps,
-                                  aeSeedDistfiles = seedManagerDistfiles distDir,
+                                  aeSeedDistfiles = const (seedManagerDistfiles distDir),
                                   aeEgencacheRunner = usdEgencacheRunner deps,
                                   aeVendorOps = mkVendorOps (usdXzThreads deps) compressSlot closedRun,
                                   aeNpmCacheOps = mkNpmCacheOps (usdXzThreads deps) compressSlot closedRun,
@@ -698,7 +700,7 @@ runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot dis
                                   aePublish = publishControl,
                                   aeDiskAdmission = Just admission,
                                   aeStageCopy = const copyStagingFile,
-                                  aeReserveDistCopy = \_ _ -> pure (Right ()),
+                                  aeReserveDistFetch = \_ _ -> pure (Right ()),
                                   aeWithDiskUnit = \_ action -> Right <$> action,
                                   aeInFlight = inFlight
                                 }

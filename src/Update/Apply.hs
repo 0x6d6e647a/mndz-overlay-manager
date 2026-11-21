@@ -12,6 +12,7 @@ module Update.Apply
     MutateEnsure (..),
     foldExitHardFail,
     EbuildRunner,
+    ManifestRun,
     productionEbuildRunner,
     mkEbuildRunner,
     ApplyEnv (..),
@@ -52,7 +53,7 @@ import Data.Text qualified as T
 import Metrics.Core (captureSpanContext)
 import Overlay.Version (renderPV)
 import System.IO (hPutStrLn, stderr)
-import Update.Apply.Env (ApplyEnv (..), EbuildRunner, HoldRequest (..), PublishControl (..), mkEbuildRunner, newPublishControl, productionEbuildRunner)
+import Update.Apply.Env (ApplyEnv (..), EbuildRunner, HoldRequest (..), ManifestRun, PublishControl (..), mkEbuildRunner, newPublishControl, productionEbuildRunner)
 import Update.Apply.GitMv
   ( PendingGitMvCommit,
     applyGitMv,
@@ -77,7 +78,7 @@ import Update.AtomClosure
     wireAtomClosureSlots,
   )
 import Update.Check (PackageEntry (..))
-import Update.DiskSpace (copyWithDiskAdmission, diskGateWait, reserveDistCopy, withDiskUnit)
+import Update.DiskSpace (copyWithDiskAdmission, diskGateWait, reserveDistFetch, seedWithDiskAdmission, settleManifestFetch, withDiskUnit)
 import Update.Gate (GateHandle (..), md5CacheDependencies, md5CacheEntryPath)
 import Update.Gate.Staging (copyStagingFile)
 import Update.Git (GitOps (..))
@@ -445,14 +446,25 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
                   case aeDiskAdmission baseEnv of
                     Nothing -> copyStagingFile
                     Just admission -> copyWithDiskAdmission admission key (mhStatus mh key) outsideSlot copyStagingFile,
-                aeReserveDistCopy = \key paths ->
+                aeSeedDistfiles = \key paths ->
+                  case aeDiskAdmission baseEnv of
+                    Nothing -> aeSeedDistfiles baseEnv key paths
+                    Just admission ->
+                      seedWithDiskAdmission admission key (mhStatus mh key) outsideSlot (aeSeedDistfiles baseEnv key) paths,
+                aeReserveDistFetch = \key paths ->
                   case aeDiskAdmission baseEnv of
                     Nothing -> pure (Right ())
-                    Just admission -> reserveDistCopy admission key (mhStatus mh key) outsideSlot paths,
+                    Just admission -> reserveDistFetch admission key (mhStatus mh key) outsideSlot paths,
                 aeWithDiskUnit = \key action ->
                   case aeDiskAdmission baseEnv of
                     Nothing -> Right <$> action
                     Just admission -> withDiskUnit admission key (mhStatus mh key) outsideSlot action,
+                -- Every manifest run ends the unit's fetch reservation, however
+                -- the run ends; its bytes are then in live free space.
+                aeEbuildRunner = \key pkgDir name ->
+                  case aeDiskAdmission baseEnv of
+                    Nothing -> aeEbuildRunner baseEnv key pkgDir name
+                    Just admission -> settleManifestFetch admission key (aeEbuildRunner baseEnv key pkgDir name),
                 aePublish =
                   publish
                     { pcWithRepoLock = withRepoLock,

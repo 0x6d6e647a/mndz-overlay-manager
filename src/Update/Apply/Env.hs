@@ -4,6 +4,7 @@
 -- | Apply environment and ebuild runner shared by apply submodules.
 module Update.Apply.Env
   ( EbuildRunner,
+    ManifestRun,
     productionEbuildRunner,
     mkEbuildRunner,
     ApplyEnv (..),
@@ -56,13 +57,17 @@ import Update.TempWorkspace (RunRoot)
 import Update.Types (ApplyOutcome, Fetcher, PackageKey)
 import Update.Uv.Deps (UvDepsOps)
 
-type EbuildRunner = FilePath -> FilePath -> IO (Either Text ())
+-- | Run @ebuild … manifest@ for the package with the given key.
+type EbuildRunner = PackageKey -> ManifestRun
+
+-- | A package's @ebuild … manifest@ run: package directory, ebuild file name.
+type ManifestRun = FilePath -> FilePath -> IO (Either Text ())
 
 -- | Build ebuild runner over an injectable command runner (shell mode).
 -- Sets @DISTDIR@ to the effective manager distfiles path and empties
 -- @GENTOO_MIRRORS@; the runner's process keeps its other variables.
 mkEbuildRunner :: FilePath -> CommandRunner -> EbuildRunner
-mkEbuildRunner distDir run pkgDir ebuildFileName = do
+mkEbuildRunner distDir run _key pkgDir ebuildFileName = do
   let cmd = "ebuild ./" <> ebuildFileName <> " manifest"
   res <-
     run
@@ -81,10 +86,10 @@ mkEbuildRunner distDir run pkgDir ebuildFileName = do
 -- | Production ebuild runner: @ebuild … manifest@ in the run's Portage tools
 -- container, with the effective manager distfiles path.
 productionEbuildRunner :: ToolsSession -> FilePath -> EbuildRunner
-productionEbuildRunner tools distDir pkgDir ebuildFileName = do
+productionEbuildRunner tools distDir key pkgDir ebuildFileName = do
   -- The container binds distfiles at its absolute host path.
   distAbs <- makeAbsolute distDir
-  mkEbuildRunner distAbs (toolsSessionRunner tools) pkgDir ebuildFileName
+  mkEbuildRunner distAbs (toolsSessionRunner tools) key pkgDir ebuildFileName
 
 data ApplyEnv = ApplyEnv
   { aeFetcher :: Fetcher,
@@ -93,8 +98,9 @@ data ApplyEnv = ApplyEnv
     aeGitOps :: GitOps,
     aeEbuildRunner :: EbuildRunner,
     -- | Copy a full-path unit's built distfiles into the manager @DISTDIR@
-    -- before its Manifest is generated.
-    aeSeedDistfiles :: [FilePath] -> IO (Either Text ()),
+    -- before its Manifest is generated. Production wiring reserves the copy
+    -- and ends the reservation however the copy ends.
+    aeSeedDistfiles :: PackageKey -> [FilePath] -> IO (Either Text ()),
     aeEgencacheRunner :: EgencacheRunner,
     aeVendorOps :: VendorOps,
     aeNpmCacheOps :: NpmCacheOps,
@@ -145,7 +151,8 @@ data ApplyEnv = ApplyEnv
     -- that holds each as interrupted.
     aeDiskAdmission :: Maybe DiskAdmission,
     aeStageCopy :: PackageKey -> FilePath -> FilePath -> IO (Either Text ()),
-    aeReserveDistCopy :: PackageKey -> [FilePath] -> IO (Either Text ()),
+    -- | Reserve the manifest run's write of a reuse unit's downloaded assets.
+    aeReserveDistFetch :: PackageKey -> [FilePath] -> IO (Either Text ()),
     aeWithDiskUnit :: forall a. PackageKey -> IO a -> IO (Either Text a),
     aeInFlight :: IORef (Map PackageKey (IO ApplyOutcome))
   }

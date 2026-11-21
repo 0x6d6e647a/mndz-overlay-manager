@@ -21,7 +21,7 @@ import System.Directory (doesFileExist)
 import System.FilePath (dropExtension, takeDirectory, takeFileName, (</>))
 import System.IO (stdout)
 import Update.Apply.Commit (egencacheUnitPaths, unitCommitMessage)
-import Update.Apply.Env (ApplyEnv (..), EbuildRunner)
+import Update.Apply.Env (ApplyEnv (..), ManifestRun)
 import Update.Apply.Errors
   ( ApplyUnitError (..),
     applyUnitHardFail,
@@ -121,7 +121,7 @@ overlayAfterAssets env overlayRoot entry eco keywords lines_ targetVer distDiges
       pkgDir = takeDirectory oldPath
       pn = pePN entry
       gitOps = aeGitOps env
-      ebuildRun = aeEbuildRunner env
+      ebuildRun = aeEbuildRunner env key
       -- Whether a failure leaves published assets without an overlay update.
       orphan = utPublishedBefore unitTail
   eTemplate <-
@@ -203,7 +203,7 @@ publishPrepared ::
   Maybe CodexV8Overlay ->
   Maybe FilePath ->
   Text ->
-  EbuildRunner ->
+  ManifestRun ->
   GitOps ->
   UnitTail ->
   IO ApplyOutcome
@@ -387,7 +387,7 @@ publishOverlayBody ::
   Text ->
   -- | Beads window notice, printed only after the signed commit succeeds.
   Maybe Text ->
-  EbuildRunner ->
+  ManifestRun ->
   UnitTail ->
   Set PackageKey ->
   IO ApplyOutcome

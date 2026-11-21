@@ -39,6 +39,7 @@ import CLI.Progress
     ProgressConfig,
     withMultiProgress,
   )
+import Data.Containers.ListUtils (nubOrd)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Text (Text)
@@ -47,9 +48,11 @@ import Overlay.Types (Ebuild (..))
 import Overlay.Version
   ( EbuildVersion,
     comparePV,
+    renderPV,
     renderPVNoRev,
     samePV,
   )
+import System.Directory (doesFileExist)
 import System.FilePath ((</>))
 import Update.Adequacy (requiredAssetBasenames)
 import Update.Assets.Layout
@@ -60,6 +63,7 @@ import Update.Assets.Release
     ReleaseOps (..),
     findAssetByName,
   )
+import Update.Assets.Verify (assetsDownloadPrefix)
 import Update.Check
   ( ContentAssessment (..),
     PackageEntry (..),
@@ -83,13 +87,20 @@ import Update.Deps.Plan
     readNpmDonorBody,
   )
 import Update.DiskSpace
-  ( MaterializeClass (..),
+  ( FetchEstimate (..),
+    FetchFile (..),
+    MaterializeClass (..),
     UnitDiskPlan (..),
+    estimateManifestFetch,
     estimateNeedBytes,
     floorReuseTemp,
     lookupManifestBaselineForClass,
+    manifestFetchFiles,
     materializeClassFull,
+    parseManifestDistEntries,
     readManifestMaybe,
+    readMd5CacheSrcUri,
+    safetyMarginBytes,
   )
 import Update.Go.Lanes
   ( PlanError (..),
@@ -680,7 +691,12 @@ data ClassifiedPvUnit = ClassifiedPvUnit
     cpuEco :: EcosystemSpec,
     cpuClass :: MaterializeClass,
     -- | Baseline compressed size for temp estimate (reuse size or full Manifest/floor).
-    cpuTempBaseline :: Maybe Integer
+    cpuTempBaseline :: Maybe Integer,
+    -- | Upstream distfile bytes the manifest run is expected to fetch
+    -- (scaled, without the gate's margin).
+    cpuDistFetch :: Integer,
+    -- | Fallbacks the fetch estimate used.
+    cpuFetchWarnings :: [Text]
   }
   deriving (Eq, Show)
 
@@ -695,10 +711,11 @@ classifyNeedsWorkPackages ::
   Text ->
   Text ->
   FilePath ->
+  FilePath ->
   [PackagePlanResult] ->
   IO [ClassifyPackageResult]
-classifyNeedsWorkPackages releaseOps owner repo overlayRoot results =
-  mapM (classifyOne releaseOps owner repo overlayRoot) needs
+classifyNeedsWorkPackages releaseOps owner repo overlayRoot distDir results =
+  mapM (classifyOne releaseOps owner repo overlayRoot distDir) needs
   where
     needs = [r | r@PlanNeedsWork {} <- results]
 
@@ -707,9 +724,10 @@ classifyOne ::
   Text ->
   Text ->
   FilePath ->
+  FilePath ->
   PackagePlanResult ->
   IO ClassifyPackageResult
-classifyOne releaseOps owner repo overlayRoot = \case
+classifyOne releaseOps owner repo overlayRoot distDir = \case
   PlanNeedsWork key (PlannedGitMv {}) ->
     -- GitMv is not release-classified; pure dist estimate is applied later.
     pure (ClassifyOk key [])
@@ -721,6 +739,7 @@ classifyOne releaseOps owner repo overlayRoot = \case
           owner
           repo
           overlayRoot
+          distDir
           key
           pn
           work
@@ -734,11 +753,12 @@ classifyPackageUnits ::
   Text ->
   Text ->
   FilePath ->
+  FilePath ->
   PackageKey ->
   Text ->
   PlannedWork ->
   IO ClassifyPackageResult
-classifyPackageUnits releaseOps owner repo overlayRoot key pn work =
+classifyPackageUnits releaseOps owner repo overlayRoot distDir key pn work =
   case work of
     PlannedGitMv {} -> pure (ClassifyOk key [])
     PlannedDeps eco _src plan localPVs contentFix forceFull _hypo -> do
@@ -750,7 +770,8 @@ classifyPackageUnits releaseOps owner repo overlayRoot key pn work =
         then pure (ClassifyOk key []) -- prune-only: no heavy unit
         else do
           mMan <- readManifestMaybe pkgDir
-          classified <- mapM (classifyPv releaseOps owner repo eco key pn mMan forceFull) needPVs
+          let fetchFor = manifestFetchForPv (assetsDownloadPrefix owner repo) overlayRoot distDir key mMan localPVs
+          classified <- mapM (classifyPv releaseOps owner repo eco key pn mMan forceFull fetchFor) needPVs
           pure $ case sequence classified of
             Left err -> ClassifyHardFail key err
             Right units -> ClassifyOk key units
@@ -764,35 +785,75 @@ classifyPv ::
   Text ->
   Maybe Text ->
   [EbuildVersion] ->
+  (EbuildVersion -> IO FetchEstimate) ->
   EbuildVersion ->
   IO (Either Text ClassifiedPvUnit)
-classifyPv releaseOps owner repo eco key pn mMan forceFull pv = do
+classifyPv releaseOps owner repo eco key pn mMan forceFull fetchFor pv = do
   let pvNoRev = renderPVNoRev pv
       assetNames = map T.pack (requiredAssetBasenames key eco pn pvNoRev)
       tag = releaseTag pn pvNoRev
       fullCls = materializeClassFull eco
       forced = any (samePV pv) forceFull
   eres <- roGetReleaseByTag releaseOps owner repo tag
-  pure $ case eres of
-    Left err -> Left ("release asset lookup failed: " <> err)
-    Right Nothing ->
-      Right $ fullUnit key pn pv eco fullCls mMan
+  case eres of
+    Left err -> pure (Left ("release asset lookup failed: " <> err))
+    Right Nothing -> do
+      fetch <- fetchFor pv
+      pure . Right $ withFetch fetch (fullUnit key pn pv eco fullCls mMan)
     Right (Just info) ->
       let assets = mapMaybe (findAssetByName info) assetNames
           complete = length assets == length assetNames
        in if not complete || forced
-            then Left (existingReleaseConflictMsg owner repo tag)
-            else
+            then pure (Left (existingReleaseConflictMsg owner repo tag))
+            else do
               let baseline = reuseBaseline assets mMan assetNames
-               in Right
-                    ClassifiedPvUnit
-                      { cpuKey = key,
-                        cpuPN = pn,
-                        cpuPV = pv,
-                        cpuEco = eco,
-                        cpuClass = ReusePath,
-                        cpuTempBaseline = Just baseline
-                      }
+              fetch <- fetchFor pv
+              pure . Right . withFetch fetch $
+                ClassifiedPvUnit
+                  { cpuKey = key,
+                    cpuPN = pn,
+                    cpuPV = pv,
+                    cpuEco = eco,
+                    cpuClass = ReusePath,
+                    cpuTempBaseline = Just baseline,
+                    cpuDistFetch = 0,
+                    cpuFetchWarnings = []
+                  }
+
+withFetch :: FetchEstimate -> ClassifiedPvUnit -> ClassifiedPvUnit
+withFetch est unit =
+  unit
+    { cpuDistFetch = feBytes est,
+      cpuFetchWarnings = maybe [] (\why -> ["manifest fetch estimate for " <> unPackageKey (cpuKey unit) <> " used a fallback: " <> why]) (feFallback est)
+    }
+
+-- | What @ebuild … manifest@ will fetch into the manager distfiles for one
+-- target PV: the upstream files of the newest local PV's md5-cache @SRC_URI@,
+-- sized by the Manifest, with names already present counted as zero.
+manifestFetchForPv ::
+  Text ->
+  FilePath ->
+  FilePath ->
+  PackageKey ->
+  Maybe Text ->
+  [EbuildVersion] ->
+  EbuildVersion ->
+  IO FetchEstimate
+manifestFetchForPv assetsPrefix overlayRoot distDir key mMan localPVs target = do
+  let entries = maybe [] parseManifestDistEntries mMan
+  files <- case (newestPV localPVs, splitPackageKey key) of
+    (Just newest, Just (cat, pn)) -> do
+      let cacheFile = overlayRoot </> "metadata" </> "md5-cache" </> T.unpack cat </> T.unpack (pn <> "-" <> renderPV newest)
+      fmap (manifestFetchFiles assetsPrefix (renderPVNoRev newest) (renderPVNoRev target)) <$> readMd5CacheSrcUri cacheFile
+    _ -> pure Nothing
+  checked <- traverse (traverse (\f -> (f,) <$> doesFileExist (distDir </> T.unpack (ffNew f)))) files
+  pure (estimateManifestFetch entries checked)
+
+-- | The newest local PV by numeric components; incomparable versions never win.
+newestPV :: [EbuildVersion] -> Maybe EbuildVersion
+newestPV = \case
+  [] -> Nothing
+  (v : vs) -> Just (foldl' (\best c -> if comparePV c best == Just GT then c else best) v vs)
 
 existingReleaseConflictMsg :: Text -> Text -> Text -> Text
 existingReleaseConflictMsg owner repo tag =
@@ -834,7 +895,9 @@ fullUnit key pn pv eco fullCls mMan =
           cpuPV = pv,
           cpuEco = eco,
           cpuClass = fullCls,
-          cpuTempBaseline = mBase
+          cpuTempBaseline = mBase,
+          cpuDistFetch = 0,
+          cpuFetchWarnings = []
         }
 
 ------------------------------------------------------------------------
@@ -845,7 +908,9 @@ fullUnit key pn pv eco fullCls mMan =
 data PvDiskEstimate = PvDiskEstimate
   { pveClass :: MaterializeClass,
     pveTempNeed :: Integer,
-    pveDistNeed :: Integer
+    pveDistNeed :: Integer,
+    pveDistFetch :: Integer,
+    pveWarnings :: [Text]
   }
   deriving (Eq, Show)
 
@@ -864,6 +929,7 @@ buildUnitPlanFromPvEstimates _ [] = Nothing
 buildUnitPlanFromPvEstimates key estimates@(e0 : _) =
   let tempNeed = maximum (map pveTempNeed estimates)
       distNeed = maximum (map pveDistNeed estimates)
+      distFetch = maximum (map pveDistFetch estimates)
       cls =
         case [pveClass e | e <- estimates, pveTempNeed e == tempNeed] of
           (c : _) -> c
@@ -876,7 +942,9 @@ buildUnitPlanFromPvEstimates key estimates@(e0 : _) =
               { udpKey = key,
                 udpClass = cls,
                 udpTempNeed = tempNeed,
-                udpDistNeed = distNeed
+                udpDistNeed = distNeed,
+                udpDistFetch = distFetch,
+                udpWarnings = nubOrd (concatMap pveWarnings estimates)
               }
 
 -- | Pure: classified PV units → package-level @[UnitDiskPlan]@ (max-PV, omit empty).
@@ -894,7 +962,11 @@ buildUnitPlansFromClassified units =
       PvDiskEstimate
         { pveClass = cpuClass u,
           pveTempNeed = estimateNeedBytes (cpuClass u) (cpuTempBaseline u),
-          pveDistNeed = 0
+          -- One margin per unit on the distfiles side; admission reserves
+          -- the fetch without it.
+          pveDistNeed = cpuDistFetch u + safetyMarginBytes,
+          pveDistFetch = cpuDistFetch u,
+          pveWarnings = cpuFetchWarnings u
         }
 
 -- | Combine classify results + GitMv dist plans into gate units.

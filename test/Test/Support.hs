@@ -80,7 +80,7 @@ import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
 import Update.Apply
   ( ApplyEnv (..),
-    EbuildRunner,
+    ManifestRun,
     applyPackagePhase1Tracked,
     foldExitHardFail,
     newPublishControl,
@@ -293,7 +293,7 @@ dualArchGoCeilings plainTok tildeTok =
 mkTestApplyEnv ::
   GitOps ->
   PlanOps ->
-  EbuildRunner ->
+  ManifestRun ->
   ReleaseOps ->
   VendorOps ->
   Maybe FilePath ->
@@ -321,7 +321,7 @@ mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLo
       { aeFetcher = \_ -> pure (Left "unused"),
         aeHttpLbs = \_ -> pure (Left "unused http"),
         aeGitOps = gitOps,
-        aeEbuildRunner = ebuildRun,
+        aeEbuildRunner = const ebuildRun,
         aeEgencacheRunner = mockEgencacheWriteMatching,
         aeVendorOps = vendorOps,
         aeNpmCacheOps = productionNpmCacheOps compressSlot,
@@ -330,7 +330,7 @@ mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLo
         aeSbclDepsOps = productionSbclDepsOps compressSlot,
         aeUvDepsOps = productionUvDepsOps compressSlot,
         aePdmDepsOps = productionPdmDepsOps compressSlot,
-        aeSeedDistfiles = \_ -> pure (Right ()),
+        aeSeedDistfiles = \_ _ -> pure (Right ()),
         aeReleaseOps = releaseOps,
         aeAssetsRoot = assetsRoot,
         aeGitHubToken = Just "tok",
@@ -356,7 +356,7 @@ mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLo
         aePublish = publish,
         aeDiskAdmission = Nothing,
         aeStageCopy = const copyStagingFile,
-        aeReserveDistCopy = \_ _ -> pure (Right ()),
+        aeReserveDistFetch = \_ _ -> pure (Right ()),
         aeWithDiskUnit = \_ action -> Right <$> action,
         aeInFlight = inFlight
       }

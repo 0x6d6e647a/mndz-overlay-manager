@@ -1158,7 +1158,7 @@ testSigningChildrenEnv =
     let ebRun req = do
           writeIORef ebRef (Just req)
           pure (okResult "")
-    void $ mkEbuildRunner (tmp </> "dist") ebRun (tmp </> "pkg") "foo.ebuild"
+    void $ mkEbuildRunner (tmp </> "dist") ebRun (mkPackageKey "dev-util" "foo") (tmp </> "pkg") "foo.ebuild"
     eb <- readIORef ebRef
     case eb of
       Just req -> do

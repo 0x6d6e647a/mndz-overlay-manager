@@ -34,6 +34,7 @@ import Update.Process.Docker
     toolsSessionRunner,
     withToolsSession,
   )
+import Update.Types (mkPackageKey)
 
 tests :: TestTree
 tests =
@@ -269,7 +270,7 @@ testEbuildInContainer = do
   fake <- newFake
   res <-
     withToolsSession (fakeRunner False fake) cfg (imageResolver fake) $ \ts ->
-      productionEbuildRunner ts "/home/op/.cache/mndz/overlay-manager/distfiles" "/home/op/overlay/dev-util/foo" "foo-1.0.ebuild"
+      productionEbuildRunner ts "/home/op/.cache/mndz/overlay-manager/distfiles" (mkPackageKey "dev-util" "foo") "/home/op/overlay/dev-util/foo" "foo-1.0.ebuild"
   _ <- assertRight "manifest ok" res
   ex <- execOf fake
   let pairs = argPairs ex

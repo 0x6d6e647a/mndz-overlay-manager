@@ -143,7 +143,7 @@ import Update.Cargo.Msrv
   )
 import Update.Check (PackageEntry (..), groupNewest)
 import Update.Deps.Plan (DepsPlanOps (..), productionDepsPlanOps)
-import Update.DiskSpace (DiskSpaceProbe (..), MaterializeClass (..), UnitDiskPlan (..), newDiskAdmission)
+import Update.DiskSpace (DiskSpaceProbe (..), MaterializeClass (..), newDiskAdmission, unitPlan)
 import Update.EbuildEdit
   ( assetsSrcUriParameterized,
     ebuildHasDevLangGoBdepend,
@@ -2776,7 +2776,7 @@ testQueuedWriter = withSystemTempDirectory "mndz-queued-write" $ \overlay -> do
         fakeManifestRun dir name
       plans = [PlanNeedsWork (peKey entry) (PlannedGitMv (parseEbuildVersion "1.1.0")) | entry <- entries]
   env <- mkClosureEnv git noopMultiHandle 1 lock
-  result <- race (threadDelay 5_000_000) (runClosureApply env {aeEbuildRunner = manifest} overlay entries plans)
+  result <- race (threadDelay 5_000_000) (runClosureApply env {aeEbuildRunner = const manifest} overlay entries plans)
   case result of
     Left () -> fail "overlay lock waiter occupied the only execution slot"
     Right outcomes -> assertEq "both units completed" 2 (length [() | ApplySuccess {} <- outcomes])
@@ -2804,11 +2804,11 @@ testKnownProviderDiskOrder = withSystemTempDirectory "mndz-disk-provider" $ \ove
         fakeManifestRun dir name
       entries = [consumer, provider]
       plans = [PlanNeedsWork (peKey entry) (PlannedGitMv (parseEbuildVersion "1.1.0")) | entry <- entries]
-      diskPlans = [UnitDiskPlan (peKey entry) GitMvFetch 0 60 | entry <- entries]
+      diskPlans = [unitPlan (peKey entry) GitMvFetch 0 60 | entry <- entries]
       probe = DiskSpaceProbe (const (pure (Right 100))) (const (pure (Right 1)))
   admitted <- assertRight "disk admission" =<< newDiskAdmission probe noopMetrics overlay overlay overlay diskPlans
   env <- mkClosureEnv git noopMultiHandle 1 lock
-  result <- race (threadDelay 5_000_000) (runClosureApply env {aeEbuildRunner = manifest, aeDiskAdmission = Just admitted} overlay entries plans)
+  result <- race (threadDelay 5_000_000) (runClosureApply env {aeEbuildRunner = const manifest, aeDiskAdmission = Just admitted} overlay entries plans)
   case result of
     Left () -> fail "provider and consumer stalled with one slot"
     Right outcomes -> assertEq "both units completed" 2 (length [() | ApplySuccess {} <- outcomes])
