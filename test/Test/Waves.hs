@@ -474,13 +474,14 @@ baseSpine overlay assets dist gitOps releaseOps jobs preflight = do
   (cache, _) <- openCheckCache CacheDisabled False overlay
   depsOps <- liveBunOps overlay
   latch <- newGitHubLatch
+  freshRunId <- newRunId
   pure
     UpdateSpineDeps
       { usdJobs = jobs,
         usdMakeJobs = jobs,
         usdXzThreads = jobs,
         usdPriority = defaultEffectivePriority,
-        usdRunId = "20260810T154207-0700-4242.a8f3",
+        usdRunId = freshRunId,
         usdProgress = pcfg,
         usdFetcher = fetchBunLatest,
         usdDepsPlanOps = depsOps,
@@ -2262,13 +2263,28 @@ testOverlapCommitSkipsPrompt =
                     | any (\p -> "bun-bin" `T.isInfixOf` T.pack p) paths = "commit-bun"
                     | otherwise = "commit-other"
               when (label == "commit-grok") $ do
-                takeMVar ensureGo
                 logEv label
                 putMVar grokCommitted ()
               when (label /= "commit-grok") $
                 logEv label
               pure (Right ())
         gitOps = cleanGit {goAddAndCommit = commit}
+        -- Hold grok-build-bin here, in its Manifest run, until the ensure
+        -- step has started. Three facts keep this from deadlocking again:
+        --   * This gate must hold neither the tree lock nor the overlay
+        --     lock. Waiting inside the fake commit held the overlay lock
+        --     that bun-bin's egencache needs, so the two jobs deadlocked.
+        --     If a later change runs the ebuild step under either lock, the
+        --     deadlock returns.
+        --   * The test needs two jobs: grok holds one slot while it waits
+        --     and bun-bin needs the other. With one job it deadlocks every
+        --     time.
+        --   * testGrokBuildBinOverlapsEnsure gates grok the same way
+        --     (blockGrok) and is the precedent for this shape.
+        gateGrok pkgDir name =
+          if "grok-build-bin" `T.isInfixOf` T.pack name
+            then takeMVar ensureGo >> fakeEbuildRun pkgDir name
+            else fakeEbuildRun pkgDir name
         overlappingEnsure _ _ = do
           logEv "ensure-start"
           putMVar ensureGo ()
@@ -2293,6 +2309,7 @@ testOverlapCommitSkipsPrompt =
     let deps =
           deps0
             { usdFetcher = fetchMix,
+              usdEbuildRunner = const gateGrok,
               usdEnsureImage = overlappingEnsure,
               usdPrepareSigning = \runRoot mayAssets ov mAssets -> do
                 logEv "prepare"

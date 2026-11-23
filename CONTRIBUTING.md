@@ -198,7 +198,7 @@ hk run pre-commit          # exercise the pre-commit hook without committing
 
 ### Tests
 
-The test suite is a **tasty** harness under `test/` with domain modules (`test/Test/*.hs`) and a thin `test/Main.hs`. Fixtures live in `test/fixtures/`.
+The test suite is a **tasty** harness under `test/` with domain modules (`test/Test/*.hs`) and a thin `test/Main.hs`. Fixtures live in `test/fixtures/`. Each test process sets `TMPDIR` to a short directory of its own before any test runs and removes it when the run ends, so a test run leaves no run roots in your real temp root; a run killed without cleanup can leave behind only that one directory.
 
 Top-level tasty groups are **`Unit`** and **`Integration`** (isolation levels for coverage attribution):
 

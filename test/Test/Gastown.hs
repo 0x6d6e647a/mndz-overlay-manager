@@ -11,9 +11,9 @@ import Overlay.Version (parseEbuildVersion, renderPV)
 import System.Directory
   ( createDirectoryIfMissing,
     doesFileExist,
-    removePathForcibly,
   )
 import System.FilePath ((</>))
+import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
 import Test.Assert (assertEq, assertTrue)
 import Test.Support (mkTestApplyEnv, unusedReleaseOps, unusedVendorOps)
@@ -145,13 +145,11 @@ testCeilingOther =
     assertTrue "no success line" (not ("1.1.0 -> 1.2.1" `T.isInfixOf` err))
 
 testNoWrite :: IO ()
-testNoWrite = do
-  let root = "/tmp/gastown-gate-nowrite"
-      pkgDir = root </> "dev-util" </> "gastown"
+testNoWrite = withSystemTempDirectory "gastown-nowrite" $ \root -> do
+  let pkgDir = root </> "dev-util" </> "gastown"
       donor = pkgDir </> "gastown-1.1.0.ebuild"
       written = pkgDir </> "gastown-1.2.1.ebuild"
       key = mkPackageKey "dev-util" "gastown"
-  removePathForcibly root
   createDirectoryIfMissing True pkgDir
   TIO.writeFile donor seedBody
   before <- TIO.readFile donor
@@ -218,7 +216,6 @@ testNoWrite = do
   assertEq "donor unchanged" before after
   exists <- doesFileExist written
   assertEq "target ebuild absent" False exists
-  removePathForcibly root
 
 assertPrepared :: FilePath -> T.Text -> IO (T.Text, Maybe T.Text)
 assertPrepared dir body = do
@@ -235,12 +232,11 @@ assertRejected dir body = do
     Right _ -> assertFailure "expected the gate to hard-fail"
 
 withCopied :: String -> FilePath -> (FilePath -> IO ()) -> IO ()
-withCopied src name act = do
-  let dest = "/tmp/gastown-gate-" <> name
-  removePathForcibly dest
-  callProcess "cp" ["-a", fixture src, dest]
-  act dest
-  removePathForcibly dest
+withCopied src name act =
+  withSystemTempDirectory ("gastown-gate-" <> name) $ \tmp -> do
+    let dest = tmp </> "copy"
+    callProcess "cp" ["-a", fixture src, dest]
+    act dest
 
 rewriteFile :: FilePath -> (T.Text -> T.Text) -> IO ()
 rewriteFile path f = do

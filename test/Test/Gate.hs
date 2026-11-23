@@ -6,8 +6,8 @@ module Test.Gate (tests) where
 import CLI.Jobs (StepPriority (OrdinaryStep), newPackSlot, newReadyPool, releaseReadyStep, resumeCleanupStep, withPackPool, withPackSlot, withReadyStep)
 import Control.Concurrent (forkIO, newQSem, signalQSem, threadDelay, waitQSem)
 import Control.Concurrent.Async (concurrently, mapConcurrently, wait, withAsync)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Monad (forM_, when)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar)
+import Control.Monad (forM_, void, when)
 import Data.Aeson (Value (..), (.=))
 import Data.Aeson.KeyMap qualified as KM
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
@@ -482,10 +482,18 @@ testWaitStatuses :: IO ()
 testWaitStatuses = do
   seen <- newIORef []
   h <- newGateScheduler (baseCfg [codexKey, acpKey] (\k -> [codexKey | k == acpKey]) (const (pure passed)))
-  let statusReq k = (req k) {grStatus = \s -> modifyIORef' seen (++ [(k, s)])}
+  waiting <- newEmptyMVar
+  let statusReq k =
+        (req k)
+          { grStatus = \s -> do
+              modifyIORef' seen (++ [(k, s)])
+              when (s == "waiting at gate for dev-util/codex") (void (tryPutMVar waiting ()))
+          }
   done <- newEmptyMVar
   _ <- forkIO (ghGate h (statusReq acpKey) >>= putMVar done)
-  threadDelay 30000
+  -- The gate reports this status after registering its wait edge and before
+  -- it blocks, so the dependency is released only once the gate is waiting.
+  takeMVar waiting
   ghTerminal h codexKey
   _ <- takeMVar done
   got <- readIORef seen

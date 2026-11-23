@@ -384,13 +384,17 @@ testReadyOrder = do
   queued <- newChan
   order <- newChan
   release <- newEmptyMVar
+  started <- newEmptyMVar
   let metrics = noopMetrics {mEnabled = True, mSpanStart = \_ _ -> writeChan queued () >> pure (SpanId 0)}
   pool <- newReadyPool metrics 1
   let step key = withReadyStep pool (Just (key :: String))
       mark key priority = step key priority (writeChan order key)
   result <- race (threadDelay 5_000_000) $
-    withAsync (step "running" OrdinaryStep (takeMVar release)) $ \running -> do
+    withAsync (step "running" OrdinaryStep (putMVar started () >> takeMVar release)) $ \running -> do
       readChan queued
+      -- The span-start hook fires when a step is queued, not when it is
+      -- granted the slot, so wait until "running" really holds it.
+      takeMVar started
       withAsync (mark "oldest" OrdinaryStep) $ \oldest -> do
         readChan queued
         withAsync (mark "cancelled" UnlocksWork) $ \cancelled -> do

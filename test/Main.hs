@@ -1,6 +1,8 @@
 module Main (main) where
 
 import Control.Monad (unless)
+import System.Environment (setEnv)
+import System.IO.Temp (withSystemTempDirectory)
 import Test.Apply qualified as Apply
 import Test.Assets qualified as Assets
 import Test.AtomClosure qualified as AtomClosure
@@ -74,69 +76,76 @@ main = do
   priorityProbed <- Priority.takePriorityProbe
   unless (tookGpg || tookSsh || probed || priorityProbed) $ do
     Git.clearGitLocalEnv
-    defaultMain $
-      testGroup
-        "mndz-overlay-manager"
-        [ testGroup
-            "Unit"
-            [ Overlay.tests,
-              OverlayTree.tests,
-              OverlayWaves.tests,
-              AtomClosure.unitTests,
-              Config.tests,
-              CheckCache.tests,
-              GentooTree.tests,
-              ToolsContainer.tests,
-              Distfiles.tests,
-              DiskSpace.tests,
-              TempWorkspace.tests,
-              Policy.tests,
-              Pdm.tests,
-              Uv.tests,
-              Targets.tests,
-              Preflight.tests,
-              Priority.tests,
-              Assets.tests,
-              EbuildEdit.tests,
-              Gastown.tests,
-              Ssh.tests,
-              Gpg.tests,
-              Git.tests,
-              GitHubResilience.unitTests,
-              CLI.tests,
-              Lanes.unitTests,
-              Progress.unitTests,
-              Apply.unitTests,
-              Materialize.unitTests,
-              Ensure.unitTests,
-              Md5Cache.unitTests,
-              Metrics.unitTests,
-              Ecosystems.unitTests,
-              CheckPlan.unitTests,
-              CaddyAnalyzer.unitTests,
-              SmokePlan.tests,
-              SmokeImage.tests,
-              SmokeCheck.tests,
-              SmokeCompileCache.tests,
-              SmokeContainer.tests,
-              SmokeDefinitions.tests,
-              Properties.tests
-            ],
-          testGroup
-            "Integration"
-            [ Lanes.integrationTests,
-              Progress.integrationTests,
-              Apply.integrationTests,
-              Materialize.integrationTests,
-              Md5Cache.integrationTests,
-              Ecosystems.integrationTests,
-              CheckPlan.integrationTests,
-              CaddyAnalyzer.integrationTests,
-              GitHubResilience.integrationTests,
-              Waves.integrationTests,
-              SmokeRun.tests,
-              Gate.tests,
-              GatedPublish.tests,
-              Held.tests
-            ]
-        ]
+    -- One short temp root per test process, set before any test runs. Run
+    -- roots, fixtures, and agent sockets land here instead of the real
+    -- temp root, and the directory is removed when the suite exits. The
+    -- name stays short so AF_UNIX agent socket paths stay under the limit.
+    -- Re-entered probe processes never reach this branch.
+    withSystemTempDirectory "omt" $ \procTmp -> do
+      setEnv "TMPDIR" procTmp
+      defaultMain $
+        testGroup
+          "mndz-overlay-manager"
+          [ testGroup
+              "Unit"
+              [ Overlay.tests,
+                OverlayTree.tests,
+                OverlayWaves.tests,
+                AtomClosure.unitTests,
+                Config.tests,
+                CheckCache.tests,
+                GentooTree.tests,
+                ToolsContainer.tests,
+                Distfiles.tests,
+                DiskSpace.tests,
+                TempWorkspace.tests,
+                Policy.tests,
+                Pdm.tests,
+                Uv.tests,
+                Targets.tests,
+                Preflight.tests,
+                Priority.tests,
+                Assets.tests,
+                EbuildEdit.tests,
+                Gastown.tests,
+                Ssh.tests,
+                Gpg.tests,
+                Git.tests,
+                GitHubResilience.unitTests,
+                CLI.tests,
+                Lanes.unitTests,
+                Progress.unitTests,
+                Apply.unitTests,
+                Materialize.unitTests,
+                Ensure.unitTests,
+                Md5Cache.unitTests,
+                Metrics.unitTests,
+                Ecosystems.unitTests,
+                CheckPlan.unitTests,
+                CaddyAnalyzer.unitTests,
+                SmokePlan.tests,
+                SmokeImage.tests,
+                SmokeCheck.tests,
+                SmokeCompileCache.tests,
+                SmokeContainer.tests,
+                SmokeDefinitions.tests,
+                Properties.tests
+              ],
+            testGroup
+              "Integration"
+              [ Lanes.integrationTests,
+                Progress.integrationTests,
+                Apply.integrationTests,
+                Materialize.integrationTests,
+                Md5Cache.integrationTests,
+                Ecosystems.integrationTests,
+                CheckPlan.integrationTests,
+                CaddyAnalyzer.integrationTests,
+                GitHubResilience.integrationTests,
+                Waves.integrationTests,
+                SmokeRun.tests,
+                Gate.tests,
+                GatedPublish.tests,
+                Held.tests
+              ]
+          ]
