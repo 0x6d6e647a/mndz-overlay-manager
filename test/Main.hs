@@ -46,7 +46,7 @@ import Test.SmokePlan qualified as SmokePlan
 import Test.SmokeRun qualified as SmokeRun
 import Test.Ssh qualified as Ssh
 import Test.Targets qualified as Targets
-import Test.Tasty (defaultMain, testGroup)
+import Test.Tasty (Timeout (..), adjustOption, defaultMain, mkTimeout, testGroup)
 import Test.TempWorkspace qualified as TempWorkspace
 import Test.ToolsContainer qualified as ToolsContainer
 import Test.Uv qualified as Uv
@@ -68,6 +68,19 @@ import Update.SshAgent (takeSshSessionSupervisor)
 -- attribution can run: cabal test all --test-options='-p Unit'
 -- (and likewise for Integration / full suite for Overall).
 
+-- Hang backstop: every test is bounded by this many seconds unless the run
+-- sets its own timeout. It is about 20 times the slowest legitimate test, so a
+-- loaded machine does not trip it, while a test that never finishes fails by
+-- name after one minute instead of stalling the gate.
+defaultTestTimeoutSeconds :: Integer
+defaultTestTimeoutSeconds = 60
+
+-- Replace only tasty's "no timeout" default. An explicit @--timeout@ or
+-- @TASTY_TIMEOUT@ is parsed first and passes through unchanged.
+withDefaultTimeout :: Timeout -> Timeout
+withDefaultTimeout NoTimeout = mkTimeout (defaultTestTimeoutSeconds * 1000000)
+withDefaultTimeout explicit = explicit
+
 main :: IO ()
 main = do
   tookGpg <- takeGpgSessionSupervisor
@@ -84,68 +97,69 @@ main = do
     withSystemTempDirectory "omt" $ \procTmp -> do
       setEnv "TMPDIR" procTmp
       defaultMain $
-        testGroup
-          "mndz-overlay-manager"
-          [ testGroup
-              "Unit"
-              [ Overlay.tests,
-                OverlayTree.tests,
-                OverlayWaves.tests,
-                AtomClosure.unitTests,
-                Config.tests,
-                CheckCache.tests,
-                GentooTree.tests,
-                ToolsContainer.tests,
-                Distfiles.tests,
-                DiskSpace.tests,
-                TempWorkspace.tests,
-                Policy.tests,
-                Pdm.tests,
-                Uv.tests,
-                Targets.tests,
-                Preflight.tests,
-                Priority.tests,
-                Assets.tests,
-                EbuildEdit.tests,
-                Gastown.tests,
-                Ssh.tests,
-                Gpg.tests,
-                Git.tests,
-                GitHubResilience.unitTests,
-                CLI.tests,
-                Lanes.unitTests,
-                Progress.unitTests,
-                Apply.unitTests,
-                Materialize.unitTests,
-                Ensure.unitTests,
-                Md5Cache.unitTests,
-                Metrics.unitTests,
-                Ecosystems.unitTests,
-                CheckPlan.unitTests,
-                CaddyAnalyzer.unitTests,
-                SmokePlan.tests,
-                SmokeImage.tests,
-                SmokeCheck.tests,
-                SmokeCompileCache.tests,
-                SmokeContainer.tests,
-                SmokeDefinitions.tests,
-                Properties.tests
-              ],
-            testGroup
-              "Integration"
-              [ Lanes.integrationTests,
-                Progress.integrationTests,
-                Apply.integrationTests,
-                Materialize.integrationTests,
-                Md5Cache.integrationTests,
-                Ecosystems.integrationTests,
-                CheckPlan.integrationTests,
-                CaddyAnalyzer.integrationTests,
-                GitHubResilience.integrationTests,
-                Waves.integrationTests,
-                SmokeRun.tests,
-                Gate.tests,
-                GatedPublish.tests,
-                Held.tests
-              ]
-          ]
+        adjustOption withDefaultTimeout $
+          testGroup
+            "mndz-overlay-manager"
+            [ testGroup
+                "Unit"
+                [ Overlay.tests,
+                  OverlayTree.tests,
+                  OverlayWaves.tests,
+                  AtomClosure.unitTests,
+                  Config.tests,
+                  CheckCache.tests,
+                  GentooTree.tests,
+                  ToolsContainer.tests,
+                  Distfiles.tests,
+                  DiskSpace.tests,
+                  TempWorkspace.tests,
+                  Policy.tests,
+                  Pdm.tests,
+                  Uv.tests,
+                  Targets.tests,
+                  Preflight.tests,
+                  Priority.tests,
+                  Assets.tests,
+                  EbuildEdit.tests,
+                  Gastown.tests,
+                  Ssh.tests,
+                  Gpg.tests,
+                  Git.tests,
+                  GitHubResilience.unitTests,
+                  CLI.tests,
+                  Lanes.unitTests,
+                  Progress.unitTests,
+                  Apply.unitTests,
+                  Materialize.unitTests,
+                  Ensure.unitTests,
+                  Md5Cache.unitTests,
+                  Metrics.unitTests,
+                  Ecosystems.unitTests,
+                  CheckPlan.unitTests,
+                  CaddyAnalyzer.unitTests,
+                  SmokePlan.tests,
+                  SmokeImage.tests,
+                  SmokeCheck.tests,
+                  SmokeCompileCache.tests,
+                  SmokeContainer.tests,
+                  SmokeDefinitions.tests,
+                  Properties.tests
+                ],
+              testGroup
+                "Integration"
+                [ Lanes.integrationTests,
+                  Progress.integrationTests,
+                  Apply.integrationTests,
+                  Materialize.integrationTests,
+                  Md5Cache.integrationTests,
+                  Ecosystems.integrationTests,
+                  CheckPlan.integrationTests,
+                  CaddyAnalyzer.integrationTests,
+                  GitHubResilience.integrationTests,
+                  Waves.integrationTests,
+                  SmokeRun.tests,
+                  Gate.tests,
+                  GatedPublish.tests,
+                  Held.tests
+                ]
+            ]

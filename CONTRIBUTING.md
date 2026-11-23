@@ -153,6 +153,8 @@ A failure of that gate is the `coverage-dev` binary. Rerun one test on the same 
 ./scripts/with-flavor coverage-dev -- test all --test-options='-p Overlay +RTS -xc'
 ```
 
+Every test is bounded by a **60 s per-test timeout** by default, so a test that never finishes fails the gate instead of stalling it. The failure reads `Timed out after 60s`, names the test, and prints a `-p` pattern to rerun it. The bound comes from the test binary, so it applies to all three coverage runs and to `just test`. To change it for one run, set `TASTY_TIMEOUT=<value>` (for example `TASTY_TIMEOUT=5m`) or pass `--test-options='--timeout=<value>'`; an explicit value replaces the default.
+
 `+RTS -xc` is not a default runtime flag. It needs the debug info and stack-provenance options coverage-dev already sets. Gate HPC percentages are from this unoptimized build; numeric floors are not enforced, and `just coverage-release` regenerates an optimized report when you want one.
 
 **Phase 1:** the coverage step fails only if instrumented tests fail or required reports cannot be produced. **Numeric coverage floors / ratchet baselines are not enforced yet** (measure first; floors are a follow-up once summary numbers exist).
@@ -221,6 +223,15 @@ Smoke tests (`Test.SmokePlan`, `Test.SmokeImage`, `Test.SmokeContainer`, `Test.S
 
 Tasty’s `-p` / `--pattern` accepts a pattern over test names (see [tasty’s pattern syntax](https://github.com/UnkindPartition/tasty#patterns)). `just test <pattern>` passes that pattern through. Prefer `just coverage` or full `just check` before shipping; uninstrumented filters are for local iteration.
 
+Every test has a **60 s timeout** by default (set once in `test/Main.hs`, so it holds for `just test`, `just coverage`, `just check`, and a direct `cabal test`). A test that exceeds it fails with `Timed out after 60s`, is named in the output, and makes the run exit non-zero; the other tests keep running. Override it for one run, for example when debugging under `+RTS -xc` or a debugger, with the environment variable or the tasty option; an explicit value wins over the default:
+
+```bash
+TASTY_TIMEOUT=5m just test Overlay                                   # longer, via environment
+./scripts/with-flavor dev -- test all --test-options='--timeout=1s'  # shorter, via option
+```
+
+Rerun a timed-out test like any failing gate test: `just coverage <pattern>`.
+
 ### Coverage reports
 
 | Artifact | Path |
@@ -249,7 +260,7 @@ Generated coverage output is **gitignored** — do not commit HTML, `.tix`, or s
 | `missing project tool: .tools/bin/...` | Run `./scripts/install-dev-tools` (or `just init` if hooks are also missing). `just check` does not install tools |
 | ormolu wants a reformat | `just format` or `.tools/bin/ormolu --mode inplace path/to/File.hs` (`just format` does not stage) |
 | tests / build fail | Fix compile/test errors; `just test` or `just coverage` locally |
-| coverage gate fails | The binary is coverage-dev. Rerun `just coverage <pattern>`. For a stack dump, see the `+RTS -xc` example above |
+| coverage gate fails | The binary is coverage-dev. Rerun `just coverage <pattern>`. For a stack dump, see the `+RTS -xc` example above. A `Timed out after 60s` failure names the hung test: rerun it with `just coverage <pattern>`, and use `TASTY_TIMEOUT=<value>` to change the 60 s default for that run |
 | coverage report missing / script error | Ensure `hpc` is on PATH (ships with GHC); inspect `scripts/coverage` output; confirm `.tix` under `dist/coverage-dev/.../hpc/vanilla/tix/` |
 | hlint hints | Apply suggestions or adjust code; default hlint must be clean |
 | stan observations | Fix code; update `.stan.toml` only with intent (baseline excludes are deliberate) |
