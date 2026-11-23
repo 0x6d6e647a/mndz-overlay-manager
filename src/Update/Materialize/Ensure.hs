@@ -41,6 +41,14 @@ where
 
 import Control.Applicative ((<|>))
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
+import Control.Exception
+  ( SomeAsyncException,
+    SomeException,
+    catch,
+    displayException,
+    fromException,
+    throwIO,
+  )
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.Text (Text)
@@ -287,31 +295,44 @@ ensureMaterializeImage ::
 ensureMaterializeImage lock cfg needed
   | floorsIsEmpty needed = pure (Right EnsureSkipped)
   | otherwise =
-      case ecOverrideTag cfg of
-        Just tag -> inspectOnly cfg tag needed
-        Nothing -> ensureDefault lock cfg needed
+      ensureNeverRaises $
+        case ecOverrideTag cfg of
+          Just tag -> inspectOnly cfg tag needed
+          Nothing -> ensureDefault lock cfg needed
+
+-- | Report a synchronous exception raised while ensuring (for example
+-- @docker@ cannot be started) as a failed ensure. Asynchronous exceptions
+-- (interrupts, cancellation) are rethrown unchanged.
+ensureNeverRaises :: IO (Either Text a) -> IO (Either Text a)
+ensureNeverRaises action = action `catch` failedEnsure
+  where
+    failedEnsure :: SomeException -> IO (Either Text a)
+    failedEnsure e = case fromException e :: Maybe SomeAsyncException of
+      Just _ -> throwIO e
+      Nothing -> pure (Left (ensureFailedMessage (T.pack (displayException e))))
 
 -- | Reuse a compatible image for node-gyp's own materialization. A cold
 -- build uses a separate tag and sidecar so the final image can still be
 -- ensured against the updated overlay.
 ensureNodeGypBootstrap :: TreeLock -> EnsureConfig -> NeededFloors -> IO (Either Text String)
 ensureNodeGypBootstrap lock cfg needed =
-  case ecOverrideTag cfg of
-    Just tag -> fmap (fmap (const tag)) (inspectOnly cfg tag needed)
-    Nothing -> do
-      current <- inspectImageId (ecRun cfg) defaultMaterializeImage
-      side <- readSidecar (ecSidecarDir cfg)
-      case (current, side) of
-        (Right iid, Just recorded)
-          | T.unpack (isId recorded) == iid,
-            isGenerator recorded == materializeGeneratorId,
-            floorsSatisfy (isSatisfies recorded) needed ->
-              pure (Right defaultMaterializeImage)
-        _ -> do
-          let tag = "mndz-overlay-manager/materialize-node-gyp:local"
-          previous <- newMVar Nothing
-          let bootstrap = cfg {ecSidecarDir = ecSidecarDir cfg </> "node-gyp-bootstrap", ecPrevImageId = previous}
-          fmap (fmap (const tag)) (ensureDefaultTag tag lock bootstrap needed)
+  ensureNeverRaises $
+    case ecOverrideTag cfg of
+      Just tag -> fmap (fmap (const tag)) (inspectOnly cfg tag needed)
+      Nothing -> do
+        current <- inspectImageId (ecRun cfg) defaultMaterializeImage
+        side <- readSidecar (ecSidecarDir cfg)
+        case (current, side) of
+          (Right iid, Just recorded)
+            | T.unpack (isId recorded) == iid,
+              isGenerator recorded == materializeGeneratorId,
+              floorsSatisfy (isSatisfies recorded) needed ->
+                pure (Right defaultMaterializeImage)
+          _ -> do
+            let tag = "mndz-overlay-manager/materialize-node-gyp:local"
+            previous <- newMVar Nothing
+            let bootstrap = cfg {ecSidecarDir = ecSidecarDir cfg </> "node-gyp-bootstrap", ecPrevImageId = previous}
+            fmap (fmap (const tag)) (ensureDefaultTag tag lock bootstrap needed)
 
 inspectOnly ::
   EnsureConfig ->

@@ -34,7 +34,7 @@ import CLI.Progress
     ProgressConfig,
     withMultiProgress,
   )
-import Control.Concurrent.Async (mapConcurrently_, wait, withAsync)
+import Control.Concurrent.Async (concurrently_, mapConcurrently_)
 import Control.Concurrent.Chan (newChan, readChan, writeChan)
 import Control.Concurrent.MVar (MVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryTakeMVar)
 import Control.Concurrent.STM (atomically, check, modifyTVar', newTVarIO, readTVar)
@@ -696,10 +696,12 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
                     releaseImageWaiters
                     for_ ensureWork $ \(entry, work) -> writeChan chan (RunPackage entry work)
       inherit <- captureSpanContext (mhMetrics mh)
+      -- An exception on either side cancels the other and reaches the caller,
+      -- so a dead ensure thread cannot leave the workers waiting.
       withPackPool (aePackSlot baseEnv) pool $
-        withAsync (inherit runEnsure) $ \ea -> do
-          mapConcurrently_ (const (inherit worker)) [1 .. panelCount]
-          wait ea
+        concurrently_
+          (inherit runEnsure)
+          (mapConcurrently_ (const (inherit worker)) [1 .. panelCount])
       readIORef outcomesRef
 
 runDelayedGitMvFiles ::

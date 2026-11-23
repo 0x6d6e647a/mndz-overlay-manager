@@ -4,6 +4,7 @@
 -- | Unit coverage for materialize-image floors, sidecar, recipe, and ensure IO.
 module Test.Ensure (unitTests) where
 
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (modifyMVar_, newMVar)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as B8
@@ -21,6 +22,7 @@ import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
+import System.Timeout (timeout)
 import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse, fakeResponseHeaders)
 import Test.Tasty (TestTree, testGroup)
@@ -164,6 +166,8 @@ unitTests =
       testCase "unmapped uname hard-fails without docker build" testUnmappedDefaultNoBuild,
       testCase "override on unmapped uname skips generate" testOverrideUnmappedNoBuild,
       testCase "override missing hard-fails without build" testOverrideMissingNoBuild,
+      testCase "a raising command runner is a failed ensure" testRaisingRunnerIsFailedEnsure,
+      testCase "an asynchronous exception is not a failed ensure" testAsyncExceptionNotFailedEnsure,
       testCase "fake build records union satisfies" testFakeBuildRecordsUnion,
       testCase "parse docker info overlay2 and snapshotter sockets" testParseDockerInfoFixtures,
       testCase "parse containerd dump root and root_path" testParseContainerdDump,
@@ -1987,6 +1991,57 @@ testOverrideMissingNoBuild =
     assertTrue
       "helper names tag"
       (T.pack tag `T.isInfixOf` overrideUnusableMessage tag)
+
+-- | A command runner that raises instead of returning a result (for example
+-- @docker@ cannot be started) is a failed ensure, never an uncaught exception.
+testRaisingRunnerIsFailedEnsure :: IO ()
+testRaisingRunnerIsFailedEnsure =
+  withSystemTempDirectory "om-ensure-raise" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        sidecar = tmp </> "side"
+        errText = "cannot start docker"
+    createDirectoryIfMissing True overlay
+    builds <- mkLogRef
+    fake <- mkFakeDocker False "" builds
+    base <- mkCfg overlay sidecar fake plentyDisk Nothing
+    let raising = base {ecRun = \_ -> ioError (userError errText)}
+        overridden = raising {ecOverrideTag = Just "example/materialize:ci"}
+    lock <- newTreeLock
+    ensureMaterializeImage lock raising neededGo
+      >>= assertRaisedEnsure "default tag" errText
+    ensureMaterializeImage lock overridden neededGo
+      >>= assertRaisedEnsure "override tag" errText
+    ensureNodeGypBootstrap lock raising neededGo
+      >>= assertRaisedEnsure "node-gyp bootstrap" errText
+  where
+    assertRaisedEnsure :: String -> String -> Either T.Text a -> IO ()
+    assertRaisedEnsure label errText = \case
+      Left msg -> do
+        assertTrue
+          (label <> ": ensure failure prefix")
+          ("failed to ensure materialize image:" `T.isPrefixOf` msg)
+        assertTrue
+          (label <> ": carries the error text")
+          (T.pack errText `T.isInfixOf` msg)
+      Right _ -> assertFailure (label <> ": expected a failed ensure")
+
+-- | Cutting an ensure short is not a failed ensure: the asynchronous exception
+-- reaches the caller and no @Left@ is produced.
+testAsyncExceptionNotFailedEnsure :: IO ()
+testAsyncExceptionNotFailedEnsure =
+  withSystemTempDirectory "om-ensure-async" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        sidecar = tmp </> "side"
+    createDirectoryIfMissing True overlay
+    builds <- mkLogRef
+    fake <- mkFakeDocker False "" builds
+    base <- mkCfg overlay sidecar fake plentyDisk Nothing
+    let blocking = base {ecRun = \_ -> threadDelay 60000000 >> pure (okResult "")}
+    lock <- newTreeLock
+    cut <- timeout 100000 (ensureMaterializeImage lock blocking neededGo)
+    assertTrue "timed out, not converted to a result" (isNothing cut)
+    cutGyp <- timeout 100000 (ensureNodeGypBootstrap lock blocking neededGo)
+    assertTrue "node-gyp bootstrap timed out, not converted" (isNothing cutGyp)
 
 testFakeBuildRecordsUnion :: IO ()
 testFakeBuildRecordsUnion =

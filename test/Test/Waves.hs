@@ -19,10 +19,11 @@ import Control.Concurrent.MVar
     takeMVar,
     tryPutMVar,
   )
+import Control.Exception (IOException, try)
 import Control.Monad (forM_, void, when)
 import Data.ByteString qualified as BS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (elemIndex, sort)
+import Data.List (elemIndex, isInfixOf, sort)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
@@ -144,6 +145,12 @@ integrationTests =
       testCase
         "bun-bin gate passes while ensure fails: commit after the gate"
         testBunGatePassEnsureFails,
+      testCase
+        "delayed bun-bin commit raises: update ends with the error"
+        testDelayedCommitRaisesEndsUpdate,
+      testCase
+        "image ensure raises: update ends with the error"
+        testEnsureRaisesEndsUpdate,
       testCase
         "bun-bin gate fails: no commit, consumer names bun-bin"
         testBunGateFails,
@@ -866,6 +873,64 @@ testBunGatePassEnsureFails =
         assertTrue "bun-bin committed" (any (\case ApplySuccess k _ _ -> k == bunKey; _ -> False) (usrOutcomes res))
         events <- readIORef ev
         assertEq "gate before commit" ["gate dev-lang/bun-bin", "commit dev-lang/bun-bin: 1.2.0"] (take 2 events)
+
+-- | Run the bun-bin and ralph-tui update with @deps@ and require that the
+-- injected @userError@ reaches the caller promptly. A hang is a failure.
+assertUpdateEndsWithError :: String -> UpdateSpineDeps -> [PackageEntry] -> [Ebuild] -> IO ()
+assertUpdateEndsWithError injected deps entries ebuilds = do
+  outcome <-
+    race
+      (threadDelay 20000000)
+      (try @IOException (runUpdatePhases deps entries ebuilds entries))
+  case outcome of
+    Left () -> assertFailure "update hung: the injected exception did not end the update"
+    Right (Left err) ->
+      assertTrue
+        "the injected error reached the caller"
+        (injected `isInfixOf` show err)
+    Right (Right _) -> assertFailure "expected the injected exception, got a result"
+
+-- | The delayed bun-bin signed commit raises while ralph-tui waits on the
+-- image: the exception ends the update instead of leaving it waiting.
+testDelayedCommitRaisesEndsUpdate :: IO ()
+testDelayedCommitRaisesEndsUpdate =
+  withSystemTempDirectory "om-wave-commit-raises" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        assets = tmp </> "assets"
+        dist = tmp </> "dist"
+        injected = "injected delayed commit failure"
+        raisingGit =
+          cleanGit
+            { goAddAndCommit = \_ paths _ ->
+                if any ("bun-bin" `isInfixOf`) paths
+                  then ioError (userError injected)
+                  else pure (Right ())
+            }
+    bunPath <- seedBunBin overlay "1.1.0"
+    ralphPath <- seedRalph overlay
+    initGitDir assets
+    createDirectoryIfMissing True dist
+    let (entries, ebuilds) = mkEntries bunPath ralphPath
+    deps <- baseSpine overlay assets dist raisingGit releaseMissing 2 preflightOk
+    assertUpdateEndsWithError injected deps entries ebuilds
+
+-- | The image ensure raises (a dependency that breaks its contract) while
+-- ralph-tui waits on it: the exception ends the update.
+testEnsureRaisesEndsUpdate :: IO ()
+testEnsureRaisesEndsUpdate =
+  withSystemTempDirectory "om-wave-ensure-raises" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        assets = tmp </> "assets"
+        dist = tmp </> "dist"
+        injected = "injected ensure failure"
+    bunPath <- seedBunBin overlay "1.1.0"
+    ralphPath <- seedRalph overlay
+    initGitDir assets
+    createDirectoryIfMissing True dist
+    let (entries, ebuilds) = mkEntries bunPath ralphPath
+    deps0 <- baseSpine overlay assets dist cleanGit releaseMissing 2 preflightOk
+    let deps = deps0 {usdEnsureImage = \_ _ -> ioError (userError injected)}
+    assertUpdateEndsWithError injected deps entries ebuilds
 
 testBunGateFails :: IO ()
 testBunGateFails =
