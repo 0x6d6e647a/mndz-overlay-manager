@@ -5,31 +5,36 @@ module Test.Waves (integrationTests) where
 
 import CLI.Jobs (newWorkBudget)
 import CLI.Parser (ColorMode (..))
-import CLI.Progress (ProgressConfig, mkProgressConfig)
+import CLI.Progress (ProgressConfig (pcMetrics), mkProgressConfig)
 import Colog (LogAction (..))
 import Config.Types (CheckCacheTtl (..))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (cancel, poll, race, wait, withAsync)
 import Control.Concurrent.Chan (newChan, readChan, writeChan)
 import Control.Concurrent.MVar
-  ( modifyMVar_,
+  ( isEmptyMVar,
+    modifyMVar_,
     newEmptyMVar,
     newMVar,
     putMVar,
+    readMVar,
     takeMVar,
     tryPutMVar,
   )
-import Control.Exception (IOException, try)
+import Control.Exception (IOException, finally, try)
 import Control.Monad (forM_, void, when)
+import Data.Aeson ((.=))
 import Data.ByteString qualified as BS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (elemIndex, isInfixOf, sort)
+import Data.Maybe (isJust)
+import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
 import Logging.Bootstrap (mkLogHold)
 import Metrics.Container (productionCgroupRoots)
-import Metrics.Core (noopMetrics)
+import Metrics.Core (Metrics (..), noopMetrics)
 import Network.HTTP.Client (newManager)
 import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Overlay.Types (Ebuild (..))
@@ -43,6 +48,7 @@ import System.Directory
   ( createDirectoryIfMissing,
     doesDirectoryExist,
     doesFileExist,
+    removePathForcibly,
     renameFile,
   )
 import System.Exit (ExitCode (..))
@@ -63,6 +69,7 @@ import Update.Assets.Layout (depsTarballName)
 import Update.Assets.Release
   ( ReleaseAsset (..),
     ReleaseInfo (..),
+    ReleaseMeta (rmTag),
     ReleaseOps (..),
   )
 import Update.Cargo.Msrv (CargoTomlFetch (..))
@@ -73,8 +80,8 @@ import Update.CheckCache
     openCheckCache,
   )
 import Update.Deps.Plan (BunProbe, DepsPlanOps (..), minimumBunProbe)
-import Update.DiskSpace (DiskSpaceProbe (..))
-import Update.Gate (GateFailure (..), GateHandle (..), GateRequest (..), GateResult (..), passThroughGate)
+import Update.DiskSpace (DiskSpaceProbe (..), MaterializeClass (FullNpmBun), directoryTreeBytes, estimateNeedBytes, resolveTempRoot)
+import Update.Gate (GateConfig (..), GateFailure (..), GateHandle (..), GateRequest (..), GateResult (..), GateWait (..), md5CacheDependencies, md5CacheEntryPath, newGateScheduler, passThroughGate)
 import Update.Gate.Session (GateSessionCfg (..), withGateSession)
 import Update.Git (GitOps (..), UpstreamSync (..))
 import Update.GitHub (newGitHubLatch)
@@ -89,7 +96,7 @@ import Update.GpgAgent
   )
 import Update.Held (HeldReason (..))
 import Update.Materialize (EnsureOutcome (..), NeededFloors (..))
-import Update.Md5Cache (EgencacheRequest (erJobs))
+import Update.Md5Cache (EgencacheRequest (erAtoms, erJobs))
 import Update.OverlayTree (TreeLock, withNewTreeLock)
 import Update.Preflight (AssetsPreflight (..))
 import Update.Process
@@ -99,6 +106,7 @@ import Update.Process
     ProcessResult (..),
     productionCommandRunner,
   )
+import Update.Process.Docker (resolveMaterializeImage)
 import Update.Runtime.Ceilings (RuntimeCeilings (..))
 import Update.Spine
   ( UpdateSpineDeps (..),
@@ -106,7 +114,7 @@ import Update.Spine
     runUpdatePhases,
   )
 import Update.SshAgent (SshAgentOps (..))
-import Update.TempWorkspace (newRunId)
+import Update.TempWorkspace (newRunId, runRootPath)
 import Update.Types
   ( ApplyOutcome (..),
     EcosystemSpec (..),
@@ -241,6 +249,9 @@ integrationTests =
       testCase
         "warm full-path node-gyp prepares with two slots before final ensure"
         (testNodeGypImageStages 2 EnsureSkipped),
+      testCase "node-gyp disk admission with ample space" (testBootstrapDiskAdmission BootstrapAmple),
+      testCase "node-gyp disk admission stalls on the image dependency chain" (testBootstrapDiskAdmission BootstrapStall),
+      testCase "node-gyp disk admission recovers after independent cleanup" (testBootstrapDiskAdmission BootstrapRecovery),
       testCase
         "leftover node-gyp dirt fails ralph without ensure"
         testDirtyNodeGypFailsRalph
@@ -2229,6 +2240,254 @@ testNodeGypImageStages jobs finalImage = withSystemTempDirectory "om-node-gyp-bo
     "provider publishes before final image can fetch its distfile"
     ["bootstrap", "materialize", "publish", "final"]
     =<< readIORef events
+
+data BootstrapDiskCase = BootstrapAmple | BootstrapStall | BootstrapRecovery
+  deriving (Eq)
+
+testBootstrapDiskAdmission :: BootstrapDiskCase -> IO ()
+testBootstrapDiskAdmission scenario = withSystemTempDirectory "om-bootstrap-disk" $ \tmp -> do
+  tempRoot <- resolveTempRoot
+  finalImage <- resolveMaterializeImage
+  runId <- newRunId
+  let overlay = tmp </> "ov"
+      assets = tmp </> "assets"
+      dist = tmp </> "dist"
+      workspace = runRootPath tempRoot runId
+      holder = mkPackageKey "dev-util" "openspec"
+      consumer = mkPackageKey "dev-util" "rulesync"
+      independent = mkPackageKey "dev-util" "codex-acp"
+      nodeGyp = mkPackageKey "dev-build" "node-gyp"
+      packageDir root = (root </>) . T.unpack . unPackageKey
+      old = "13.0.0"
+      new = "13.1.0"
+      ample = 100 * 1024 * 1024 * 1024
+      demand = estimateNeedBytes FullNpmBun Nothing
+      shortage = demand - 1
+      recovery = scenario == BootstrapRecovery
+      stalled = scenario == BootstrapStall
+      archiveBytes = BS.pack [253, 55, 122, 88, 90, 0]
+      archiveSize = fromIntegral (BS.length archiveBytes)
+      reuseTag pn = pn <> "-" <> new
+      seed cat pn extra = do
+        let dir = overlay </> T.unpack cat </> T.unpack pn
+            path = dir </> T.unpack (pn <> "-" <> old <> ".ebuild")
+        createDirectoryIfMissing True dir
+        TIO.writeFile path $
+          "EAPI=8\nKEYWORDS=\"~amd64\"\nBDEPEND=\">=net-libs/nodejs-22.0.0[npm]\"\n"
+            <> "SRC_URI=\"https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/"
+            <> pn
+            <> "-${PV}/"
+            <> pn
+            <> "-${PV}-deps.tar.xz\"\n"
+            <> extra
+        writeMatchingCachesForPackage overlay cat pn dir
+        pure (Ebuild cat pn old path)
+  ebuilds <-
+    sequence
+      [ seed "dev-build" "node-gyp" "",
+        seed "dev-util" "openspec" "RDEPEND=\"dev-util/rulesync\"\n",
+        seed "dev-util" "rulesync" "",
+        seed "dev-util" "codex-acp" ""
+      ]
+  initGitDir assets
+  createDirectoryIfMissing True dist
+  holderWaiting <- newEmptyMVar
+  independentReady <- newEmptyMVar
+  diskWaiting <- newEmptyMVar
+  armed <- newIORef False
+  samples <- newIORef []
+  events <- newIORef ([] :: [String])
+  let note event = atomicModifyIORef' events (\seen -> (seen <> [event], ()))
+      result out = pure ProcessResult {prExitCode = ExitSuccess, prStdout = out, prStderr = ""}
+      docker request = case prMode request of
+        ExecCmd "docker" ("create" : args) -> do
+          if "ci/bootstrap:node" `elem` args
+            then do
+              when recovery $
+                assertEq "independent staging cleaned before node-gyp starts" False
+                  =<< doesDirectoryExist (packageDir workspace independent)
+              note "node-gyp starts"
+            else do
+              assertTrue "uses final image" (finalImage `elem` args)
+              note "consumer starts"
+          result "container-id\n"
+        ExecCmd "docker" ("inspect" : _) -> result "true\n"
+        ExecCmd "docker" args
+          | "node" `elem` args && "--version" `elem` args -> result "v22.12.0\n"
+          | "pack" `elem` args,
+            work : _ <- drop 1 (dropWhile (/= "--pack-destination") args) ->
+              BS.writeFile (work </> "fixture.tgz") "fixture" >> result ""
+          | archive : _ <- drop 1 (dropWhile (/= "-cJf") args) ->
+              BS.writeFile archive archiveBytes >> result ""
+        _ -> result ""
+      release =
+        releaseMissing
+          { roGetReleaseByTag = \_ _ tag ->
+              pure . Right $
+                if tag `elem` map reuseTag ["openspec", "codex-acp"]
+                  then Just (ReleaseInfo 1 tag [ReleaseAsset (tag <> "-deps.tar.xz") "https://example.test/asset" (Just archiveSize)])
+                  else Nothing,
+            roDownloadAsset = \_ dest -> BS.writeFile dest archiveBytes >> pure (Right ()),
+            roCreateReleaseWithAssets = \meta _ -> do
+              when (rmTag meta == reuseTag "node-gyp") (note "node-gyp publishes")
+              pure (Right ())
+          }
+      disk =
+        DiskSpaceProbe
+          { dspDeviceId = \path -> pure (Right (if path == tempRoot then 1 else 2)),
+            dspFreeBytes = \path -> do
+              constrained <- readIORef armed
+              if path /= tempRoot
+                then pure (Right ample)
+                else do
+                  stillStaged <- doesDirectoryExist (packageDir workspace independent)
+                  let free
+                        | constrained && (stalled || (recovery && stillStaged)) = shortage
+                        | constrained && recovery = shortage + archiveSize
+                        | otherwise = ample
+                  atomicModifyIORef' samples (\seen -> ((constrained, free) : seen, ()))
+                  pure (Right free)
+          }
+      metrics =
+        noopMetrics
+          { mEnabled = True,
+            mSpanStart = \name attrs -> do
+              when
+                (name == "slot.wait" && ("kind" .= ("disk" :: T.Text)) `elem` attrs && ("package" .= unPackageKey nodeGyp) `elem` attrs)
+                ( do
+                    firstWait <- isEmptyMVar diskWaiting
+                    when firstWait $ do
+                      assertTrue "disk wait observes the shortage" (("capacity" .= shortage) `elem` attrs)
+                      note "node-gyp yields for disk"
+                      putMVar diskWaiting ()
+                )
+              mSpanStart noopMetrics name attrs
+          }
+      cachePath key pv =
+        maybe (fail "invalid fixture cache path") pure (md5CacheEntryPath overlay key pv)
+      makeGate keys = do
+        gate <-
+          newGateScheduler
+            GateConfig
+              { gcSelected = Set.fromList keys,
+                gcDependencies = \req -> md5CacheDependencies <$> (cachePath (grKey req) (grPv req) >>= TIO.readFile),
+                gcReady = pure (Right ()),
+                gcRun = \req -> do
+                  when (recovery && grKey req == independent) $ do
+                    assertEq "independent staging can cover the shortage" (Right archiveSize)
+                      =<< directoryTreeBytes (packageDir workspace independent)
+                    putMVar independentReady ()
+                    readMVar diskWaiting
+                  pure (GatePassed [] []),
+                gcAroundWait = \key reason resume -> do
+                  when (key == holder && reason == WaitDependency consumer) $ do
+                    bytes <- directoryTreeBytes (packageDir workspace holder)
+                    assertEq "holder staging remains on disk at the dependency wait" (Right archiveSize) bytes
+                    note "holder waits for consumer"
+                    putMVar holderWaiting ()
+                  resume
+              }
+        pure
+          gate
+            { ghTerminal = \key -> do
+                ghTerminal gate key
+                when (not recovery && key == independent) $
+                  void (tryPutMVar independentReady ())
+            }
+  deps <- baseSpine overlay assets dist cleanGit release 3 preflightOk
+  let plan = usdDepsPlanOps deps
+      ceilings = (dualArchGoCeilings (Just "22.12.0") (Just "23.1.0")) {rcAtom = "net-libs/nodejs"}
+  modifyMVar_ (dpoNodeCeilingsCache plan) (const (pure (Just ceilings)))
+  let settings =
+        deps
+          { usdRunId = runId,
+            usdProgress = (usdProgress deps) {pcMetrics = metrics},
+            usdDiskProbe = disk,
+            usdFetcher = \_ -> pure (Right (parseEbuildVersion new)),
+            usdDepsPlanOps =
+              plan
+                { dpoListVersions = \_ -> pure (Right (map parseEbuildVersion [old, new])),
+                  dpoFetchNpmEngines = \_ _ -> pure (Right "22.0.0")
+                },
+            usdWithGate = \_ keys action -> makeGate keys >>= \gate -> action gate (pure Nothing),
+            usdEgencacheRunner = \req -> do
+              written <- mockEgencacheWriteMatching req
+              when (unPackageKey holder `elem` erAtoms req) $ do
+                let dir = packageDir overlay holder
+                body <- TIO.readFile (dir </> "openspec-13.1.0.ebuild")
+                path <- cachePath holder new
+                let dependencies = filter ("RDEPEND=" `T.isPrefixOf`) (T.lines body)
+                TIO.appendFile path (T.unlines (map (T.filter (/= '"')) dependencies))
+              pure written,
+            usdEnsureNodeGypBootstrap = \_ _ -> do
+              readMVar holderWaiting
+              readMVar independentReady
+              note "bootstrap returns"
+              writeIORef armed True
+              pure (Right "ci/bootstrap:node"),
+            usdEnsureImage = \_ floors -> do
+              assertEq "final ensure sees the updated node-gyp version" (Just new) (nfNodeGyp floors)
+              assertTrue "final ensure sees the updated node-gyp cache" =<< (cachePath nodeGyp new >>= doesFileExist)
+              note "final ensure"
+              pure (Right EnsureSkipped),
+            usdEbuildRunner = \_ dir _ -> do
+              let pn = T.pack (takeBaseName dir)
+              TIO.writeFile (dir </> "Manifest") $
+                "DIST " <> reuseTag pn <> "-deps.tar.xz 6 SHA512 " <> digestSHA512 (hashBytes archiveBytes) <> "\n"
+              pure (Right ()),
+            usdMaterializeDockerRunner = Just docker
+          }
+      entries = groupNewest ebuilds
+  completed <- timeout 5000000 (runUpdatePhases settings entries ebuilds entries) `finally` removePathForcibly workspace
+  outcomes <- case completed of
+    Just (Right done) -> pure (usrOutcomes done)
+    Just (Left err) -> fail (T.unpack err)
+    Nothing -> do
+      seen <- readIORef events
+      fail ("bootstrap disk admission timed out after " <> show seen)
+  let successful = sort [key | ApplySuccess key _ _ <- outcomes]
+      failures key = [msg | ApplyHardFail failed msg _ _ <- outcomes, key == failed]
+  seenSamples <- reverse <$> readIORef samples
+  assertEq "preflight uses ample space" [(False, ample)] (take 1 seenSamples)
+  assertEq
+    "first temp probe after the bootstrap handshake"
+    [(True, if stalled || recovery then shortage else ample)]
+    (take 1 (dropWhile (not . fst) seenSamples))
+  if stalled
+    then do
+      assertEq "holder and independent package succeed" (sort [holder, independent]) successful
+      case (failures nodeGyp, failures consumer) of
+        ([diagnostic], [consumerFailure]) -> do
+          assertTrue "consumer receives the disk stall" ("disk admission stalled" `T.isInfixOf` consumerFailure)
+          let ordered = ["dev-build/node-gyp", "materialize image", "dev-util/rulesync", "dev-util/openspec"]
+              remaining = foldl (\rest piece -> rest >>= after piece) (Just diagnostic) ordered
+              after piece msg =
+                case T.breakOn piece msg of
+                  (_, suffix) | T.null suffix -> Nothing
+                  (_, suffix) -> Just (T.drop (T.length piece) suffix)
+          assertTrue (T.unpack diagnostic) (isJust remaining)
+          forM_
+            [ T.pack tempRoot,
+              "device 1",
+              "free " <> T.pack (show shortage) <> " bytes",
+              "outstanding 0 bytes",
+              "additional demand " <> T.pack (show demand) <> " bytes",
+              "retained 6 bytes",
+              "dev-util/openspec 6 bytes"
+            ]
+            (\piece -> assertTrue (T.unpack diagnostic) (piece `T.isInfixOf` diagnostic))
+        _ -> fail ("expected node-gyp and consumer failures: " <> show outcomes)
+      assertEq "stall prevents materialization and final ensure" ["holder waits for consumer", "bootstrap returns"]
+        =<< readIORef events
+    else do
+      assertEq ("all four packages succeed: " <> show outcomes) (sort [holder, consumer, independent, nodeGyp]) successful
+      assertEq
+        "bootstrap finishes before final ensure and consumer start"
+        ( ["holder waits for consumer", "bootstrap returns"]
+            <> ["node-gyp yields for disk" | recovery]
+            <> ["node-gyp starts", "node-gyp publishes", "final ensure", "consumer starts"]
+        )
+        =<< readIORef events
 
 testDirtyNodeGypFailsRalph :: IO ()
 testDirtyNodeGypFailsRalph =
