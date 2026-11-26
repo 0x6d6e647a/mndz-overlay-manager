@@ -494,8 +494,8 @@ Package check, md5-cache consistency gate, dirty verification, vendor constructi
 
 #### Scenario: Check and plan stay outside the ebuild exclusion
 
-- **WHEN** the operator runs `outdated` or the plan phase of `update` with `--jobs` greater than 1
-- **THEN** per-package check and plan work still runs concurrently up to that jobs limit
+- **WHEN** the operator runs `outdated` or the plan phase of `update` with `--net-jobs` greater than 1
+- **THEN** per-package check and plan work still runs concurrently up to that net jobs limit
 - **AND** that work does not take the apply ebuild exclusion
 
 ### Requirement: Half-applied package warning

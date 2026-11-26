@@ -17,11 +17,12 @@ import CLI.Jobs
   )
 import CLI.Parser
   ( ColorMode (..),
+    Counts (..),
     Options (..),
     commandTreeSync,
     parserInfo,
     resolveColorMode,
-    resolveJobs,
+    resolveCounts,
     resolveVerbosity,
     showTopLevelHelpExit1,
   )
@@ -312,6 +313,8 @@ tests =
       testCase "Work Budget Bound" testWorkBudgetBound,
       testCase "Resolve Color Mode" testResolveColorMode,
       testCase "Resolve Jobs" testResolveJobs,
+      testCase "Count applicability" testCountApplicability,
+      testCase "Net jobs help" testNetJobsHelp,
       testCase "Parser Pure Commands" testParserPureCommands,
       testCase "Commands that use the Gentoo tree" testCommandTreeSync,
       testCase "Parser github-token" testParserGitHubToken,
@@ -530,16 +533,72 @@ testResolveJobs = do
   let counts cpus args = do
         (opts, _) <- getParseResult (CLI.parseOptionsPure args)
         cmd <- optCommand opts
-        pure (resolveJobs cpus cmd opts)
-  assertEq "update defaults" (Just (2, 4, 4)) (counts 8 ["update"])
-  assertEq "one CPU" (Just (1, 1, 1)) (counts 1 ["update"])
-  assertEq "independent overrides" (Just (1, 8, 12)) (counts 8 (words "--jobs 1 --xz-threads 12 update"))
-  assertEq "smoke workers" (Just (4, 16, 16)) (counts 64 (words "--jobs 4 smoke"))
-  mapM_ (\cmd -> assertEq cmd Nothing (counts 8 ["--jobs", "1", cmd])) ["list", "github-token", "eclean"]
-  mapM_ (\cmd -> assertEq cmd (Just (8, 1, 1)) (counts 8 [cmd])) ["outdated", "gencache"]
+        pure (resolveCounts cpus cmd opts)
+      triple c = (cJobs c, cMakeJobs c, cXzThreads c)
+      tuple c = (triple c, cNetJobs c)
+  assertEq "update defaults" (Just ((2, 4, 4), 8)) (tuple <$> counts 8 ["update"])
+  assertEq "one CPU" (Just ((1, 1, 1), 1)) (tuple <$> counts 1 ["update"])
+  assertEq "one CPU outdated" (Just 1) (cNetJobs <$> counts 1 ["outdated"])
+  assertEq "independent overrides" (Just ((1, 8, 12), 8)) (tuple <$> counts 8 (words "--jobs 1 --xz-threads 12 update"))
+  assertEq "net jobs independent of jobs" (Just ((1, 8, 8), 8)) (tuple <$> counts 8 (words "--jobs 1 update"))
+  assertEq "explicit net jobs on update" (Just ((2, 4, 4), 3)) (tuple <$> counts 8 (words "--net-jobs 3 update"))
+  assertEq "explicit net jobs above CPUs" (Just 32) (cNetJobs <$> counts 8 (words "--net-jobs 32 update"))
+  assertEq "explicit net jobs on outdated" (Just 3) (cNetJobs <$> counts 8 (words "--net-jobs 3 outdated"))
+  assertEq "plain outdated net jobs" (Just 8) (cNetJobs <$> counts 8 ["outdated"])
+  assertEq "smoke workers" (Just (4, 16, 16)) (triple <$> counts 64 (words "--jobs 4 smoke"))
+  mapM_ (\cmd -> assertEq cmd Nothing (triple <$> counts 8 ["--jobs", "1", cmd])) ["list", "github-token", "eclean"]
+  assertEq "gencache" (Just (8, 1, 1)) (triple <$> counts 8 ["gencache"])
   mapM_
     (\args -> assertEq args Nothing (counts 8 (words args)))
-    ["--jobs 0 update", "--make-jobs -1 smoke", "--xz-threads 0 update", "--xz-threads 2 smoke", "--make-jobs 2 outdated", "--make-jobs 2 gencache"]
+    ["--jobs 0 update", "--net-jobs 0 outdated", "--net-jobs x outdated", "--make-jobs -1 smoke", "--xz-threads 0 update", "--xz-threads 2 smoke", "--make-jobs 2 outdated", "--make-jobs 2 gencache"]
+
+-- | @--jobs@ and @--net-jobs@ applicability and their usage-error messages.
+testCountApplicability :: IO ()
+testCountApplicability = do
+  let failure args = case CLI.parseOptionsPure args of
+        Failure f -> Just (fst (renderFailure f "mndz-overlay-manager"))
+        _ -> Nothing
+      rejects args needle =
+        assertTrue
+          (unwords args <> " rejected with " <> needle)
+          (maybe False (isInfixOf needle) (failure args))
+      accepts args = assertTrue (unwords args <> " accepted") (isNothing (failure args))
+  rejects ["--jobs", "2", "outdated"] "--jobs does not apply to this command"
+  rejects ["--net-jobs", "4", "smoke"] "--net-jobs does not apply to this command"
+  rejects ["--net-jobs", "4", "gencache"] "--net-jobs does not apply to this command"
+  rejects ["--net-jobs", "4", "list"] "--net-jobs does not apply to this command"
+  rejects ["--net-jobs", "0", "outdated"] "--net-jobs requires a positive integer"
+  rejects ["--net-jobs", "x", "outdated"] "--net-jobs requires a positive integer"
+  accepts ["--net-jobs", "4", "outdated"]
+  accepts ["--net-jobs", "4", "update"]
+  accepts ["--jobs", "2", "--net-jobs", "4", "update"]
+  accepts ["--jobs", "2", "smoke"]
+  accepts ["--jobs", "2", "gencache"]
+  assertEq
+    "net jobs parsed"
+    (Just (Just 4))
+    (optNetJobs . fst <$> getParseResult (CLI.parseOptionsPure ["--net-jobs", "4", "outdated"]))
+
+-- | Help text documents @--net-jobs@ separately from @--jobs@.
+testNetJobsHelp :: IO ()
+testNetJobsHelp = do
+  let helpOf args = case execParserPure defaultPrefs parserInfo args of
+        Failure f -> do
+          let (msg, code) = renderFailure f "mndz-overlay-manager"
+          assertEq (unwords args <> " exits 0 without config") ExitSuccess code
+          pure (unwords (words msg))
+        _ -> do
+          hPutStrLn stderr ("expected help for " <> unwords args)
+          exitFailure
+  outdated <- helpOf ["outdated", "--help"]
+  assertTrue "outdated help describes --net-jobs" ("--net-jobs limits concurrent package checks (default host CPUs)" `isInfixOf` outdated)
+  assertTrue "outdated help does not mention --jobs" (not ("--jobs" `isInfixOf` outdated))
+  update <- helpOf ["update", "--help"]
+  assertTrue "update help describes --net-jobs as planning" ("--net-jobs limits concurrent package planning (default host CPUs)" `isInfixOf` update)
+  assertTrue "update help separates --jobs" ("--jobs, which limits package execution slots" `isInfixOf` update)
+  top <- helpOf ["--help"]
+  assertTrue "top help lists --jobs" ("--jobs" `isInfixOf` top)
+  assertTrue "top help lists --net-jobs" ("--net-jobs" `isInfixOf` top)
 
 -- | @list@, @eclean@, and @github-token@ never resolve the tree;
 -- @outdated --refresh@ and @update --refresh@ force a sync.
@@ -565,6 +624,7 @@ testParserPureCommands = do
       assertEq "list cmd" (Just CLI.List) (optCommand opts)
       assertEq "list no config" Nothing (optConfig opts)
       assertEq "list no jobs" Nothing (optJobs opts)
+      assertEq "list no net jobs" Nothing (optNetJobs opts)
       assertEq "list color on default" False (optNoColor opts)
     Nothing -> do
       hPutStrLn stderr "parse list failed"
@@ -610,12 +670,13 @@ testParserPureCommands = do
     Nothing -> do
       hPutStrLn stderr "parse gencache --force failed"
       exitFailure
-  case parse ["--config", "/tmp/om.toml", "--overlay-path", "/tmp/ov", "--distfiles-path", "/tmp/df", "--jobs", "8", "--no-progress", "--no-color", "-v", "outdated"] of
+  case parse ["--config", "/tmp/om.toml", "--overlay-path", "/tmp/ov", "--distfiles-path", "/tmp/df", "--net-jobs", "8", "--no-progress", "--no-color", "-v", "outdated"] of
     Just opts -> do
       assertEq "global config" (Just "/tmp/om.toml") (optConfig opts)
       assertEq "global overlay" (Just "/tmp/ov") (optOverlayPath opts)
       assertEq "global distfiles" (Just "/tmp/df") (optDistfilesPath opts)
-      assertEq "global jobs" (Just 8) (optJobs opts)
+      assertEq "global net jobs" (Just 8) (optNetJobs opts)
+      assertEq "no jobs set" Nothing (optJobs opts)
       assertEq "global no-progress" True (optNoProgress opts)
       assertEq "global no-color" True (optNoColor opts)
       assertEq "global no-metrics default" False (optNoMetrics opts)

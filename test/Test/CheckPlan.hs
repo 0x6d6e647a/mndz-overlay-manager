@@ -5,14 +5,21 @@
 module Test.CheckPlan (unitTests, integrationTests) where
 
 import CLI.Jobs (newWorkBudget)
-import CLI.Progress (MultiHandle (..), noopMultiHandle)
+import CLI.Parser (ColorMode (..))
+import CLI.Progress (MultiHandle (..), ProgressConfig (pcMetrics), mkProgressConfig, noopMultiHandle)
+import Colog (LogAction (..))
 import Config.Types (CheckCacheTtl (..))
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (modifyMVar_, newMVar)
+import Control.Monad (void)
+import Data.Aeson (Value (..))
+import Data.Aeson.KeyMap qualified as KM
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.Maybe (isNothing)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
+import Logging.Bootstrap (mkLogHold)
 import Network.HTTP.Client (newManager)
 import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Overlay.Types (Ebuild (..))
@@ -21,6 +28,7 @@ import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertRight, assertTrue)
+import Test.Metrics (spanStarts, withRecorded)
 import Test.Support (dualArchGoCeilings)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
@@ -29,6 +37,7 @@ import Update.Apply
     PlanEnv (..),
     PlannedWork (..),
     planPackage,
+    planPackages,
   )
 import Update.Cargo.Msrv (CargoTomlFetch (..))
 import Update.Check
@@ -140,6 +149,9 @@ integrationTests =
     [ testCase
         "checkOverlayWithDepsPlan multi-package"
         testCheckOverlayWithDepsPlanMulti,
+      testCase "net jobs bound concurrent package checks" testNetJobsBoundChecks,
+      testCase "check slot waits use kind net" testCheckSlotWaitKindNet,
+      testCase "net jobs bound planning independent of jobs" testNetJobsBoundPlan,
       testCase "contentFix Go content-only reusable" testContentFixGoReusable,
       testCase "contentFix Npm content-only reusable" testContentFixNpmReusable,
       testCase "contentFix Bun content-only reusable" testContentFixBunReusable,
@@ -955,6 +967,80 @@ assertLeftPlan = \case
   Right _ -> assertFailure "expected Left PlanError, got Right"
 
 ------------------------------------------------------------------------
+-- Net jobs bound check and plan fan-out
+------------------------------------------------------------------------
+
+-- | Three GitMv packages with GitHub sources; no deps planning is involved.
+netJobsEbuilds :: [Ebuild]
+netJobsEbuilds =
+  [ Ebuild "dev-lang" "deno-bin" "0.1.0" "/tmp/deno-bin-0.1.0.ebuild",
+    Ebuild "dev-lang" "bun-bin" "0.1.0" "/tmp/bun-bin-0.1.0.ebuild",
+    Ebuild "dev-lisp" "qlot" "0.1.0" "/tmp/qlot-0.1.0.ebuild"
+  ]
+
+-- | Fetcher that records its peak number of simultaneous callers.
+peakFetcher :: IORef (Int, Int) -> UpdateSource -> IO (Either T.Text EbuildVersion)
+peakFetcher ref _ = do
+  atomicModifyIORef' ref (\(cur, peak) -> ((cur + 1, max peak (cur + 1)), ()))
+  threadDelay 100_000
+  atomicModifyIORef' ref (\(cur, peak) -> ((cur - 1, peak), ()))
+  pure (Right (parseEbuildVersion "0.1.0"))
+
+trivialDepsOps :: IO DepsPlanOps
+trivialDepsOps =
+  mkDepsPlanOps (\_ -> pure (Right [])) (\_ -> pure (Left "unused")) (\_ _ -> pure (Left "unused")) unusedBun unusedCargo Nothing
+
+testNetJobsBoundChecks :: IO ()
+testNetJobsBoundChecks = do
+  ops <- trivialDepsOps
+  cache <- disabledCache
+  let peakFor netJobs = do
+        ref <- newIORef (0, 0)
+        reports <- checkOverlayWithDepsPlan netJobs noopMultiHandle (peakFetcher ref) ops cache netJobsEbuilds
+        (_, peak) <- readIORef ref
+        pure (length reports, peak)
+  assertEq "net jobs 1 never overlaps checks" (3, 1) =<< peakFor 1
+  assertEq "net jobs 2 admits two checks" (3, 2) =<< peakFor 2
+
+testCheckSlotWaitKindNet :: IO ()
+testCheckSlotWaitKindNet = do
+  ops <- trivialDepsOps
+  cache <- disabledCache
+  ref <- newIORef (0, 0)
+  (_, evs) <- withRecorded $ \m ->
+    void $ checkOverlayWithDepsPlan 2 noopMultiHandle {mhMetrics = m} (peakFetcher ref) ops cache netJobsEbuilds
+  let waits = [attrs | (_, _, "slot.wait", attrs) <- spanStarts evs]
+  assertEq "one wait per package" 3 (length waits)
+  assertTrue
+    "every check wait is kind net with capacity 2"
+    (all (\a -> KM.lookup "kind" a == Just (String "net") && KM.lookup "capacity" a == Just (Number 2)) waits)
+
+testNetJobsBoundPlan :: IO ()
+testNetJobsBoundPlan = do
+  ops <- trivialDepsOps
+  cache <- disabledCache
+  hold <- mkLogHold
+  pcfg <- mkProgressConfig False ColorOff hold (LogAction (\_ -> pure ()))
+  let entries =
+        [ PackageEntry (mkPackageKey (ebuildCategory e) (ebuildPackage e)) (ebuildPackage e) (parseEbuildVersion "0.1.0") (ebuildPath e)
+        | e <- netJobsEbuilds
+        ]
+      byPkg = groupByPackage netJobsEbuilds
+      planWith netJobs = do
+        ref <- newIORef (0, 0)
+        (results, evs) <- withRecorded $ \m ->
+          planPackages pcfg {pcMetrics = m} (peakFetcher ref) ops cache netJobs withNewTreeLock entries byPkg
+        (_, peak) <- readIORef ref
+        pure (length results, peak, [attrs | (_, _, "slot.wait", attrs) <- spanStarts evs])
+  (planned1, peak1, waits1) <- planWith 1
+  assertEq "net jobs 1 plans all packages" 3 planned1
+  assertEq "net jobs 1 plans one package at a time" 1 peak1
+  assertTrue "plan waits are kind net" (all (\a -> KM.lookup "kind" a == Just (String "net")) waits1)
+  (planned3, peak3, _) <- planWith 3
+  assertEq "net jobs 3 plans all packages" 3 planned3
+  assertEq "net jobs 3 plans all three at once" 3 peak3
+
+------------------------------------------------------------------------
 -- Integration: multi-package overlay check
 ------------------------------------------------------------------------
 
@@ -1678,7 +1764,7 @@ mkRalphPlanEnv fetch ops cache selected =
     { peFetcher = fetch,
       peDepsPlanOps = ops,
       peCheckCache = cache,
-      peJobs = 1,
+      peNetJobs = 1,
       peMulti = noopMultiHandle,
       peSelectedKeys = selected,
       peObserveTree = withNewTreeLock

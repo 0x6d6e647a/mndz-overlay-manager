@@ -33,7 +33,7 @@ module Update.Apply.Plan
   )
 where
 
-import CLI.Jobs (mapConcurrentlyN)
+import CLI.Jobs (mapConcurrentlyKind)
 import CLI.Progress
   ( MultiHandle (..),
     ProgressConfig,
@@ -204,7 +204,7 @@ data PlanEnv = PlanEnv
   { peFetcher :: Fetcher,
     peDepsPlanOps :: DepsPlanOps,
     peCheckCache :: CheckCacheHandle,
-    peJobs :: Int,
+    peNetJobs :: Int,
     peMulti :: MultiHandle,
     -- | Full @update@ selection (for unselected-provider plan-delta).
     peSelectedKeys :: [PackageKey],
@@ -223,19 +223,19 @@ planPackages ::
   [PackageEntry] ->
   Map.Map PackageKey [Ebuild] ->
   IO [PackagePlanResult]
-planPackages pcfg fetch depsOps cache jobs observe selected byPkg =
+planPackages pcfg fetch depsOps cache netJobs observe selected byPkg =
   withMultiProgress pcfg "Planning packages" (length selected) $ \mh ->
     let env =
           PlanEnv
             { peFetcher = fetch,
               peDepsPlanOps = depsOps,
               peCheckCache = cache,
-              peJobs = jobs,
+              peNetJobs = netJobs,
               peMulti = mh,
               peSelectedKeys = map peKey selected,
               peObserveTree = observe
             }
-     in mapConcurrentlyN (mhMetrics mh) jobs (planPackageTracked env byPkg) selected
+     in mapConcurrentlyKind "net" (mhMetrics mh) netJobs (planPackageTracked env byPkg) selected
 
 planPackageTracked ::
   PlanEnv ->

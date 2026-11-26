@@ -10,7 +10,8 @@ module CLI.Parser
     showTopLevelHelpExit1,
     resolveVerbosity,
     resolveColorMode,
-    resolveJobs,
+    Counts (..),
+    resolveCounts,
     commandTreeSync,
     parseOptionsPure,
     parseOptions,
@@ -85,6 +86,8 @@ data Options = Options
     optDistfilesPath :: Maybe FilePath,
     optVerbosity :: Verbosity,
     optJobs :: Maybe Int,
+    -- | @--net-jobs@: concurrent package checks (outdated) and planning (update).
+    optNetJobs :: Maybe Int,
     optMakeJobs :: Maybe Int,
     optXzThreads :: Maybe Int,
     optNoProgress :: Bool,
@@ -396,7 +399,7 @@ outdatedInfo =
             \discovered packages. Empty inventory is an error. Successful checks \
             \are cached briefly (see check-cache-ttl); use --refresh to force \
             \live network checks and a Gentoo tree sync. "
-              <> "--jobs limits concurrent checks (default host CPUs). "
+              <> "--net-jobs limits concurrent package checks (default host CPUs). "
               <> excludeFooter
               <> globalsFooter
           )
@@ -424,7 +427,7 @@ updateInfo =
             \the gate's smoke runs without the per-package compile cache. \
             \Needs Docker Engine 28.0 or newer with the containerd image store \
             \when any package needs work. "
-              <> "--jobs limits package slots (default up to two host CPUs). --make-jobs sets build workers and --xz-threads sets compression threads, each defaulting to CPUs divided by slots, at least one. "
+              <> "--net-jobs limits concurrent package planning (default host CPUs), separately from --jobs, which limits package execution slots (default up to two host CPUs). --make-jobs sets build workers and --xz-threads sets compression threads, each defaulting to CPUs divided by slots, at least one. "
               <> excludeFooter
               <> globalsFooter
           )
@@ -564,6 +567,7 @@ optionsParser = do
   optDistfilesPath <- distfilesPathParser
   optVerbosity <- verbosityParser
   optJobs <- countParser "jobs" "Package execution slots (egencache workers for gencache)"
+  optNetJobs <- countParser "net-jobs" "Concurrent package checks (outdated) and planning (update)"
   optMakeJobs <- countParser "make-jobs" "Build workers for update and smoke"
   optXzThreads <- countParser "xz-threads" "Compression threads for update"
   optNoProgress <- noProgressParser
@@ -630,19 +634,39 @@ validateCounts Options {..} = do
         update || case optCommand of
           Just Smoke {} -> True
           _ -> False
-      packages =
+      jobsApply =
         builds || case optCommand of
-          Just Outdated {} -> True
           Just Gencache {} -> True
           _ -> False
+      netApply =
+        update || case optCommand of
+          Just Outdated {} -> True
+          _ -> False
       check optionName setting applicable = unless (applicable || isNothing setting) (Left (optionName <> " does not apply to this command"))
-  check "--jobs" optJobs packages
+  check "--jobs" optJobs jobsApply
+  check "--net-jobs" optNetJobs netApply
   check "--make-jobs" optMakeJobs builds
   check "--xz-threads" optXzThreads update
 
-resolveJobs :: Int -> Command -> Options -> (Int, Int, Int)
-resolveJobs processors cmd Options {..} =
-  (jobs, fromMaybe toolDefault optMakeJobs, fromMaybe toolDefault optXzThreads)
+-- | Resolved parallelism counts for one run.
+data Counts = Counts
+  { -- | Package execution slots.
+    cJobs :: Int,
+    cMakeJobs :: Int,
+    cXzThreads :: Int,
+    -- | Concurrent package checks and planning; independent of 'cJobs'.
+    cNetJobs :: Int
+  }
+  deriving (Eq, Show)
+
+resolveCounts :: Int -> Command -> Options -> Counts
+resolveCounts processors cmd Options {..} =
+  Counts
+    { cJobs = jobs,
+      cMakeJobs = fromMaybe toolDefault optMakeJobs,
+      cXzThreads = fromMaybe toolDefault optXzThreads,
+      cNetJobs = fromMaybe cpus optNetJobs
+    }
   where
     cpus = max 1 processors
     jobs = fromMaybe defaultJobs optJobs

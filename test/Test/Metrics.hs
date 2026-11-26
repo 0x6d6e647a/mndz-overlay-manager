@@ -20,7 +20,7 @@ import Build.Info
     flavorFromDefine,
     sha256File,
   )
-import CLI.Jobs (mapConcurrentlyN)
+import CLI.Jobs (mapConcurrentlyKind, mapConcurrentlyN)
 import CLI.Parser (Command (..))
 import CLI.Parser qualified as Cmd
 import CLI.Progress
@@ -218,6 +218,7 @@ unitTests =
         "Spans"
         [ testCase "nested spans get the enclosing parent" testNestedParent,
           testCase "mapConcurrentlyN child inherits the caller span" testForkParent,
+          testCase "slot.wait kind net for fan-out, jobs for execution" testSlotWaitKinds,
           testCase "killed run leaves span_start without span_end" testOpenSpanVisible,
           testCase "withSpan ends fail on exception" testSpanException,
           testCase "phases are children of the command span" testPhases,
@@ -710,7 +711,7 @@ fakeHeader =
           },
       hiExeSha256 = "ab",
       hiHost = HostFacts {hfCpus = 8, hfKernel = "6.18.0", hfMachine = "x86_64", hfMemTotalKb = Just 1024},
-      hiInvocation = Invocation {invJobs = 4, invJobsExplicit = Just True, invMakeJobs = Just (2, False), invXzThreads = Just (2, False), invRefresh = Just True, invTargets = ["dev-util/foo"], invExcludes = []},
+      hiInvocation = Invocation {invJobs = Just (4, True), invNetJobs = Just (8, False), invMakeJobs = Just (2, False), invXzThreads = Just (2, False), invRefresh = Just True, invTargets = ["dev-util/foo"], invExcludes = []},
       hiTimePath = "/usr/bin/time",
       hiTimeVersion = "time (GNU Time) 1.9",
       hiCapabilities = 8
@@ -730,25 +731,40 @@ testHeaderKeys = do
   assertEq "schema" (Just (Number 1)) (lookup (Key.fromText "schema") kvs)
   assertEq "build keys" ["exe_sha256", "flavor", "ghc", "git_dirty", "git_rev", "version"] (sub "build")
   assertEq "host keys" ["cpus", "kernel", "machine", "mem_total_kb"] (sub "host")
-  assertEq "invocation keys" ["excludes", "jobs", "jobs_source", "make_jobs", "make_jobs_source", "refresh", "targets", "xz_threads", "xz_threads_source"] (sub "invocation")
+  assertEq "invocation keys" ["excludes", "jobs", "jobs_source", "make_jobs", "make_jobs_source", "net_jobs", "net_jobs_source", "refresh", "targets", "xz_threads", "xz_threads_source"] (sub "invocation")
   assertEq "time keys" ["path", "version"] (sub "time")
+  let outdatedKeys =
+        case lookup (Key.fromText "invocation") (runHeaderPairs fakeHeader {hiInvocation = (hiInvocation fakeHeader) {invJobs = Nothing, invNetJobs = Just (3, True), invMakeJobs = Nothing, invXzThreads = Nothing}}) of
+          Just (Object o) -> map Key.toText (KM.keys o)
+          _ -> []
+  assertEq "outdated invocation keys" ["excludes", "net_jobs", "net_jobs_source", "refresh", "targets"] outdatedKeys
 
 testInvocationFor :: IO ()
 testInvocationFor = do
   assertEq
     "update --jobs 4 --refresh dev-util/foo"
-    Invocation {invJobs = 4, invJobsExplicit = Just True, invMakeJobs = Just (2, False), invXzThreads = Just (2, False), invRefresh = Just True, invTargets = ["dev-util/foo"], invExcludes = []}
+    Invocation {invJobs = Just (4, True), invNetJobs = Just (8, False), invMakeJobs = Just (2, False), invXzThreads = Just (2, False), invRefresh = Just True, invTargets = ["dev-util/foo"], invExcludes = []}
     (invocationFrom 8 (Cmd.Update True ["dev-util/foo"] [] False) ["--jobs", "4", "update", "--refresh", "dev-util/foo"])
   let update = invocationFrom 8 (Cmd.Update False [] [] False) ["update"]
       smoke = invocationFrom 64 (Cmd.Smoke [] [] False False) ["--jobs", "4", "smoke"]
+      eclean = invocationFrom 2 Cmd.Eclean ["eclean"]
+      outdated = invocationFrom 8 (Cmd.Outdated False [] []) ["--net-jobs", "3", "outdated"]
+      plainOutdated = invocationFrom 8 (Cmd.Outdated False [] []) ["outdated"]
+      updateJobs2 = invocationFrom 8 (Cmd.Update False [] [] False) ["--jobs", "2", "update"]
+      gencache = invocationFrom 8 (Cmd.Gencache [] False []) ["gencache"]
   assertEq
     "eight-CPU update settings"
-    (2, Just False, Just (4, False), Just (4, False))
-    (invJobs update, invJobsExplicit update, invMakeJobs update, invXzThreads update)
+    (Just (2, False), Just (8, False), Just (4, False), Just (4, False))
+    (invJobs update, invNetJobs update, invMakeJobs update, invXzThreads update)
   assertEq
     "64-CPU smoke settings"
-    (4, Just True, Just (16, False), Nothing)
-    (invJobs smoke, invJobsExplicit smoke, invMakeJobs smoke, invXzThreads smoke)
+    (Just (4, True), Nothing, Just (16, False), Nothing)
+    (invJobs smoke, invNetJobs smoke, invMakeJobs smoke, invXzThreads smoke)
+  assertEq "outdated records net jobs only" (Nothing, Just (3, True)) (invJobs outdated, invNetJobs outdated)
+  assertEq "plain outdated net jobs default" (Nothing, Just (8, False)) (invJobs plainOutdated, invNetJobs plainOutdated)
+  assertEq "update --jobs 2 records both" (Just (2, True), Just (8, False)) (invJobs updateJobs2, invNetJobs updateJobs2)
+  assertEq "gencache keeps jobs" (Just (8, False), Nothing) (invJobs gencache, invNetJobs gencache)
+  assertEq "eclean records neither" (Nothing, Nothing) (invJobs eclean, invNetJobs eclean)
   assertEq
     "eclean has no refresh"
     Nothing
@@ -757,7 +773,7 @@ testInvocationFor = do
 invocationFrom :: Int -> Command -> [String] -> Invocation
 invocationFrom cpus cmd args =
   case getParseResult (Cmd.parseOptionsPure args) of
-    Just (opts, _) -> invocationFor (Cmd.resolveJobs cpus cmd opts) opts cmd
+    Just (opts, _) -> invocationFor (Cmd.resolveCounts cpus cmd opts) opts cmd
     Nothing -> error "invalid invocation fixture"
 
 -- | 'withRunMetrics' over a temp run dir; returns the body result and events.
@@ -935,6 +951,17 @@ testSlotWait = do
         (\(_, _, _, a) -> KM.lookup "kind" a == Just (String "jobs") && KM.lookup "capacity" a == Just (Number 1))
         [s | s@(_, _, "slot.wait", _) <- spanStarts evs]
     )
+
+-- | Check and plan fan-out waits are kind @net@ with the net jobs capacity;
+-- execution waits keep kind @jobs@ with the jobs capacity.
+testSlotWaitKinds :: IO ()
+testSlotWaitKinds = do
+  let kindsOf evs = [(KM.lookup "kind" a, KM.lookup "capacity" a) | (_, _, "slot.wait", a) <- spanStarts evs]
+      work m _ = withSpan m "work" [] (threadDelay 5_000)
+  (_, netEvs) <- withRecorded $ \m -> void $ mapConcurrentlyKind "net" m 3 (work m) [1 .. 4 :: Int]
+  (_, jobEvs) <- withRecorded $ \m -> void $ mapConcurrentlyN m 2 (work m) [1 .. 4 :: Int]
+  assertEq "net fan-out waits" (replicate 4 (Just (String "net"), Just (Number 3))) (kindsOf netEvs)
+  assertEq "execution waits" (replicate 4 (Just (String "jobs"), Just (Number 2))) (kindsOf jobEvs)
 
 ------------------------------------------------------------------------
 -- Process measurement

@@ -204,9 +204,9 @@ withSuccessCache base = do
                 Nothing -> pure (Map.insert key val cache, Right val)
 
 productionDepsPlanOps :: FilePath -> Maybe Text -> Int -> Maybe FilePath -> IO DepsPlanOps
-productionDepsPlanOps gentooTree mToken jobs mOverlay = do
+productionDepsPlanOps gentooTree mToken netJobs mOverlay = do
   latch <- newGitHubLatch
-  productionDepsPlanOpsWithLatch noopMetrics latch gentooTree mToken jobs mOverlay
+  productionDepsPlanOpsWithLatch noopMetrics latch gentooTree mToken netJobs mOverlay
 
 productionDepsPlanOpsWithLatch ::
   Metrics ->
@@ -217,7 +217,7 @@ productionDepsPlanOpsWithLatch ::
   Int ->
   Maybe FilePath ->
   IO DepsPlanOps
-productionDepsPlanOpsWithLatch m latch gentooTree mToken jobs mOverlay = do
+productionDepsPlanOpsWithLatch m latch gentooTree mToken netJobs mOverlay = do
   mgr <- newMetricsManager m
   baseMod <- productionGoModFetcher m mToken
   cachedMod <- withGoModCache baseMod
@@ -227,7 +227,7 @@ productionDepsPlanOpsWithLatch m latch gentooTree mToken jobs mOverlay = do
       Npm pkg -> listNpmVersions mgr pkg
       _ -> pure (Left "unsupported update source for deps planning")
   cachedBun <- withBunEnginesSuccessCache (fetchBunEnginesAtTag mgr mToken)
-  budget <- workBudgetWithMetrics m <$> newWorkBudget jobs
+  budget <- workBudgetWithMetrics m <$> newWorkBudget netJobs
   goCache <- newMVar Nothing
   nodeCache <- newMVar Nothing
   bunCache <- newMVar Nothing

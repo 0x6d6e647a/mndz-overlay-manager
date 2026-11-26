@@ -496,6 +496,7 @@ baseSpine overlay assets dist gitOps releaseOps jobs preflight = do
   pure
     UpdateSpineDeps
       { usdJobs = jobs,
+        usdNetJobs = jobs,
         usdMakeJobs = jobs,
         usdXzThreads = jobs,
         usdPriority = defaultEffectivePriority,

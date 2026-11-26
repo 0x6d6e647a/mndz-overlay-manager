@@ -235,7 +235,7 @@ When the spine succeeds and the per-package check loop completes without a GitHu
 
 ### Requirement: Outdated package targets
 
-The `outdated` subcommand SHALL accept zero or more package targets and MAY accept the subcommand-local flags `--refresh` (see the outdated refresh requirement) and `--exclude` (see `package-exclude`). It SHALL NOT accept other subcommand-local flags beyond `--refresh` and `--exclude`. Each target SHALL be either a full key `category/package` or a package name `package` that is unambiguous among discovered packages. The packages checked SHALL be the selection specified by `package-exclude`: with zero positional targets the base is every discovered package, and with one or more positional targets the program SHALL resolve those tokens with the same rules as `update` and `gencache` (shared target resolution). Unknown package tokens and ambiguous bare names, whether positional or excluded, SHALL be hard failures that abort the command before per-package checks (exit status `1`). After successful resolution, the program SHALL run outdated checks only for the selected package keys; packages not in the selection SHALL produce neither stdout outdated lines nor soft-warning outcomes for this run. Version or PV values SHALL NOT be accepted as CLI arguments. Global options such as `--config`, `--overlay-path`, `--jobs`, and log verbosity still apply.
+The `outdated` subcommand SHALL accept zero or more package targets and MAY accept the subcommand-local flags `--refresh` (see the outdated refresh requirement) and `--exclude` (see `package-exclude`). It SHALL NOT accept other subcommand-local flags beyond `--refresh` and `--exclude`. Each target SHALL be either a full key `category/package` or a package name `package` that is unambiguous among discovered packages. The packages checked SHALL be the selection specified by `package-exclude`: with zero positional targets the base is every discovered package, and with one or more positional targets the program SHALL resolve those tokens with the same rules as `update` and `gencache` (shared target resolution). Unknown package tokens and ambiguous bare names, whether positional or excluded, SHALL be hard failures that abort the command before per-package checks (exit status `1`). After successful resolution, the program SHALL run outdated checks only for the selected package keys; packages not in the selection SHALL produce neither stdout outdated lines nor soft-warning outcomes for this run. Version or PV values SHALL NOT be accepted as CLI arguments. Global options such as `--config`, `--overlay-path`, `--net-jobs`, and log verbosity still apply; `--jobs` does not apply to `outdated`.
 
 #### Scenario: Zero targets checks full inventory
 
@@ -279,14 +279,24 @@ The `outdated` subcommand SHALL accept zero or more package targets and MAY acce
 - **THEN** `dev-lang/bun-bin` is not in the check set
 - **AND** the consumer is still checked
 
+#### Scenario: Jobs flag is a usage error
+
+- **WHEN** the user runs `--jobs 4 outdated`
+- **THEN** the program reports that `--jobs` does not apply to this command and exits non-zero without checking any package
+
 ### Requirement: Concurrent outdated checks
 
-The `outdated` per-package check loop SHALL run package checks concurrently, subject to the global jobs limit. Functional outcomes (stdout outdated lines, soft warnings, exit status) SHALL remain equivalent to sequential checking aside from wall-clock timing and indicator presentation.
+The `outdated` per-package check loop SHALL run package checks concurrently, subject to the global net jobs limit. Functional outcomes (stdout outdated lines, soft warnings, exit status) SHALL remain equivalent to sequential checking aside from wall-clock timing and indicator presentation.
 
 #### Scenario: Multiple packages checked under concurrency
 
 - **WHEN** the user runs `outdated` against an overlay with multiple discovered packages
 - **THEN** the program may check packages concurrently and still emits correct outdated stdout lines and soft warnings for each package
+
+#### Scenario: Concurrency follows net jobs
+
+- **WHEN** the user runs `--net-jobs 3 outdated` against more than three packages with a cold check cache
+- **THEN** at most three package checks run at the same time
 
 ### Requirement: Outdated multi-progress when enabled
 

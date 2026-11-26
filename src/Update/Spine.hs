@@ -145,7 +145,10 @@ import Update.Uv.Deps (mkUvDepsOps)
 
 -- | Injectable dependencies for the update spine (tests override probes/ops).
 data UpdateSpineDeps = UpdateSpineDeps
-  { usdJobs :: Int,
+  { -- | Package execution slots (apply, gate, pack, disk admission, image build).
+    usdJobs :: Int,
+    -- | Concurrent package planning; independent of 'usdJobs'.
+    usdNetJobs :: Int,
     usdMakeJobs :: Int,
     usdXzThreads :: Int,
     -- | The manager's effective priority; materialize workloads follow it.
@@ -305,7 +308,7 @@ runUpdatePhases deps entries allEbuilds selected = do
       (usdFetcher deps)
       (usdDepsPlanOps deps)
       cache
-      jobs
+      (usdNetJobs deps)
       withNewTreeLock
       selected
       byPkg

@@ -70,7 +70,7 @@ just build
 just run --help
 ```
 
-Use `just run COMMAND --help` for subcommand help. Arguments after `just run` are the manager's own arguments, globals before the work command (`just run --jobs 4 outdated crush`).
+Use `just run COMMAND --help` for subcommand help. Arguments after `just run` are the manager's own arguments, globals before the work command (`just run --net-jobs 4 outdated crush`).
 
 ## Configuration
 
@@ -166,7 +166,7 @@ When the binhost index or the mirror cannot be reached, or the binhost index app
 
 ## Commands
 
-Global options apply **before** the subcommand (for example `mndz-overlay-manager --jobs 4 outdated`). Help-only paths do not require a config file.
+Global options apply **before** the subcommand (for example `mndz-overlay-manager --net-jobs 4 outdated`). Help-only paths do not require a config file.
 
 ### Global options
 
@@ -177,7 +177,8 @@ Global options apply **before** the subcommand (for example `mndz-overlay-manage
 | `--distfiles-path DIR` | Use this directory as the manager private Portage DISTDIR (overrides `distfiles-path` / XDG default) |
 | `--make-jobs N` | Build workers for update and smoke. Defaults to host CPUs divided by slots, rounded down to at least one. |
 | `--xz-threads N` | Compression threads for update. Same default calculation as make workers. |
-| `--jobs N` | Concurrent packages for outdated, update and smoke, or egencache workers for gencache. Defaults to host CPUs for outdated/gencache, up to two CPUs for update, and one slot for smoke |
+| `--jobs N` | Concurrent package execution slots for update and smoke, or egencache workers for gencache. Defaults to host CPUs for gencache, up to two CPUs for update, and one slot for smoke. Not accepted by outdated |
+| `--net-jobs N` | Concurrent package checks for outdated and concurrent package planning for update, independent of `--jobs`. Defaults to host CPUs for both. Not accepted by other commands |
 | `-v` / `--verbose` | Increase log verbosity from warn (repeatable: `-v` → info, `-vv` → debug) |
 | `--log-level LEVEL` | Set log level (`error` \| `warn` \| `info` \| `debug`); overrides `-v` when set |
 | `--no-progress` | Disable interactive activity indicators (useful for CI or plain logs) |
@@ -223,7 +224,7 @@ Bun packages whose runtime ceiling comes from overlay `dev-lang/bun-bin` are pre
 ```bash
 # All discovered packages
 just run outdated
-just run -v --jobs 4 outdated
+just run -v --net-jobs 4 outdated
 
 # One or more packages
 just run outdated dev-util/crush
@@ -265,7 +266,7 @@ just run update --exclude dev-util/codex
 just run update --exclude dev-lang/bun-bin
 ```
 
-`update` runs a **plan phase** first (using the check cache when enabled, same needs-work rules as `outdated` / apply), then an overlay **dirty preflight** on selected package directories and on overlay atoms the materialize image will emerge (`dev-lang/bun-bin` when the image installs overlay bun-bin, `dev-lisp/qlot` when the image installs overlay qlot, `dev-build/node-gyp` when the image installs overlay node-gyp): dirty, staged, untracked, or deleted paths there hard-fail with exit `1` before mutate or `docker build`. Restore or finish that tree relative to git HEAD (unrelated overlay-root files such as `README.md` do not fail this check). Then conditional assets/token checks for packages that need work, reuse vs full classification, materialize-image checks when any unit is full path, the free-space gate, then concurrent mutate/apply. Spine tools (`git`, `gpg`, `docker`), layout / manager-distfiles probes, and the managed Gentoo tree sync run before plan. When at least one package that needs work will attempt `DepsAndAssets`, it also checks that `assets-path` is a git work tree, that `origin` parses as `github.com/{owner}/{repo}` (SSH or HTTPS), and that a GitHub token can be resolved. GitHub Releases and assets `SRC_URI` use that origin `{owner}/{repo}` (not a hardcoded GitHub owner or repository name). Overlay commits are signed; ensure the overlay (and assets) repos have `user.signingkey` configured for GPG.
+`update` runs a **plan phase** first (using the check cache when enabled, same needs-work rules as `outdated` / apply; planning runs up to `--net-jobs` packages at once, while `--jobs` bounds the package execution slots used after planning), then an overlay **dirty preflight** on selected package directories and on overlay atoms the materialize image will emerge (`dev-lang/bun-bin` when the image installs overlay bun-bin, `dev-lisp/qlot` when the image installs overlay qlot, `dev-build/node-gyp` when the image installs overlay node-gyp): dirty, staged, untracked, or deleted paths there hard-fail with exit `1` before mutate or `docker build`. Restore or finish that tree relative to git HEAD (unrelated overlay-root files such as `README.md` do not fail this check). Then conditional assets/token checks for packages that need work, reuse vs full classification, materialize-image checks when any unit is full path, the free-space gate, then concurrent mutate/apply. Spine tools (`git`, `gpg`, `docker`), layout / manager-distfiles probes, and the managed Gentoo tree sync run before plan. When at least one package that needs work will attempt `DepsAndAssets`, it also checks that `assets-path` is a git work tree, that `origin` parses as `github.com/{owner}/{repo}` (SSH or HTTPS), and that a GitHub token can be resolved. GitHub Releases and assets `SRC_URI` use that origin `{owner}/{repo}` (not a hardcoded GitHub owner or repository name). Overlay commits are signed; ensure the overlay (and assets) repos have `user.signingkey` configured for GPG.
 
 If the winning token is the encrypted config envelope, `update` prompts once on a controlling TTY for the wrap password when this run will call `api.github.com` (live latest fetch, `/rate_limit` health, or assets-repository release lookup/create/upload) and keeps the decrypted token for that run. A cached lane plan that still needs work still prompts, because that apply looks up or publishes an assets release. GitMv-only updates with a full check-cache hit and no assets GitHub access do not decrypt. Unattended `update` must set `GITHUB_TOKEN` or `GH_TOKEN`. GitHub rate-limit exhaustion and rejected tokens abort plan/mutate with exit `1`.
 

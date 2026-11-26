@@ -3,6 +3,7 @@
 
 module CLI.Jobs
   ( mapConcurrentlyN,
+    mapConcurrentlyKind,
     WorkBudget,
     newWorkBudget,
     workBudgetWithMetrics,
@@ -131,11 +132,16 @@ awaitGrant pool self needsPack = atomically $ do
 -- @n <= 0@ is treated as 1. Each child inherits the caller's metrics span,
 -- and waiting for a job slot is a @slot.wait@ span of kind @jobs@.
 mapConcurrentlyN :: Metrics -> Int -> (a -> IO b) -> [a] -> IO [b]
-mapConcurrentlyN m n f xs = do
+mapConcurrentlyN = mapConcurrentlyKind "jobs"
+
+-- | 'mapConcurrentlyN' with a caller-chosen @slot.wait@ kind: @jobs@ for
+-- package execution, @net@ for package check and plan fan-out.
+mapConcurrentlyKind :: Text -> Metrics -> Int -> (a -> IO b) -> [a] -> IO [b]
+mapConcurrentlyKind kind m n f xs = do
   let limit = max 1 n
   sem <- newQSem limit
   inherit <- captureSpanContext m
-  mapConcurrently (inherit . withMeasuredSlot m "jobs" limit sem . f) xs
+  mapConcurrently (inherit . withMeasuredSlot m kind limit sem . f) xs
 
 -- | Hold one unit of @sem@ for @action@; time spent waiting for it is a
 -- @slot.wait@ span with the slot kind and capacity.
@@ -158,14 +164,14 @@ data WorkBudget = WorkBudget
     wbMetrics :: Metrics
   }
 
--- | Capacity is @2 * max(1, jobs)@.
+-- | Capacity is @2 * max(1, netJobs)@.
 workBudgetCapacity :: Int -> Int
-workBudgetCapacity jobs = 2 * max 1 jobs
+workBudgetCapacity netJobs = 2 * max 1 netJobs
 
--- | Create a work budget for one command run from the resolved package jobs limit.
+-- | Create a work budget for one command run from the resolved net jobs limit.
 newWorkBudget :: Int -> IO WorkBudget
-newWorkBudget jobs = do
-  let cap = workBudgetCapacity jobs
+newWorkBudget netJobs = do
+  let cap = workBudgetCapacity netJobs
   sem <- newQSem cap
   pure WorkBudget {wbSem = sem, wbCapacity = cap, wbMetrics = noopMetrics}
 

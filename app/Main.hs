@@ -7,7 +7,7 @@ import CLI.Parser
     Options (..),
     parseOptions,
     resolveColorMode,
-    resolveJobs,
+    resolveCounts,
     showTopLevelHelpExit1,
   )
 import CLI.Parser qualified as Cmd
@@ -219,6 +219,8 @@ import Update.Types qualified as U
 data Runtime = Runtime
   { rtOptions :: Options,
     rtJobs :: Int,
+    -- | Concurrent package checks (outdated) and planning (update).
+    rtNetJobs :: Int,
     rtMakeJobs :: Int,
     rtXzThreads :: Int,
     rtColor :: ColorMode,
@@ -252,7 +254,7 @@ runProgram = do
     Nothing -> showTopLevelHelpExit1
     Just cmd -> do
       cpus <- getNumProcessors
-      let counts@(jobs, makeJobs, xzThreads) = resolveJobs cpus cmd opts
+      let counts = resolveCounts cpus cmd opts
       runId <- newRunId
       gate <-
         metricsGate
@@ -264,9 +266,10 @@ runProgram = do
       let rtFor m =
             Runtime
               { rtOptions = opts,
-                rtJobs = jobs,
-                rtMakeJobs = makeJobs,
-                rtXzThreads = xzThreads,
+                rtJobs = Cmd.cJobs counts,
+                rtNetJobs = Cmd.cNetJobs counts,
+                rtMakeJobs = Cmd.cMakeJobs counts,
+                rtXzThreads = Cmd.cXzThreads counts,
                 rtColor = color,
                 rtLogger = logger,
                 rtHold = hold,
@@ -415,7 +418,7 @@ runOutdated rt refresh pkgArgs excludeArgs = do
             latch
             (gentooTreePath tree)
             token
-            (rtJobs rt)
+            (rtNetJobs rt)
             (Just overlayResolved)
         )
     enterPhase rt "check"
@@ -423,7 +426,7 @@ runOutdated rt refresh pkgArgs excludeArgs = do
       liftIO $
         withMultiProgress (rtProgress rt) "Checking packages" total $ \mh ->
           checkOverlayWithDepsPlan
-            (rtJobs rt)
+            (rtNetJobs rt)
             mh
             fetch
             depsOps
@@ -531,7 +534,7 @@ runUpdate rt refresh pkgArgs excludeArgs noCompileCache = do
             latch
             (gentooTreePath tree)
             token
-            (rtJobs rt)
+            (rtNetJobs rt)
             (Just overlayPath)
         )
     dummyReleaseOps <-
@@ -577,6 +580,7 @@ runUpdate rt refresh pkgArgs excludeArgs noCompileCache = do
                     deps =
                       UpdateSpineDeps
                         { usdJobs = rtJobs rt,
+                          usdNetJobs = rtNetJobs rt,
                           usdMakeJobs = rtMakeJobs rt,
                           usdXzThreads = rtXzThreads rt,
                           usdPriority = priority,

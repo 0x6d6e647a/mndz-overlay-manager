@@ -236,8 +236,10 @@ data HostFacts = HostFacts
   deriving (Eq, Show)
 
 data Invocation = Invocation
-  { invJobs :: Int,
-    invJobsExplicit :: Maybe Bool,
+  { -- | Package execution slots and whether set explicitly; update, smoke, gencache.
+    invJobs :: Maybe (Int, Bool),
+    -- | Check and plan fan-out and whether set explicitly; outdated, update.
+    invNetJobs :: Maybe (Int, Bool),
     invMakeJobs :: Maybe (Int, Bool),
     invXzThreads :: Maybe (Int, Bool),
     -- | @--refresh@ for commands that take it.
@@ -288,11 +290,11 @@ runHeaderPairs hi =
         ],
     "invocation"
       .= object
-        ( [ "jobs" .= invJobs inv,
-            "targets" .= invTargets inv,
+        ( [ "targets" .= invTargets inv,
             "excludes" .= invExcludes inv
           ]
-            <> maybe [] (\explicit -> ["jobs_source" .= source explicit]) (invJobsExplicit inv)
+            <> settingPairs "jobs" "jobs_source" (invJobs inv)
+            <> settingPairs "net_jobs" "net_jobs_source" (invNetJobs inv)
             <> settingPairs "make_jobs" "make_jobs_source" (invMakeJobs inv)
             <> settingPairs "xz_threads" "xz_threads_source" (invXzThreads inv)
             <> maybe [] (\r -> ["refresh" .= r]) (invRefresh inv)

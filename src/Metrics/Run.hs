@@ -11,7 +11,7 @@ module Metrics.Run
 where
 
 import Build.Info (buildInfo, exeSha256)
-import CLI.Parser (Command (..), Options (..))
+import CLI.Parser (Command (..), Counts (..), Options (..))
 import Control.Exception (IOException, SomeException, bracket, mask, onException, throwIO, try)
 import Control.Monad (void)
 import Data.Aeson ((.=))
@@ -100,9 +100,9 @@ withRunMetrics rs0 body = do
         finishRecorder rec (void result)
         either throwIO pure result
 
--- | Header invocation for a parsed command and resolved @--jobs@.
-invocationFor :: (Int, Int, Int) -> Options -> Command -> Invocation
-invocationFor (jobs, makeJobs, xzThreads) opts cmd =
+-- | Header invocation for a parsed command and its resolved counts.
+invocationFor :: Counts -> Options -> Command -> Invocation
+invocationFor counts opts cmd =
   case cmd of
     Outdated refresh targets excludes -> inv (Just refresh) targets excludes
     Update refresh targets excludes _ -> inv (Just refresh) targets excludes
@@ -112,18 +112,19 @@ invocationFor (jobs, makeJobs, xzThreads) opts cmd =
     List -> inv Nothing [] []
     GitHubToken _ -> inv Nothing [] []
   where
-    make = Just (makeJobs, isJust (optMakeJobs opts))
-    (jobsExplicit, makeSetting, xzSetting) = case cmd of
-      Update {} -> (explicit, make, Just (xzThreads, isJust (optXzThreads opts)))
-      Smoke {} -> (explicit, make, Nothing)
-      Outdated {} -> (explicit, Nothing, Nothing)
-      Gencache {} -> (explicit, Nothing, Nothing)
-      _ -> (Nothing, Nothing, Nothing)
-    explicit = Just (isJust (optJobs opts))
+    make = Just (cMakeJobs counts, isJust (optMakeJobs opts))
+    jobs = Just (cJobs counts, isJust (optJobs opts))
+    netJobs = Just (cNetJobs counts, isJust (optNetJobs opts))
+    (jobsSetting, netSetting, makeSetting, xzSetting) = case cmd of
+      Update {} -> (jobs, netJobs, make, Just (cXzThreads counts, isJust (optXzThreads opts)))
+      Smoke {} -> (jobs, Nothing, make, Nothing)
+      Outdated {} -> (Nothing, netJobs, Nothing, Nothing)
+      Gencache {} -> (jobs, Nothing, Nothing, Nothing)
+      _ -> (Nothing, Nothing, Nothing, Nothing)
     inv refresh targets excludes =
       Invocation
-        { invJobs = jobs,
-          invJobsExplicit = jobsExplicit,
+        { invJobs = jobsSetting,
+          invNetJobs = netSetting,
           invMakeJobs = makeSetting,
           invXzThreads = xzSetting,
           invRefresh = refresh,

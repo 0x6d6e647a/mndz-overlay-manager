@@ -26,7 +26,7 @@ module Update.Check
   )
 where
 
-import CLI.Jobs (mapConcurrentlyN)
+import CLI.Jobs (mapConcurrentlyKind)
 import CLI.Progress (MultiHandle (..))
 import Data.List (sortBy, sortOn)
 import Data.Map.Strict qualified as Map
@@ -196,11 +196,11 @@ checkOverlayWithDepsPlan ::
   CheckCacheHandle ->
   [Ebuild] ->
   IO [UpdateReport]
-checkOverlayWithDepsPlan jobs mh fetch depsOps cache ebuilds = do
+checkOverlayWithDepsPlan netJobs mh fetch depsOps cache ebuilds = do
   let entries = sortOn (packageKeyText . peKey) (groupNewest ebuilds)
       byPkg = groupByPackage ebuilds
       checkSet = Set.fromList (map peKey entries)
-  mapConcurrentlyN (mhMetrics mh) jobs (checkOne mh fetch depsOps cache byPkg checkSet) entries
+  mapConcurrentlyKind "net" (mhMetrics mh) netJobs (checkOne mh fetch depsOps cache byPkg checkSet) entries
 
 checkOne ::
   MultiHandle ->
