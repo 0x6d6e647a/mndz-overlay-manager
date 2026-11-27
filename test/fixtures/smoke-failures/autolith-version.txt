@@ -1,0 +1,20 @@
+While evaluating the form starting at line 13, column 0
+  of #P"/usr/share/autolith/autolith.asd":
+Unhandled ASDF/FIND-SYSTEM:LOAD-SYSTEM-DEFINITION-ERROR in thread #<SB-THREAD:THREAD tid=10541 "main thread" RUNNING {12014A0003}>: Error while trying to load definition for system autolith from pathname /usr/share/autolith/autolith.asd: The file #P"/usr/share/autolith/VERSION" does not exist: No such file or directory
+
+Backtrace for: #<SB-THREAD:THREAD tid=10541 "main thread" RUNNING {12014A0003}>
+0: (SB-DEBUG::DEBUGGER-DISABLED-HOOK #<ASDF/FIND-SYSTEM:LOAD-SYSTEM-DEFINITION-ERROR {120A114443}> #<unused argument> :QUIT T)
+1: (SB-DEBUG::RUN-HOOK SB-EXT:*INVOKE-DEBUGGER-HOOK* #<ASDF/FIND-SYSTEM:LOAD-SYSTEM-DEFINITION-ERROR {120A114443}>)
+2: (INVOKE-DEBUGGER #<ASDF/FIND-SYSTEM:LOAD-SYSTEM-DEFINITION-ERROR {120A114443}>)
+3: (ERROR ASDF/FIND-SYSTEM:LOAD-SYSTEM-DEFINITION-ERROR :NAME "autolith" :PATHNAME #P"/usr/share/autolith/autolith.asd" :CONDITION #<SB-EXT:FILE-DOES-NOT-EXIST {120A1142C3}>)
+4: ((LAMBDA (CONDITION) :IN ASDF/ACTION:PERFORM) #<SB-EXT:FILE-DOES-NOT-EXIST {120A1142C3}>)
+5: (SB-KERNEL::%SIGNAL #<SB-EXT:FILE-DOES-NOT-EXIST {120A1142C3}>)
+6: (ERROR SB-EXT:FILE-DOES-NOT-EXIST :PATHNAME #P"/usr/share/autolith/VERSION" :MESSAGE "No such file or directory")
+7: (SB-IMPL::FILE-PERROR #P"/usr/share/autolith/VERSION" 2 SB-EXT:FILE-DOES-NOT-EXIST)
+8: (SB-IMPL::%OPEN-ERROR #P"/usr/share/autolith/VERSION" 2 :IGNORE-THIS-ARG :ERROR)
+9: (OPEN #P"/usr/share/autolith/VERSION" :DIRECTION :INPUT :ELEMENT-TYPE :DEFAULT :IF-EXISTS NIL :IF-DOES-NOT-EXIST :ERROR :EXTERNAL-FORMAT :UTF-8 :CLASS SB-SYS:FD-STREAM :AUTO-CLOSE NIL)
+10: (UIOP/STREAM:CALL-WITH-INPUT-FILE #P"/usr/share/autolith/VERSION" #<FUNCTION (LAMBDA (UIOP/STREAM::INPUT) :IN UIOP/STREAM:READ-FILE-LINE) {120A1141CB}> :ELEMENT-TYPE NIL :EXTERNAL-FORMAT NIL :IF-DOES-NOT-EXIST :ERROR)
+11: ((LAMBDA NIL :IN UIOP/STREAM:SAFE-READ-FILE-LINE))
+Original arguments: --version
+Recovery could not continue: Subprocess #<UIOP/LAUNCH-PROGRAM:PROCESS-INFO {1202817DC3}>  with command ("git" "clone" "--quiet" "--no-checkout" "--no-hardlinks"                "/usr/share/autolith/"                "/home/smoke/.local/share/autolith/recovery-worktrees/.source-8137c7b3e345d60440b60c062c1eb5dc7e0ee907.10547.tmp/")  exited with error code 128
+

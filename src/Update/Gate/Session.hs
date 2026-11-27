@@ -163,9 +163,9 @@ runUnitGate cfg ops cache req = do
       (_, Nothing) -> failWith ("no smoke definition for " <> packageKeyText key)
       (Just technique, Just def) -> do
         snap <- buildUnitSnapshot (ugRunner cfg) (ugOverlay cfg) key overlayDir
-        staged <- case grStaged req of
+        staged <- case grPublishTags req of
           [] -> pure (Right Nothing)
-          files -> fmap (const (Just (StagedFetch stagingDir (grAssetsPrefix req)))) <$> buildStagingDirWith (grStageCopy req) stagingDir files
+          tags -> fmap (const (Just (StagedFetch stagingDir (grAssetsPrefix req) tags))) <$> buildStagingDirWith (grStageCopy req) stagingDir (grStaged req)
         case (snap, staged) of
           (Left err, _) -> failWith err
           (_, Left err) -> failWith err

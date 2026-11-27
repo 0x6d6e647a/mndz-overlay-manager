@@ -24,7 +24,7 @@ import Control.Monad (void, when)
 import Data.Containers.ListUtils (nubOrd)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (sortOn)
-import Data.Maybe (catMaybes, fromMaybe, listToMaybe)
+import Data.Maybe (catMaybes, fromMaybe, listToMaybe, maybeToList)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -1225,7 +1225,9 @@ fullDepsPublishAndOverlay
                 pure $
                   ApplyHardFail key (retainUnitError unit err) False False
               Right (mHarvestPath, mCodexV8) -> do
-                let cratesMsg = commitMessage category pn (renderPV targetVer)
+                let cratesTag = releaseTag pn pvNoRev
+                    rustyTag = rustyV8ReleaseTag . cvoVer <$> (mHarvestPath *> mCodexV8)
+                    cratesMsg = commitMessage category pn (renderPV targetVer)
                     cratesRel =
                       [ T.unpack category </> T.unpack pn </> takeFileName p <> ext
                       | p <- paths,
@@ -1235,7 +1237,7 @@ fullDepsPublishAndOverlay
                       ReleaseMeta
                         { rmOwner = aeAssetsOwner env,
                           rmRepo = aeAssetsRepo env,
-                          rmTag = releaseTag pn pvNoRev,
+                          rmTag = cratesTag,
                           rmName = releaseName category pn pvNoRev,
                           rmBody = cratesMsg,
                           rmTargetCommitish = sha
@@ -1308,7 +1310,8 @@ fullDepsPublishAndOverlay
                         { utTechnique = depsTechniqueText eco,
                           utPath = Just "full",
                           utStaged = staged,
-                          utRelease = Just (releaseTag pn pvNoRev),
+                          utPublishTags = cratesTag : maybeToList rustyTag,
+                          utRelease = Just cratesTag,
                           utAssetNames = map (T.pack . takeFileName) staged,
                           utPublishedBefore = False,
                           utAfterGate = afterGate,
@@ -2072,6 +2075,7 @@ reuseDepsReleaseAsset
                               { utTechnique = depsTechniqueText eco,
                                 utPath = Just "reuse",
                                 utStaged = [],
+                                utPublishTags = [],
                                 utRelease = Just (releaseTag pn pvNoRev),
                                 utAssetNames = map (T.pack . fst) namedUrls,
                                 utPublishedBefore = True,

@@ -1,0 +1,14 @@
+>>> Downloading 'http://distfiles.gentoo.org/distfiles/b9/codex-0.163.0-crates.tar.xz'
+--2026-11-26 09:14:42--  http://distfiles.gentoo.org/distfiles/b9/codex-0.163.0-crates.tar.xz
+Resolving distfiles.gentoo.org... 89.187.187.10, 143.244.51.246, 89.187.187.19, ...
+Connecting to distfiles.gentoo.org|89.187.187.10|:80... connected.
+HTTP request sent, awaiting response... 404 Not Found
+2026-11-26 09:14:42 ERROR 404: Not Found.
+
+>>> Downloading 'https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/codex-0.163.0/codex-0.163.0-crates.tar.xz'
+mndz: unstaged assets URL https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/codex-0.163.0/codex-0.163.0-crates.tar.xz
+!!! Couldn't download 'codex-0.163.0-crates.tar.xz'. Aborting.
+
+Unable to configure loopback interface: Operation not permitted
+Unable to configure loopback interface: Operation not permitted
+Unable to configure loopback interface: Operation not permitted

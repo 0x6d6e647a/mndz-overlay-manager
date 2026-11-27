@@ -58,6 +58,7 @@ data GateRequest = GateRequest
     -- | Built, unpublished distfiles to stage (absolute). Empty for GitMv
     -- and reuse-path units.
     grStaged :: [FilePath],
+    grPublishTags :: [Text],
     grStageCopy :: FilePath -> FilePath -> IO (Either Text ()),
     -- | Assets repository release download prefix (the shim's prefix).
     grAssetsPrefix :: Text,

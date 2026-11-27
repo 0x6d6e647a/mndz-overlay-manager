@@ -5,6 +5,7 @@
 module Test.SmokeContainer (tests) where
 
 import Control.Exception (ErrorCall (..), throwIO, try)
+import Control.Monad (forM_)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.List (isInfixOf, isPrefixOf)
 import Data.List.NonEmpty (NonEmpty (..))
@@ -24,6 +25,7 @@ import Smoke.Check
     check,
     exitsWith,
     networked,
+    shell,
     smokeDef,
     step,
   )
@@ -71,7 +73,7 @@ import Smoke.Tree
     sweepStaleSnapshots,
     withSnapshot,
   )
-import System.Directory (createDirectoryIfMissing, doesFileExist, getPermissions)
+import System.Directory (createDirectoryIfMissing, doesFileExist, getPermissions, removeFile)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
@@ -119,6 +121,8 @@ tests =
           testCase "build failure runs no check" testBuildFailure,
           testCase "build reports ENOSPC even before trailing output" testBuildDiskFailure,
           testCase "build failure reason is Portage's ERROR line" testErrorNote,
+          testCase "dependency diagnostics select terminal fetch and compile causes" testDependencyDiagnostics,
+          testCase "check diagnostics select conditions and preserve output" testCheckDiagnostics,
           testCase "network detach after installs, attach around a network check" testNetworkOrder,
           testCase "check user, timeout wrapper, failed check named" testCheckExec,
           testCase "check groups joined after the installs, before checks" testCheckGroups,
@@ -312,8 +316,11 @@ testCreateArgs = do
 assetsPrefix :: Text
 assetsPrefix = "https://github.com/o/mndz-overlay-assets/releases/download/"
 
+publishTags :: [Text]
+publishTags = ["hk-2.13.0", "codex-0.164.0", "rusty-v8-150.5.0"]
+
 stagedCfg :: SmokeContainerCfg
-stagedCfg = cfg {sccOverlay = SnapshotMount "/run/u1/overlay" (Just (StagedFetch "/run/u1/staged" assetsPrefix))}
+stagedCfg = cfg {sccOverlay = SnapshotMount "/run/u1/overlay" (Just (StagedFetch "/run/u1/staged" assetsPrefix publishTags))}
 
 testGatedCreateArgs :: IO ()
 testGatedCreateArgs = do
@@ -338,6 +345,7 @@ testShimOnlyWhenStaged = do
   assertTrue "gated staged: RESUMECOMMAND" (has "RESUMECOMMAND" stagedCfg)
   assertTrue "gated staged: stock command captured" (has "portageq envvar FETCHCOMMAND" stagedCfg)
   assertTrue "gated staged: prefix in shim" (has assetsPrefix stagedCfg)
+  forM_ publishTags $ \tag -> assertTrue "tag in generated shim" (has (assetsPrefix <> tag <> "/") stagedCfg)
   assertTrue "still the base setup" (has "useradd" stagedCfg)
 
 -- | Run the rendered shim with @sh@ against scratch paths. The stock
@@ -359,7 +367,7 @@ testShimUnderSh =
     TIO.writeFile (tmp </> "staged" </> "hk-2.13.0-crates.tar.xz") "staged bytes"
     TIO.writeFile (tmp </> "fetch") "printf 'fetched %s' \"${URI}\" > \"${DISTDIR}/${FILE}\""
     TIO.writeFile (tmp </> "resume") "printf 'resumed %s' \"${URI}\" > \"${DISTDIR}/${FILE}\""
-    TIO.writeFile (T.unpack (fspShim paths)) (fetchShimScript paths assetsPrefix)
+    TIO.writeFile (T.unpack (fspShim paths)) (fetchShimScript paths assetsPrefix publishTags)
     let staged = T.unpack assetsPrefix <> "hk-2.13.0/hk-2.13.0-crates.tar.xz"
     (c1, _, _) <- shim [staged, distdir, "hk-2.13.0-crates.tar.xz.__download__"]
     assertEq "staged exit" ExitSuccess c1
@@ -380,6 +388,29 @@ testShimUnderSh =
     assertEq "resume exit" ExitSuccess c4
     got4 <- TIO.readFile (distdir </> "hk-2.13.0.tar.gz")
     assertEq "stock resume" ("resumed " <> T.pack upstream) got4
+
+    let dependency = T.unpack assetsPrefix <> "hk-2.13.0-old/hk-2.13.0-crates.tar.xz"
+    (c5, _, _) <- shim [dependency, distdir, "dependency"]
+    assertEq "overlapping published tag exits successfully" ExitSuccess c5
+    assertEq "same basename under another tag uses stock" ("fetched " <> T.pack dependency) =<< TIO.readFile (distdir </> "dependency")
+    let crates = T.unpack assetsPrefix <> "codex-0.164.0/codex-0.164.0-crates.tar.xz"
+        v8 = T.unpack assetsPrefix <> "rusty-v8-150.5.0/rusty-v8.tar.xz"
+    TIO.writeFile (tmp </> "staged" </> "codex-0.164.0-crates.tar.xz") "crates"
+    TIO.writeFile (tmp </> "staged" </> "rusty-v8.tar.xz") "v8"
+    forM_ [(crates, "crates"), (v8, "v8")] $ \(uri, bytes) -> do
+      (code, _, _) <- shim [uri, distdir, "codex-download"]
+      assertEq "Codex assets served" ExitSuccess code
+      assertEq "Codex asset bytes" bytes =<< TIO.readFile (distdir </> "codex-download")
+    removeFile (tmp </> "staged" </> "rusty-v8.tar.xz")
+    removeFile (tmp </> "staged" </> "codex-0.164.0-crates.tar.xz")
+    removeFile (tmp </> "staged" </> "hk-2.13.0-crates.tar.xz")
+    (c6, _, err6) <- shim [v8, distdir, "empty", "resume"]
+    assertEq "empty staging fails" (ExitFailure 1) c6
+    assertEq "names secondary URL" ("mndz: unstaged assets URL " <> v8 <> "\n") err6
+    assertEq "empty staging never resumes" False =<< doesFileExist (distdir </> "empty")
+    TIO.writeFile (tmp </> "fetch") "sh -c 'exit 23'"
+    (c7, _, _) <- shim [dependency, distdir, "failed"]
+    assertEq "stock failure exit propagated" (ExitFailure 23) c7
 
 -- | Portage reads @make.conf@ with shell quoting; the variables must hold
 -- the shim with Portage's own placeholders.
@@ -698,6 +729,59 @@ testErrorNote =
           "exit 1: * ERROR: media-fonts/craft-fonts-0.0.1::mndz failed (compile phase): | *   intentional smoke failure"
           why
       other -> assertFailure ("expected build failure, got " <> show other)
+
+failureFixture :: FilePath -> IO Text
+failureFixture name = TIO.readFile ("test" </> "fixtures" </> "smoke-failures" </> name <> ".txt")
+
+testDependencyDiagnostics :: IO ()
+testDependencyDiagnostics =
+  withSystemTempDirectory "om-smoke-diagnostics" $ \tmp -> do
+    fetch <- failureFixture "codex-acp-fetch"
+    glib <- failureFixture "codex-v8-glib"
+    let asset = "https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/codex-0.163.0/codex-0.163.0-crates.tar.xz"
+        stock = T.replace ("mndz: unstaged assets URL " <> asset) "ERROR 503: Service Unavailable." fetch
+    forM_
+      [ (fetch, ["mndz: unstaged assets URL " <> asset]),
+        (stock, ["Couldn't download", asset]),
+        (glib, ["failed (compile phase)", "cargo build failed", "glib-2.0"])
+      ]
+      $ \(body, excerpts) -> do
+        (session, _) <- scriptedSession $ \(_, req) -> case prMode req of
+          ExecCmd "emerge" as | "--onlydeps" `elem` as -> Just (ProcessResult (ExitFailure 1) (T.unpack body) "")
+          _ -> Nothing
+        r <- runPlain session cfg (srKey crushTilde) defOneCheck crushTilde tmp (\_ -> pure ())
+        case r of
+          RunFail FailDependencies why file -> do
+            forM_ excerpts $ \excerpt -> assertTrue (T.unpack why) (excerpt `T.isInfixOf` why)
+            assertTrue "earlier mirror and loopback omitted" (not (any (`T.isInfixOf` why) ["404", "loopback", "distfiles.gentoo.org"]))
+            assertEq "dependencies log" (tmp </> "dependencies.log") file
+            assertEq "full output" body =<< TIO.readFile file
+          other -> assertFailure ("expected dependencies failure, got " <> show other)
+
+testCheckDiagnostics :: IO ()
+testCheckDiagnostics =
+  withSystemTempDirectory "om-check-diagnostics" $ \tmp ->
+    forM_
+      [ ("version", "autolith-version", ExitFailure 1, ["/usr/share/autolith/VERSION", "does not exist", "expected 0"]),
+        ("registry", "autolith-registry", ExitFailure 1, ["SEARCH-WORKER-FILE-COUNT is undefined", "expected 0"]),
+        ("registry", "autolith-registry", ExitFailure 124, ["stopped after 60 seconds"])
+      ]
+      $ \(name, fixture, code, excerpts) -> do
+        body <- failureFixture fixture
+        let cmd = "autolith " <> name <> " " <> T.replicate 500 "x"
+            def = smokeDef (check name (step (const (shell cmd)) (exitsWith 0)) []) []
+        (session, _) <- scriptedSession $ \(user, _) ->
+          if user == AsCheckUser then Just (ProcessResult code "" (T.unpack body)) else Nothing
+        r <- runPlain session cfg (srKey crushTilde) def crushTilde tmp (\_ -> pure ())
+        case r of
+          RunFail (FailCheck names) why file -> do
+            assertEq "failed check" [name] names
+            forM_ excerpts $ \excerpt -> assertTrue (T.unpack why) (excerpt `T.isInfixOf` why)
+            assertTrue "bounded failure reason" (T.length why < 340 && not ("Backtrace" `T.isInfixOf` why))
+            assertEq "check log" (tmp </> ("check-" <> T.unpack name <> ".log")) file
+            logBody <- TIO.readFile file
+            assertTrue "full command and output logged" (cmd `T.isInfixOf` logBody && body `T.isInfixOf` logBody)
+          other -> assertFailure ("expected check failure, got " <> show other)
 
 testNetworkOrder :: IO ()
 testNetworkOrder =

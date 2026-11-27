@@ -314,7 +314,7 @@ testHaltAcrossThree = withGitMv [deno, kiroCli, grokBuild] $ \overlayRoot entrie
 testGitMvGateFailureHeld :: IO ()
 testGitMvGateFailureHeld = withGitMv [deno] $ \overlayRoot entries -> do
   ev <- newIORef []
-  env <- gatedEnv ev overlayRoot (overlayRoot </> "assets") (manifestWriter overlayRoot) unusedReleaseOps unusedVendorOps failGate
+  env <- gatedEnv ev overlayRoot (overlayRoot </> "assets") (manifestWriter overlayRoot) unusedReleaseOps unusedVendorOps (\req -> assertEq "GitMv has no publish tags" [] (grPublishTags req) >> failGate req)
   outs <- concat <$> mapM (applyPackagePhase1 env overlayRoot) entries
   events <- readIORef ev
   assertEq "gate then hold, no commit" ["gate dev-lang/deno-bin", "hold dev-lang/deno-bin gate"] events
@@ -542,7 +542,7 @@ testReuseGateFailureHeld :: IO ()
 testReuseGateFailureHeld = withFullPath $ \overlayRoot _ entry mkEnv -> do
   ev <- newIORef []
   held <- newIORef ([] :: [HoldRequest])
-  env0 <- mkEnv ev failGate (reuseRelease fullPathAssetBytes)
+  env0 <- mkEnv ev (\req -> assertEq "reuse has no publish tags" [] (grPublishTags req) >> failGate req) (reuseRelease fullPathAssetBytes)
   let env = env0 {aeHold = \req -> modifyIORef' held (++ [req]) >> pure (Right "/held/crush")}
   outcome <- runFullPath env overlayRoot entry
   events <- readIORef ev

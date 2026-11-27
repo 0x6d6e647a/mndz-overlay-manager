@@ -1,0 +1,9 @@
+  Package glib-2.0 was not found in the pkg-config search path.
+  Perhaps you should add the directory containing `glib-2.0.pc'
+  to the PKG_CONFIG_PATH environment variable
+  Package 'glib-2.0' not found
+  Package 'gmodule-2.0' not found
+  Package 'gobject-2.0' not found
+ * ERROR: dev-util/codex-0.163.0::mndz failed (compile phase):
+ *   cargo build failed
+ * Call stack:

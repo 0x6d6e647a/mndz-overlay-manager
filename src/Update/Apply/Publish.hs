@@ -58,6 +58,7 @@ data UnitTail = UnitTail
     utPath :: Maybe Text,
     -- | Built distfiles staged for the gate and kept in a held entry.
     utStaged :: [FilePath],
+    utPublishTags :: [Text],
     utRelease :: Maybe Text,
     utAssetNames :: [Text],
     -- | Whether the unit's assets were already published before its gate
@@ -86,6 +87,7 @@ noPublish technique path =
     { utTechnique = technique,
       utPath = path,
       utStaged = [],
+      utPublishTags = [],
       utRelease = Nothing,
       utAssetNames = [],
       utPublishedBefore = False,
@@ -143,6 +145,7 @@ gateUnitStep env ctx = do
         { grKey = key,
           grPv = ucPv ctx,
           grStaged = utStaged unitTail,
+          grPublishTags = utPublishTags unitTail,
           grStageCopy = aeStageCopy env key,
           grAssetsPrefix = assetsDownloadPrefix (aeAssetsOwner env) (aeAssetsRepo env),
           grStatus = mhStatus (aeMulti env) key

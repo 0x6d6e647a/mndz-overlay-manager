@@ -48,6 +48,8 @@ module Smoke.Check
   )
 where
 
+import Control.Applicative ((<|>))
+import Data.List (find)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
 import Data.Text (Text)
@@ -124,12 +126,12 @@ exitsWith :: Int -> Expect
 exitsWith code _ o
   | oExit o == code = Right ()
   | otherwise =
-      Left ("exited " <> tshow (oExit o) <> ", expected " <> tshow code <> lastLine o)
+      Left ("exited " <> tshow (oExit o) <> ", expected " <> tshow code)
 
 outputContains :: Text -> Expect
 outputContains needle _ o
   | needle `T.isInfixOf` output o = Right ()
-  | otherwise = Left ("output does not contain " <> quote needle <> lastLine o)
+  | otherwise = Left ("output does not contain " <> quote needle)
 
 -- | Output contains the PV of the ebuild under test.
 outputContainsPv :: Expect
@@ -263,7 +265,7 @@ runChecks cio ctx = traverse one . NE.toList
               pure
                 CheckResult
                   { crName = ckName c,
-                    crFailure = Just (renderCommand cmd <> ": " <> why),
+                    crFailure = Just (excerpt 220 why <> checkNote o),
                     crLog = T.concat (reverse (entry : logs))
                   }
 
@@ -284,10 +286,32 @@ logEntry cmd o =
       oStderr o
     ]
 
-lastLine :: Outcome -> Text
-lastLine o = case reverse (filter (not . T.null . T.strip) (T.lines (output o))) of
-  l : _ -> " (" <> T.strip l <> ")"
-  [] -> ""
+-- | Bound the output excerpt while keeping the expectation or timeout.
+-- Lisp conditions can be followed by a long backtrace and debugger output.
+checkNote :: Outcome -> Text
+checkNote o =
+  case missingFile <|> undefinedFunction <|> condition <|> fallback of
+    Nothing -> ""
+    Just line -> " (" <> excerpt 200 line <> ")"
+  where
+    ls = filter (not . T.null) (map T.strip (T.lines (oStdout o <> "\n" <> oStderr o)))
+    missingFile = do
+      line <- find ("does not exist:" `T.isInfixOf`) ls
+      let (_, reason) = T.breakOn "The file " line
+      pure (if T.null reason then line else reason)
+    undefinedFunction =
+      find (\line -> "The function " `T.isPrefixOf` line && " is undefined." `T.isSuffixOf` line) ls
+    condition = find ("Unhandled " `T.isPrefixOf`) ls
+    fallback = case reverse ls of
+      line : _ -> Just line
+      [] -> Nothing
+
+excerpt :: Int -> Text -> Text
+excerpt limit value
+  | T.compareLength compact limit /= GT = compact
+  | otherwise = T.take (limit - 1) compact <> "…"
+  where
+    compact = T.unwords (T.words value)
 
 quote :: Text -> Text
 quote t = "\"" <> t <> "\""

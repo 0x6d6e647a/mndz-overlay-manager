@@ -8,7 +8,7 @@ import Control.Concurrent (forkIO, newQSem, signalQSem, threadDelay, waitQSem)
 import Control.Concurrent.Async (concurrently, mapConcurrently, wait, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar)
 import Control.Monad (forM_, void, when)
-import Data.Aeson (Value (..), (.=))
+import Data.Aeson (Value (..), eitherDecodeFileStrict, (.=))
 import Data.Aeson.KeyMap qualified as KM
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.List (isInfixOf, sort)
@@ -17,17 +17,20 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
+import Data.Time.Clock (getCurrentTime)
 import Metrics.Core (noopMetrics, withSpan)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (parseEbuildVersion)
 import Process.Priority (defaultEffectivePriority)
-import Smoke.CompileCache (CacheUse (..))
-import Smoke.Container (OverlayMount (..), RunOutcome (..), RunResult (..), SmokeContainerCfg (..), StagedFetch (..), smokeCreateArgs)
+import Smoke.Check (argv, check, exitsWith, smokeDef, step)
+import Smoke.CompileCache (CacheUse (..), newGoChecks)
+import Smoke.Container (ExecUser (..), FetchShimPaths (..), OverlayMount (..), RunOutcome (..), RunResult (..), SmokeContainerCfg (..), SmokeSession (..), StagedFetch (..), fetchShimScript, performRun, smokeCreateArgs)
 import Smoke.Definitions (lookupSmokeDef)
 import Smoke.Plan (SmokeRun (..))
 import Smoke.Run (SmokeOps (..))
 import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory, renameFile)
-import System.FilePath (takeDirectory, (</>))
+import System.Exit (ExitCode (..))
+import System.FilePath (takeDirectory, takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
 import System.Timeout (timeout)
@@ -48,8 +51,8 @@ import Update.Gate
 import Update.Gate.Session (GateSessionCfg (..), UnitGateCfg (..), runUnitGate, withGateSession)
 import Update.Gate.Snapshot (buildUnitSnapshot, isCacheEntryOf)
 import Update.Gate.Staging (buildStagingDir, copyStagingFile)
-import Update.Held (HeldReason (..))
-import Update.Process (productionCommandRunner)
+import Update.Held (HeldInput (..), HeldMeta (..), HeldReason (..), captureHeld)
+import Update.Process (ProcessMode (..), ProcessRequest (..), ProcessResult (..), productionCommandRunner)
 import Update.Types (PackageKey, UpdateTechnique (..), mkPackageKey, packageKeyText)
 
 tests :: TestTree
@@ -82,6 +85,7 @@ tests =
       testGroup
         "unit gate"
         [ testCase "runs the PV on its snapshot with the session's cache use" testUnitGateRuns,
+          testCase "held detail preserves terminal fetch and check causes" testHeldDiagnostic,
           testCase "host keyword skip fails the gate" testUnitGateArchSkip,
           testCase "gated run span nests under the package span" testGateRunSpan
         ]
@@ -186,7 +190,7 @@ testStaging =
               sccCliPid = "1",
               sccImage = "img",
               sccSnapshot = "tree",
-              sccOverlay = SnapshotMount (tmp </> "snap") (Just (StagedFetch staging "https://github.com/o/a/releases/download/")),
+              sccOverlay = SnapshotMount (tmp </> "snap") (Just (StagedFetch staging "https://github.com/o/a/releases/download/" ["codex-0.164.0", "rusty-v8-150.5.0"])),
               sccTimeDir = Nothing,
               sccOperatorUid = 1000,
               sccJobs = 4,
@@ -207,7 +211,7 @@ acpKey = mkPackageKey "dev-util" "codex-acp"
 hkKey = mkPackageKey "dev-util" "hk"
 
 req :: PackageKey -> GateRequest
-req k = GateRequest {grKey = k, grPv = "1.0", grStaged = [], grStageCopy = copyStagingFile, grAssetsPrefix = "https://github.com/o/a/releases/download/", grStatus = \_ -> pure ()}
+req k = GateRequest {grKey = k, grPv = "1.0", grStaged = [], grPublishTags = [], grStageCopy = copyStagingFile, grAssetsPrefix = "https://github.com/o/a/releases/download/", grStatus = \_ -> pure ()}
 
 baseCfg :: [PackageKey] -> (PackageKey -> [PackageKey]) -> (GateRequest -> IO GateResult) -> GateConfig
 baseCfg selected deps run =
@@ -269,18 +273,25 @@ testDependencySnapshot :: IO ()
 testDependencySnapshot =
   withSystemTempDirectory "om-settled-snapshot" $ \tmp -> do
     let repo = tmp </> "overlay"
-        provider = "dev-util/codex/Manifest"
+        provider = "dev-util/codex/codex-0.163.0.ebuild"
+        prefix = grAssetsPrefix (req acpKey)
+        published tag = prefix <> tag <> "/codex-crates.tar.xz"
     createDirectoryIfMissing True repo
     (write, git) <- seedOverlay repo
+    write provider (published "codex-0.163.0")
+    git ["commit", "-q", "-m", "old provider URL", "--", provider]
     forM_ [False, True] $ \committed -> do
       let dest = tmp </> if committed then "commit" else "failed"
           run _ = do
             assertRight "dependent snapshot" =<< buildUnitSnapshot productionCommandRunner repo acpKey dest
-            expected <- TIO.readFile (dest </> provider)
-            assertEq
-              "provider files come from settled HEAD"
-              (if committed then "DIST updated 2\n" else "DIST codex 1\n")
-              expected
+            uri <- TIO.readFile (dest </> provider)
+            assertEq "provider URL comes from settled HEAD" (published (if committed then "codex-0.164.0" else "codex-0.163.0")) uri
+            let paths = FetchShimPaths (T.pack (dest </> "shim")) (T.pack (dest </> "staged")) (T.pack (dest </> "fetch")) (T.pack (dest </> "resume"))
+            createDirectoryIfMissing True (dest </> "staged")
+            TIO.writeFile (dest </> "fetch") "printf '%s' \"$URI\" > \"$DISTDIR/$FILE\""
+            TIO.writeFile (dest </> "shim") (fetchShimScript paths prefix ["codex-acp-2.7.0"])
+            callProcess "sh" [dest </> "shim", T.unpack uri, dest, "download"]
+            assertEq "provider asset reaches stock" uri =<< TIO.readFile (dest </> "download")
             pure passed
       waiting <- newEmptyMVar
       let cfg =
@@ -292,7 +303,8 @@ testDependencySnapshot =
       h <- newGateScheduler cfg
       result <- timeout 5000000 $ withAsync (ghGate h (req acpKey)) $ \dependent -> do
         takeMVar waiting
-        write provider "DIST updated 2\n"
+        assertEq "snapshot absent while provider is in flight" False =<< doesFileExist (dest </> provider)
+        write provider (published "codex-0.164.0")
         when committed (git ["commit", "-q", "-m", "provider", "--", provider])
         ghTerminal h codexKey
         wait dependent
@@ -447,7 +459,7 @@ testUnitGateRuns = withDenoOverlay $ \tmp repo -> do
   seen <- newIORef []
   let dist = tmp </> "deno-x.tar.xz"
   TIO.writeFile dist "bytes"
-  let request = (req (mkPackageKey "dev-lang" "deno-bin")) {grPv = "2.9.3", grStaged = [dist]}
+  let request = (req (mkPackageKey "dev-lang" "deno-bin")) {grPv = "2.9.3", grStaged = [dist], grPublishTags = ["deno-bin-2.9.3"]}
   got <-
     withGateSession
       GateSessionCfg
@@ -466,8 +478,62 @@ testUnitGateRuns = withDenoOverlay $ \tmp repo -> do
     [(SnapshotMount dir (Just staged), cache)] -> do
       assertEq "no compile cache" CacheOff cache
       assertTrue "snapshot, not the worktree" (dir /= repo)
+      assertEq "publish tag reaches the mount" ["deno-bin-2.9.3"] (sfPublishTags staged)
       assertEq "staged prefix" "https://github.com/o/a/releases/download/" (sfPrefix staged)
     other -> assertTrue ("expected one snapshot run, got " <> show other) False
+
+testHeldDiagnostic :: IO ()
+testHeldDiagnostic =
+  forM_ [True, False] $ \fetchFailure -> withDenoOverlay $ \tmp repo -> do
+    let key = mkPackageKey "dev-lang" "deno-bin"
+        (fixture, stage, logName, cause)
+          | fetchFailure =
+              ( "codex-acp-fetch",
+                "dependencies",
+                "dependencies.log",
+                "https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/codex-0.163.0/codex-0.163.0-crates.tar.xz"
+              )
+          | otherwise = ("autolith-registry", "check registry", "check-registry.log", "SEARCH-WORKER-FILE-COUNT is undefined")
+        entry = tmp </> "held"
+        ok = ProcessResult ExitSuccess "" ""
+    body <- TIO.readFile ("test" </> "fixtures" </> "smoke-failures" </> fixture <> ".txt")
+    let bad = ProcessResult (ExitFailure 1) "" (T.unpack body)
+        session =
+          SmokeSession
+            { ssName = "fixture",
+              ssSetup = const (pure ok),
+              ssNetwork = const (pure (Right ())),
+              ssExec = \user request -> pure $ case (user, prMode request) of
+                (AsRoot, ExecCmd "emerge" args) | fetchFailure && "--onlydeps" `elem` args -> bad
+                (AsCheckUser, _) | not fetchFailure -> bad
+                _ -> ok
+            }
+    seen <- newIORef []
+    goChecks <- newGoChecks
+    let config =
+          (unitCfg tmp repo "amd64" seen)
+            { ugDefinition = const (Just (smokeDef (check "registry" (step (const (argv ["autolith", "registry"])) (exitsWith 0)) []) [])),
+              ugRun = \mount progress cache run def dir ->
+                let container = SmokeContainerCfg "fixture" "1" "image" "snapshot" mount Nothing 1000 1 [] cache defaultEffectivePriority
+                 in performRun session container goChecks key def run dir (progress "deno")
+            }
+    result <- runUnitGate config noOps CacheOff (req key) {grPv = "2.9.3"}
+    case result of
+      GateFailed failure | [logDir] <- gfLogDirs failure -> do
+        now <- getCurrentTime
+        let meta = HeldMeta key "2.9.3" "GitMvAndManifest" Nothing (gfRuns failure) (gfReason failure) (gfMessage failure) "" Nothing [] [] "fixture" now
+        assertRight "capture held entry" =<< captureHeld productionCommandRunner (HeldInput repo entry meta [] [logDir])
+        json <- eitherDecodeFileStrict (entry </> "held.json")
+        case json of
+          Right (Object fields) | Just (String detail) <- KM.lookup "detail" fields -> do
+            forM_ ["fail: " <> stage, cause, T.pack (logDir </> logName)] $ \part ->
+              assertTrue (T.unpack detail) (part `T.isInfixOf` detail)
+            assertTrue "held detail omits incidental output" (not (any (`T.isInfixOf` detail) ["404: Not Found", "Unable to configure loopback", "Backtrace"]))
+            assertTrue "held detail stays concise" (T.length detail < 400)
+          other -> fail ("expected held detail, got " <> show other)
+        copied <- TIO.readFile (entry </> "logs" </> takeFileName logDir </> logName)
+        assertTrue "held log preserves original output" (body `T.isInfixOf` copied)
+      other -> fail ("expected a gate failure with one log directory, got " <> show other)
 
 testUnitGateArchSkip :: IO ()
 testUnitGateArchSkip = withDenoOverlay $ \tmp repo -> do

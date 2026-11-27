@@ -2401,7 +2401,14 @@ testCodexPinChangeHarvestsRustyV8 =
         cargoOps
         unusedVendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    let gate =
+          passThroughGate
+            { ghGate = \request -> do
+                assertEq "crates and newly harvested V8 tags" ["codex-0.153.4", "rusty-v8-150.5.0"] (grPublishTags request)
+                assertEq "neither release published before the gate" [] =<< readIORef metas
+                pure (GatePassed [] [])
+            }
+    outcomes <- applyPackagePhase1 env {aeGate = gate} overlayRoot entry
     expectSuccess "codex harvest" outcomes
     n <- readIORef cloneV8
     assertEq "missing pin clones rusty_v8" 1 n
