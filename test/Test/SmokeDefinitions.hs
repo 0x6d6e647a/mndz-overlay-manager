@@ -23,7 +23,7 @@ import Smoke.Check
 import Smoke.Definitions (craftApps, smokeDefinitions)
 import Test.Assert (assertEq, assertTrue)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (assertFailure, testCase)
+import Test.Tasty.HUnit (testCase)
 import Update.Hardcoded (hardcodedPolicies)
 import Update.Types (PackageKey (..))
 
@@ -51,7 +51,7 @@ tests =
       testCase "qlot: status 255 is accepted" testQlot,
       testCase "cargo-outdated: network check expects libc" testCargoOutdated,
       testCase "caddy-analyzer: JSON request count" testCaddyAnalyzer,
-      testCase "autolith: no-argument start with its own timeout" testAutolith,
+      testCase "autolith: independent offline installed checks" testAutolith,
       testCase "bun-bin: runs the slotted binary" testBunBin,
       testCase "cmake-language-server: accepts testing pdm" $
         assertTrue "keywords" ("dev-python/pdm" `elem` sdAcceptKeywords (def "dev-util/cmake-language-server")),
@@ -134,14 +134,26 @@ testCaddyAnalyzer = do
 
 testAutolith :: IO ()
 testAutolith = do
-  (rs, cmds, _) <- runDef "dev-util/autolith" "0.67.47" $ \cmd ->
-    if cmdArgv cmd == ["autolith", "--version"] then ok "autolith 0.67.47" else ok "fff helper missing at /var/tmp/portage/dev-util/autolith/work"
-  assertEq "start fails on the portage path" ["start"] (failedCheckNames rs)
-  case [(l, a) | (l, a) <- cmds, a /= ["autolith", "--version"]] of
-    [(limit, as)] -> do
-      assertEq "own limit" 30 limit
-      assertTrue "no arguments, empty stdin" (any ("timeout 5 autolith </dev/null" `T.isInfixOf`) as)
-    other -> assertFailure ("expected one start command, got " <> show other)
+  let respond cmd = case reverse (cmdArgv cmd) of
+        "--version" : _ -> ok "autolith version 0.67.47"
+        "active" : _ -> ok "(:SBCL-GENERATIONS-IMAGE-PROBE :VERSION 1)"
+        "recovery" : _ -> ok "(:RECOVERY-PROBE :VERSION 2)"
+        "runtime-data" : _ -> ok "0.67.47"
+        "forced-recovery" : _ ->
+          Outcome 0 "autolith version 0.67.47\nPristine checkout at abc" "Active Autolith exited with status 86.\nStarting clean committed source abc."
+        "registry" : _ -> ok "Default registry and installed search worker OK"
+        ["/usr/share/autolith/script/bootstrap"] -> Outcome 1 "" "Re-emerge dev-util/autolith"
+        _ -> ok ""
+  (rs, cmds, net) <- runDef "dev-util/autolith" "0.67.47" respond
+  assertEq "passes" [] (failedCheckNames rs)
+  assertTrue "offline" ("attach" `notElem` net)
+  assertEq "one command per check" 10 (length cmds)
+  (failed, _, _) <- runDef "dev-util/autolith" "0.67.47" $ \cmd ->
+    case reverse (cmdArgv cmd) of
+      "active" : _ -> ok "no probe record"
+      "forced-recovery" : _ -> ok "autolith version 0.67.47"
+      _ -> respond cmd
+  assertEq "missing probe and fallback evidence fail independently" ["active", "forced-recovery"] (failedCheckNames failed)
 
 testKiroIde :: IO ()
 testKiroIde = do

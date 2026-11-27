@@ -69,8 +69,11 @@ When a package's capability spec states smoke commands and their expected result
 
 #### Scenario: Start without arguments
 
-- **WHEN** `dev-util/autolith` is tested
-- **THEN** a check starts `autolith` with no arguments and empty standard input, and fails when the output reports a missing helper under `/var/tmp/portage`
+- **WHEN** `dev-util/autolith` is tested after installation
+- **THEN** checks assert the candidate version, healthy active and recovery cores, required runtime data and manifest inputs, and a clean packaged Git tree
+- **AND** a non-root trailing-slash clone obtains the packaged commit
+- **AND** forcing active execution to fail with fresh user state reaches pristine committed source and returns the candidate version
+- **AND** positive offline checks exercise the relocated helper and verify Gentoo bootstrap guidance
 
 ### Requirement: Checks are named and independent
 

@@ -35,7 +35,6 @@ import Smoke.Check
     networked,
     outputContains,
     outputContainsPv,
-    outputLacks,
     shell,
     smokeDef,
     step,
@@ -268,16 +267,52 @@ cmakeLanguageServerDef =
 autolithDef :: SmokeDef
 autolithDef =
   ( smokeDef
-      (versionCheck "autolith" ["--version"])
-      [ timeoutAfter 30 $
+      ( check
+          "version"
+          (step (const (argv ["autolith", "--version"])) (allOf [exitsWith 0, installedVersion]))
+          []
+      )
+      [ installedCheck 30 "active" [exitsWith 0, outputContains "(:SBCL-GENERATIONS-IMAGE-PROBE"],
+        installedCheck 30 "recovery" [exitsWith 0, outputContains "(:RECOVERY-PROBE"],
+        installedCheck 30 "inputs" [exitsWith 0],
+        installedCheck 30 "runtime-data" [exitsWith 0, firstLineIs "{PV}"],
+        installedCheck 30 "git-parity" [exitsWith 0],
+        installedCheck 30 "clone" [exitsWith 0],
+        installedCheck
+          600
+          "forced-recovery"
+          [ exitsWith 0,
+            outputContains "Active Autolith exited with status 86.",
+            outputContains "Starting clean committed source",
+            outputContains "Pristine checkout at",
+            installedVersion
+          ],
+        timeoutAfter 30 $
           check
-            "start"
-            (step (const (shell "timeout 5 autolith </dev/null 2>&1; true")) (allOf [exitsWith 0, outputLacks "/var/tmp/portage"]))
-            []
+            "bootstrap"
+            (step (const (argv ["/usr/share/autolith/script/bootstrap"])) (allOf [exitsWith 1, outputContains "Re-emerge dev-util/autolith"]))
+            [],
+        installedCheck 600 "registry" [exitsWith 0, outputContains "Default registry and installed search worker OK"]
       ]
   )
     { sdPackageUse = ["dev-lisp/sbcl source"]
     }
+  where
+    installedVersion ctx outcome
+      | expected `elem` map T.strip (T.lines (oStdout outcome)) = Right ()
+      | otherwise = Left ("expected version line " <> expected)
+      where
+        expected = "autolith version " <> ccPv ctx
+    installedCheck seconds name expectations =
+      timeoutAfter seconds $
+        check
+          name
+          (step (const (argv ["bash", "-c", dispatch, "autolith-smoke", name])) (allOf expectations))
+          []
+    dispatch =
+      "for check in /usr/lib*/autolith/libexec/installed-check; do "
+        <> "if test -x \"$check\"; then exec \"$check\" "
+        <> "\"$@\"; fi; done; echo 'Autolith installed-check is missing' >&2; exit 1"
 
 gastownDef :: SmokeDef
 gastownDef =

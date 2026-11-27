@@ -214,13 +214,19 @@ Each Storytold craft app and `media-fonts/craft-fonts` SHALL NOT be an overlay w
 
 ### Requirement: Preserve Autolith template body on Sbcl apply
 
-When rewriting a `DepsAndAssets Sbcl` ebuild for assets parameterization, SBCL atom alignment, KEYWORDS, or PV filename update, the program SHALL preserve template-owned body that is not those rewritten fields. This includes private-prefix install logic, wrapper generation, identity stamping, network-install disablement, core build steps, `IUSE`/`RESTRICT` test gating, and any non-assets `SRC_URI` companions or `FILESDIR`/`PATCHES` references present on the donor ebuild. The program SHALL NOT strip those constructs when parameterizing deps assets URLs to `${PV}`.
+When applying a `DepsAndAssets Sbcl` update, the program SHALL preserve the donor template body outside the rewritten assets parameters, SBCL atom, KEYWORDS, and PV filename. Parameterizing the deps assets URL with `${PV}` SHALL preserve non-assets `SRC_URI` companions and `FILESDIR` and `PATCHES` references.
 
 #### Scenario: Template survives PV bump
 
 - **WHEN** apply updates autolith from `0.17.2` to `0.18.0` using the seed ebuild as donor
-- **THEN** the new ebuild still contains the seed’s private layout / stamp / network-disable / test USE structure
+- **THEN** the new ebuild still contains the seed’s private layout, identity stamping, network-install disablement, core build steps, and `IUSE` and `RESTRICT` test gating
 - **AND** the deps assets URL uses `${PV}` for `0.18.0`
+
+#### Scenario: Repaired revision remains the donor for a later PV
+
+- **WHEN** Sbcl apply rewrites a revised Autolith ebuild for a newer upstream PV
+- **THEN** the candidate retains the tracked install selection, staged runtime validation, provenance logic, wrapper recovery configuration, and any references used to install the offline bootstrap stub or package helpers
+- **AND** the existing version-dependent fields use the candidate PV
 
 ### Requirement: Overlay ceiling-provider GitMv commit after ensure when ensure ran
 

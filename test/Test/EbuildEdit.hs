@@ -675,7 +675,22 @@ testGoBdependEdit = do
 -- | Regression: replacing nodejs atoms must consume full [npm] USE (no [npm]npm]).
 testSbclAtomPreserveBody :: IO ()
 testSbclAtomPreserveBody = do
-  let template =
+  let revisedBody =
+        T.unlines
+          [ "src_compile() {",
+            "  einfo private-prefix stamp network-disable",
+            "  install -m 0755 \"${FILESDIR}/gentoo-bootstrap\" script/bootstrap",
+            "  git commit --message \"Autolith ${PV} Portage source\"",
+            "}",
+            "src_install() {",
+            "  git checkout-index --all --prefix=\"${ED}/usr/share/autolith/\"",
+            "  sbcl --script \"${FILESDIR}/validate-install.lisp\"",
+            "  doexe \"${FILESDIR}/installed-check\"",
+            "  source /usr/lib64/autolith/autolith-runtime-env",
+            "  export GIT_CONFIG_COUNT=2",
+            "}"
+          ]
+      template =
         T.unlines
           [ "inherit toolchain-funcs",
             "",
@@ -691,11 +706,9 @@ testSbclAtomPreserveBody = do
             "\"",
             "BDEPEND=\"",
             "${RDEPEND}",
-            "\"",
-            "src_compile() {",
-            "  einfo private-prefix stamp network-disable",
-            "}"
+            "\""
           ]
+          <> revisedBody
       withAssets = parameterizeAssetsSrcUri "autolith" template
   fixed <- assertRight "sbcl atom" (ensureSbclAtom "2.6.4" withAssets)
   let withKw = setKeywords ["~amd64", "~ppc", "~x86"] fixed
@@ -706,6 +719,8 @@ testSbclAtomPreserveBody = do
   assertTrue "preserves RESTRICT" ("RESTRICT=" `T.isInfixOf` withKw)
   assertTrue "preserves bubblewrap" ("sys-apps/bubblewrap" `T.isInfixOf` withKw)
   bumped <- assertRight "bump floor" (ensureSbclAtom "2.7.0" withKw)
+  assertTrue "preserves revised donor body" (revisedBody `T.isSuffixOf` bumped)
+  assertTrue "keeps upstream source URI" ("tags/v${PV}.tar.gz -> ${P}.tar.gz" `T.isInfixOf` bumped)
   assertTrue "new floor" (sbclBdependMatches "2.7.0" bumped)
   assertTrue "old floor gone" (not (sbclBdependMatches "2.6.4" bumped))
 
