@@ -321,8 +321,10 @@ gastownDef =
     [ timeoutAfter 300 $
         check
           "town"
-          (step (const (argv ["gt", "install", "/home/smoke/town", "--name", "smoke"])) (exitsWith 0))
-          [ step
+          (step (const (argv ["dolt", "config", "--global", "--add", "user.name", "Gastown Smoke"])) (exitsWith 0))
+          [ step (const (argv ["dolt", "config", "--global", "--add", "user.email", "smoke@example.invalid"])) (exitsWith 0),
+            step (const (argv ["gt", "install", "/home/smoke/town", "--name", "smoke"])) (exitsWith 0),
+            step
               (const (shell "cd /home/smoke/town && gt status"))
               (allOf [exitsWith 0, outputContains "smoke", outputContainsCI "dolt"])
           ]
