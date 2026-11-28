@@ -152,6 +152,7 @@ import Update.EbuildEdit
     ensureRustMinVer,
     ensureSbclAtom,
     ensureStorytoldPatchPinHook,
+    gitCratesConflict,
     goBdependAtom,
     goBdependMatches,
     hasCleanCratesIoSourceLine,
@@ -303,7 +304,8 @@ tests :: TestTree
 tests =
   testGroup
     "EbuildEdit"
-    [ testCase "Ebuild Edit" testEbuildEdit,
+    [ testCase "GitTag literal crate conflicts" testGitCratesConflicts,
+      testCase "Ebuild Edit" testEbuildEdit,
       testCase "Go Version Parse" testGoVersionParse,
       testCase "Go Bdepend Edit" testGoBdependEdit,
       testCase "Bun Bdepend floor and compile pin" testBunBdependEdit,
@@ -2379,3 +2381,30 @@ testStorytoldPatchPinHookPackageSet = do
   assertEq "set matches storytold Cargo GitTag policies" fromPolicies storytoldPatchPinPackageNames
   assertEq "craft-fonts absent" False (Set.member "craft-fonts" storytoldPatchPinPackageNames)
   assertEq "codex absent" False (Set.member "codex" storytoldPatchPinPackageNames)
+
+testGitCratesConflicts :: IO ()
+testGitCratesConflicts = do
+  let pkg = PackageKey "test/pkg"
+      check = gitCratesConflict pkg "1.0"
+      row = "crate;https://example.org/repo;abc;path"
+      changedPath = row <> "2"
+  assertEq "missing declaration" Nothing (check "EAPI=8")
+  assertEq "identical associative rows" Nothing $
+    check "declare -A GIT_CRATES=( [crate]='url;abc;path' [\"crate\"]=\"url;abc;path\" )"
+  mapM_
+    (assertTrue "distinct checkout values conflict" . (/= Nothing) . check)
+    [ "declare -A GIT_CRATES=( [crate]='url1;abc;path' [crate]='url2;abc;path' )",
+      "GIT_CRATES=\"" <> row <> " " <> changedPath <> "\"",
+      T.unlines ["GIT_CRATES=\"", row, changedPath, "\""]
+    ]
+  let verify key pn pv blocked = do
+        body <- TIO.readFile ("test/fixtures/storytold-git-pins" </> T.unpack (pn <> "-" <> pv <> ".ebuild"))
+        let conflict = gitCratesConflict (PackageKey key) pv body
+        assertEq "fixture decision" blocked (isJust conflict)
+        pure body
+  _ <- verify "app-text/pdfcraft" "pdfcraft" "0.22.0" True
+  _ <- verify "app-office/deckcraft" "deckcraft" "0.19.1" True
+  _ <- verify "media-video/effectcraft" "effectcraft" "0.25.1" True
+  old <- verify "app-text/pdfcraft" "pdfcraft" "0.21.1" False
+  let unverified = T.replace "bc06a7c48b768eb27a828c7986f6d2868b245ee0" (T.replicate 40 "a") old
+  assertTrue "unverified pin pair fails" (isJust (gitCratesConflict (PackageKey "app-text/pdfcraft") "0.21.1" unverified))

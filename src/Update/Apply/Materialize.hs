@@ -24,6 +24,7 @@ import Control.Monad (void, when)
 import Data.Containers.ListUtils (nubOrd)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (sortOn)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe, listToMaybe, maybeToList)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -1560,6 +1561,8 @@ materializePrimaryDistfile env eco src entry key plan pvNoRev workDir outDir tar
               donorContent
               tagFloor
               samePv
+              key
+              (Map.lookup (key, pvNoRev) (aeCargoCommits env))
               (pePN entry)
               workDir
               outDir

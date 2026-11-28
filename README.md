@@ -246,6 +246,8 @@ Apply updates for packages that need work: rename or rewrite ebuilds, regenerate
 
 **Flags:** `--refresh` forces live latest fetch / deps plan (ignores the check cache for reads) and a managed Gentoo tree sync. After a successful apply, the package’s cache entry is rewritten with the post-apply fingerprint when caching is enabled. `--exclude 'PACKAGE ...'` accepts a whitespace-separated list of package tokens (`category/package` or an unambiguous package name), subtracted from the positional targets, or from the whole inventory when none are given. A non-empty removal logs one warning. An empty selection is an error. `update` does not pull an excluded package back into the selection. `--exclude dev-lang/bun-bin` leaves bun-bin an unselected ceiling provider and does not add bun-bin back. A dirty ensure-emerge atom is still checked when the materialize recipe will emerge it.
 
+Updates from a committed Cargo lock fail for a package when `GIT_CRATES` would need multiple checkouts for one crate name. The diagnostic lists the package, target PV, and conflicting revisions. Lock conflicts fail before container work, and generated or reused ebuilds are also checked before they can be written. Each selection of an affected release reports the failure again. Use `update --exclude 'pdfcraft deckcraft effectcraft'` to update the rest of the inventory.
+
 ```bash
 # All packages that need work
 just run update

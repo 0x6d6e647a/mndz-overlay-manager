@@ -8,7 +8,7 @@ module Update.Spine
   )
 where
 
-import CLI.Jobs (StepPriority (..), newPackSlot, newReadyPool, packSlotWithMetrics, withReadyStep)
+import CLI.Jobs (StepPriority (..), mapConcurrentlyKind, newPackSlot, newReadyPool, packSlotWithMetrics, withReadyStep)
 import CLI.Progress
   ( MultiHandle (..),
     ProgressConfig (..),
@@ -19,7 +19,7 @@ import CLI.Progress
 import Control.Concurrent (myThreadId, throwTo)
 import Control.Concurrent.MVar (newMVar)
 import Control.Exception (AsyncException (..), bracket)
-import Control.Monad (unless, void)
+import Control.Monad (unless, void, when)
 import Data.Aeson (Value (..))
 import Data.Containers.ListUtils (nubOrd)
 import Data.Foldable (for_)
@@ -30,9 +30,10 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Metrics.Core (Metrics (..), setCount)
 import Overlay.Types (Ebuild)
-import Overlay.Version (renderPV)
+import Overlay.Version (renderPV, renderPVNoRev)
 import Process.Priority (EffectivePriority)
 import System.Exit (ExitCode (..))
+import System.FilePath ((</>))
 import System.Posix.Signals (Handler (..), installHandler, sigTERM)
 import Update.Apply
   ( ApplyEnv (..),
@@ -55,6 +56,7 @@ import Update.Apply.Publish (mkHold)
 import Update.Assets.Release (ReleaseOps (..))
 import Update.Bun.Cache (mkBunCacheOps)
 import Update.Cargo.Crates (mkCargoOps)
+import Update.Cargo.Lock (gitLockConflict, parseGitCheckouts)
 import Update.Check
   ( PackageEntry (..),
     groupByPackage,
@@ -79,7 +81,8 @@ import Update.Gate (GateHandle, passThroughGate)
 import Update.Gate.Staging (copyStagingFile)
 import Update.Git (GitOps (..), UpstreamSync, upstreamSyncError)
 import Update.GitHub (GitHubLatch, gitHubAbortLog, parseGitHubOrigin, peekGitHubLatch)
-import Update.Go.Vendor (mkVendorOps)
+import Update.Go.Lanes (missingTargets)
+import Update.Go.Vendor (mkVendorOps, versionTag)
 import Update.Hardcoded (lookupPolicy)
 import Update.Http (httpLbsEither, newMetricsManager)
 import Update.Materialize
@@ -136,9 +139,12 @@ import Update.SshAgent
 import Update.TempWorkspace (RunRoot (..), openRunRootWith, runRootPath)
 import Update.Types
   ( ApplyOutcome (..),
+    CargoSource (..),
+    EcosystemSpec (..),
     Fetcher,
     PackageKey (..),
     PackagePolicy (..),
+    UpdateSource (..),
     techniqueNeedsAssets,
   )
 import Update.Uv.Deps (mkUvDepsOps)
@@ -157,6 +163,7 @@ data UpdateSpineDeps = UpdateSpineDeps
     usdRunId :: String,
     usdProgress :: ProgressConfig,
     usdFetcher :: Fetcher,
+    usdFetchCargoLock :: Text -> Text -> Text -> FilePath -> IO (Either Text (Text, Text)),
     usdDepsPlanOps :: DepsPlanOps,
     usdReleaseOps :: ReleaseOps,
     usdDiskProbe :: DiskSpaceProbe,
@@ -319,22 +326,74 @@ runUpdatePhases deps entries allEbuilds selected = do
   mPlanAbort <- peekGitHubLatch (usdGitHubLatch deps)
   case mPlanAbort of
     Just err -> pure (Left (gitHubAbortLog err))
-    Nothing -> runAfterPlan deps entries allEbuilds selected planResults cache overlayRoot distDir byPkg jobs pcfg
+    Nothing -> do
+      checked <-
+        mapConcurrentlyKind "net" (pcMetrics pcfg) (usdNetJobs deps) (checkCargoPlan deps) planResults
+      let (plans, commits) = unzip checked
+      runAfterPlan deps entries selected plans (Map.fromList (concat commits)) cache overlayRoot distDir jobs pcfg
+
+-- | Validate all PVs that can write an ebuild before wave and asset admission.
+checkCargoPlan ::
+  UpdateSpineDeps ->
+  PackagePlanResult ->
+  IO (PackagePlanResult, [((PackageKey, Text), Text)])
+checkCargoPlan deps result = case result of
+  PlanNeedsWork
+    key
+    PlannedDeps
+      { pdEco = Cargo lockSub _ CargoGitTag,
+        pdSource = GitHub owner repo prefix,
+        pdPlan = plan,
+        pdLocalPVs = localPVs,
+        pdContentFix = contentFix
+      } -> do
+      let path = maybe "Cargo.lock" (</> "Cargo.lock") lockSub
+          pvs = nubOrd (map renderPVNoRev (missingTargets localPVs plan <> contentFix))
+      checks <- traverse (check key owner repo prefix path) pvs
+      pure $ case sequence checks of
+        Left err -> (PlanHardFail key err, [])
+        Right commits -> (result, commits)
+  _ -> pure (result, [])
+  where
+    check key@(PackageKey pkg) owner repo prefix path pv = do
+      let tag = versionTag prefix pv
+          lockError err =
+            pkg
+              <> "-"
+              <> pv
+              <> ": "
+              <> owner
+              <> "/"
+              <> repo
+              <> "@"
+              <> tag
+              <> ":"
+              <> T.pack path
+              <> ": "
+              <> err
+      fetched <- usdFetchCargoLock deps owner repo tag path
+      pure $ do
+        (commit, body) <- either (Left . lockError) Right fetched
+        rows <- either (Left . lockError) Right (parseGitCheckouts body)
+        let pinned = Right ((key, pv), commit)
+        -- Codex target-only entries may be dropped by its literal filter.
+        if pkg == "dev-util/codex"
+          then pinned
+          else maybe pinned Left (gitLockConflict key pv rows)
 
 runAfterPlan ::
   UpdateSpineDeps ->
   [PackageEntry] ->
-  [Ebuild] ->
   [PackageEntry] ->
   [PackagePlanResult] ->
+  Map.Map (PackageKey, Text) Text ->
   CheckCacheHandle ->
   FilePath ->
   FilePath ->
-  Map.Map PackageKey [Ebuild] ->
   Int ->
   ProgressConfig ->
   IO (Either Text UpdateSpineResult)
-runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot distDir _byPkg jobs pcfg = do
+runAfterPlan deps entries selected planResults cargoCommits cache overlayRoot distDir jobs pcfg = do
   let kinds = [(planResultKey r, planKind r) | r <- planResults]
       admit = classifyAdmit overlayCeilingProviderForKey kinds
       admittedKeys = asReady admit
@@ -675,6 +734,7 @@ runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot dis
                                   aeNpmCacheOps = mkNpmCacheOps (usdXzThreads deps) compressSlot closedRun,
                                   aeBunCacheOps = mkBunCacheOps (usdXzThreads deps) compressSlot closedRun,
                                   aeCargoOps = mkCargoOps jobs (usdXzThreads deps) compressSlot closedRun,
+                                  aeCargoCommits = cargoCommits,
                                   aeSbclDepsOps = mkSbclDepsOps (usdXzThreads deps) compressSlot closedRun,
                                   aeUvDepsOps = mkUvDepsOps (usdXzThreads deps) compressSlot closedRun,
                                   aePdmDepsOps = mkPdmDepsOps (usdXzThreads deps) compressSlot closedRun,
@@ -858,7 +918,7 @@ runAfterPlan deps entries _allEbuilds selected planResults cache overlayRoot dis
                           case eOutcomes of
                             Left err -> pure (Left err)
                             Right outcomes -> do
-                              usdPruneMaterialize deps
+                              when maySign (usdPruneMaterialize deps)
                               flushCheckCache cache
                               recordCacheCounters (pcMetrics pcfg) cache
                               mSummary <- cacheSummaryLine cache

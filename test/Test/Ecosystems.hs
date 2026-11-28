@@ -72,6 +72,7 @@ import Update.Cargo.Crates
   ( CargoOps (..),
     CargoProgress (..),
     CargoResult (..),
+    GitCheckout (..),
     RegistryPackage (..),
     V8GcsLinuxDists (..),
     buildCargoCratesTarball,
@@ -80,12 +81,14 @@ import Update.Cargo.Crates
     cratesIoDownloadEndpoint,
     fetchAndUnpackCrate,
     gitCloneRecursiveSubmodules,
+    gitLockConflict,
     harvestCloneFloor,
     harvestRegistryPackageRoots,
     harvestRustyV8Snapshot,
     mkCargoOps,
     packCratesTarball,
     packCratesTarballWith,
+    parseGitCheckouts,
     parseRegistryPackages,
     parseV8DepsGcsLinux,
     parseV8RegistryPin,
@@ -223,7 +226,11 @@ unitTests =
         ],
       testGroup
         "cargo builder"
-        [ testCase "buildCargoCratesTarball success + progress" testCargoBuilderSuccess,
+        [ testCase "Storytold committed lock conflicts" testStorytoldLockConflicts,
+          testCase "Cargo git source selectors use the commit fragment" testCargoLockSelectors,
+          testCase "GitTag generated conflict stops before pack and uses pinned commit" testCargoLiteralStopsPack,
+          testCase "Codex filters a target-only conflict before validation" testCargoLiteralCodexFilter,
+          testCase "buildCargoCratesTarball success + progress" testCargoBuilderSuccess,
           testCase "clone harvest ignores benches and xtask" testCargoCloneHarvestIgnoresBenches,
           testCase "registry harvest raises build floor" testCargoRegistryHarvestRaisesFloor,
           testCase "buildCargoCratesTarball clone failure" testCargoBuilderCloneFail,
@@ -1347,6 +1354,8 @@ testCargoBuilderSuccess =
           donorEbuild
           Nothing
           False
+          (PackageKey "test/pkg")
+          Nothing
           "pkg"
           outDir
           outDir
@@ -1385,6 +1394,8 @@ testCargoBuilderSuccess =
           donorEbuild
           Nothing
           False
+          (PackageKey "test/pkg")
+          Nothing
           "pkg"
           outDir
           outDir
@@ -1433,6 +1444,8 @@ testCargoCloneHarvestIgnoresBenches =
           donorEbuild
           (Just "1.91.0")
           False
+          (PackageKey "test/pkg")
+          Nothing
           "usage"
           outDir
           outDir
@@ -1477,6 +1490,8 @@ testCargoRegistryHarvestRaisesFloor =
           donorEbuild
           (Just "1.91.0")
           False
+          (PackageKey "test/pkg")
+          Nothing
           "pkg"
           outDir
           outDir
@@ -1510,6 +1525,8 @@ testCargoBuilderCloneFail = withSystemTempDirectory "mndz-eco-tmp-" $ \tmp -> do
       donorEbuild
       Nothing
       False
+      (PackageKey "test/pkg")
+      Nothing
       "pkg"
       tmp
       tmp
@@ -1549,6 +1566,8 @@ testCargoBuilderMissingLock = withSystemTempDirectory "mndz-eco-tmp-" $ \tmp -> 
       donorEbuild
       Nothing
       False
+      (PackageKey "test/pkg")
+      Nothing
       "pkg"
       tmp
       tmp
@@ -1603,6 +1622,8 @@ testGenerateLockMissingThenPacks =
           donorEbuild
           Nothing
           False
+          (PackageKey "test/pkg")
+          Nothing
           "cargo-llvm-cov"
           tmp
           tmp
@@ -1651,6 +1672,8 @@ testGenerateLockKeepsExisting =
           donorEbuild
           Nothing
           False
+          (PackageKey "test/pkg")
+          Nothing
           "cargo-llvm-cov"
           tmp
           tmp
@@ -1696,6 +1719,8 @@ testGenerateLockFailureSkipsPack =
         donorEbuild
         Nothing
         False
+        (PackageKey "test/pkg")
+        Nothing
         "cargo-llvm-cov"
         tmp
         tmp
@@ -1760,6 +1785,8 @@ testGenerateLockfileCommand =
           donorEbuild
           Nothing
           False
+          (PackageKey "test/pkg")
+          Nothing
           "cargo-llvm-cov"
           tmp
           tmp
@@ -1792,6 +1819,8 @@ testCargoBuilderPycargoFail = withSystemTempDirectory "mndz-eco-tmp-" $ \tmp -> 
       donorEbuild
       Nothing
       False
+      (PackageKey "test/pkg")
+      Nothing
       "pkg"
       tmp
       tmp
@@ -1825,6 +1854,8 @@ testCargoBuilderPackFail = withSystemTempDirectory "mndz-eco-tmp-" $ \tmp -> do
       donorEbuild
       Nothing
       False
+      (PackageKey "test/pkg")
+      Nothing
       "pkg"
       tmp
       tmp
@@ -4024,6 +4055,8 @@ testCargoMkCommandRunner =
           donorEbuild
           Nothing
           False
+          (PackageKey "test/pkg")
+          Nothing
           "pkg"
           outDir
           outDir
@@ -4045,6 +4078,8 @@ testCargoMkCommandRunner =
         donorEbuild
         Nothing
         False
+        (PackageKey "test/pkg")
+        Nothing
         "pkg"
         outDir
         outDir
@@ -4193,6 +4228,8 @@ testApplyEnvFakeEcoOps =
           donorEbuild
           Nothing
           False
+          (PackageKey "test/pkg")
+          Nothing
           "pkg"
           outDir
           outDir
@@ -4284,6 +4321,8 @@ testCargoCratesIoLaneOps =
           donorEbuild
           Nothing
           False
+          (PackageKey "test/pkg")
+          Nothing
           "biodiff"
           outDir
           outDir
@@ -4347,6 +4386,8 @@ testCargoGitTagLaneOps =
           donorEbuild
           Nothing
           False
+          (PackageKey "test/pkg")
+          Nothing
           "mise"
           outDir
           outDir
@@ -4553,3 +4594,127 @@ testCargoCratesIoFixtureLockPack =
     assertTrue
       "bundled WFA2-lib C sources"
       ("biodiff-wfa2-sys-2.3.4-cf3eb92/WFA2-lib/CMakeLists.txt" `T.isInfixOf` listing)
+
+testStorytoldLockConflicts :: IO ()
+testStorytoldLockConflicts = do
+  verify "app-text/pdfcraft" "pdfcraft" "0.22.0" 14 13
+  verify "app-office/deckcraft" "deckcraft" "0.19.1" 2 2
+  verify "media-video/effectcraft" "effectcraft" "0.25.1" 8 8
+  verify "app-text/pdfcraft" "pdfcraft" "0.21.1" 1 0
+  where
+    verify key pn pv duplicateCount blockingCount = do
+      body <- TIO.readFile ("test/fixtures/storytold-git-pins" </> T.unpack (pn <> "-" <> pv <> ".lock"))
+      rows <- assertRight "Cargo.lock parses" (parseGitCheckouts body)
+      let result = gitLockConflict (PackageKey key) pv rows
+      if blockingCount == (0 :: Int)
+        then assertEq "verified pair passes" Nothing result
+        else case result of
+          Nothing -> fail "expected conflicting git checkouts"
+          Just reason -> do
+            assertEq "reported names" duplicateCount (T.count " [" reason)
+            assertEq "annotated exemptions" (duplicateCount - blockingCount) (T.count "(exempt)" reason)
+            assertTrue "diagnostic includes the bug pack" ("storytold-multi-rev-git-pins.typ" `T.isInfixOf` reason)
+
+testCargoLockSelectors :: IO ()
+testCargoLockSelectors = do
+  let rev = T.replicate 40 "a"
+      repo = "https://example.org/crate"
+      pkg name fields = ["[[package]]", "name = \"" <> name <> "\"", "version = \"1.0.0\""] <> fields
+      git name selector = pkg name ["source = \"git+" <> repo <> "?" <> selector <> "#" <> rev <> "\""]
+      lock =
+        T.unlines $
+          ["version = 4"]
+            <> git "branches" "branch=main"
+            <> git "tags" "tag=v1"
+            <> git "revs" "rev=abc"
+            <> pkg "registry" ["source = \"registry+https://example.org/index\""]
+            <> pkg "path" []
+  rows <- assertRight "valid lock" (parseGitCheckouts lock)
+  assertEq "selectors resolve to fragment" [(name, GitCheckout repo rev "") | name <- ["branches", "tags", "revs"]] rows
+  _ <- assertLeft "invalid lock fails" (parseGitCheckouts "not a lock")
+  pure ()
+
+testCargoLiteralStopsPack :: IO ()
+testCargoLiteralStopsPack =
+  withSystemTempDirectory "mndz-cargo-pin" $ \tmp -> do
+    let baseClone = coClone fakeCargoSuccessOps
+        commit = T.replicate 40 "b"
+        ops =
+          fakeCargoSuccessOps
+            { coClone = \url ref dest -> do
+                assertEq "clone uses immutable preflight ref" commit ref
+                baseClone url ref dest,
+              coPycargoebuild = \ebuildPath _ _ _ -> do
+                TIO.writeFile ebuildPath "GIT_CRATES=\"example;url;rev1 example;url;rev2\""
+                pure (Right ()),
+              coPackCrates = \_ _ _ _ _ _ -> fail "conflicting literal reached the packer"
+            }
+    result <-
+      buildCargoCratesTarball
+        ops
+        noopCargoProgress
+        "owner"
+        "repo"
+        "v"
+        "0.1.0"
+        Nothing
+        Nothing
+        CargoGitTag
+        donorEbuild
+        Nothing
+        False
+        (PackageKey "test/pkg")
+        (Just commit)
+        "pkg"
+        tmp
+        tmp
+        "x.tar.xz"
+    case result of
+      Left reason -> assertTrue "literal conflict identified" ("example [rev1" `T.isInfixOf` reason)
+      Right _ -> fail "expected generated ebuild rejection"
+
+testCargoLiteralCodexFilter :: IO ()
+testCargoLiteralCodexFilter =
+  withSystemTempDirectory "mndz-codex-pin" $ \tmp -> do
+    let baseClone = coClone fakeCargoSuccessOps
+        ops =
+          fakeCargoSuccessOps
+            { coClone = \url ref dest -> do
+                cloned <- baseClone url ref dest
+                TIO.writeFile (dest </> "Cargo.lock") $
+                  T.unlines ["[[package]]", "name = \"mxc\"", "source = \"git+https://example.org/mxc#abc\""]
+                TIO.appendFile (dest </> "Cargo.toml") $
+                  T.unlines ["[target.'cfg(windows)'.dependencies]", "mxc = { git = \"https://example.org/mxc\" }"]
+                pure cloned,
+              coPycargoebuild = \ebuildPath _ _ _ -> do
+                TIO.writeFile ebuildPath $
+                  T.unlines
+                    [ "declare -A GIT_CRATES=(",
+                      "[mxc]='https://example.org/mxc;abc;path'",
+                      "[mxc]='https://example.org/mxc;def;path'",
+                      ")"
+                    ]
+                pure (Right ())
+            }
+    built <-
+      assertRight "filtered literal is accepted"
+        =<< buildCargoCratesTarball
+          ops
+          noopCargoProgress
+          "openai"
+          "codex"
+          "v"
+          "0.1.0"
+          Nothing
+          Nothing
+          CargoGitTag
+          donorEbuild
+          (Just "1.85.0")
+          False
+          (PackageKey "dev-util/codex")
+          Nothing
+          "codex"
+          tmp
+          tmp
+          "x.tar.xz"
+    assertTrue "both target-only entries are removed" (not ("[mxc]" `T.isInfixOf` crEbuildBody built))

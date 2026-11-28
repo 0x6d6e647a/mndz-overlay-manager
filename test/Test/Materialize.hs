@@ -7,6 +7,7 @@ module Test.Materialize (unitTests, integrationTests) where
 import CLI.Jobs (newWorkBudget)
 import CLI.Progress (MultiHandle (..))
 import Control.Concurrent.MVar (modifyMVar_, newMVar)
+import Control.Monad (when)
 import Data.ByteString qualified as BS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isPrefixOf)
@@ -118,7 +119,8 @@ integrationTests =
       testCase "hk full-path does not harvest rusty-v8" testHkDoesNotHarvestRustyV8,
       testCase "codex crates tag without rusty-v8 is not partial" testCodexCratesTagWithoutRustyV8NotPartial,
       testCase "cargo full-path staging crates then crates pack" testCargoFullPathStagingStatus,
-      testCase "cargo reuse-path apply success" testCargoReusePathSuccess,
+      testCase "cargo reuse-path apply success" (testCargoReusePath False),
+      testCase "cargo reuse rejects conflicting literal before write" (testCargoReusePath True),
       testCase "cargo harvest above ceiling hard-fails before write" testCargoHarvestAboveCeilingNoWrite,
       testCase "npm full-path materialize progress sequence" testNpmFullPathProgressSequence,
       testCase "go residual applyDepsAndAssets full path" testGoResidualApplyDepsAndAssets,
@@ -428,6 +430,7 @@ mkMatEnv gitOps assetsRoot _overlayRoot ebuildRun releaseOps depsOps npmOps bunO
         aeNpmCacheOps = npmOps,
         aeBunCacheOps = bunOps,
         aeCargoOps = cargoOps,
+        aeCargoCommits = mempty,
         aeMulti = fromMaybe (aeMulti env0) mMh
       }
 
@@ -1519,8 +1522,8 @@ testCargoFullPathStagingStatus =
       ("status:crates pack" `elem` statuses)
     assertEq "nine materialize steps" fullPathMaterializeSteps (length matSteps)
 
-testCargoReusePathSuccess :: IO ()
-testCargoReusePathSuccess =
+testCargoReusePath :: Bool -> IO ()
+testCargoReusePath conflict =
   withSystemTempDirectory "mndz-mat-cargo-reuse-" $ \tmp -> do
     let overlayRoot = tmp </> "overlay"
         assetsRoot = tmp </> "assets"
@@ -1539,6 +1542,9 @@ testCargoReusePathSuccess =
     packCalls <- newIORef (0 :: Int)
     createDirectoryIfMissing True assetsRoot
     seedCargoLocalOk overlayRoot pkgDir pn
+    when conflict $ do
+      TIO.appendFile (pePath entry) "\nGIT_CRATES=\"example;url;rev1 example;url;rev2\"\n"
+      writeMatchingCachesForPackage overlayRoot "dev-util" pn pkgDir
     depsOps <-
       mkDepsPlanOps
         (listFixed ["0.50.0", "0.40.0"])
@@ -1564,7 +1570,7 @@ testCargoReusePathSuccess =
         cleanGitOps
         assetsRoot
         overlayRoot
-        (manifestRunner pkgDir cratesKind cargoAssetBytes)
+        (if conflict then \_ _ -> fail "conflicting reuse reached Manifest" else manifestRunner pkgDir cratesKind cargoAssetBytes)
         (releaseFound cratesKind cargoAssetBytes)
         depsOps
         fakeNpmSuccessOps
@@ -1574,7 +1580,11 @@ testCargoReusePathSuccess =
         Nothing
     outcomes <- applyPackagePhase1 env overlayRoot entry
     case outcomes of
-      [ApplySuccess _ sls _] -> do
+      [ApplyHardFail _ reason False True] | conflict -> do
+        assertTrue "literal conflict" ("example [rev1" `T.isInfixOf` reason)
+        assertTrue "workspace retained" ("retained temp unit:" `T.isInfixOf` reason)
+        assertEq "target ebuild unwritten" False =<< doesFileExist (pkgDir </> "hk-0.50.0.ebuild")
+      [ApplySuccess _ sls _] | not conflict -> do
         assertTrue "reuse marks lines" (all slAssetsReused sls)
         n <- readIORef cloneCalls
         assertEq "cargo clone skipped on reuse" 0 n

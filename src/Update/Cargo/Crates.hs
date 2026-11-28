@@ -15,6 +15,9 @@ module Update.Cargo.Crates
     -- Pack helpers (unit-tested)
     RegistryPackage (..),
     parseRegistryPackages,
+    GitCheckout (..),
+    gitLockConflict,
+    parseGitCheckouts,
     parseV8RegistryPin,
     rustyV8SnapshotBasename,
     rustyV8ReleaseTag,
@@ -32,7 +35,7 @@ where
 import CLI.Jobs (PackSlot)
 import Control.Exception (IOException, try)
 import Data.List (intercalate)
-import Data.Maybe (catMaybes)
+import Data.Maybe (catMaybes, fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -50,10 +53,14 @@ import Update.Assets.Layout
     rustyV8SnapshotBasename,
   )
 import Update.Cargo.Lock
-  ( RegistryPackage (..),
+  ( GitCheckout (..),
+    RegistryPackage (..),
     crateDirName,
     crateFilename,
     cratePackageName,
+    gitLockConflict,
+    isGitCommit,
+    parseGitCheckouts,
     parseRegistryPackages,
     parseV8RegistryPin,
   )
@@ -76,7 +83,7 @@ import Update.DiskSpace
   ( MaterializeClass (FullCargo),
     checkPostCloneForClass,
   )
-import Update.EbuildEdit (stripWindowsOnlyGitCrates)
+import Update.EbuildEdit (gitCratesConflict, stripWindowsOnlyGitCrates)
 import Update.Go.Vendor (githubCloneUrl, versionTag)
 import Update.Pack.XzTar (packTarXzAtomic)
 import Update.Process
@@ -87,7 +94,7 @@ import Update.Process
     ProcessResult (..),
     productionCommandRunner,
   )
-import Update.Types (CargoSource (..))
+import Update.Types (CargoSource (..), PackageKey)
 
 -- | Internal tarball path prefix expected by cargo.eclass.
 crateTarballPrefix :: Text
@@ -170,7 +177,7 @@ data CargoProgress = CargoProgress
 mkCargoOps :: Int -> Int -> PackSlot -> CommandRunner -> CargoOps
 mkCargoOps jobs threads slot run =
   CargoOps
-    { coClone = gitCloneTag run,
+    { coClone = cloneCargoSource run,
       coFetchUnpackCrate = fetchAndUnpackCrate run,
       coGenerateLockfile = runGenerateLockfile run,
       coPycargoebuild = runPycargoebuild run,
@@ -207,6 +214,9 @@ buildCargoCratesTarball ::
   Maybe Text ->
   -- | Include canonical same-PV donor floor (same-PV rewrite only).
   Bool ->
+  PackageKey ->
+  -- | Commit inspected at update preflight.
+  Maybe Text ->
   -- | Overlay package name (for ebuild filename in work dir).
   Text ->
   -- | Unit @work/@ (source tree, distdir, stage, donor ebuild).
@@ -228,13 +238,15 @@ buildCargoCratesTarball
   donorContent
   tagFloor
   useDonorFloor
+  key
+  commit
   pn
   workDir
   outDir
   tarballName = do
     createDirectoryIfMissing True outDir
     createDirectoryIfMissing True workDir
-    let tag = versionTag prefix pv
+    let tag = fromMaybe (versionTag prefix pv) commit
         url = githubCloneUrl owner repo
         outPath = outDir </> tarballName
         srcDir = workDir </> "src"
@@ -302,67 +314,70 @@ buildCargoCratesTarball
                   Left err -> pure (Left err)
                   Right () -> do
                     cgpOnPycargoDone progress
-                    packed <-
-                      coPackCrates
-                        ops
-                        (cgpOnStageCrate progress)
-                        (cgpOnPackStart progress)
-                        lockRoot
-                        distDir
-                        stageDir
-                        outPath
-                    case packed of
-                      Left err -> pure (Left err)
-                      Right () -> do
-                        cgpOnPackDone progress
-                        hasTar <- doesFileExist outPath
-                        if not hasTar
-                          then
-                            pure $
-                              Left
-                                ( "cargo crates pack failed: tarball missing at "
-                                    <> T.pack outPath
-                                )
-                          else do
-                            ebuildBody0 <- TIO.readFile ebuildPath
-                            lockBody <- TIO.readFile (lockRoot </> "Cargo.lock")
-                            tomlBodies <- collectCargoTomlBodies lockRoot
-                            let ebuildBody =
-                                  stripWindowsOnlyGitCrates pn lockBody tomlBodies ebuildBody0
-                            srcH <- case cargoSrc of
-                              -- Git tag clones: active-set harvest (policy closure).
-                              CargoGitTag -> harvestCloneFloor srcDir mPkgSub mLockSub
-                              CargoGitTagGenerateLock -> harvestCloneFloor srcDir mPkgSub mLockSub
-                              -- CratesIo: published crate manifests declare no
-                              -- in-tree path deps; walk the unpacked crate root.
-                              CargoCratesIo -> harvestCloneFloor unpackedCrateRoot Nothing Nothing
-                            regH <-
-                              harvestRegistryPackageRoots
-                                (stageDir </> "cargo_home" </> "gentoo")
-                            let mDonor =
-                                  if useDonorFloor
-                                    then parseRustMinVerFromEbuild donorContent
-                                    else Nothing
-                            pure $
-                              case (srcH, regH) of
-                                (Left err, _) -> Left err
-                                (_, Left err) -> Left err
-                                (Right mSrcH, Right mReg) ->
-                                  let harvest = maxMaybeRustVersions [mSrcH, mReg]
-                                   in case maxMaybeRustVersions [tagFloor, mSrcH, mReg, mDonor] of
-                                        Nothing ->
-                                          Left
-                                            "could not determine RUST_MIN_VER (no direct tag \
-                                            \rust-version, source/registry harvest, or same-PV \
-                                            \donor RUST_MIN_VER)"
-                                        Just msrv ->
-                                          Right
-                                            CargoResult
-                                              { crTarballPath = outPath,
-                                                crMsrv = msrv,
-                                                crEbuildBody = ebuildBody,
-                                                crHarvestFloor = harvest
-                                              }
+                    ebuildBody0 <- TIO.readFile ebuildPath
+                    lockBody <- TIO.readFile (lockRoot </> "Cargo.lock")
+                    tomlBodies <- collectCargoTomlBodies lockRoot
+                    let ebuildBody =
+                          stripWindowsOnlyGitCrates pn lockBody tomlBodies ebuildBody0
+                    case if cargoSrc == CargoGitTag then gitCratesConflict key pv ebuildBody else Nothing of
+                      Just err -> pure (Left err)
+                      Nothing -> do
+                        packed <-
+                          coPackCrates
+                            ops
+                            (cgpOnStageCrate progress)
+                            (cgpOnPackStart progress)
+                            lockRoot
+                            distDir
+                            stageDir
+                            outPath
+                        case packed of
+                          Left err -> pure (Left err)
+                          Right () -> do
+                            cgpOnPackDone progress
+                            hasTar <- doesFileExist outPath
+                            if not hasTar
+                              then
+                                pure $
+                                  Left
+                                    ( "cargo crates pack failed: tarball missing at "
+                                        <> T.pack outPath
+                                    )
+                              else do
+                                srcH <- case cargoSrc of
+                                  -- Git tag clones: active-set harvest (policy closure).
+                                  CargoGitTag -> harvestCloneFloor srcDir mPkgSub mLockSub
+                                  CargoGitTagGenerateLock -> harvestCloneFloor srcDir mPkgSub mLockSub
+                                  -- CratesIo: published crate manifests declare no
+                                  -- in-tree path deps; walk the unpacked crate root.
+                                  CargoCratesIo -> harvestCloneFloor unpackedCrateRoot Nothing Nothing
+                                regH <-
+                                  harvestRegistryPackageRoots
+                                    (stageDir </> "cargo_home" </> "gentoo")
+                                let mDonor =
+                                      if useDonorFloor
+                                        then parseRustMinVerFromEbuild donorContent
+                                        else Nothing
+                                pure $
+                                  case (srcH, regH) of
+                                    (Left err, _) -> Left err
+                                    (_, Left err) -> Left err
+                                    (Right mSrcH, Right mReg) ->
+                                      let harvest = maxMaybeRustVersions [mSrcH, mReg]
+                                       in case maxMaybeRustVersions [tagFloor, mSrcH, mReg, mDonor] of
+                                            Nothing ->
+                                              Left
+                                                "could not determine RUST_MIN_VER (no direct tag \
+                                                \rust-version, source/registry harvest, or same-PV \
+                                                \donor RUST_MIN_VER)"
+                                            Just msrv ->
+                                              Right
+                                                CargoResult
+                                                  { crTarballPath = outPath,
+                                                    crMsrv = msrv,
+                                                    crEbuildBody = ebuildBody,
+                                                    crHarvestFloor = harvest
+                                                  }
 
 -- | Keep an existing @Cargo.lock@. For 'CargoGitTagGenerateLock' only, create
 -- a missing lock with @cargo generate-lockfile@. Other provenances hard-fail
@@ -893,6 +908,34 @@ createArchiveAtomic threads slot run stageDir =
     Nothing
     (Just stageDir)
     ["cargo_home"]
+
+-- | Fetch the commit checked by preflight without following a movable tag.
+cloneCargoSource :: CommandRunner -> Text -> Text -> FilePath -> IO (Either Text ())
+cloneCargoSource run url ref dest
+  | not (isGitCommit ref) = gitCloneTag run url ref dest
+  | otherwise = do
+      initialized <- git Nothing ["init", "--quiet", dest]
+      case initialized of
+        Left err -> pure (Left err)
+        Right () -> do
+          fetched <- git (Just dest) ["fetch", "--depth", "1", T.unpack url, T.unpack ref]
+          case fetched of
+            Left err -> pure (Left err)
+            Right () -> git (Just dest) ["checkout", "--quiet", "--detach", T.unpack ref]
+  where
+    git cwd args = do
+      result <-
+        run
+          ProcessRequest
+            { prMode = ExecCmd "git" args,
+              prCwd = cwd,
+              prEnv = Nothing,
+              prStdin = "",
+              prMeasure = Timed
+            }
+      pure $ case prExitCode result of
+        ExitSuccess -> Right ()
+        ExitFailure _ -> Left ("git checkout failed for " <> ref <> ": " <> T.pack (prStderr result))
 
 gitCloneTag :: CommandRunner -> Text -> Text -> FilePath -> IO (Either Text ())
 gitCloneTag run url tag dest =

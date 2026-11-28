@@ -18,6 +18,7 @@ module Update.GitHub
     listGitHubVersionsWithHttpLbs,
     listGitHubVersionsWithHttpLbsOn,
     githubHeaders,
+    fetchCommittedCargoLock,
     githubGetJson,
     latchedHttp,
     stripAndParse,
@@ -43,7 +44,7 @@ import Data.List (sortBy)
 import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.Encoding (encodeUtf8)
+import Data.Text.Encoding (decodeUtf8', encodeUtf8)
 import Network.HTTP.Client
   ( Manager,
     Response,
@@ -55,11 +56,12 @@ import Network.HTTP.Client
     responseHeaders,
     responseStatus,
   )
-import Network.HTTP.Types (HeaderName, RequestHeaders, ResponseHeaders)
+import Network.HTTP.Types (HeaderName, RequestHeaders, ResponseHeaders, urlEncode)
 import Network.HTTP.Types.Status (statusCode)
 import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion, renderPV, samePV)
 import System.Exit (ExitCode (..))
 import Text.Read (readMaybe)
+import Update.Cargo.Lock (isGitCommit)
 import Update.Http (HttpLbs, httpLbsEither)
 import Update.Process
   ( CommandRunner,
@@ -198,6 +200,30 @@ githubGetJson ::
 githubGetJson latch http mToken url =
   mapLeft formatGitHubGetError
     <$> httpGetJson latch http (githubHeaders mToken) url
+
+-- | Resolve a tag to a commit before reading its committed lock.
+fetchCommittedCargoLock ::
+  GitHubLatch -> HttpLbs -> Maybe Text -> Text -> Text -> Text -> FilePath -> IO (Either Text (Text, Text))
+fetchCommittedCargoLock latch http token owner repo tag lockPath = do
+  let base = "https://api.github.com/repos/" <> T.unpack owner <> "/" <> T.unpack repo
+      encode = BS8.unpack . urlEncode False . encodeUtf8
+      encodedPath = T.unpack (T.intercalate "/" (map (T.pack . encode) (T.splitOn "/" (T.pack lockPath))))
+      refUrl = base <> "/commits/" <> encode ("refs/tags/" <> tag)
+      headers = ("Accept", "application/vnd.github.raw+json") : filter ((/= "Accept") . fst) (githubHeaders token)
+  resolved <- githubGetJson latch http token refUrl
+  case resolved >>= readCommit of
+    Left err -> pure (Left err)
+    Right commit -> do
+      body <- httpGetBody latch http headers (base <> "/contents/" <> encodedPath <> "?ref=" <> T.unpack commit)
+      pure $ do
+        bytes <- mapLeft formatGitHubGetError body
+        case decodeUtf8' (LBS.toStrict bytes) of
+          Left _ -> Left "Cargo.lock is not UTF-8"
+          Right lock -> Right (commit, lock)
+  where
+    readCommit value = case parseMaybe (withObject "commit" (.: "sha")) value of
+      Just commit | isGitCommit commit -> Right commit
+      _ -> Left "could not parse the GitHub tag commit"
 
 githubHeaders :: Maybe Text -> RequestHeaders
 githubHeaders mToken =
@@ -659,6 +685,18 @@ httpGetJson ::
   String ->
   IO (Either GitHubGetError Value)
 httpGetJson latch http headers url = do
+  body <- httpGetBody latch http headers url
+  pure $ do
+    bytes <- body
+    mapLeft (GitHubErrParse . T.pack) (eitherDecode bytes)
+
+httpGetBody ::
+  GitHubLatch ->
+  HttpLbs ->
+  RequestHeaders ->
+  String ->
+  IO (Either GitHubGetError LBS.ByteString)
+httpGetBody latch http headers url = do
   tripped <- peekGitHubLatch latch
   case tripped of
     Just _ -> pure (Left (GitHubErrAborted githubLatchAbortedMessage))
@@ -675,10 +713,7 @@ httpGetJson latch http headers url = do
         Right resp -> do
           let code = statusCode (responseStatus resp)
           if code >= 200 && code < 300
-            then pure $
-              case eitherDecode (responseBody resp) of
-                Left e -> Left (GitHubErrParse (T.pack e))
-                Right v -> Right v
+            then pure (Right (responseBody resp))
             else do
               let ghe = gitHubHttpErrorFromResponse (T.pack url) resp
               whenLatchClass latch ghe

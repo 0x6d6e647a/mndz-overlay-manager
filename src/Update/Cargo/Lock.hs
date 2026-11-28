@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE PatternSynonyms #-}
 
 -- | Focused Cargo.lock reader for registry package name/version/checksum
 -- used when packing crates tarballs. Not a full TOML implementation.
@@ -6,6 +7,11 @@ module Update.Cargo.Lock
   ( RegistryPackage (..),
     parseRegistryPackages,
     parseGitPackageNames,
+    GitCheckout (..),
+    parseGitCheckouts,
+    isGitCommit,
+    gitLockConflict,
+    gitLiteralConflict,
     parseV8RegistryPin,
     crateFilename,
     crateDirName,
@@ -13,10 +19,16 @@ module Update.Cargo.Lock
   )
 where
 
-import Data.Maybe (mapMaybe)
+import Data.Char (isHexDigit)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (catMaybes, mapMaybe)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Toml (Table, Value, forgetTableAnns, parse)
+import Toml.Semantics.Types (Table' (MkTable), pattern Integer, pattern List, pattern Table, pattern Text)
 import Update.TextUtil (stripSurroundingQuotes)
+import Update.Types (PackageKey (..))
 
 -- | A crates.io (registry) package entry with a package checksum.
 data RegistryPackage = RegistryPackage
@@ -135,3 +147,97 @@ cratePackageName body =
   case dropWhile (/= "[package]") (T.lines body) of
     (_hdr : rest) -> lookupField "name" (parseSimpleFields (T.unlines rest))
     [] -> Nothing
+
+data GitCheckout = GitCheckout Text Text Text
+  deriving (Eq, Ord, Show)
+
+isGitCommit :: Text -> Bool
+isGitCommit rev = T.length rev == 40 && T.all isHexDigit rev
+
+-- | Read the resolved commit from the source fragment, independent of selectors.
+parseGitCheckouts :: Text -> Either Text [(Text, GitCheckout)]
+parseGitCheckouts body = do
+  table <- case parse body of
+    Left _ -> Left "invalid Cargo.lock TOML"
+    Right annotated -> Right (forgetTableAnns annotated)
+  case tableLookup "version" table of
+    Just (Integer version) | version >= 1 && version <= 4 -> pure ()
+    _ -> Left "missing or unsupported Cargo.lock version"
+  case tableLookup "package" table of
+    Just (List entries) -> catMaybes <$> traverse readPackage entries
+    _ -> Left "missing or invalid Cargo.lock package array"
+  where
+    readPackage (Table fields)
+      | Just (Text name) <- tableLookup "name" fields,
+        Just (Text _) <- tableLookup "version" fields =
+          case tableLookup "source" fields of
+            Nothing -> Right Nothing
+            Just (Text source)
+              | Just git <- T.stripPrefix "git+" source ->
+                  let (location, fragment) = T.breakOn "#" git
+                      repo = T.takeWhile (/= '?') location
+                      rev = T.drop 1 fragment
+                   in if T.null repo || not (isGitCommit rev)
+                        then Left ("invalid Cargo.lock git source for " <> name)
+                        else Right (Just (name, GitCheckout repo rev ""))
+              | otherwise -> Right Nothing
+            _ -> Left ("invalid Cargo.lock source for " <> name)
+    readPackage _ = Left "invalid Cargo.lock package entry"
+
+gitLockConflict :: PackageKey -> Text -> [(Text, GitCheckout)] -> Maybe Text
+gitLockConflict key = gitCheckoutConflict key ((> 1) . Set.size . Set.map checkoutRevision)
+
+gitLiteralConflict :: PackageKey -> Text -> [(Text, GitCheckout)] -> Maybe Text
+gitLiteralConflict key = gitCheckoutConflict key ((> 1) . Set.size)
+
+checkoutRevision :: GitCheckout -> Text
+checkoutRevision (GitCheckout _ rev _) = rev
+
+gitCheckoutConflict :: PackageKey -> (Set.Set GitCheckout -> Bool) -> Text -> [(Text, GitCheckout)] -> Maybe Text
+gitCheckoutConflict key@(PackageKey pkg) differs pv rows
+  | all snd conflicts = Nothing
+  | otherwise =
+      Just $
+        pkg
+          <> "-"
+          <> pv
+          <> ": GIT_CRATES supports one checkout per crate name; conflicting git pins: "
+          <> T.intercalate "; " (map render conflicts)
+          <> bugReference
+  where
+    groups = Map.fromListWith Set.union [(name, Set.singleton checkout) | (name, checkout) <- rows]
+    conflicts =
+      [ ((name, Set.toAscList values), verifiedWinprint key name values)
+      | (name, values) <- Map.toAscList groups,
+        differs values
+      ]
+    render ((name, values), exempt) =
+      name
+        <> " ["
+        <> T.intercalate ", " (map renderCheckout values)
+        <> "]"
+        <> if exempt then " (exempt)" else ""
+    renderCheckout (GitCheckout url rev path) =
+      rev <> " (" <> url <> (if T.null path then "" else "; " <> path) <> ")"
+    bugReference
+      | pkg `elem` ["app-text/pdfcraft", "app-office/deckcraft", "media-video/effectcraft"] =
+          ". See computing/projects/mndz-overlay-manager/bugs/storytold/storytold-multi-rev-git-pins.typ"
+      | otherwise = ""
+
+verifiedWinprint :: PackageKey -> Text -> Set.Set GitCheckout -> Bool
+verifiedWinprint key name values =
+  key == PackageKey "app-text/pdfcraft"
+    && name == "winprint"
+    && Set.size paths == 1
+    && Set.size values == 2
+    && all (== "https://github.com/storytold/winprint.rs") repos
+    && any (\rev -> revisions == Set.fromList [common, rev]) verified
+  where
+    paths = Set.map (\(GitCheckout _ _ path) -> path) values
+    repos = [repo | GitCheckout repo _ _ <- Set.toList values]
+    revisions = Set.map checkoutRevision values
+    common = "5f80b9baf6b58937c401656634e42d33f00ddf49"
+    verified = ["bc06a7c48b768eb27a828c7986f6d2868b245ee0", "72951d7455ebcab569fbd9386c513d3d9f53fb02"]
+
+tableLookup :: Text -> Table -> Maybe Value
+tableLookup key (MkTable fields) = snd <$> Map.lookup key fields

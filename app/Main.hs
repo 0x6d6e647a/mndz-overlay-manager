@@ -152,6 +152,7 @@ import Update.GentooTree (GentooTree, gentooTreeCommit, gentooTreePath, producti
 import Update.Git (checkUpstreamSync, gitPushCurrentBranch, isGitWorkTree, productionGitOps)
 import Update.GitHub
   ( GitHubLatch,
+    fetchCommittedCargoLock,
     gitRemoteOriginUrl,
     gitRemotePushUrl,
     newGitHubLatch,
@@ -537,6 +538,7 @@ runUpdate rt refresh pkgArgs excludeArgs noCompileCache = do
             (rtNetJobs rt)
             (Just overlayPath)
         )
+    cargoLockManager <- liftIO (newMetricsManager (rtMetrics rt))
     dummyReleaseOps <-
       liftIO $
         case token of
@@ -587,6 +589,7 @@ runUpdate rt refresh pkgArgs excludeArgs noCompileCache = do
                           usdRunId = rtRunId rt,
                           usdProgress = pcfg,
                           usdFetcher = fetch,
+                          usdFetchCargoLock = fetchCommittedCargoLock latch (httpLbsEither cargoLockManager) token,
                           usdDepsPlanOps = depsOps,
                           usdReleaseOps = dummyReleaseOps,
                           usdDiskProbe = productionDiskSpaceProbe,

@@ -134,7 +134,8 @@ integrationTests :: TestTree
 integrationTests =
   testGroup
     "Waves"
-    [ testCase
+    [ testCase "Cargo lock rejections stay outside admission" testCargoLockPreflight,
+      testCase
         "bun-bin hard-fail cascades to ralph"
         testProviderHardFailCascade,
       testCase
@@ -503,6 +504,7 @@ baseSpine overlay assets dist gitOps releaseOps jobs preflight = do
         usdRunId = freshRunId,
         usdProgress = pcfg,
         usdFetcher = fetchBunLatest,
+        usdFetchCargoLock = \_ _ _ _ -> pure (Left "unexpected Cargo.lock fetch"),
         usdDepsPlanOps = depsOps,
         usdReleaseOps = releaseOps,
         usdDiskProbe = plentyDisk,
@@ -565,18 +567,46 @@ testProviderHardFailCascade =
     let overlay = tmp </> "ov"
         assets = tmp </> "assets"
         dist = tmp </> "dist"
+        pdfDir = overlay </> "app-text" </> "pdfcraft"
+        pdfPath = pdfDir </> "pdfcraft-0.21.1.ebuild"
+        pdfKey = PackageKey "app-text/pdfcraft"
+        pdfLatest = parseEbuildVersion "0.22.0"
     bunPath <- seedBunBin overlay "1.1.0"
     ralphPath <- seedRalph overlay
+    createDirectoryIfMissing True pdfDir
+    let fixture = "test/fixtures/storytold-git-pins"
+    TIO.readFile (fixture </> "pdfcraft-0.21.1.ebuild") >>= TIO.writeFile pdfPath
+    pdfLock <- TIO.readFile (fixture </> "pdfcraft-0.22.0.lock")
     initGitDir assets
     createDirectoryIfMissing True dist
     let failBunManifest pkgDir name =
           if "bun-bin" `T.isInfixOf` T.pack name
             then pure (Left "bun-bin manifest failed")
             else fakeEbuildRun pkgDir name
-        (entries, ebuilds) = mkEntries bunPath ralphPath
+        (_, baseEbuilds) = mkEntries bunPath ralphPath
+        ebuilds = Ebuild "app-text" "pdfcraft" "0.21.1" pdfPath : baseEbuilds
+        entries = groupNewest ebuilds
     deps0 <-
       baseSpine overlay assets dist cleanGit releaseMissing 2 preflightNoDocker
-    let deps = deps0 {usdEbuildRunner = const failBunManifest}
+    let ops = usdDepsPlanOps deps0
+        rustLimits = (dualArchGoCeilings (Just "1.95.0") (Just "1.95.0")) {rcAtom = "dev-lang/rust|rust-bin"}
+    modifyMVar_ (dpoRustCeilingsCache ops) (const (pure (Just rustLimits)))
+    let deps =
+          deps0
+            { usdEbuildRunner = \key ->
+                if key == pdfKey then \_ _ -> fail "rejected Cargo work reached Manifest" else failBunManifest,
+              usdFetcher = \src -> case src of
+                GitHub "storytold" "pdfcraft" _ -> pure (Right pdfLatest)
+                _ -> usdFetcher deps0 src,
+              usdFetchCargoLock = \_ _ _ _ -> pure (Right (T.replicate 40 "a", pdfLock)),
+              usdDepsPlanOps =
+                ops
+                  { dpoListVersions = \src -> case src of
+                      GitHub "storytold" "pdfcraft" _ -> pure (Right [pdfLatest])
+                      _ -> dpoListVersions ops src,
+                    dpoFetchCargoToml = \_ _ _ _ _ -> pure (CargoTomlBody "[package]\nrust-version = \"1.85.0\"\n")
+                  }
+            }
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
       Left err -> assertFailure $ "spine failed: " <> T.unpack err
@@ -597,6 +627,9 @@ testProviderHardFailCascade =
           (msg : _) ->
             assertTrue "ralph names bun-bin" ("dev-lang/bun-bin" `T.isInfixOf` msg)
           [] -> assertFailure "expected ralph cascade hard-fail"
+        case [m | ApplyHardFail k m False False <- outs, k == pdfKey] of
+          [msg] -> assertTrue "pdfcraft rejected independently" ("craft-cms" `T.isInfixOf` msg)
+          _ -> assertFailure "expected one pdfcraft lock rejection"
         still <- doesFileExist ralphPath
         assertTrue "ralph not mutated" still
 
@@ -2711,3 +2744,88 @@ testNothingToSignSkipsSession =
         nSup <- readIORef supers
         assertEq "no prompt when nothing signs" 0 nPrompt
         assertEq "no supervisor when nothing signs" 0 nSup
+
+testCargoLockPreflight :: IO ()
+testCargoLockPreflight =
+  withSystemTempDirectory "mndz-cargo-preflight" $ \tmp -> do
+    let overlay = tmp </> "overlay"
+        assets = tmp </> "assets"
+        dist = tmp </> "distfiles"
+        held = tmp </> "held"
+        pkgDir = overlay </> "app-text" </> "pdfcraft"
+        ebuildPath = pkgDir </> "pdfcraft-0.21.1.ebuild"
+        ebuilds = [Ebuild "app-text" "pdfcraft" "0.21.1" ebuildPath]
+        entries = groupNewest ebuilds
+        latest = parseEbuildVersion "0.22.0"
+        noCall label = fail ("preflight rejection reached " <> label)
+        release =
+          releaseMissing
+            { roGetReleaseByTag = \_ _ _ -> noCall "reuse classification",
+              roCreateReleaseWithAssets = \_ _ -> noCall "publication"
+            }
+    createDirectoryIfMissing True pkgDir
+    createDirectoryIfMissing True dist
+    let fixture = "test/fixtures/storytold-git-pins"
+    TIO.readFile (fixture </> "pdfcraft-0.21.1.ebuild") >>= TIO.writeFile ebuildPath
+    conflict <- TIO.readFile (fixture </> "pdfcraft-0.22.0.lock")
+    base <- baseSpine overlay assets dist cleanGit release 2 preflightNoDocker
+    let ops = usdDepsPlanOps base
+        rustLimits = (dualArchGoCeilings (Just "1.95.0") (Just "1.95.0")) {rcAtom = "dev-lang/rust|rust-bin"}
+    modifyMVar_ (dpoRustCeilingsCache ops) (const (pure (Just rustLimits)))
+    let deps =
+          base
+            { usdFetcher = const (pure (Right latest)),
+              usdDepsPlanOps =
+                ops
+                  { dpoListVersions = const (pure (Right [latest])),
+                    dpoFetchCargoToml = \_ _ _ _ _ -> pure (CargoTomlBody "[package]\nrust-version = \"1.85.0\"\n")
+                  },
+              usdEnsureImage = \_ _ -> noCall "image ensure",
+              usdSweepMaterialize = noCall "materialize sweep",
+              usdPruneMaterialize = noCall "image prune",
+              usdMaterializeDockerRunner = Just (const (noCall "materialize")),
+              usdEbuildRunner = \_ _ _ -> noCall "Manifest",
+              usdWithGate = \_ _ _ -> noCall "smoke",
+              usdPushOverlay = const (noCall "push"),
+              usdHeldRoot = held
+            }
+        exercise expected resolved = do
+          requests <- newIORef ([] :: [(T.Text, T.Text, T.Text, FilePath)])
+          let fetch owner repo tag path = do
+                modifyIORef' requests ((owner, repo, tag, path) :)
+                pure resolved
+          result <- runUpdatePhases deps {usdFetchCargoLock = fetch} entries ebuilds entries
+          case result of
+            Right UpdateSpineResult {usrOutcomes = [ApplyHardFail key reason False False]} -> do
+              assertEq "package" (PackageKey "app-text/pdfcraft") key
+              assertTrue (T.unpack reason) (expected `T.isInfixOf` reason)
+            other -> assertFailure ("expected one pre-admission failure, got " <> show other)
+          assertEq "selected tag and policy lock root" [("storytold", "pdfcraft", "v0.22.0", "Cargo.lock")] =<< readIORef requests
+          assertEq "no held entries" False =<< doesDirectoryExist held
+        commit = T.replicate 40 "a"
+    exercise "winprint [" (Right (commit, conflict))
+    exercise "@v0.22.0:Cargo.lock: offline" (Left "offline")
+    exercise "@v0.22.0:Cargo.lock: invalid Cargo.lock" (Right (commit, "{"))
+
+    let codexDir = overlay </> "dev-util" </> "codex"
+        codexPath = codexDir </> "codex-0.21.1.ebuild"
+        codexEbuilds = [Ebuild "dev-util" "codex" "0.21.1" codexPath]
+        codexEntries = groupNewest codexEbuilds
+        codexRelease = release {roGetReleaseByTag = \_ _ _ -> pure (Left "classified after provisional lock")}
+        codexDeps =
+          deps
+            { usdReleaseOps = codexRelease,
+              usdMkReleaseOps = const (pure codexRelease),
+              usdFetchCargoLock = \owner repo tag path -> do
+                assertEq "Codex uses its configured lock root" ("openai", "codex", "rust-v0.22.0", "codex-rs/Cargo.lock") (owner, repo, tag, path)
+                pure (Right (commit, conflict))
+            }
+    createDirectoryIfMissing True codexDir
+    TIO.writeFile codexPath "EAPI=8\nKEYWORDS=\"~amd64 ~arm64\"\n"
+    initGitDir assets
+    codex <- runUpdatePhases codexDeps codexEntries codexEbuilds codexEntries
+    case codex of
+      Right UpdateSpineResult {usrOutcomes = [ApplyHardFail key reason False False]} -> do
+        assertEq "Codex package" (PackageKey "dev-util/codex") key
+        assertTrue (T.unpack reason) ("classified after provisional lock" `T.isInfixOf` reason)
+      other -> assertFailure ("expected Codex to reach classification, got " <> show other)

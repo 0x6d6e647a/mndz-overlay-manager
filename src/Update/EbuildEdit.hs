@@ -59,6 +59,7 @@ module Update.EbuildEdit
     ensureStorytoldPatchPinHook,
     storytoldPatchPinPackageNames,
     stripWindowsOnlyGitCrates,
+    gitCratesConflict,
     hasCleanCratesIoSourceLine,
     cargoCratesIoSrcUriLine,
     ensureEmptyCrates,
@@ -77,13 +78,14 @@ import Data.Char (isAlpha, isAlphaNum, isDigit, isSpace)
 import Data.List (dropWhileEnd)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
+import Data.Maybe qualified as Maybe
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Overlay.Version (EbuildVersion (..), renderPV, samePV)
 import Update.Bun.Cache (isBunCompilePinPackage)
-import Update.Cargo.Lock (parseGitPackageNames)
+import Update.Cargo.Lock (GitCheckout (..), gitLiteralConflict, parseGitPackageNames)
 import Update.Cargo.Msrv
   ( normalizeRustVersion,
     parseRustMinVerFromEbuild,
@@ -970,10 +972,6 @@ filterGitCratesNames dropNames content =
                        in T.unlines (pre <> kept <> rest2)
                     [] -> content
   where
-    isGitCratesStart ln =
-      let s = T.stripStart ln
-       in "GIT_CRATES=" `T.isPrefixOf` s
-            || "declare -A GIT_CRATES=" `T.isPrefixOf` s
     isAssocArrayStart ln =
       "declare -A GIT_CRATES=" `T.isPrefixOf` T.stripStart ln
         || "GIT_CRATES=(" `T.isPrefixOf` T.stripStart ln
@@ -985,6 +983,60 @@ filterGitCratesNames dropNames content =
     lineClosesQuote ln =
       let t = T.stripEnd ln
        in not (T.null t) && T.last t == '"'
+
+isGitCratesStart :: Text -> Bool
+isGitCratesStart ln =
+  let s = T.stripStart ln
+   in "GIT_CRATES=" `T.isPrefixOf` s || "declare -A GIT_CRATES=" `T.isPrefixOf` s
+
+-- | Inspect the assignment as text, before Bash can collapse repeated keys.
+gitCratesConflict :: PackageKey -> Text -> Text -> Maybe Text
+gitCratesConflict key pv = gitLiteralConflict key pv . gitCratesEntries
+
+gitCratesEntries :: Text -> [(Text, GitCheckout)]
+gitCratesEntries body =
+  case dropWhile (not . isGitCratesStart) (T.lines body) of
+    [] -> []
+    first : rest ->
+      let rhs = T.strip (T.drop 1 (T.dropWhile (/= '=') first))
+          assignment = T.unlines (rhs : rest)
+       in case T.uncons assignment of
+            Just ('(', rows) -> arrayEntries rows
+            Just (quote, rows)
+              | quote == '"' || quote == '\'' ->
+                  Maybe.mapMaybe stringEntry (T.words (T.takeWhile (/= quote) rows))
+            _ -> []
+  where
+    arrayEntries input =
+      case T.uncons (T.stripStart input) of
+        Nothing -> []
+        Just (')', _) -> []
+        Just ('#', rest) -> arrayEntries (T.dropWhile (/= '\n') rest)
+        Just ('[', rest) ->
+          let (name, suffix) = T.breakOn "]" rest
+           in case T.stripPrefix "=" (T.stripStart (T.drop 1 suffix)) of
+                Nothing -> []
+                Just value ->
+                  let (raw, remaining) = arrayValue (T.stripStart value)
+                      entries = arrayEntries remaining
+                   in case checkout (unquote name) (T.splitOn ";" raw) of
+                        Nothing -> entries
+                        Just entry -> entry : entries
+        _ -> []
+    arrayValue input =
+      case T.uncons input of
+        Just (quote, rest)
+          | quote == '"' || quote == '\'' ->
+              let (value, suffix) = T.break (== quote) rest
+               in (value, T.drop 1 suffix)
+        _ -> T.break (\c -> c == ')' || isSpace c) input
+    stringEntry token = case T.splitOn ";" token of
+      name : values -> checkout name values
+      [] -> Nothing
+    checkout name [url, rev] = Just (name, GitCheckout url rev "")
+    checkout name [url, rev, path] = Just (name, GitCheckout url rev path)
+    checkout _ _ = Nothing
+    unquote = T.dropAround (\c -> c == '"' || c == '\'')
 
 rewriteGitCratesLine :: [Text] -> Text -> Text
 rewriteGitCratesLine dropNames ln =

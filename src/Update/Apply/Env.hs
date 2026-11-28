@@ -106,6 +106,7 @@ data ApplyEnv = ApplyEnv
     aeNpmCacheOps :: NpmCacheOps,
     aeBunCacheOps :: BunCacheOps,
     aeCargoOps :: CargoOps,
+    aeCargoCommits :: Map (PackageKey, Text) Text,
     aeSbclDepsOps :: SbclDepsOps,
     aeUvDepsOps :: UvDepsOps,
     aePdmDepsOps :: PdmDepsOps,

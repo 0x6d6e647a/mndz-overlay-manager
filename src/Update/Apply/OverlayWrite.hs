@@ -8,6 +8,7 @@ module Update.Apply.OverlayWrite
   )
 where
 
+import Control.Applicative ((<|>))
 import Data.Containers.ListUtils (nubOrd)
 import Data.Maybe (catMaybes, fromMaybe)
 import Data.Set (Set)
@@ -16,7 +17,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Overlay.Discovery (parseEbuildFileName)
-import Overlay.Version (EbuildVersion, comparePV, parseEbuildVersion, renderPV)
+import Overlay.Version (EbuildVersion, comparePV, parseEbuildVersion, renderPV, renderPVNoRev)
 import System.Directory (doesFileExist)
 import System.FilePath (dropExtension, takeDirectory, takeFileName, (</>))
 import System.IO (stdout)
@@ -51,6 +52,7 @@ import Update.EbuildEdit
     ensureSbclAtom,
     ensureStorytoldPatchPinHook,
     ensureUvArchiveTag,
+    gitCratesConflict,
     parameterizeAssetsSrcUriFor,
     rewriteBunExactInvocations,
     setKeywords,
@@ -246,7 +248,10 @@ publishPrepared
             { ahOwner = aeAssetsOwner env,
               ahRepo = aeAssetsRepo env
             }
-    case assetsOwnedTagCollisionFor assetsHost pn prepared of
+    let conflict = case eco of
+          Cargo {cargoSource = CargoGitTag} -> gitCratesConflict key (renderPVNoRev targetVer) content
+          _ -> Nothing
+    case conflict <|> assetsOwnedTagCollisionFor assetsHost pn prepared of
       Just err -> pure $ ApplyHardFail key err False orphan
       Nothing -> do
         let withAssets = case eco of
