@@ -4,6 +4,7 @@ module Main (main) where
 
 import CLI.Parser
   ( ColorMode,
+    Counts (..),
     Options (..),
     parseOptions,
     resolveColorMode,
@@ -49,7 +50,7 @@ import Logging.Bootstrap (LogHold, mkLogHold, mkLogger)
 import Metrics.Container (productionCgroupRoots)
 import Metrics.Core (Metrics (..), setCount, withSpan)
 import Metrics.Process (timedRunner)
-import Metrics.Run (RunSetup (..), invocationFor, withRunMetrics)
+import Metrics.Run (RunSetup (..), countsAttrs, invocationFor, withRunMetrics)
 import Metrics.Sampler (productionSamplerConfig, startSampler)
 import Metrics.Startup
   ( MetricsStart (..),
@@ -217,13 +218,13 @@ import Update.TempWorkspace (newRunId, openRunRootWith, rrPath)
 import Update.Types (ApplyOutcome (..), PackageKey (..), PackagePolicy (..), SuccessLine (..), UpdateReport (..), formatOutdatedLine, mkPackageKey, packageKeyText)
 import Update.Types qualified as U
 
-data Runtime = Runtime
+-- | Per-invocation state. @c@ is the resolved counts: '()' until the config
+-- is loaded ('BaseRuntime'), 'Counts' after ('CountedRuntime'), so no code
+-- that needs a count can run before the config merge.
+data Runtime c = Runtime
   { rtOptions :: Options,
-    rtJobs :: Int,
-    -- | Concurrent package checks (outdated) and planning (update).
-    rtNetJobs :: Int,
-    rtMakeJobs :: Int,
-    rtXzThreads :: Int,
+    rtCommand :: Cmd.Command,
+    rtCounts :: c,
     rtColor :: ColorMode,
     rtLogger :: LogAction IO Message,
     rtHold :: LogHold,
@@ -236,6 +237,18 @@ data Runtime = Runtime
     -- | Command-line priority request (merged with the config's at load).
     rtPriority :: PriorityRequest
   }
+
+-- | Before the config load: no counts yet.
+type BaseRuntime = Runtime ()
+
+-- | After the config load: counts merged from options, config and defaults.
+type CountedRuntime = Runtime Counts
+
+rtJobs, rtNetJobs, rtMakeJobs, rtXzThreads :: CountedRuntime -> Int
+rtJobs = cJobs . rtCounts
+rtNetJobs = cNetJobs . rtCounts
+rtMakeJobs = cMakeJobs . rtCounts
+rtXzThreads = cXzThreads . rtCounts
 
 main :: IO ()
 main = do
@@ -254,8 +267,6 @@ runProgram = do
   case optCommand opts of
     Nothing -> showTopLevelHelpExit1
     Just cmd -> do
-      cpus <- getNumProcessors
-      let counts = resolveCounts cpus cmd opts
       runId <- newRunId
       gate <-
         metricsGate
@@ -267,10 +278,8 @@ runProgram = do
       let rtFor m =
             Runtime
               { rtOptions = opts,
-                rtJobs = Cmd.cJobs counts,
-                rtNetJobs = Cmd.cNetJobs counts,
-                rtMakeJobs = Cmd.cMakeJobs counts,
-                rtXzThreads = Cmd.cXzThreads counts,
+                rtCommand = cmd,
+                rtCounts = (),
                 rtColor = color,
                 rtLogger = logger,
                 rtHold = hold,
@@ -294,7 +303,7 @@ runProgram = do
                 rsRunId = runId,
                 rsCommand = commandName cmd,
                 rsTimeVersion = timeVersion,
-                rsInvocation = invocationFor counts opts cmd,
+                rsInvocation = invocationFor cmd,
                 rsWarn = usingLoggerT logger . logWarning,
                 rsStartSampler = \rec -> do
                   cfg <- productionSamplerConfig
@@ -302,7 +311,7 @@ runProgram = do
               }
             dispatch
 
-runCommand :: (WithLog env Message m, MonadIO m) => Runtime -> Cmd.Command -> m ()
+runCommand :: (WithLog env Message m, MonadIO m) => BaseRuntime -> Cmd.Command -> m ()
 runCommand rt cmd =
   case cmd of
     Cmd.List -> runList rt
@@ -316,11 +325,11 @@ runCommand rt cmd =
     Cmd.Eclean -> runEclean rt
     Cmd.GitHubToken force -> runGitHubToken rt force
 
-rtMetrics :: Runtime -> Metrics
+rtMetrics :: Runtime c -> Metrics
 rtMetrics = pcMetrics . rtProgress
 
 -- | Close the open command phase and open @phase.\<name\>@ (run metrics).
-enterPhase :: (MonadIO m) => Runtime -> Text -> m ()
+enterPhase :: (MonadIO m) => Runtime c -> Text -> m ()
 enterPhase rt = liftIO . mEnterPhase (rtMetrics rt)
 
 -- | Values of 'secretMaterializeEnvKeys' are redacted from recorded argv.
@@ -330,7 +339,7 @@ registerEnvSecrets m =
     v <- lookupEnv key
     for_ v (mAddSecret m . T.pack)
 
-runList :: (WithLog env Message m, MonadIO m) => Runtime -> m ()
+runList :: (WithLog env Message m, MonadIO m) => BaseRuntime -> m ()
 runList rt = do
   ebuilds <- loadValidatedEbuilds rt
   liftIO $ mapM_ (T.putStrLn . ebuildAtom) ebuilds
@@ -358,14 +367,14 @@ resolveCommandSelection entries positionals excludes =
 
 runOutdated ::
   (WithLog env Message m, MonadIO m) =>
-  Runtime ->
+  BaseRuntime ->
   Bool ->
   [String] ->
   [String] ->
   m ()
-runOutdated rt refresh pkgArgs excludeArgs = do
-  enterPhase rt "config"
-  (cfg, overlayResolved, ebuilds, _priority) <- loadValidatedEbuildsFull rt
+runOutdated rt0 refresh pkgArgs excludeArgs = do
+  enterPhase rt0 "config"
+  (rt, cfg, overlayResolved, ebuilds, _priority) <- loadValidatedEbuildsFull rt0
   let entries = groupNewest ebuilds
       tokens = map T.pack pkgArgs
       excludes = map T.pack excludeArgs
@@ -450,16 +459,16 @@ runOutdated rt refresh pkgArgs excludeArgs = do
 
 runUpdate ::
   (WithLog env Message m, MonadIO m) =>
-  Runtime ->
+  BaseRuntime ->
   Bool ->
   [String] ->
   [String] ->
   -- | @--no-compile-cache@
   Bool ->
   m ()
-runUpdate rt refresh pkgArgs excludeArgs noCompileCache = do
-  enterPhase rt "config"
-  (cfg, overlayPath, ebuilds, priority) <- loadValidatedEbuildsFull rt
+runUpdate rt0 refresh pkgArgs excludeArgs noCompileCache = do
+  enterPhase rt0 "config"
+  (rt, cfg, overlayPath, ebuilds, priority) <- loadValidatedEbuildsFull rt0
   let entries = groupNewest ebuilds
       tokens = map T.pack pkgArgs
       excludes = map T.pack excludeArgs
@@ -681,7 +690,7 @@ runUpdate rt refresh pkgArgs excludeArgs noCompileCache = do
                 exitWith (ExitFailure 1)
 
 -- | Default-tag ensure configuration for this run.
-productionEnsureConfig :: Runtime -> OverlayConfig -> CommandRunner -> FilePath -> GentooTree -> IO EnsureConfig
+productionEnsureConfig :: Runtime c -> OverlayConfig -> CommandRunner -> FilePath -> GentooTree -> IO EnsureConfig
 productionEnsureConfig rt cfg run overlayPath tree = do
   mgr <- newMetricsManager (rtMetrics rt)
   sidecarDir <- defaultMaterializeSidecarDir
@@ -712,7 +721,7 @@ productionEnsureConfig rt cfg run overlayPath tree = do
 -- | The run's Portage tools container (created on first @ebuild@ /
 -- @egencache@, removed when the continuation returns).
 withRunToolsSession ::
-  Runtime ->
+  CountedRuntime ->
   CommandRunner ->
   EnsureConfig ->
   GentooTree ->
@@ -733,7 +742,7 @@ withRunToolsSession rt run ensureCfg tree mDist priority k = do
 -- the tree shared until exit.
 resolveTreeOrDie ::
   (WithLog env Message m, MonadIO m) =>
-  Runtime ->
+  Runtime c ->
   OverlayConfig ->
   m GentooTree
 resolveTreeOrDie rt cfg = do
@@ -798,7 +807,7 @@ emitOutcome = \case
 -- | @smoke@: spine, preflight, selection, tree, plan, then 'runSmoke'.
 runSmokeCommand ::
   (WithLog env Message m, MonadIO m) =>
-  Runtime ->
+  BaseRuntime ->
   [String] ->
   [String] ->
   -- | @--no-compile-cache@
@@ -806,9 +815,9 @@ runSmokeCommand ::
   -- | @--reset-compile-cache@
   Bool ->
   m ()
-runSmokeCommand rt pkgArgs excludeArgs noCompileCache resetCompileCache = do
-  enterPhase rt "config"
-  (cfg, overlayPath', ebuilds, priority) <- loadValidatedEbuildsFull rt
+runSmokeCommand rt0 pkgArgs excludeArgs noCompileCache resetCompileCache = do
+  enterPhase rt0 "config"
+  (rt, cfg, overlayPath', ebuilds, priority) <- loadValidatedEbuildsFull rt0
   let m = rtMetrics rt
       run = timedRunner m productionCommandRunner
   overlay <- liftIO (makeAbsolute overlayPath')
@@ -900,7 +909,7 @@ data SmokeEnv = SmokeEnv
     seGoChecks :: GoChecks
   }
 
-mkSmokeEnv :: Runtime -> OverlayConfig -> CommandRunner -> FilePath -> GentooTree -> [Ebuild] -> EffectivePriority -> IO SmokeEnv
+mkSmokeEnv :: CountedRuntime -> OverlayConfig -> CommandRunner -> FilePath -> GentooTree -> [Ebuild] -> EffectivePriority -> IO SmokeEnv
 mkSmokeEnv rt cfg run overlay tree ebuilds priority = do
   let m = rtMetrics rt
   cacheDir <- defaultSmokeCacheDir
@@ -973,7 +982,7 @@ smokePrepareCfg senv selected reset enabled =
 -- | Session and run effects of a smoke command or gate. @progress@ gets a
 -- run's atom and stage.
 smokeOpsFor ::
-  Runtime ->
+  CountedRuntime ->
   SmokeEnv ->
   PrepareCfg ->
   IO () ->
@@ -1009,7 +1018,7 @@ smokeOpsFor rt senv prepareCfg releaseTree mount progress =
 
 -- | One run in a fresh container with @mount@ as its overlay.
 smokeRunIn ::
-  Runtime ->
+  CountedRuntime ->
   SmokeEnv ->
   OverlayMount ->
   (T.Text -> T.Text -> IO ()) ->
@@ -1040,7 +1049,7 @@ smokeRunIn rt senv mount progress cache smokeRun def dir =
 -- | The smoke gate of an @update@ run: the session opens concurrently with
 -- the first units; each unit is run against its overlay snapshot.
 productionGateSession ::
-  Runtime ->
+  CountedRuntime ->
   SmokeEnv ->
   CommandRunner ->
   FilePath ->
@@ -1086,7 +1095,7 @@ productionGateSession rt senv run overlay tree arch noCompileCache withImageSlot
     `finally` try @IOException (removeDirectoryRecursive gateRoot)
 
 -- | Clean the manager private distfiles cache (never system Portage DISTDIR).
-runGitHubToken :: (WithLog env Message m, MonadIO m) => Runtime -> Bool -> m ()
+runGitHubToken :: (WithLog env Message m, MonadIO m) => BaseRuntime -> Bool -> m ()
 runGitHubToken rt force = do
   let override = optConfig (rtOptions rt)
   result <- liftIO (loadConfigAllowPlaintextToken override)
@@ -1137,7 +1146,7 @@ productionGitOperationsHealth metrics = do
     Left err -> Left err
     Right _ -> Right ()
 
-runEclean :: (WithLog env Message m, MonadIO m) => Runtime -> m ()
+runEclean :: (WithLog env Message m, MonadIO m) => BaseRuntime -> m ()
 runEclean rt = do
   enterPhase rt "config"
   cfg <- loadConfigOrDie (optConfig (rtOptions rt))
@@ -1156,14 +1165,14 @@ runEclean rt = do
 
 runGencache ::
   (WithLog env Message m, MonadIO m) =>
-  Runtime ->
+  BaseRuntime ->
   [String] ->
   Bool ->
   [String] ->
   m ()
-runGencache rt pkgArgs force excludeArgs = do
-  enterPhase rt "config"
-  (cfg, overlayPath, ebuilds, priority) <- loadValidatedEbuildsFull rt
+runGencache rt0 pkgArgs force excludeArgs = do
+  enterPhase rt0 "config"
+  (rt, cfg, overlayPath, ebuilds, priority) <- loadValidatedEbuildsFull rt0
   enterPhase rt "preflight"
   isGit <- liftIO (isGitWorkTree (timedRunner (rtMetrics rt) productionCommandRunner) overlayPath)
   unless isGit $
@@ -1249,22 +1258,27 @@ formatSuccessLine key sl =
 
 loadValidatedEbuilds ::
   (WithLog env Message m, MonadIO m) =>
-  Runtime ->
+  BaseRuntime ->
   m [Ebuild]
 loadValidatedEbuilds rt = do
-  (_, _, ebuilds, _) <- loadValidatedEbuildsFull rt
+  (_, _, _, ebuilds, _) <- loadValidatedEbuildsFull rt
   pure ebuilds
 
--- | Load the config, apply the run's priority, then validate the overlay
--- and collect its ebuilds.
+-- | Load the config, apply the run's priority, resolve the counts from the
+-- options and config (recording them), then validate the overlay and collect
+-- its ebuilds. The returned runtime carries the counts.
 loadValidatedEbuildsFull ::
   (WithLog env Message m, MonadIO m) =>
-  Runtime ->
-  m (OverlayConfig, FilePath, [Ebuild], EffectivePriority)
-loadValidatedEbuildsFull rt = do
-  let opts = rtOptions rt
+  BaseRuntime ->
+  m (CountedRuntime, OverlayConfig, FilePath, [Ebuild], EffectivePriority)
+loadValidatedEbuildsFull rt0 = do
+  let opts = rtOptions rt0
   cfg <- loadConfigOrDie (optConfig opts)
-  priority <- applyPriorityOrDie rt cfg
+  priority <- applyPriorityOrDie rt0 cfg
+  cpus <- liftIO getNumProcessors
+  let counts = resolveCounts cpus (rtCommand rt0) opts (configCounts cfg)
+      rt = rt0 {rtCounts = counts}
+  liftIO (mEvent (rtMetrics rt) "counts" (countsAttrs (rtCommand rt) counts))
   -- Local name must not shadow the OverlayConfig field accessor `overlayPath`.
   let resolvedOverlay = case optOverlayPath opts of
         Just p -> p
@@ -1275,7 +1289,7 @@ loadValidatedEbuildsFull rt = do
   liftIO (collectEbuilds resolvedOverlay) >>= \case
     Left err -> dieError (discoveryErrorMessage err)
     Right [] -> dieError ("no ebuilds found in overlay: " <> resolvedOverlay)
-    Right ebuilds -> pure (cfg, resolvedOverlay, ebuilds, priority)
+    Right ebuilds -> pure (rt, cfg, resolvedOverlay, ebuilds, priority)
 
 emitReport :: (WithLog env Message m, MonadIO m) => UpdateReport -> m ()
 emitReport report = do
@@ -1318,7 +1332,7 @@ loadConfigOrDie override = do
 
 -- | Apply the command-line and config priority to every manager thread
 -- right after the config load, before any workload process starts.
-applyPriorityOrDie :: (WithLog env Message m, MonadIO m) => Runtime -> OverlayConfig -> m EffectivePriority
+applyPriorityOrDie :: (WithLog env Message m, MonadIO m) => Runtime c -> OverlayConfig -> m EffectivePriority
 applyPriorityOrDie rt cfg = do
   applied <-
     liftIO $

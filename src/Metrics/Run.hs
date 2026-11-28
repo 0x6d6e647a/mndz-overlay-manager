@@ -7,15 +7,17 @@ module Metrics.Run
   ( RunSetup (..),
     withRunMetrics,
     invocationFor,
+    countsAttrs,
   )
 where
 
 import Build.Info (buildInfo, exeSha256)
-import CLI.Parser (Command (..), Counts (..), Options (..))
+import CLI.Parser (Command (..), CountApplies (..), CountSource (..), Counts (..), countsApply)
 import Control.Exception (IOException, SomeException, bracket, mask, onException, throwIO, try)
 import Control.Monad (void)
-import Data.Aeson ((.=))
-import Data.Maybe (isJust)
+import Data.Aeson (object, (.=))
+import Data.Aeson.Key (Key)
+import Data.Aeson.Types (Pair)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time.Format (defaultTimeLocale, formatTime)
@@ -100,9 +102,9 @@ withRunMetrics rs0 body = do
         finishRecorder rec (void result)
         either throwIO pure result
 
--- | Header invocation for a parsed command and its resolved counts.
-invocationFor :: Counts -> Options -> Command -> Invocation
-invocationFor counts opts cmd =
+-- | Header invocation for a parsed command.
+invocationFor :: Command -> Invocation
+invocationFor cmd =
   case cmd of
     Outdated refresh targets excludes -> inv (Just refresh) targets excludes
     Update refresh targets excludes _ -> inv (Just refresh) targets excludes
@@ -112,22 +114,28 @@ invocationFor counts opts cmd =
     List -> inv Nothing [] []
     GitHubToken _ -> inv Nothing [] []
   where
-    make = Just (cMakeJobs counts, isJust (optMakeJobs opts))
-    jobs = Just (cJobs counts, isJust (optJobs opts))
-    netJobs = Just (cNetJobs counts, isJust (optNetJobs opts))
-    (jobsSetting, netSetting, makeSetting, xzSetting) = case cmd of
-      Update {} -> (jobs, netJobs, make, Just (cXzThreads counts, isJust (optXzThreads opts)))
-      Smoke {} -> (jobs, Nothing, make, Nothing)
-      Outdated {} -> (Nothing, netJobs, Nothing, Nothing)
-      Gencache {} -> (jobs, Nothing, Nothing, Nothing)
-      _ -> (Nothing, Nothing, Nothing, Nothing)
     inv refresh targets excludes =
       Invocation
-        { invJobs = jobsSetting,
-          invNetJobs = netSetting,
-          invMakeJobs = makeSetting,
-          invXzThreads = xzSetting,
-          invRefresh = refresh,
+        { invRefresh = refresh,
           invTargets = map T.pack targets,
           invExcludes = map T.pack excludes
         }
+
+-- | Attributes of the @counts@ event: one @{value, source}@ entry for each
+-- count that applies to the command.
+countsAttrs :: Command -> Counts -> [Pair]
+countsAttrs cmd counts =
+  [ entry "jobs" (cJobs counts) (cJobsSource counts) | applyJobs applies
+  ]
+    <> [entry "net_jobs" (cNetJobs counts) (cNetJobsSource counts) | applyNetJobs applies]
+    <> [entry "make_jobs" (cMakeJobs counts) (cMakeJobsSource counts) | applyMakeJobs applies]
+    <> [entry "xz_threads" (cXzThreads counts) (cXzThreadsSource counts) | applyXzThreads applies]
+  where
+    applies = countsApply cmd
+    entry :: Key -> Int -> CountSource -> Pair
+    entry key value source = key .= object ["value" .= value, "source" .= sourceText source]
+    sourceText :: CountSource -> Text
+    sourceText = \case
+      CountFromCli -> "cli"
+      CountFromConfig -> "config"
+      CountFromDefault -> "default"

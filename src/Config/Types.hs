@@ -9,9 +9,12 @@ module Config.Types
     defaultMaterializeBaseCheckInterval,
     defaultSmokeCompileCacheMaxSize,
     parseByteSizeFor,
+    CountSettings (..),
+    noCountSettings,
   )
 where
 
+import Control.Applicative ((<|>))
 import Control.Monad ((>=>))
 import Data.Char (isDigit, toLower)
 import Data.Maybe (fromMaybe)
@@ -155,9 +158,24 @@ data OverlayConfig = OverlayConfig
     -- | Smoke compile cache size budget in bytes (default 3 GiB).
     smokeCompileCacheMaxSize :: Integer,
     -- | @nice@, @ionice-class@ and @ionice-level@ (each optional).
-    configPriority :: PriorityRequest
+    configPriority :: PriorityRequest,
+    -- | @jobs@, @net-jobs@, @make-jobs@ and @xz-threads@ (each optional).
+    configCounts :: CountSettings
   }
   deriving (Eq, Show, Generic)
+
+-- | Parallelism counts set in the config; 'Nothing' leaves the command default.
+data CountSettings = CountSettings
+  { csJobs :: Maybe Int,
+    csNetJobs :: Maybe Int,
+    csMakeJobs :: Maybe Int,
+    csXzThreads :: Maybe Int
+  }
+  deriving (Eq, Show)
+
+-- | No count set in the config.
+noCountSettings :: CountSettings
+noCountSettings = CountSettings Nothing Nothing Nothing Nothing
 
 instance FromValue OverlayConfig where
   fromValue =
@@ -175,6 +193,7 @@ instance FromValue OverlayConfig where
                 <$> optKeyOf "smoke-compile-cache-max-size" (fromValue >=> either fail pure . parseByteSizeFor "smoke-compile-cache-max-size")
             )
         <*> priorityKeys
+        <*> countKeys
     where
       durationKey key def =
         fromMaybe def
@@ -187,3 +206,23 @@ priorityKeys = do
   cls <- optKeyOf "ionice-class" (fromValue >=> either fail pure . parseIoClass FromConfig)
   level <- optKeyOf "ionice-level" (fromValue >=> either fail pure . checkIoLevel FromConfig)
   either fail pure (priorityRequest FromConfig nice cls level)
+
+-- | The count keys: each a positive integer, errors name the key.
+countKeys :: ParseTable l CountSettings
+countKeys =
+  CountSettings
+    <$> countKey "jobs"
+    <*> countKey "net-jobs"
+    <*> countKey "make-jobs"
+    <*> countKey "xz-threads"
+  where
+    countKey key =
+      optKeyOf key $ \v -> do
+        n <- fromValue v <|> fail (T.unpack key <> " must be a positive integer")
+        checkPositive (T.unpack key) n
+
+-- | A count is a positive integer that fits an 'Int'.
+checkPositive :: (MonadFail m) => String -> Integer -> m Int
+checkPositive key n
+  | n >= 1 && n <= toInteger (maxBound :: Int) = pure (fromInteger n)
+  | otherwise = fail (key <> " must be a positive integer")

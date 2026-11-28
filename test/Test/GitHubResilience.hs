@@ -6,7 +6,7 @@ module Test.GitHubResilience (unitTests, integrationTests) where
 
 import CLI.Progress (noopMultiHandle)
 import Config.TokenEnvelope (testEnvelopeParams, wrapTokenWith)
-import Config.Types (CheckCacheTtl (..), OverlayConfig (..), defaultCheckCacheTtl, defaultGentooTreeMaxAge, defaultMaterializeBaseCheckInterval, defaultSmokeCompileCacheMaxSize)
+import Config.Types (CheckCacheTtl (..), OverlayConfig (..), defaultCheckCacheTtl, defaultGentooTreeMaxAge, defaultMaterializeBaseCheckInterval, defaultSmokeCompileCacheMaxSize, noCountSettings)
 import Control.Concurrent.Async (concurrently)
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy.Char8 qualified as L8
@@ -487,7 +487,8 @@ testCfg tok =
       gentooTreeMaxAge = defaultGentooTreeMaxAge,
       materializeBaseCheckInterval = defaultMaterializeBaseCheckInterval,
       smokeCompileCacheMaxSize = defaultSmokeCompileCacheMaxSize,
-      configPriority = noPriorityRequest
+      configPriority = noPriorityRequest,
+      configCounts = noCountSettings
     }
 
 countingPrompt :: IORef Int -> SecretPrompt

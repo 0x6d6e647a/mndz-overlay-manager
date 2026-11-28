@@ -38,7 +38,7 @@ import Config.Loader
     loadConfig,
     loadConfigAllowPlaintextToken,
   )
-import Config.Types (CheckCacheTtl (..), OverlayConfig (..), defaultCheckCacheTtl, defaultGentooTreeMaxAge, defaultMaterializeBaseCheckInterval, defaultSmokeCompileCacheMaxSize, parseByteSizeFor, parseCheckCacheTtl)
+import Config.Types (CheckCacheTtl (..), CountSettings (..), OverlayConfig (..), defaultCheckCacheTtl, defaultGentooTreeMaxAge, defaultMaterializeBaseCheckInterval, defaultSmokeCompileCacheMaxSize, noCountSettings, parseByteSizeFor, parseCheckCacheTtl)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (mapConcurrently, race)
 import Control.Concurrent.MVar (MVar, newMVar)
@@ -295,6 +295,7 @@ tests =
       testCase "Parse byte size" testParseByteSize,
       testCase "Config compile cache max size" testConfigCompileCacheMaxSize,
       testCase "Config priority keys" testConfigPriorityKeys,
+      testCase "Config count keys" testConfigCountKeys,
       testCase "Config mode 0644 hard-fails" testConfigModeWrong,
       testCase "Config mode 0600 loads" testConfigModeOk,
       testCase "Config unreadable mode hard-fails" testConfigModeUnreadable,
@@ -601,6 +602,33 @@ testConfigPriorityKeys =
     decodeErr "level-range" "ionice-level = 9\n" "ionice-level must be between 0 and 7"
     decodeErr "realtime" "ionice-class = \"realtime\"\n" "ionice-class must be idle or best-effort"
     decodeErr "idle-level" "ionice-class = \"idle\"\nionice-level = 3\n" "idle takes no ionice-level"
+
+testConfigCountKeys :: IO ()
+testConfigCountKeys =
+  withSystemTempDirectory "om-counts" $ \tmp -> do
+    let load name body = do
+          let path = tmp </> name
+          TIO.writeFile path ("overlay-path = \"/tmp/ov\"\n" <> body)
+          chmodConfig600 path
+          loadConfig (Just path)
+        decodeErr label body key = do
+          err <- assertLeft label =<< load (label <> ".toml") body
+          case err of
+            DecodeError msg -> assertTrue (label <> " names " <> key) (T.pack key `T.isInfixOf` T.pack msg)
+            other -> do
+              hPutStrLn stderr $ "expected DecodeError, got " <> show other
+              exitFailure
+    dflt <- assertRight "omitted" =<< load "d.toml" ""
+    assertEq "unset" noCountSettings (configCounts dflt)
+    set <- assertRight "all keys" =<< load "s.toml" "jobs = 1\nnet-jobs = 6\nmake-jobs = 3\nxz-threads = 12\n"
+    assertEq "valid" (CountSettings (Just 1) (Just 6) (Just 3) (Just 12)) (configCounts set)
+    one <- assertRight "one key" =<< load "o.toml" "net-jobs = 2\n"
+    assertEq "others stay unset" noCountSettings {csNetJobs = Just 2} (configCounts one)
+    forM_ ["jobs", "net-jobs", "make-jobs", "xz-threads"] $ \key -> do
+      decodeErr (key <> "-zero") (T.pack key <> " = 0\n") key
+      decodeErr (key <> "-negative") (T.pack key <> " = -3\n") key
+      decodeErr (key <> "-string") (T.pack key <> " = \"four\"\n") key
+      decodeErr (key <> "-float") (T.pack key <> " = 1.5\n") key
 
 testConfigModeWrong :: IO ()
 testConfigModeWrong =

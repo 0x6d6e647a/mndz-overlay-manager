@@ -97,6 +97,12 @@ Override with `--config FILE.toml`. Work subcommands always load the config file
 | `nice` | no | Absolute [process priority](#process-priority) nice value, an integer from **0** to **19** (same as `--nice`). Out of range is a configuration error naming the key |
 | `ionice-class` | no | I/O scheduling class, `"idle"` or `"best-effort"` (same as `--ionice-class`). `"idle"` together with `ionice-level` is a configuration error |
 | `ionice-level` | no | Best-effort I/O level, an integer from **0** to **7** (same as `--ionice-level`); alone it selects best-effort |
+| `jobs` | no | Package execution slots, a positive integer (same as `--jobs`). Zero, negative or non-integer is a configuration error naming the key |
+| `net-jobs` | no | Concurrent package checks and planning, a positive integer (same as `--net-jobs`) |
+| `make-jobs` | no | Build workers for update and smoke, a positive integer (same as `--make-jobs`) |
+| `xz-threads` | no | Compression threads for update, a positive integer (same as `--xz-threads`) |
+
+**Count keys.** The four count keys set the same values as their options. Each count comes from its command-line option when given, otherwise from its config key, otherwise from the command default, chosen per count: `--jobs 2` does not discard a configured `xz-threads`. The omitted `make-jobs` and `xz-threads` still default to host CPUs divided by the resolved jobs value, so `jobs = 1` in the config makes them default to the host CPU count. A key for a count the running command does not use (for example `xz-threads` for `outdated` or `smoke`) is ignored, so one config file serves every command; only an explicit option for such a count is a usage error. An invalid key value fails every command that loads the config.
 
 **Token resolution order** (first non-empty wins): environment `GITHUB_TOKEN`, then `GH_TOKEN`, then the decrypted `github-token` envelope in the config. Using an environment token logs a warning (and an extra warning when that value is not a fine-grained PAT `github_pat_`). `outdated` and `update` use that token for live `api.github.com` version fetch when a token is available. If the winning source is the encrypted config envelope, they prompt for the wrap password on a controlling TTY when this run will call `api.github.com`. `outdated` does not prompt when every `api.github.com` read for the run is a valid check-cache hit, including when a cached plan still needs work. `update` still prompts when it will look up or publish an assets release. A cache miss or `--refresh` of a GitHub-source package also prompts. Unattended `outdated` / `update` **must** set `GITHUB_TOKEN` or `GH_TOKEN` rather than relying on TTY decrypt; without a controlling TTY the command exits `1` and does not fall back to unauthenticated fetch. Live unauthenticated fetch is still allowed when no token is configured, is limited to **60 requests per hour** per IP, and logs a warning. The program never logs the raw token, wrap password, or ciphertext.
 
@@ -131,6 +137,7 @@ assets-path = "/path/to/mndz-overlay-assets"
 # nice = 10  # optional; absolute nice 0-19, never raises an inherited lower priority
 # ionice-class = "idle"  # optional; "idle" or "best-effort"
 # ionice-level = 7  # optional; best-effort level 0-7 (not with "idle")
+# jobs = 2  # optional; positive integer, same as --jobs (also net-jobs, make-jobs, xz-threads)
 ssh-identity = "~/.ssh/keys/shanty_github_id"
 ```
 
@@ -166,7 +173,7 @@ When the binhost index or the mirror cannot be reached, or the binhost index app
 
 ## Commands
 
-Global options apply **before** the subcommand (for example `mndz-overlay-manager --net-jobs 4 outdated`). Help-only paths do not require a config file.
+Global options apply **before** the subcommand (for example `mndz-overlay-manager --net-jobs 4 outdated`). Help-only paths do not require a config file. `--jobs`, `--net-jobs`, `--make-jobs` and `--xz-threads` also have [same-named config keys](#configuration) that the options override.
 
 ### Global options
 
@@ -492,7 +499,7 @@ Each run writes one directory:
 - `$XDG_STATE_HOME/mndz/overlay-manager/metrics/<run-id>-<command>/` when `XDG_STATE_HOME` is set and non-empty
 - otherwise `~/.local/state/mndz/overlay-manager/metrics/<run-id>-<command>/`
 
-The run id is the same one used for the temp workspace run root and the materialize container names. The directory holds `run.jsonl`: one JSON object per line, starting with a `run_start` header (build identity, host, invocation) and ending with a `run_end` footer (outcome, resource use, counters such as check-cache hits). Between them are timed spans for phases, package steps, subprocesses, HTTP requests, and slot waits, plus machine `sample` lines every 5 seconds and one `priority` event with the requested and effective [process priority](#process-priority). Subprocesses are measured with GNU time. Command arguments are recorded with the GitHub token and other known secrets replaced by `<redacted>`; environment variables are never recorded. A `time/` subdirectory holds per-process GNU time files only while they are being read (a file that cannot be parsed is kept there).
+The run id is the same one used for the temp workspace run root and the materialize container names. The directory holds `run.jsonl`: one JSON object per line, starting with a `run_start` header (build identity, host, invocation) and ending with a `run_end` footer (outcome, resource use, counters such as check-cache hits). Between them are timed spans for phases, package steps, subprocesses, HTTP requests, and slot waits, plus machine `sample` lines every 5 seconds, one `priority` event with the requested and effective [process priority](#process-priority), and one `counts` event after the config loads with each applicable count's resolved value and its source (`cli`, `config` or `default`). The `run_start` header (`schema` 2) carries no counts, because the config is not loaded when it is written. Subprocesses are measured with GNU time. Command arguments are recorded with the GitHub token and other known secrets replaced by `<redacted>`; environment variables are never recorded. A `time/` subdirectory holds per-process GNU time files only while they are being read (a file that cannot be parsed is kept there).
 
 `smoke` measures each emerge step and check command in its containers like a materialize container command (an `.outer` result for the host `docker exec` and an `.inner` result for the command, under one span per container), records one span per run named by its atom and lane, and writes a `container` resource event before each container is removed. With the compile cache on, each run also writes a `compile-cache` event (its span and atom, ccache hits and misses, Go cache entries added, and the Go trim check result and Go version when that run checked), and each command writes one `compile-cache.cleanup` event (cache size before and after cleanup, the budget, and the packages removed). `--no-compile-cache` writes neither.
 

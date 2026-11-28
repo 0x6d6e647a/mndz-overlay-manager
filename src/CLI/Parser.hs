@@ -11,6 +11,9 @@ module CLI.Parser
     resolveVerbosity,
     resolveColorMode,
     Counts (..),
+    CountSource (..),
+    CountApplies (..),
+    countsApply,
     resolveCounts,
     commandTreeSync,
     parseOptionsPure,
@@ -18,6 +21,7 @@ module CLI.Parser
   )
 where
 
+import Config.Types (CountSettings (..))
 import Control.Monad (unless)
 import Data.Maybe (fromMaybe, isNothing)
 import Options.Applicative
@@ -227,6 +231,13 @@ ioniceLevelParser =
             "Run at best-effort I/O level N (0-7, 7 lowest); implies \
             \--ionice-class best-effort (config: ionice-level)"
       )
+
+-- | Top-level help note on the count options and their config keys.
+countsFooter :: String
+countsFooter =
+  "Counts: --jobs, --net-jobs, --make-jobs and --xz-threads each also has a \
+  \config key of the same name (positive integer); the option overrides the \
+  \key, and a key for a count the command does not use is ignored. "
 
 -- | Top-level help note on the priority options.
 priorityFooter :: String
@@ -586,7 +597,7 @@ parserInfo =
     ( fullDesc
         <> progDesc "mndz-overlay-manager - Gentoo overlay management tool"
         <> header "mndz-overlay-manager - manage your mndz Gentoo overlay"
-        <> footer priorityFooter
+        <> footer (countsFooter <> priorityFooter)
     )
 
 -- | Parse @args@ and the command-line priority request. Invalid option
@@ -627,26 +638,48 @@ resolveColorMode noColorFlag
 
 validateCounts :: Options -> Either String ()
 validateCounts Options {..} = do
-  let update = case optCommand of
-        Just Update {} -> True
-        _ -> False
-      builds =
-        update || case optCommand of
-          Just Smoke {} -> True
-          _ -> False
-      jobsApply =
-        builds || case optCommand of
-          Just Gencache {} -> True
-          _ -> False
-      netApply =
-        update || case optCommand of
-          Just Outdated {} -> True
-          _ -> False
+  let applies = maybe (CountApplies False False False False) countsApply optCommand
       check optionName setting applicable = unless (applicable || isNothing setting) (Left (optionName <> " does not apply to this command"))
-  check "--jobs" optJobs jobsApply
-  check "--net-jobs" optNetJobs netApply
-  check "--make-jobs" optMakeJobs builds
-  check "--xz-threads" optXzThreads update
+  check "--jobs" optJobs (applyJobs applies)
+  check "--net-jobs" optNetJobs (applyNetJobs applies)
+  check "--make-jobs" optMakeJobs (applyMakeJobs applies)
+  check "--xz-threads" optXzThreads (applyXzThreads applies)
+
+-- | Which counts a command uses. An option for another count is a usage
+-- error; a config key for one is ignored.
+data CountApplies = CountApplies
+  { applyJobs :: Bool,
+    applyNetJobs :: Bool,
+    applyMakeJobs :: Bool,
+    applyXzThreads :: Bool
+  }
+  deriving (Eq, Show)
+
+countsApply :: Command -> CountApplies
+countsApply cmd = CountApplies jobsApply netApply builds update
+  where
+    update = case cmd of
+      Update {} -> True
+      _ -> False
+    builds =
+      update || case cmd of
+        Smoke {} -> True
+        _ -> False
+    jobsApply =
+      builds || case cmd of
+        Gencache {} -> True
+        _ -> False
+    netApply =
+      update || case cmd of
+        Outdated {} -> True
+        _ -> False
+
+-- | Which layer supplied a count.
+data CountSource
+  = CountFromCli
+  | CountFromConfig
+  | CountFromDefault
+  deriving (Eq, Show)
 
 -- | Resolved parallelism counts for one run.
 data Counts = Counts
@@ -655,21 +688,36 @@ data Counts = Counts
     cMakeJobs :: Int,
     cXzThreads :: Int,
     -- | Concurrent package checks and planning; independent of 'cJobs'.
-    cNetJobs :: Int
+    cNetJobs :: Int,
+    cJobsSource :: CountSource,
+    cMakeJobsSource :: CountSource,
+    cXzThreadsSource :: CountSource,
+    cNetJobsSource :: CountSource
   }
   deriving (Eq, Show)
 
-resolveCounts :: Int -> Command -> Options -> Counts
-resolveCounts processors cmd Options {..} =
+-- | Choose each count per setting: option, then config key, then the command
+-- default. Derived tool counts divide the processors by the merged jobs.
+resolveCounts :: Int -> Command -> Options -> CountSettings -> Counts
+resolveCounts processors cmd Options {..} CountSettings {..} =
   Counts
     { cJobs = jobs,
-      cMakeJobs = fromMaybe toolDefault optMakeJobs,
-      cXzThreads = fromMaybe toolDefault optXzThreads,
-      cNetJobs = fromMaybe cpus optNetJobs
+      cMakeJobs = pick optMakeJobs csMakeJobs toolDefault,
+      cXzThreads = pick optXzThreads csXzThreads toolDefault,
+      cNetJobs = pick optNetJobs csNetJobs cpus,
+      cJobsSource = layer optJobs csJobs,
+      cMakeJobsSource = layer optMakeJobs csMakeJobs,
+      cXzThreadsSource = layer optXzThreads csXzThreads,
+      cNetJobsSource = layer optNetJobs csNetJobs
     }
   where
     cpus = max 1 processors
-    jobs = fromMaybe defaultJobs optJobs
+    jobs = pick optJobs csJobs defaultJobs
+    pick cli config def = fromMaybe def (cli <|> config)
+    layer cli config = case (cli, config) of
+      (Just _, _) -> CountFromCli
+      (Nothing, Just _) -> CountFromConfig
+      (Nothing, Nothing) -> CountFromDefault
     defaultJobs = case cmd of
       Update {} -> min 2 cpus
       Smoke {} -> 1

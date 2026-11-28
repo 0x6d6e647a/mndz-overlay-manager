@@ -33,7 +33,7 @@ import CLI.Progress
     resumeActivePanel,
   )
 import Colog (LogAction (..), Message, Msg (..), logWarning, usingLoggerT)
-import Config.Types (CheckCacheTtl (..))
+import Config.Types (CheckCacheTtl (..), CountSettings (..), noCountSettings)
 import Control.Concurrent (forkIO, threadDelay, throwTo)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Exception (AsyncException (..), IOException, SomeException, fromException, throwIO, try)
@@ -78,7 +78,7 @@ import Metrics.Recorder
     redactSecrets,
     runHeaderPairs,
   )
-import Metrics.Run (RunSetup (..), invocationFor, withRunMetrics)
+import Metrics.Run (RunSetup (..), countsAttrs, invocationFor, withRunMetrics)
 import Metrics.Sampler
   ( CpuTimes (..),
     DiskTotals (..),
@@ -228,6 +228,7 @@ unitTests =
         "HeaderFooter"
         [ testCase "header keys (golden)" testHeaderKeys,
           testCase "invocation from update flags" testInvocationFor,
+          testCase "counts event" testCountsEvent,
           testCase "unknown target exit is early-exit status 1" testFooterEarlyExit,
           testCase "UserInterrupt is interrupted" testFooterInterrupted,
           testCase "interrupt while the sampler starts still writes the footer" testFooterInterruptSamplerStart,
@@ -711,7 +712,7 @@ fakeHeader =
           },
       hiExeSha256 = "ab",
       hiHost = HostFacts {hfCpus = 8, hfKernel = "6.18.0", hfMachine = "x86_64", hfMemTotalKb = Just 1024},
-      hiInvocation = Invocation {invJobs = Just (4, True), invNetJobs = Just (8, False), invMakeJobs = Just (2, False), invXzThreads = Just (2, False), invRefresh = Just True, invTargets = ["dev-util/foo"], invExcludes = []},
+      hiInvocation = Invocation {invRefresh = Just True, invTargets = ["dev-util/foo"], invExcludes = []},
       hiTimePath = "/usr/bin/time",
       hiTimeVersion = "time (GNU Time) 1.9",
       hiCapabilities = 8
@@ -728,53 +729,79 @@ testHeaderKeys = do
     "top-level keys"
     ["ev", "schema", "run_id", "command", "started_at", "build", "host", "invocation", "time", "capabilities"]
     keys
-  assertEq "schema" (Just (Number 1)) (lookup (Key.fromText "schema") kvs)
+  assertEq "schema" (Just (Number 2)) (lookup (Key.fromText "schema") kvs)
   assertEq "build keys" ["exe_sha256", "flavor", "ghc", "git_dirty", "git_rev", "version"] (sub "build")
   assertEq "host keys" ["cpus", "kernel", "machine", "mem_total_kb"] (sub "host")
-  assertEq "invocation keys" ["excludes", "jobs", "jobs_source", "make_jobs", "make_jobs_source", "net_jobs", "net_jobs_source", "refresh", "targets", "xz_threads", "xz_threads_source"] (sub "invocation")
+  assertEq "invocation keys" ["excludes", "refresh", "targets"] (sub "invocation")
   assertEq "time keys" ["path", "version"] (sub "time")
-  let outdatedKeys =
-        case lookup (Key.fromText "invocation") (runHeaderPairs fakeHeader {hiInvocation = (hiInvocation fakeHeader) {invJobs = Nothing, invNetJobs = Just (3, True), invMakeJobs = Nothing, invXzThreads = Nothing}}) of
-          Just (Object o) -> map Key.toText (KM.keys o)
-          _ -> []
-  assertEq "outdated invocation keys" ["excludes", "net_jobs", "net_jobs_source", "refresh", "targets"] outdatedKeys
 
 testInvocationFor :: IO ()
 testInvocationFor = do
   assertEq
-    "update --jobs 4 --refresh dev-util/foo"
-    Invocation {invJobs = Just (4, True), invNetJobs = Just (8, False), invMakeJobs = Just (2, False), invXzThreads = Just (2, False), invRefresh = Just True, invTargets = ["dev-util/foo"], invExcludes = []}
-    (invocationFrom 8 (Cmd.Update True ["dev-util/foo"] [] False) ["--jobs", "4", "update", "--refresh", "dev-util/foo"])
-  let update = invocationFrom 8 (Cmd.Update False [] [] False) ["update"]
-      smoke = invocationFrom 64 (Cmd.Smoke [] [] False False) ["--jobs", "4", "smoke"]
-      eclean = invocationFrom 2 Cmd.Eclean ["eclean"]
-      outdated = invocationFrom 8 (Cmd.Outdated False [] []) ["--net-jobs", "3", "outdated"]
-      plainOutdated = invocationFrom 8 (Cmd.Outdated False [] []) ["outdated"]
-      updateJobs2 = invocationFrom 8 (Cmd.Update False [] [] False) ["--jobs", "2", "update"]
-      gencache = invocationFrom 8 (Cmd.Gencache [] False []) ["gencache"]
-  assertEq
-    "eight-CPU update settings"
-    (Just (2, False), Just (8, False), Just (4, False), Just (4, False))
-    (invJobs update, invNetJobs update, invMakeJobs update, invXzThreads update)
-  assertEq
-    "64-CPU smoke settings"
-    (Just (4, True), Nothing, Just (16, False), Nothing)
-    (invJobs smoke, invNetJobs smoke, invMakeJobs smoke, invXzThreads smoke)
-  assertEq "outdated records net jobs only" (Nothing, Just (3, True)) (invJobs outdated, invNetJobs outdated)
-  assertEq "plain outdated net jobs default" (Nothing, Just (8, False)) (invJobs plainOutdated, invNetJobs plainOutdated)
-  assertEq "update --jobs 2 records both" (Just (2, True), Just (8, False)) (invJobs updateJobs2, invNetJobs updateJobs2)
-  assertEq "gencache keeps jobs" (Just (8, False), Nothing) (invJobs gencache, invNetJobs gencache)
-  assertEq "eclean records neither" (Nothing, Nothing) (invJobs eclean, invNetJobs eclean)
-  assertEq
-    "eclean has no refresh"
-    Nothing
-    (invRefresh (invocationFrom 2 Cmd.Eclean ["eclean"]))
+    "update --refresh dev-util/foo"
+    Invocation {invRefresh = Just True, invTargets = ["dev-util/foo"], invExcludes = []}
+    (invocationFor (Cmd.Update True ["dev-util/foo"] [] False))
+  assertEq "eclean has no refresh" Nothing (invRefresh (invocationFor Cmd.Eclean))
+  assertEq "smoke has no refresh" Nothing (invRefresh (invocationFor (Cmd.Smoke [] [] False False)))
 
-invocationFrom :: Int -> Command -> [String] -> Invocation
-invocationFrom cpus cmd args =
+-- | The @counts@ event attributes for @args@ on a host with @cpus@ processors
+-- and the given config count settings.
+countsFrom :: Int -> Command -> CountSettings -> [String] -> Value
+countsFrom cpus cmd settings args =
   case getParseResult (Cmd.parseOptionsPure args) of
-    Just (opts, _) -> invocationFor (Cmd.resolveCounts cpus cmd opts) opts cmd
-    Nothing -> error "invalid invocation fixture"
+    Just (opts, _) -> object (countsAttrs cmd (Cmd.resolveCounts cpus cmd opts settings))
+    Nothing -> error "invalid counts fixture"
+
+countEntry :: Int -> Text -> Value
+countEntry value source = object ["value" .= value, "source" .= source]
+
+testCountsEvent :: IO ()
+testCountsEvent = do
+  assertEq
+    "outdated records net jobs only"
+    (object ["net_jobs" .= countEntry 3 "cli"])
+    (countsFrom 8 (Cmd.Outdated False [] []) noCountSettings ["--net-jobs", "3", "outdated"])
+  assertEq
+    "plain outdated net jobs default"
+    (object ["net_jobs" .= countEntry 8 "default"])
+    (countsFrom 8 (Cmd.Outdated False [] []) noCountSettings ["outdated"])
+  assertEq
+    "update records every source"
+    ( object
+        [ "jobs" .= countEntry 1 "config",
+          "net_jobs" .= countEntry 8 "default",
+          "make_jobs" .= countEntry 8 "default",
+          "xz_threads" .= countEntry 2 "cli"
+        ]
+    )
+    (countsFrom 8 (Cmd.Update False [] [] False) noCountSettings {csJobs = Just 1} ["--xz-threads", "2", "update"])
+  assertEq
+    "config net jobs and cli jobs"
+    ( object
+        [ "jobs" .= countEntry 2 "cli",
+          "net_jobs" .= countEntry 5 "config",
+          "make_jobs" .= countEntry 4 "default",
+          "xz_threads" .= countEntry 4 "default"
+        ]
+    )
+    (countsFrom 8 (Cmd.Update False [] [] False) noCountSettings {csNetJobs = Just 5} ["--jobs", "2", "update"])
+  assertEq
+    "smoke omits net jobs and xz threads"
+    ( object
+        [ "jobs" .= countEntry 4 "cli",
+          "make_jobs" .= countEntry 16 "default"
+        ]
+    )
+    (countsFrom 64 (Cmd.Smoke [] [] False False) noCountSettings ["--jobs", "4", "smoke"])
+  assertEq
+    "gencache records jobs only"
+    (object ["jobs" .= countEntry 8 "default"])
+    (countsFrom 8 (Cmd.Gencache [] False []) noCountSettings ["gencache"])
+  assertEq
+    "inapplicable config key is not recorded"
+    (object ["net_jobs" .= countEntry 8 "default"])
+    (countsFrom 8 (Cmd.Outdated False [] []) noCountSettings {csXzThreads = Just 4, csJobs = Just 2} ["outdated"])
+  assertEq "eclean records nothing" (object []) (countsFrom 2 Cmd.Eclean noCountSettings ["eclean"])
 
 -- | 'withRunMetrics' over a temp run dir; returns the body result and events.
 runRecorded :: (Metrics -> IO ()) -> IO (Either ExitCodeOrInterrupt (), [Event])
@@ -792,7 +819,7 @@ runRecordedWith sampler body =
               rsRunId = sampleRunId,
               rsCommand = "update",
               rsTimeVersion = "time (GNU Time) 1.9",
-              rsInvocation = invocationFrom 1 (Cmd.Update False ["nope"] [] False) ["update", "nope"],
+              rsInvocation = invocationFor (Cmd.Update False ["nope"] [] False),
               rsWarn = \_ -> pure (),
               rsStartSampler = sampler
             }

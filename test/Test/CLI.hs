@@ -17,6 +17,7 @@ import CLI.Jobs
   )
 import CLI.Parser
   ( ColorMode (..),
+    CountSource (..),
     Counts (..),
     Options (..),
     commandTreeSync,
@@ -50,7 +51,7 @@ import CLI.Progress
 import Colog (LogAction (..), Message, Msg (..))
 import Colog qualified as C
 import Config.Loader (ConfigError (..), loadConfig)
-import Config.Types (OverlayConfig (..))
+import Config.Types (CountSettings (..), OverlayConfig (..), noCountSettings)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (cancel, mapConcurrently, race, wait, withAsync)
 import Control.Concurrent.Chan (newChan, readChan, writeChan)
@@ -63,7 +64,7 @@ import Data.ByteString qualified as BS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf, nub, sort, sortBy)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isNothing)
+import Data.Maybe (isJust, isNothing)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
@@ -313,6 +314,7 @@ tests =
       testCase "Work Budget Bound" testWorkBudgetBound,
       testCase "Resolve Color Mode" testResolveColorMode,
       testCase "Resolve Jobs" testResolveJobs,
+      testCase "Resolve config counts" testResolveConfigCounts,
       testCase "Count applicability" testCountApplicability,
       testCase "Net jobs help" testNetJobsHelp,
       testCase "Parser Pure Commands" testParserPureCommands,
@@ -530,10 +532,7 @@ withNoColorEnv mVal action = do
 
 testResolveJobs :: IO ()
 testResolveJobs = do
-  let counts cpus args = do
-        (opts, _) <- getParseResult (CLI.parseOptionsPure args)
-        cmd <- optCommand opts
-        pure (resolveCounts cpus cmd opts)
+  let counts cpus = countsWith cpus noCountSettings
       triple c = (cJobs c, cMakeJobs c, cXzThreads c)
       tuple c = (triple c, cNetJobs c)
   assertEq "update defaults" (Just ((2, 4, 4), 8)) (tuple <$> counts 8 ["update"])
@@ -551,6 +550,59 @@ testResolveJobs = do
   mapM_
     (\args -> assertEq args Nothing (counts 8 (words args)))
     ["--jobs 0 update", "--net-jobs 0 outdated", "--net-jobs x outdated", "--make-jobs -1 smoke", "--xz-threads 0 update", "--xz-threads 2 smoke", "--make-jobs 2 outdated", "--make-jobs 2 gencache"]
+
+-- | Resolved counts for @args@ on a host with @cpus@ processors and the given
+-- config count settings.
+countsWith :: Int -> CountSettings -> [String] -> Maybe Counts
+countsWith cpus settings args = do
+  (opts, _) <- getParseResult (CLI.parseOptionsPure args)
+  cmd <- optCommand opts
+  pure (resolveCounts cpus cmd opts settings)
+
+-- | Per-setting precedence of option, config key and default.
+testResolveConfigCounts :: IO ()
+testResolveConfigCounts = do
+  let triple c = (cJobs c, cMakeJobs c, cXzThreads c)
+      sources c = (cJobsSource c, cNetJobsSource c, cMakeJobsSource c, cXzThreadsSource c)
+      with = countsWith 8
+  assertEq
+    "config jobs applies and tool counts follow it"
+    (Just ((4, 2, 2), 8))
+    ((\c -> (triple c, cNetJobs c)) <$> with noCountSettings {csJobs = Just 4} ["update"])
+  assertEq
+    "config jobs 1 gives tool counts of the processor count"
+    (Just (1, 8, 8))
+    (triple <$> with noCountSettings {csJobs = Just 1} ["update"])
+  assertEq "option wins over key" (Just 2) (cJobs <$> with noCountSettings {csJobs = Just 4} (words "--jobs 2 update"))
+  assertEq
+    "option for one count leaves the other keys in effect"
+    (Just (2, 3))
+    ((\c -> (cJobs c, cXzThreads c)) <$> with noCountSettings {csJobs = Just 4, csXzThreads = Just 3} (words "--jobs 2 update"))
+  assertEq
+    "derived tool counts follow the option over the key"
+    (Just (2, 4))
+    ((\c -> (cJobs c, cMakeJobs c)) <$> with noCountSettings {csJobs = Just 4} (words "--jobs 2 update"))
+  assertEq "config net jobs on outdated" (Just 3) (cNetJobs <$> with noCountSettings {csNetJobs = Just 3} ["outdated"])
+  assertEq "config xz threads above the processor count" (Just 12) (cXzThreads <$> with noCountSettings {csXzThreads = Just 12} ["update"])
+  assertEq "config make jobs on smoke" (Just 6) (cMakeJobs <$> with noCountSettings {csMakeJobs = Just 6} ["smoke"])
+  assertEq "config jobs on gencache" (Just 3) (cJobs <$> with noCountSettings {csJobs = Just 3} ["gencache"])
+  assertEq
+    "sources are chosen per setting"
+    (Just (CountFromCli, CountFromConfig, CountFromDefault, CountFromConfig))
+    (sources <$> with noCountSettings {csNetJobs = Just 5, csXzThreads = Just 3} (words "--jobs 2 update"))
+  assertEq
+    "inapplicable key ignored"
+    (Just (8, CountFromDefault))
+    ((\c -> (cNetJobs c, cNetJobsSource c)) <$> with noCountSettings {csXzThreads = Just 4} ["outdated"])
+  assertTrue "xz-threads key does not make smoke fail" (isJust (with noCountSettings {csXzThreads = Just 4} ["smoke"]))
+  assertEq
+    "inapplicable option still a usage error"
+    Nothing
+    (with noCountSettings {csXzThreads = Just 4} (words "--xz-threads 2 smoke"))
+  assertEq
+    "bad option is a usage error whatever the config says"
+    Nothing
+    (with noCountSettings {csJobs = Just 4} (words "--jobs 0 update"))
 
 -- | @--jobs@ and @--net-jobs@ applicability and their usage-error messages.
 testCountApplicability :: IO ()
@@ -598,6 +650,7 @@ testNetJobsHelp = do
   assertTrue "update help separates --jobs" ("--jobs, which limits package execution slots" `isInfixOf` update)
   top <- helpOf ["--help"]
   assertTrue "top help lists --jobs" ("--jobs" `isInfixOf` top)
+  assertTrue "top help says counts have config keys" ("each also has a config key of the same name (positive integer)" `isInfixOf` top)
   assertTrue "top help lists --net-jobs" ("--net-jobs" `isInfixOf` top)
 
 -- | @list@, @eclean@, and @github-token@ never resolve the tree;

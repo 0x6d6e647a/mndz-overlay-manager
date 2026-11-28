@@ -39,7 +39,7 @@ import Config.TokenEnvelope
     testEnvelopeParams,
     wrapTokenWith,
   )
-import Config.Types (CheckCacheTtl (..), OverlayConfig (..), defaultCheckCacheTtl, defaultGentooTreeMaxAge, defaultMaterializeBaseCheckInterval, defaultSmokeCompileCacheMaxSize)
+import Config.Types (CheckCacheTtl (..), OverlayConfig (..), defaultCheckCacheTtl, defaultGentooTreeMaxAge, defaultMaterializeBaseCheckInterval, defaultSmokeCompileCacheMaxSize, noCountSettings)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (mapConcurrently, race)
 import Control.Concurrent.MVar (MVar, newMVar)
@@ -418,7 +418,8 @@ testTokenResolverIO = do
             gentooTreeMaxAge = defaultGentooTreeMaxAge,
             materializeBaseCheckInterval = defaultMaterializeBaseCheckInterval,
             smokeCompileCacheMaxSize = defaultSmokeCompileCacheMaxSize,
-            configPriority = noPriorityRequest
+            configPriority = noPriorityRequest,
+            configCounts = noCountSettings
           }
   withAuthEnv Nothing Nothing $ do
     assertEq "config envelope not decrypted" Nothing =<< resolveGitHubToken cfg
@@ -439,7 +440,8 @@ testTokenResolverIO = do
             gentooTreeMaxAge = defaultGentooTreeMaxAge,
             materializeBaseCheckInterval = defaultMaterializeBaseCheckInterval,
             smokeCompileCacheMaxSize = defaultSmokeCompileCacheMaxSize,
-            configPriority = noPriorityRequest
+            configPriority = noPriorityRequest,
+            configCounts = noCountSettings
           }
   withAuthEnv Nothing Nothing $ do
     assertEq "none" Nothing =<< resolveGitHubToken cfgNoTok
@@ -1022,7 +1024,8 @@ testGitHubTokenExistingKey = do
             gentooTreeMaxAge = defaultGentooTreeMaxAge,
             materializeBaseCheckInterval = defaultMaterializeBaseCheckInterval,
             smokeCompileCacheMaxSize = defaultSmokeCompileCacheMaxSize,
-            configPriority = noPriorityRequest
+            configPriority = noPriorityRequest,
+            configCounts = noCountSettings
           }
       boom = error "github-token should not prompt or probe without --force"
       ops =
