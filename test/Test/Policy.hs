@@ -687,6 +687,21 @@ testPolicyClassification = do
     "cargo-update arches"
     []
     (lookupLaneArches (PackageKey "dev-util/cargo-update"))
+  case lookupPolicy (PackageKey "dev-util/sccache") of
+    Just
+      ( PackagePolicy
+          (GitHub "mozilla" "sccache" "v")
+          (DepsAndAssets (Cargo Nothing Nothing CargoCratesIo))
+          ["amd64", "arm64", "ppc64", "loong"]
+        ) ->
+        pure ()
+    other -> do
+      hPutStrLn stderr $ "sccache technique: " <> show other
+      exitFailure
+  assertEq
+    "sccache arches"
+    ["amd64", "arm64", "ppc64", "loong"]
+    (lookupLaneArches (PackageKey "dev-util/sccache"))
   case lookupPolicy (PackageKey "dev-util/codex") of
     Just
       ( PackagePolicy

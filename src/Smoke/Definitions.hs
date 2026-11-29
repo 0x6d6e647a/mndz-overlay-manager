@@ -41,6 +41,7 @@ import Smoke.Check
     timeoutAfter,
     versionCheck,
   )
+import Text.Read (readMaybe)
 import Update.Types (PackageKey (..), mkPackageKey)
 
 lookupSmokeDef :: PackageKey -> Maybe SmokeDef
@@ -72,6 +73,7 @@ smokeDefinitions =
       (PackageKey "dev-util/cargo-outdated", cargoOutdatedDef),
       (PackageKey "dev-util/cargo-update", cargoUpdateDef),
       (PackageKey "dev-util/rulesync", versionAndHelp "rulesync"),
+      (PackageKey "dev-util/sccache", sccacheDef),
       (PackageKey "net-analyzer/caddy-analyzer", caddyAnalyzerDef),
       (PackageKey "dev-util/cmake-language-server", cmakeLanguageServerDef),
       (PackageKey "dev-util/autolith", autolithDef),
@@ -192,6 +194,66 @@ cargoOutdatedDef =
               (allOf [exitsWith 0, outputContains "libc"])
           ]
     ]
+
+-- | Version, help, and a local cache check. The cache check compiles one C
+-- file twice and builds a @--lib@ crate twice through @RUSTC_WRAPPER@ (a
+-- binary crate is not cacheable), against a temporary cache directory and a
+-- Unix-socket server, so it needs neither network nor loopback. The first
+-- step always stops the server; the second step reads the saved statistics
+-- and requires a hit for each language. @dev-lang/rust-bin@ (stable on
+-- amd64, so no keyword acceptance) gives the Rust leg a compiler.
+sccacheDef :: SmokeDef
+sccacheDef =
+  ( smokeDef
+      (versionCheck "sccache" ["--version"])
+      [ helpCheck "sccache",
+        timeoutAfter 600 $
+          check
+            "cache"
+            (step (const (shell sccacheWorkload)) (exitsWith 0))
+            [step (const (argv ["cat", sccacheStatsFile])) (allOf [exitsWith 0, statsHit "C/C++", statsHit "Rust"])]
+      ]
+  )
+    { sdExtraAtoms = ["dev-lang/rust-bin"]
+    }
+
+sccacheStatsFile :: Text
+sccacheStatsFile = "/home/smoke/sccache-stats.txt"
+
+-- | Run both workloads, save the statistics, and always stop the server.
+-- The exit status reports only a failed compile, not a cache miss.
+sccacheWorkload :: Text
+sccacheWorkload =
+  T.unlines
+    [ "export SCCACHE_DIR=/home/smoke/sccache-cache SCCACHE_SERVER_UDS=/home/smoke/sccache.sock",
+      "rm -rf \"$SCCACHE_DIR\" demo hello.c hello.o",
+      "rc=0",
+      "sccache --start-server || rc=1",
+      "printf 'int main(void) { return 0; }\\n' > hello.c",
+      "sccache gcc -c hello.c -o hello.o || rc=1",
+      "sccache gcc -c hello.c -o hello.o || rc=1",
+      "cargo new --lib --vcs none demo || rc=1",
+      "( cd demo",
+      "  export CARGO_INCREMENTAL=0 RUSTC_WRAPPER=sccache",
+      "  cargo build && cargo clean && cargo build ) || rc=1",
+      "sccache --show-stats > " <> sccacheStatsFile <> " || rc=1",
+      "sccache --stop-server || rc=1",
+      "exit $rc"
+    ]
+
+-- | The statistics list at least one cache hit for the language.
+statsHit :: Text -> Expect
+statsHit lang _ o =
+  case [n | l <- T.lines (oStdout o), Just n <- [hits l]] of
+    n : _ | n >= 1 -> Right ()
+    n : _ -> Left ("cache hits for " <> lang <> " is " <> T.pack (show n) <> ", expected at least 1")
+    [] -> Left ("statistics have no cache hits line for " <> lang)
+  where
+    prefix = "Cache hits (" <> lang <> ")"
+    hits l
+      | prefix `T.isPrefixOf` T.strip l = readInt (T.takeWhileEnd (not . isSpace) (T.strip l))
+      | otherwise = Nothing
+    readInt = readMaybe . T.unpack
 
 cargoUpdateDef :: SmokeDef
 cargoUpdateDef =

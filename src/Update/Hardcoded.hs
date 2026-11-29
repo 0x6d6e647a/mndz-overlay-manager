@@ -164,6 +164,11 @@ hardcodedPolicies =
         (GitHub "nabijaczleweli" "cargo-update" "v")
         (DepsAndAssets (Cargo Nothing Nothing CargoCratesIo)),
       policyArches
+        "dev-util/sccache"
+        (GitHub "mozilla" "sccache" "v")
+        (DepsAndAssets (Cargo Nothing Nothing CargoCratesIo))
+        ["amd64", "arm64", "ppc64", "loong"],
+      policyArches
         "dev-util/codex"
         (GitHub "openai" "codex" "rust-v")
         (DepsAndAssets (Cargo (Just "codex-rs") (Just "codex-rs/cli") CargoGitTag))

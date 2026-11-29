@@ -325,6 +325,7 @@ tests =
       testCase "cargo-llvm-cov donor body survives rewrite" testCargoLlvmCovDonorPreservation,
       testCase "cargo-update donor body survives rewrite" testCargoUpdateDonorPreservation,
       testCase "cargo-outdated donor body survives rewrite" testCargoOutdatedDonorPreservation,
+      testCase "sccache donor body survives rewrite" testSccacheDonorPreservation,
       testCase "Go Keywords Assembly" testGoKeywordsAssembly,
       testCase "Set Keywords" testSetKeywords,
       testCase "Origin-derived assets SRC_URI" testOriginAssetsSrcUri,
@@ -2001,6 +2002,183 @@ testCargoOutdatedDonorPreservation = do
     "assets SRC_URI parameterized to the new PV"
     ( "cargo-outdated-${PV}/cargo-outdated-${PV}-crates.tar.xz" `T.isInfixOf` rewritten
         && not ("cargo-outdated-0.18.0" `T.isInfixOf` rewritten)
+    )
+
+-- | A 0.20.0-shaped sccache donor rewritten the way Cargo apply does for PV
+-- 0.20.1. The backend and distributed USE contract, the program, shim, and
+-- service installs, the commented skip list, and the crates.io primary source
+-- stay; KEYWORDS stays inside the four-arch allowlist.
+testSccacheDonorPreservation :: IO ()
+testSccacheDonorPreservation = do
+  let oldGen =
+        T.unlines
+          [ "# Dependent crate licenses",
+            "LICENSE+=\"",
+            "\tMIT",
+            "\tZLIB",
+            "\""
+          ]
+      newGen =
+        T.unlines
+          [ "# Dependent crate licenses",
+            "LICENSE+=\"",
+            "\tApache-2.0",
+            "\tUnicode-3.0",
+            "\""
+          ]
+      iuse =
+        "IUSE=\"+system-zstd symlink dist-client dist-server redis memcached s3 gcs azure gha webdav oss cos test\""
+      donor =
+        T.unlines
+          [ "EAPI=8",
+            "",
+            "RUST_MIN_VER=\"1.91.0\"",
+            "",
+            "CRATES=\"",
+            "\toldcrate@1.0.0",
+            "\"",
+            "",
+            "inherit cargo systemd",
+            "",
+            "DESCRIPTION=\"Compiler cache that wraps C, C++, and Rust compilers\"",
+            "HOMEPAGE=\"https://github.com/mozilla/sccache\"",
+            "SRC_URI=\"https://crates.io/api/v1/crates/sccache/${PV}/download -> sccache-${PV}.crate\"",
+            "SRC_URI+=\" https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/sccache-0.20.0/sccache-0.20.0-crates.tar.xz\"",
+            "",
+            "LICENSE=\"Apache-2.0\"",
+            oldGen,
+            "SLOT=\"0\"",
+            "KEYWORDS=\"~amd64 ~arm64 ~loong ~ppc64\"",
+            iuse,
+            "RESTRICT=\"!test? ( test )\"",
+            "",
+            "DEPEND=\"",
+            "\tsystem-zstd? ( app-arch/zstd:= )",
+            "\tdist-server? ( dev-libs/openssl:= )",
+            "\"",
+            "RDEPEND=\"",
+            "\t${DEPEND}",
+            "\tdist-server? ( sys-apps/bubblewrap )",
+            "\"",
+            "",
+            "QA_FLAGS_IGNORED=\"/usr/bin/sccache /usr/bin/sccache-dist\"",
+            "",
+            "src_configure() {",
+            "\tlocal myfeatures=(",
+            "\t\t$(usev dist-client)",
+            "\t\t$(usev dist-server)",
+            "\t\t$(usev redis)",
+            "\t)",
+            "\tuse system-zstd && export ZSTD_SYS_USE_PKG_CONFIG=1",
+            "\tuse dist-server && export OPENSSL_NO_VENDOR=1",
+            "\tcargo_src_configure --no-default-features",
+            "}",
+            "",
+            "src_test() {",
+            "\t# tests/test-crate is excluded from the published crate",
+            "\tlocal CARGO_SKIP_TESTS=(",
+            "\t\tcache_hit_rate",
+            "\t\ttest_assembler_affects_cache",
+            "\t)",
+            "\tcargo_src_test",
+            "}",
+            "",
+            "src_install() {",
+            "\tdobin target/release/sccache",
+            "\tif use symlink; then",
+            "\t\tdosym ../../../bin/sccache /usr/lib/sccache/bin/gcc",
+            "\tfi",
+            "\tif use dist-server; then",
+            "\t\tdobin target/release/sccache-dist",
+            "\t\tnewinitd \"${FILESDIR}/sccache-scheduler.initd\" sccache-scheduler",
+            "\t\tsystemd_dounit \"${FILESDIR}/sccache-scheduler.service\"",
+            "\tfi",
+            "}"
+          ]
+      simulated = T.replace oldGen newGen donor
+      keywords = ["~amd64", "~arm64", "~loong", "~ppc64"]
+      rewritten0 =
+        setKeywords
+          keywords
+          ( ensureCargoAssetsSrcUriFor
+              CargoCratesIo
+              "sccache"
+              (ensureEmptyCrates simulated)
+          )
+  rewritten <- assertRight "rust min" (ensureRustMinVer "1.91" rewritten0)
+  assertTrue "IUSE survives" (iuse `T.isInfixOf` rewritten)
+  assertTrue
+    "every backend and distributed flag stays"
+    ( all
+        (`T.isInfixOf` rewritten)
+        [ "redis",
+          "memcached",
+          "s3",
+          "gcs",
+          "azure",
+          "gha",
+          "webdav",
+          "oss",
+          "cos",
+          "dist-client",
+          "dist-server",
+          "+system-zstd",
+          "symlink",
+          "test"
+        ]
+    )
+  assertTrue
+    "program install survives"
+    ("dobin target/release/sccache\n" `T.isInfixOf` rewritten)
+  assertTrue
+    "server program install survives"
+    ("dobin target/release/sccache-dist" `T.isInfixOf` rewritten)
+  assertTrue
+    "shim install survives"
+    ("/usr/lib/sccache/bin/gcc" `T.isInfixOf` rewritten)
+  assertTrue
+    "service install survives"
+    ( "newinitd \"${FILESDIR}/sccache-scheduler.initd\"" `T.isInfixOf` rewritten
+        && "systemd_dounit \"${FILESDIR}/sccache-scheduler.service\"" `T.isInfixOf` rewritten
+    )
+  assertTrue
+    "skip list survives"
+    ( "CARGO_SKIP_TESTS=(" `T.isInfixOf` rewritten
+        && "cache_hit_rate" `T.isInfixOf` rewritten
+        && "test_assembler_affects_cache" `T.isInfixOf` rewritten
+        && "tests/test-crate is excluded" `T.isInfixOf` rewritten
+    )
+  assertTrue "RESTRICT survives" ("RESTRICT=\"!test? ( test )\"" `T.isInfixOf` rewritten)
+  assertTrue
+    "QA_FLAGS_IGNORED survives"
+    ( "QA_FLAGS_IGNORED=\"/usr/bin/sccache /usr/bin/sccache-dist\""
+        `T.isInfixOf` rewritten
+    )
+  assertTrue
+    "primary source stays the crates.io download"
+    ( "https://crates.io/api/v1/crates/sccache/${PV}/download -> sccache-${PV}.crate"
+        `T.isInfixOf` rewritten
+    )
+  assertTrue
+    "zstd and openssl selection survives"
+    ( "ZSTD_SYS_USE_PKG_CONFIG=1" `T.isInfixOf` rewritten
+        && "OPENSSL_NO_VENDOR=1" `T.isInfixOf` rewritten
+        && "system-zstd? ( app-arch/zstd:= )" `T.isInfixOf` rewritten
+    )
+  assertTrue "CRATES emptied" ("CRATES=\"\"" `T.isInfixOf` rewritten)
+  assertTrue "old crate list dropped" (not ("oldcrate@1.0.0" `T.isInfixOf` rewritten))
+  let (generated, _after) = T.breakOn "SLOT=\"0\"" rewritten
+  assertTrue "generated license block changed" ("Unicode-3.0" `T.isInfixOf` generated)
+  assertTrue "old generated license dropped" (not ("ZLIB" `T.isInfixOf` generated))
+  assertTrue "primary license stays" ("LICENSE=\"Apache-2.0\"" `T.isInfixOf` rewritten)
+  assertTrue "RUST_MIN_VER kept" ("RUST_MIN_VER=\"1.91.0\"" `T.isInfixOf` rewritten)
+  assertTrue
+    "KEYWORDS stay inside the allowlist"
+    ("KEYWORDS=\"~amd64 ~arm64 ~loong ~ppc64\"" `T.isInfixOf` rewritten)
+  assertTrue
+    "assets SRC_URI parameterized to the new PV"
+    ( "sccache-${PV}/sccache-${PV}-crates.tar.xz" `T.isInfixOf` rewritten
+        && not ("sccache-0.20.0" `T.isInfixOf` rewritten)
     )
 
 testOriginAssetsSrcUri :: IO ()

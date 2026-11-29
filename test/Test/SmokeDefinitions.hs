@@ -57,7 +57,9 @@ tests =
         assertTrue "keywords" ("dev-python/pdm" `elem` sdAcceptKeywords (def "dev-util/cmake-language-server")),
       testCase "USE lines and check groups where Gentoo defaults fall short" testUseAndGroups,
       testCase "kiro-ide: first line is the PV" testKiroIde,
-      testCase "witen-warden: validate may fail overall but parts must be ok" testWarden
+      testCase "witen-warden: validate may fail overall but parts must be ok" testWarden,
+      testCase "sccache: version, help, and a cache check with C and Rust hits" testSccache,
+      testCase "sccache: a missed second compile fails the cache check" testSccacheMiss
     ]
 
 def :: Text -> SmokeDef
@@ -202,3 +204,52 @@ testWarden = do
   assertEq "partial ok passes" [] (failedCheckNames rs)
   (rs', _, _) <- runDef "net-analyzer/witen-warden-bin" "0.1.48" (respond (T.replace "actuator        ok" "actuator        failed" validate))
   assertEq "actuator failure fails" ["validate"] (failedCheckNames rs')
+
+sccacheStats :: Text -> Text -> Text
+sccacheStats c rust =
+  T.unlines
+    [ "Compile requests                      4",
+      "Cache hits                            2",
+      "Cache hits (C/C++)                    " <> c,
+      "Cache hits (Rust)                     " <> rust,
+      "Cache misses                          2"
+    ]
+
+sccacheRespond :: Text -> Command -> Outcome
+sccacheRespond stats cmd = case cmdArgv cmd of
+  ["sccache", "--version"] -> ok "sccache 0.20.1"
+  ["cat", _] -> ok stats
+  _ -> ok ""
+
+testSccache :: IO ()
+testSccache = do
+  (rs, cmds, net) <- runDef "dev-util/sccache" "0.20.1" (sccacheRespond (sccacheStats "1" "1"))
+  assertEq "all three checks pass" [] (failedCheckNames rs)
+  assertEq "three checks" ["version", "help", "cache"] (map crName rs)
+  assertTrue "offline" ("attach" `notElem` net)
+  assertEq "extra atom gives the Rust leg a compiler" ["dev-lang/rust-bin"] (sdExtraAtoms (def "dev-util/sccache"))
+  assertTrue
+    "workload uses a temporary cache directory and a library crate"
+    ( any
+        ( \(_, argvs) ->
+            any ("SCCACHE_DIR=" `T.isInfixOf`) argvs
+              && any ("cargo new --lib" `T.isInfixOf`) argvs
+              && any ("RUSTC_WRAPPER=sccache" `T.isInfixOf`) argvs
+        )
+        cmds
+    )
+
+testSccacheMiss :: IO ()
+testSccacheMiss = do
+  let stops cmds = [() | (_, argvs) <- cmds, any ("sccache --stop-server" `T.isInfixOf`) argvs]
+  (rs, cmds, _) <- runDef "dev-util/sccache" "0.20.1" (sccacheRespond (sccacheStats "0" "1"))
+  assertEq "C miss fails" ["cache"] (failedCheckNames rs)
+  assertEq "server stop runs on a miss" 1 (length (stops cmds))
+  (rs', cmds', _) <- runDef "dev-util/sccache" "0.20.1" (sccacheRespond (sccacheStats "1" "0"))
+  assertEq "Rust miss fails" ["cache"] (failedCheckNames rs')
+  assertEq "server stop runs on a Rust miss" 1 (length (stops cmds'))
+  (rs'', cmds'', _) <- runDef "dev-util/sccache" "0.20.1" (sccacheRespond (sccacheStats "1" "1"))
+  assertEq "passes" [] (failedCheckNames rs'')
+  assertEq "server stop runs on a pass" 1 (length (stops cmds''))
+  (rs3, _, _) <- runDef "dev-util/sccache" "0.20.1" (sccacheRespond "no statistics here\n")
+  assertEq "missing hit lines fail" ["cache"] (failedCheckNames rs3)
