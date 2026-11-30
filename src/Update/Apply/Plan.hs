@@ -97,6 +97,7 @@ import Update.DiskSpace
     lookupManifestBaselineForClass,
     manifestFetchFiles,
     materializeClassFull,
+    materializeClassFullFor,
     parseManifestDistEntries,
     readManifestMaybe,
     readMd5CacheSrcUri,
@@ -792,7 +793,7 @@ classifyPv releaseOps owner repo eco key pn mMan forceFull fetchFor pv = do
   let pvNoRev = renderPVNoRev pv
       assetNames = map T.pack (requiredAssetBasenames key eco pn pvNoRev)
       tag = releaseTag pn pvNoRev
-      fullCls = materializeClassFull eco
+      fullCls = materializeClassFullFor key eco
       forced = any (samePV pv) forceFull
   eres <- roGetReleaseByTag releaseOps owner repo tag
   case eres of

@@ -23,9 +23,10 @@ import Control.Applicative ((<|>))
 import Control.Monad (void, when)
 import Data.Containers.ListUtils (nubOrd)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
-import Data.List (sortOn)
+import Data.List (isSuffixOf, sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe, listToMaybe, maybeToList)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -93,6 +94,7 @@ import Update.Cargo.Crates
     CargoProgress (..),
     CargoResult (..),
     buildCargoCratesTarball,
+    checkReuseVendoredLayout,
     harvestRustyV8Snapshot,
     mkCargoOps,
     parseV8DepsGcsLinux,
@@ -128,7 +130,7 @@ import Update.DiskSpace
   ( checkTempNeedAtAdmit,
     estimateNeedBytes,
     getFreeBytes,
-    materializeClassFull,
+    materializeClassFullFor,
     resolveTempRoot,
   )
 import Update.EbuildEdit
@@ -171,7 +173,7 @@ import Update.Go.Vendor
     mkVendorOps,
     versionTag,
   )
-import Update.Hardcoded (lookupLaneArches)
+import Update.Hardcoded (isStorytoldCraftApp, lookupLaneArches)
 import Update.Npm.Cache
   ( NpmCacheProgress (..),
     buildNpmDepsTarball,
@@ -938,6 +940,18 @@ npmPlanDonor env eco key pn pkgDir =
     Pdm _ -> pure (Right Nothing)
 
 -- | Template path and body. 'Left' path means the file is absent.
+-- | Reuse of a Storytold craft app's crates release needs the vendored git
+-- layout when the PV's lock records git packages (design D8).
+reuseGitLayout :: ApplyEnv -> PackageKey -> Text -> Text -> [FilePath] -> IO (Either Text ())
+reuseGitLayout env key pn pvNoRev localPaths
+  | not (isStorytoldCraftApp pn) = pure (Right ())
+  | (key, pvNoRev) `Set.notMember` aeCargoGitLocks env = pure (Right ())
+  | otherwise =
+      case [p | p <- localPaths, "-crates.tar.xz" `isSuffixOf` p] of
+        tarball : _ ->
+          checkReuseVendoredLayout (mhMetrics (aeMulti env)) (releaseTag pn pvNoRev) tarball
+        [] -> pure (Right ())
+
 readDonorEbuild ::
   ApplyEnv ->
   FilePath ->
@@ -1181,7 +1195,7 @@ fullDepsPublishAndOverlay
   key
   stepsDoneRef = do
     tempRoot <- resolveTempRoot
-    let admitNeed = estimateNeedBytes (materializeClassFull eco) Nothing
+    let admitNeed = estimateNeedBytes (materializeClassFullFor key eco) Nothing
     admitOk <- checkTempNeedAtAdmit getFreeBytes tempRoot admitNeed
     case admitOk of
       Left err -> pure $ ApplyHardFail key err False False
@@ -1815,6 +1829,7 @@ cargoCratesProgress stepsDoneRef mh key cargoSrc =
           cgpOnPycargoStart = mhStatus mh key "pycargoebuild",
           cgpOnPycargoDone = markMaterializeStep stepsDoneRef mh key "pycargoebuild",
           cgpOnStageCrate = mhStatus mh key . crateStageStatus,
+          cgpOnVendorStart = mhStatus mh key "vendoring git crates",
           cgpOnPackStart = mhStatus mh key "crates pack",
           cgpOnPackDone = markMaterializeStep stepsDoneRef mh key "crates pack"
         }
@@ -1980,13 +1995,16 @@ reuseDepsReleaseAsset
                         fetchGoModVersion env owner repo prefix pvNoRev mSub
                       _ -> pure Nothing
                   Cargo {} -> do
-                    eDonor <-
-                      readDonorEbuild
-                        env
-                        (takeDirectory (pePath entry))
-                        (pePN entry)
-                        targetVer
-                        (pePath entry)
+                    layout <- reuseGitLayout env key pn pvNoRev localPaths
+                    eDonor <- case layout of
+                      Left err -> pure (Left err)
+                      Right () ->
+                        readDonorEbuild
+                          env
+                          (takeDirectory (pePath entry))
+                          (pePN entry)
+                          targetVer
+                          (pePath entry)
                     case eDonor of
                       Left err -> pure (Left (ApplyHardFail key err False True))
                       Right (Left donorPath) ->

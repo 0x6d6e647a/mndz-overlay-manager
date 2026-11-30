@@ -5,11 +5,15 @@ module Update.Hardcoded
     lookupPolicy,
     lookupHardcoded,
     lookupLaneArches,
+    storytoldCraftAppNames,
+    isStorytoldCraftApp,
   )
 where
 
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Set (Set)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Update.Types
   ( CargoSource (..),
@@ -18,6 +22,7 @@ import Update.Types
     PackagePolicy (..),
     UpdateSource (..),
     UpdateTechnique (..),
+    splitPackageKey,
   )
 
 -- | Hardcoded package → source + technique policy (no inference).
@@ -283,3 +288,19 @@ lookupHardcoded key = policySource <$> lookupPolicy key
 -- | Runtime-lane arch allowlist; empty means every discovered runtime arch.
 lookupLaneArches :: PackageKey -> [Text]
 lookupLaneArches key = maybe [] policyLaneArches (lookupPolicy key)
+
+-- | Storytold craft apps: Cargo GitTag policies whose GitHub owner is
+-- @storytold@. They take git crates from the crates tarball's vendored
+-- directories, not from @GIT_CRATES@.
+storytoldCraftAppNames :: Set Text
+storytoldCraftAppNames =
+  Set.fromList
+    [ pn
+    | (key, policy) <- Map.toList hardcodedPolicies,
+      GitHub {ghOwner = "storytold"} <- [policySource policy],
+      DepsAndAssets Cargo {cargoSource = CargoGitTag} <- [policyTechnique policy],
+      Just (_, pn) <- [splitPackageKey key]
+    ]
+
+isStorytoldCraftApp :: Text -> Bool
+isStorytoldCraftApp pn = pn `Set.member` storytoldCraftAppNames

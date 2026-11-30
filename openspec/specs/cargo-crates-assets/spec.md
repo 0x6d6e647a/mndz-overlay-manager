@@ -489,7 +489,7 @@ When writing or repairing `GIT_CRATES` for a Cargo GitTag ebuild other than `dev
 
 After pycargoebuild inplace update on full path (or on content repair), the program SHALL rewrite the ebuild `SRC_URI` to the provenance-appropriate primary source line plus the assets-repository crates tarball URL for `{pn}-${PV}-crates.tar.xz` (`https://github.com/{owner}/{repo}/releases/download/` using `{owner}/{repo}` from `assets-path` `origin`), and SHALL NOT rely on `${CARGO_CRATE_URIS}` as the **registry** dependency distfile source for steady-state tarball-shaped ebuilds. Provenance `CargoGitTag` and `CargoGitTagGenerateLock`: the primary source line is the upstream GitHub source archive for the tag. Provenance `CargoCratesIo`: the primary source line is the canonical crates.io download distfile for the policy crate name and PV, `https://crates.io/api/v1/crates/<crate>/<pv>/download -> <p>.crate`.
 
-The program SHALL treat `${CARGO_CRATE_URIS}` as list-era registry URIs **only when `CRATES` is non-empty**. When `CRATES` is empty, the rewrite SHALL preserve `GIT_CRATES` URI expansion (`${CARGO_CRATE_URIS}` as used for git crates) and SHALL preserve extra `SRC_URI` lines that are neither the GitHub/crates.io primary source nor the crates tarball (including rusty_v8 snapshot and Chromium GCS clang/rust-toolchain distfiles). The program SHALL NOT collapse those ebuilds to a two-line github-archive-plus-crates form.
+The program SHALL treat `${CARGO_CRATE_URIS}` as list-era registry URIs **only when `CRATES` is non-empty**. When `CRATES` is empty, the rewrite SHALL preserve `GIT_CRATES` URI expansion (`${CARGO_CRATE_URIS}` as used for git crates) and SHALL preserve extra `SRC_URI` lines that are neither the GitHub/crates.io primary source nor the crates tarball (including rusty_v8 snapshot and Chromium GCS clang/rust-toolchain distfiles). The program SHALL NOT collapse those ebuilds to a two-line github-archive-plus-crates form. A Storytold craft app is the exception: its rewrite SHALL remove `GIT_CRATES` and the `${CARGO_CRATE_URIS}` line as specified by `cargo-git-vendor`, and its `SRC_URI` SHALL be the GitHub tag archive plus the crates tarball.
 
 #### Scenario: Assets crates URL present
 
@@ -520,6 +520,12 @@ The program SHALL treat `${CARGO_CRATE_URIS}` as list-era registry URIs **only w
 - **THEN** the primary source line is the upstream GitHub tag archive
 - **AND** the assets line references `cargo-llvm-cov-0.9.1-crates.tar.xz`
 - **AND** a `GIT_CRATES` fetch line using `${CARGO_CRATE_URIS}` remains when `CRATES` is empty and `GIT_CRATES` is declared
+
+#### Scenario: Storytold craft app drops the git fetch line
+
+- **WHEN** the manager rewrites SRC_URI for `media-gfx/cadcraft` whose donor has empty `CRATES`, a `GIT_CRATES` map, and `SRC_URI+=" ${CARGO_CRATE_URIS}"`
+- **THEN** SRC_URI is the GitHub tag archive plus `cadcraft-${PV}-crates.tar.xz`
+- **AND** the ebuild contains no `CARGO_CRATE_URIS`
 
 ### Requirement: Git crate fetch line
 
@@ -570,7 +576,7 @@ If the crates release tag exists but any required **crates-tag** asset is missin
 
 ### Requirement: Manager-owned crates tarball pack
 
-For full-path Cargo materialize after successful pycargoebuild with `--use-crate-tarball`, the program SHALL create `{pn}-{pv}-crates.tar.xz` by: (1) parsing the provenance-appropriate `Cargo.lock` — provenance `CargoGitTag` and `CargoGitTagGenerateLock`: the clone’s lock at the policy lock root; provenance `CargoCratesIo`: the unpacked published crate’s `Cargo.lock` — for registry packages that declare a checksum; (2) for each such package, extracting the corresponding `{name}-{version}.crate` from the temporary distdir into a stage tree under `cargo_home/gentoo/{name}-{version}/` and writing `.cargo-checksum.json` with `package` set to the lockfile checksum and `files` an empty object; (3) creating the archive with system `tar` such that member paths are prefixed with `cargo_home/gentoo/…`, packing with the hermetic tar/xz rules specified by `hermetic-asset-materialize` (`XZ_OPT` from its pack xz threads requirement, numeric owner `0/0`); (4) writing the final file atomically (temp then rename) such that the path presented to `tar` for compression **always selects xz** (the program SHALL NOT use a temporary basename whose suffix causes `tar -a` / auto-compress to skip compression—for example a bare `.tmp` suffix on an otherwise `.tar.xz` product name—unless xz is forced by an explicit xz filter flag equivalent to `-J` / `--xz`); (5) after a successful archive write and rename to the final `{pn}-{pv}-crates.tar.xz` path, verifying that the final file is an xz-compressed stream (hard-fail with an error distinct from pycargoebuild failure if the body is plain tar or otherwise not xz). Pack SHALL hard-fail if a lock-listed registry crate file is missing from the distdir or if archive creation fails, with an error distinct from pycargoebuild failure. Git/path packages that are not registry crates with checksums SHALL NOT be required in the tarball (GIT_CRATES remain pycargoebuild’s ebuild concern).
+For full-path Cargo materialize after successful pycargoebuild with `--use-crate-tarball`, the program SHALL create `{pn}-{pv}-crates.tar.xz` by: (1) parsing the provenance-appropriate `Cargo.lock` — provenance `CargoGitTag` and `CargoGitTagGenerateLock`: the clone’s lock at the policy lock root; provenance `CargoCratesIo`: the unpacked published crate’s `Cargo.lock` — for registry packages that declare a checksum; (2) for each such package, extracting the corresponding `{name}-{version}.crate` from the temporary distdir into a stage tree under `cargo_home/gentoo/{name}-{version}/` and writing `.cargo-checksum.json` with `package` set to the lockfile checksum and `files` an empty object; (3) creating the archive with system `tar` such that member paths are prefixed with `cargo_home/gentoo/…`, packing with the hermetic tar/xz rules specified by `hermetic-asset-materialize` (`XZ_OPT` from its pack xz threads requirement, numeric owner `0/0`); (4) writing the final file atomically (temp then rename) such that the path presented to `tar` for compression **always selects xz** (the program SHALL NOT use a temporary basename whose suffix causes `tar -a` / auto-compress to skip compression—for example a bare `.tmp` suffix on an otherwise `.tar.xz` product name—unless xz is forced by an explicit xz filter flag equivalent to `-J` / `--xz`); (5) after a successful archive write and rename to the final `{pn}-{pv}-crates.tar.xz` path, verifying that the final file is an xz-compressed stream (hard-fail with an error distinct from pycargoebuild failure if the body is plain tar or otherwise not xz). Pack SHALL hard-fail if a lock-listed registry crate file is missing from the distdir or if archive creation fails, with an error distinct from pycargoebuild failure. Git/path packages that are not registry crates with checksums SHALL NOT be required in the tarball (GIT_CRATES remain pycargoebuild’s ebuild concern), except for a Storytold craft app: its tarball SHALL also contain the vendored git directories and `cargo_home/git/sources.toml` specified by `cargo-git-vendor`, packed under the same tar/xz rules.
 
 #### Scenario: Checksum JSON from lock
 
@@ -607,6 +613,16 @@ For full-path Cargo materialize after successful pycargoebuild with `--use-crate
 
 - **WHEN** pack succeeds
 - **THEN** the final `{pn}-{pv}-crates.tar.xz` path exists as a complete file (no partial final basename left from a failed mid-write)
+
+#### Scenario: Storytold craft tarball carries git sources
+
+- **WHEN** pack runs for `media-gfx/cadcraft` 0.20.1, whose lock records git packages
+- **THEN** the tarball contains `cargo_home/gentoo/…` registry crates, `cargo_home/git/<repo>-<commit8>/…` vendored git packages, and `cargo_home/git/sources.toml`
+
+#### Scenario: Non-craft tarball has no git sources
+
+- **WHEN** pack runs for `dev-util/codex`
+- **THEN** the tarball contains no `cargo_home/git/` member
 
 ### Requirement: Cargo preflight tools
 
@@ -804,49 +820,6 @@ Apply-time content checks SHALL enforce provenance coherence for `DepsAndAssets`
 
 - **WHEN** a `dev-util/cargo-llvm-cov` ebuild's primary source line is the crates.io download distfile while policy provenance is `CargoGitTagGenerateLock`
 - **THEN** apply hard-fails the package naming the expected and observed source form, before Manifest, assets publication, or commit
-
-### Requirement: Storytold patch-pin rewrite hook
-
-When a Cargo rewrite writes a Storytold craft ebuild that declares `GIT_CRATES`, the ebuild SHALL inherit `mndz-cargo` after `cargo` and its `src_prepare` SHALL call `mndz-cargo_rewrite_patch_git_pins` after `default`. A Storytold craft ebuild with no `GIT_CRATES` declaration SHALL NOT gain that inherit or that call. A non-Storytold Cargo ebuild, including `dev-util/codex`, SHALL NOT gain them.
-
-#### Scenario: Missing phase gains the hook
-
-- **WHEN** a Cargo rewrite receives a Storytold craft ebuild that declares `GIT_CRATES`, inherits `cargo` before `desktop`, and defines no `src_prepare`
-- **THEN** the result inherits `mndz-cargo` after `cargo`
-- **AND** the result defines `src_prepare` that calls `default` and then `mndz-cargo_rewrite_patch_git_pins`
-
-#### Scenario: Existing hook stays put
-
-- **WHEN** a Cargo rewrite receives a Storytold craft ebuild that already inherits `mndz-cargo` after `cargo` and whose `src_prepare` already calls `mndz-cargo_rewrite_patch_git_pins` after `default`
-- **THEN** the inherit line and that `src_prepare` stay as they were
-
-#### Scenario: No GIT_CRATES omits the hook
-
-- **WHEN** a Cargo rewrite receives a Storytold craft ebuild with empty `CRATES`, no `GIT_CRATES` declaration, and no `src_prepare`
-- **THEN** the result does not inherit `mndz-cargo`
-- **AND** the result does not call `mndz-cargo_rewrite_patch_git_pins`
-
-#### Scenario: Codex stays on its own rewrite
-
-- **WHEN** a Cargo rewrite writes `dev-util/codex`
-- **THEN** the ebuild does not inherit `mndz-cargo`
-- **AND** the ebuild does not call `mndz-cargo_rewrite_patch_git_pins`
-
-### Requirement: Storytold patch-pin hook keeps an existing prepare
-
-When a Cargo rewrite inserts the patch-pin hook into an existing `src_prepare`, every other statement in that phase SHALL remain. When that phase has no `default` call, the rewrite SHALL hard-fail the package before ebuild, Manifest, or commit mutation.
-
-#### Scenario: Donor prepare body survives
-
-- **WHEN** a Storytold craft ebuild declares `GIT_CRATES` and its `src_prepare` calls `default` and then edits a source file
-- **THEN** the result still edits that source file
-- **AND** `mndz-cargo_rewrite_patch_git_pins` is called after `default` and before that edit
-
-#### Scenario: Missing default hard-fails
-
-- **WHEN** a Storytold craft ebuild declares `GIT_CRATES` and its `src_prepare` does not call `default`
-- **THEN** the package hard-fails before ebuild, Manifest, or commit mutation
-- **AND** the ebuild file is left unchanged
 
 ### Requirement: pycargoebuild failure summary
 
@@ -1070,34 +1043,9 @@ When activity indicators are enabled and pack stages N registry crates with N at
 - **WHEN** `Cargo.lock` lists no registry crates with checksums
 - **THEN** the progress row shows no staging status before `crates pack`
 
-### Requirement: Preflight GitTag lock checkout conflicts
-
-For each planned `CargoGitTag` PV that needs update work, the manager SHALL inspect the selected revision's committed lock before container admission. It SHALL hard-fail the unit when a crate name has distinct locked git commits that survive package-specific handling and are outside the verified pdfcraft compatibility exception.
-
-#### Scenario: Affected craft releases fail before containers
-
-- **WHEN** an update selects pdfcraft 0.22.0, deckcraft 0.19.1, and effectcraft 0.25.1 for work
-- **THEN** each package hard-fails before clone or container admission
-- **AND** the run exits 1 and starts zero containers
-
-#### Scenario: A published asset is available
-
-- **WHEN** an in-scope PV needs work and can reuse a published crates asset
-- **THEN** the selected lock is still checked before the reuse path runs
-
-#### Scenario: Codex filtering can affect the result
-
-- **WHEN** a potential conflict in the Codex lock could be removed by its existing target-specific filter
-- **THEN** the manager decides that conflict from the post-filter literal
-
-#### Scenario: The lock is unavailable
-
-- **WHEN** the selected lock cannot be fetched or parsed
-- **THEN** the unit fails before container admission with a lock error identifying the source ref and path
-
 ### Requirement: Validate literal GitTag checkout conflicts
 
-A `CargoGitTag` update SHALL inspect literal `GIT_CRATES` entries before shell evaluation can collapse duplicate keys. It SHALL hard-fail when one key maps to distinct checkout values, subject to the verified pdfcraft compatibility exception. Full-path validation SHALL run after package-specific filtering and before crate packing. Reuse validation SHALL run before ebuild write and Manifest regeneration.
+A `CargoGitTag` update SHALL inspect literal `GIT_CRATES` entries before shell evaluation can collapse duplicate keys. It SHALL hard-fail when one key maps to distinct checkout values. Full-path validation SHALL run after package-specific filtering and before crate packing. Reuse validation SHALL run before ebuild write and Manifest regeneration. Storytold craft apps SHALL be exempt, because their rewrite writes no `GIT_CRATES`.
 
 #### Scenario: The generator emits a conflicting literal
 
@@ -1114,23 +1062,15 @@ A `CargoGitTag` update SHALL inspect literal `GIT_CRATES` entries before shell e
 - **WHEN** a literal has only distinct keys or identical repeated entries
 - **THEN** the unit passes literal validation
 
-### Requirement: Preserve verified pdfcraft Windows-only git pins
+#### Scenario: Craft app donor with duplicate winprint rows
 
-Both checks SHALL exempt only the verified `app-text/pdfcraft` `winprint` revision pairs from `https://github.com/storytold/winprint.rs` used by 0.21.1 and 0.22.0. The guard SHALL preserve those literal entries.
-
-#### Scenario: Only the verified pair repeats
-
-- **WHEN** pdfcraft 0.21.1 is checked and `winprint` is its sole duplicate
-- **THEN** the guard allows the unit to proceed
-
-#### Scenario: Other conflicts accompany the verified pair
-
-- **WHEN** pdfcraft 0.22.0 is rejected
-- **THEN** the reason names all 13 blocking crates and identifies `winprint` and its revisions as exempt
+- **WHEN** pdfcraft's donor ebuild declares `winprint` twice at different revisions and the rewrite targets a newer PV
+- **THEN** literal validation does not reject the unit
+- **AND** the written ebuild has no `GIT_CRATES`
 
 ### Requirement: Report GitTag checkout conflicts per package
 
-A conflict rejection SHALL name the package and target PV, affected crates and revisions, and the one-checkout-per-name limitation of `GIT_CRATES`. The known craft failure diagnostic SHALL reference the Storytold multi-revision git pins bug pack. Rejected units SHALL produce no held entry and SHALL follow normal per-package hard-failure handling.
+A conflict rejection SHALL name the package and target PV, affected crates and revisions, and the one-checkout-per-name limitation of `GIT_CRATES`. Rejected units SHALL produce no held entry and SHALL follow normal per-package hard-failure handling.
 
 #### Scenario: A selected conflict recurs
 
@@ -1174,3 +1114,33 @@ A Cargo rewrite of `dev-util/sccache` SHALL still update the PV filename, `KEYWO
 
 - **WHEN** the rewrite recomputes `KEYWORDS` for PV `0.20.1`
 - **THEN** every keyword is one of `~amd64`, `~arm64`, `~loong`, `~ppc64`
+
+### Requirement: Preflight lock checkout conflicts outside the craft apps
+
+For each planned `CargoGitTag` PV that needs update work, the manager SHALL inspect the selected revision's committed lock before container admission. It SHALL hard-fail the unit when a crate name has distinct locked git commits that survive package-specific handling. Storytold craft apps SHALL be exempt, because they vendor each revision separately as specified by `cargo-git-vendor`.
+
+#### Scenario: Multi-revision craft releases proceed
+
+- **WHEN** an update selects pdfcraft 0.22.0, deckcraft 0.19.1, and effectcraft 0.25.1 for work
+- **THEN** no package is rejected for distinct locked git commits of one crate name
+- **AND** each proceeds to the full or reuse path
+
+#### Scenario: A non-craft lock conflict still fails
+
+- **WHEN** an update selects a `CargoGitTag` package outside the Storytold craft apps whose lock records one crate name at two git commits that survive package-specific handling
+- **THEN** that package hard-fails before clone or container admission
+
+#### Scenario: A published asset is available
+
+- **WHEN** an in-scope PV needs work and can reuse a published crates asset
+- **THEN** the selected lock is still checked before the reuse path runs
+
+#### Scenario: Codex filtering can affect the result
+
+- **WHEN** a potential conflict in the Codex lock could be removed by its existing target-specific filter
+- **THEN** the manager decides that conflict from the post-filter literal
+
+#### Scenario: The lock is unavailable
+
+- **WHEN** the selected lock cannot be fetched or parsed
+- **THEN** the unit fails before container admission with a lock error identifying the source ref and path

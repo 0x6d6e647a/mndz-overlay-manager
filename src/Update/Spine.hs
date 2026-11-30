@@ -26,6 +26,7 @@ import Data.Foldable (for_)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Metrics.Core (Metrics (..), setCount)
@@ -77,6 +78,7 @@ import Update.DiskSpace
     runDiskSpaceGate,
   )
 import Update.Distfiles (seedManagerDistfiles)
+import Update.EbuildEdit (isStorytoldCraftApp)
 import Update.Gate (GateHandle, passThroughGate)
 import Update.Gate.Staging (copyStagingFile)
 import Update.Git (GitOps (..), UpstreamSync, upstreamSyncError)
@@ -145,6 +147,7 @@ import Update.Types
     PackageKey (..),
     PackagePolicy (..),
     UpdateSource (..),
+    splitPackageKey,
     techniqueNeedsAssets,
   )
 import Update.Uv.Deps (mkUvDepsOps)
@@ -330,13 +333,15 @@ runUpdatePhases deps entries allEbuilds selected = do
       checked <-
         mapConcurrentlyKind "net" (pcMetrics pcfg) (usdNetJobs deps) (checkCargoPlan deps) planResults
       let (plans, commits) = unzip checked
-      runAfterPlan deps entries selected plans (Map.fromList (concat commits)) cache overlayRoot distDir jobs pcfg
+          pins = concat commits
+          gitLocks = Set.fromList [k | (k, (_, True)) <- pins]
+      runAfterPlan deps entries selected plans (Map.fromList [(k, c) | (k, (c, _)) <- pins]) gitLocks cache overlayRoot distDir jobs pcfg
 
 -- | Validate all PVs that can write an ebuild before wave and asset admission.
 checkCargoPlan ::
   UpdateSpineDeps ->
   PackagePlanResult ->
-  IO (PackagePlanResult, [((PackageKey, Text), Text)])
+  IO (PackagePlanResult, [((PackageKey, Text), (Text, Bool))])
 checkCargoPlan deps result = case result of
   PlanNeedsWork
     key
@@ -375,9 +380,11 @@ checkCargoPlan deps result = case result of
       pure $ do
         (commit, body) <- either (Left . lockError) Right fetched
         rows <- either (Left . lockError) Right (parseGitCheckouts body)
-        let pinned = Right ((key, pv), commit)
+        let pinned = Right ((key, pv), (commit, not (null rows)))
+            craftApp = maybe False (isStorytoldCraftApp . snd) (splitPackageKey key)
         -- Codex target-only entries may be dropped by its literal filter.
-        if pkg == "dev-util/codex"
+        -- Storytold craft apps vendor each git revision separately.
+        if pkg == "dev-util/codex" || craftApp
           then pinned
           else maybe pinned Left (gitLockConflict key pv rows)
 
@@ -387,13 +394,14 @@ runAfterPlan ::
   [PackageEntry] ->
   [PackagePlanResult] ->
   Map.Map (PackageKey, Text) Text ->
+  Set.Set (PackageKey, Text) ->
   CheckCacheHandle ->
   FilePath ->
   FilePath ->
   Int ->
   ProgressConfig ->
   IO (Either Text UpdateSpineResult)
-runAfterPlan deps entries selected planResults cargoCommits cache overlayRoot distDir jobs pcfg = do
+runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks cache overlayRoot distDir jobs pcfg = do
   let kinds = [(planResultKey r, planKind r) | r <- planResults]
       admit = classifyAdmit overlayCeilingProviderForKey kinds
       admittedKeys = asReady admit
@@ -735,6 +743,7 @@ runAfterPlan deps entries selected planResults cargoCommits cache overlayRoot di
                                   aeBunCacheOps = mkBunCacheOps (usdXzThreads deps) compressSlot closedRun,
                                   aeCargoOps = mkCargoOps jobs (usdXzThreads deps) compressSlot closedRun,
                                   aeCargoCommits = cargoCommits,
+                                  aeCargoGitLocks = cargoGitLocks,
                                   aeSbclDepsOps = mkSbclDepsOps (usdXzThreads deps) compressSlot closedRun,
                                   aeUvDepsOps = mkUvDepsOps (usdXzThreads deps) compressSlot closedRun,
                                   aePdmDepsOps = mkPdmDepsOps (usdXzThreads deps) compressSlot closedRun,

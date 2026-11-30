@@ -194,8 +194,8 @@ checkoutRevision :: GitCheckout -> Text
 checkoutRevision (GitCheckout _ rev _) = rev
 
 gitCheckoutConflict :: PackageKey -> (Set.Set GitCheckout -> Bool) -> Text -> [(Text, GitCheckout)] -> Maybe Text
-gitCheckoutConflict key@(PackageKey pkg) differs pv rows
-  | all snd conflicts = Nothing
+gitCheckoutConflict (PackageKey pkg) differs pv rows
+  | null conflicts = Nothing
   | otherwise =
       Just $
         pkg
@@ -203,41 +203,20 @@ gitCheckoutConflict key@(PackageKey pkg) differs pv rows
           <> pv
           <> ": GIT_CRATES supports one checkout per crate name; conflicting git pins: "
           <> T.intercalate "; " (map render conflicts)
-          <> bugReference
   where
     groups = Map.fromListWith Set.union [(name, Set.singleton checkout) | (name, checkout) <- rows]
     conflicts =
-      [ ((name, Set.toAscList values), verifiedWinprint key name values)
+      [ (name, Set.toAscList values)
       | (name, values) <- Map.toAscList groups,
         differs values
       ]
-    render ((name, values), exempt) =
+    render (name, values) =
       name
         <> " ["
         <> T.intercalate ", " (map renderCheckout values)
         <> "]"
-        <> if exempt then " (exempt)" else ""
     renderCheckout (GitCheckout url rev path) =
       rev <> " (" <> url <> (if T.null path then "" else "; " <> path) <> ")"
-    bugReference
-      | pkg `elem` ["app-text/pdfcraft", "app-office/deckcraft", "media-video/effectcraft"] =
-          ". See computing/projects/mndz-overlay-manager/bugs/storytold/storytold-multi-rev-git-pins.typ"
-      | otherwise = ""
-
-verifiedWinprint :: PackageKey -> Text -> Set.Set GitCheckout -> Bool
-verifiedWinprint key name values =
-  key == PackageKey "app-text/pdfcraft"
-    && name == "winprint"
-    && Set.size paths == 1
-    && Set.size values == 2
-    && all (== "https://github.com/storytold/winprint.rs") repos
-    && any (\rev -> revisions == Set.fromList [common, rev]) verified
-  where
-    paths = Set.map (\(GitCheckout _ _ path) -> path) values
-    repos = [repo | GitCheckout repo _ _ <- Set.toList values]
-    revisions = Set.map checkoutRevision values
-    common = "5f80b9baf6b58937c401656634e42d33f00ddf49"
-    verified = ["bc06a7c48b768eb27a828c7986f6d2868b245ee0", "72951d7455ebcab569fbd9386c513d3d9f53fb02"]
 
 tableLookup :: Text -> Table -> Maybe Value
 tableLookup key (MkTable fields) = snd <$> Map.lookup key fields

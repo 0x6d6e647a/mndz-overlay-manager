@@ -38,7 +38,7 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (mapConcurrently, race)
 import Control.Concurrent.MVar (MVar, newMVar)
 import Control.Exception (SomeException, throwIO, try)
-import Control.Monad (forever, unless, void)
+import Control.Monad (forM_, forever, unless, void)
 import Data.Aeson (eitherDecodeStrict')
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString qualified as BS
@@ -151,7 +151,7 @@ import Update.EbuildEdit
     ensureNodejsBdepend,
     ensureRustMinVer,
     ensureSbclAtom,
-    ensureStorytoldPatchPinHook,
+    ensureStorytoldGitSourcesHook,
     gitCratesConflict,
     goBdependAtom,
     goBdependMatches,
@@ -171,7 +171,7 @@ import Update.EbuildEdit
     sbclBdependMatches,
     setKeywords,
     setSlotField,
-    storytoldPatchPinPackageNames,
+    storytoldCraftAppNames,
     stripWindowsOnlyGitCrates,
     writeVersionForPlannedPV,
   )
@@ -331,13 +331,16 @@ tests =
       testCase "Origin-derived assets SRC_URI" testOriginAssetsSrcUri,
       testCase "Photocraft donor preservation" testPhotocraftDonorPreservation,
       testCase "Craft app donor preservation" testCraftAppDonorPreservation,
-      testCase "storytoldPatchPinHook missing phase" testStorytoldPatchPinHookMissingPhase,
-      testCase "storytoldPatchPinHook existing phase" testStorytoldPatchPinHookExistingPhase,
-      testCase "storytoldPatchPinHook already correct" testStorytoldPatchPinHookAlreadyCorrect,
-      testCase "storytoldPatchPinHook no GIT_CRATES" testStorytoldPatchPinHookNoGitCrates,
-      testCase "storytoldPatchPinHook codex unchanged" testStorytoldPatchPinHookCodex,
-      testCase "storytoldPatchPinHook missing default" testStorytoldPatchPinHookMissingDefault,
-      testCase "storytoldPatchPinHook package set" testStorytoldPatchPinHookPackageSet
+      testCase "gitSourcesHook missing phase gains the hook" testGitSourcesHookMissingPhase,
+      testCase "gitSourcesHook donor prepare body survives" testGitSourcesHookExistingPhase,
+      testCase "gitSourcesHook old hook is replaced" testGitSourcesHookReplacesOldHook,
+      testCase "gitSourcesHook already correct" testGitSourcesHookAlreadyCorrect,
+      testCase "gitSourcesHook no git packages" testGitSourcesHookNoGitCrates,
+      testCase "gitSourcesHook codex stays on its own layout" testGitSourcesHookCodex,
+      testCase "gitSourcesHook missing default hard-fails" testGitSourcesHookMissingDefault,
+      testCase "storytold craft app package set" testStorytoldCraftAppPackageSet,
+      testCase "craft ebuilds carry no GIT_CRATES" testCraftEbuildsCarryNoGitCrates,
+      testCase "craft committed ebuilds rewrite golden" testCraftCommittedEbuildGolden
     ]
 
 testEbuildEdit :: IO ()
@@ -989,23 +992,89 @@ testCargoEmptyCratesSrcUri = do
             (Just "1.95.0")
         )
     )
-  -- A clean donor that newly gained GIT_CRATES still needs the fetch line.
-  let gained =
+  -- A clean donor that newly gained GIT_CRATES still needs the fetch line,
+  -- unless it is a Storytold craft app.
+  let gainedFor pn =
         T.unlines
           [ "CRATES=\"\"",
             "declare -A GIT_CRATES=(",
+            "\t[nucleo]='https://github.com/helix-editor/nucleo;abc;nucleo-%commit%'",
+            ")",
+            "SRC_URI=\"https://github.com/example/" <> pn <> "/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz\"",
+            "SRC_URI+=\" https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/" <> pn <> "-${PV}/" <> pn <> "-${PV}-crates.tar.xz\""
+          ]
+  forM_ ["codex", "cargo-llvm-cov"] $ \pn -> do
+    let gainedFixed = ensureCargoAssetsSrcUri pn (gainedFor pn)
+    assertTrue
+      (T.unpack pn <> ": new GIT_CRATES gains CARGO_CRATE_URIS")
+      ("SRC_URI+=\" ${CARGO_CRATE_URIS}\"" `T.isInfixOf` gainedFixed)
+    assertTrue
+      (T.unpack pn <> ": keeps GIT_CRATES")
+      ("declare -A GIT_CRATES=(" `T.isInfixOf` gainedFixed)
+    assertTrue
+      (T.unpack pn <> ": new GIT_CRATES keeps crates tarball")
+      ((pn <> "-${PV}-crates.tar.xz") `T.isInfixOf` gainedFixed)
+  -- Storytold craft app drops the git fetch line (cargo-crates-assets).
+  let craft =
+        T.unlines
+          [ "CRATES=\"\"",
+            "",
+            "declare -A GIT_CRATES=(",
             "\t[craft-ui]='https://github.com/storytold/craft-libs;abc;craft-libs-%commit%/crates/ui'",
             ")",
+            "",
+            "inherit cargo mndz-cargo desktop xdg",
+            "",
             "SRC_URI=\"https://github.com/storytold/cadcraft/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz\"",
-            "SRC_URI+=\" https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/cadcraft-${PV}/cadcraft-${PV}-crates.tar.xz\""
+            "SRC_URI+=\" https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/cadcraft-${PV}/cadcraft-${PV}-crates.tar.xz\"",
+            "SRC_URI+=\" ${CARGO_CRATE_URIS}\"",
+            "",
+            "LICENSE=\"MIT\""
           ]
-      gainedFixed = ensureCargoAssetsSrcUri "cadcraft" gained
-  assertTrue
-    "new GIT_CRATES gains CARGO_CRATE_URIS"
-    ("SRC_URI+=\" ${CARGO_CRATE_URIS}\"" `T.isInfixOf` gainedFixed)
-  assertTrue
-    "new GIT_CRATES keeps crates tarball"
-    ("cadcraft-${PV}-crates.tar.xz" `T.isInfixOf` gainedFixed)
+      craftFixed = ensureCargoAssetsSrcUri "cadcraft" craft
+  assertEq
+    "craft SRC_URI is the tag archive plus the crates tarball"
+    ( T.unlines
+        [ "CRATES=\"\"",
+          "",
+          "inherit cargo mndz-cargo desktop xdg",
+          "",
+          "SRC_URI=\"https://github.com/storytold/cadcraft/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz\"",
+          "SRC_URI+=\" https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/cadcraft-${PV}/cadcraft-${PV}-crates.tar.xz\"",
+          "",
+          "LICENSE=\"MIT\""
+        ]
+    )
+    craftFixed
+  assertTrue "craft has no CARGO_CRATE_URIS" (not ("CARGO_CRATE_URIS" `T.isInfixOf` craftFixed))
+  -- A multi-line pycargoebuild SRC_URI with the git URIs inside also drops them.
+  let craftMulti =
+        T.unlines
+          [ "CRATES=\"\"",
+            "declare -A GIT_CRATES=( [craft-ui]='https://github.com/storytold/craft-libs;abc;craft-libs-%commit%/crates/ui' )",
+            "SRC_URI=\"",
+            "\thttps://github.com/storytold/cadcraft/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz",
+            "\t${CARGO_CRATE_URIS}",
+            "\"",
+            "LICENSE=\"MIT\""
+          ]
+      craftMultiFixed = ensureCargoAssetsSrcUri "cadcraft" craftMulti
+  assertTrue "multi-line craft has no CARGO_CRATE_URIS" (not ("CARGO_CRATE_URIS" `T.isInfixOf` craftMultiFixed))
+  assertTrue "multi-line craft has no GIT_CRATES" (not ("GIT_CRATES" `T.isInfixOf` craftMultiFixed))
+  assertTrue "multi-line craft gains crates tarball" ("cadcraft-${PV}-crates.tar.xz" `T.isInfixOf` craftMultiFixed)
+  let craftString =
+        T.unlines
+          [ "CRATES=\"\"",
+            "GIT_CRATES=\"",
+            "\tcraft-ui;https://github.com/storytold/craft-libs;abc;craft-libs-%commit%/crates/ui",
+            "\"",
+            "SRC_URI=\"https://github.com/storytold/cadcraft/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz\"",
+            "LICENSE=\"MIT\""
+          ]
+      craftStringFixed = ensureCargoAssetsSrcUri "cadcraft" craftString
+  assertTrue "string-form craft has no GIT_CRATES" (not ("GIT_CRATES" `T.isInfixOf` craftStringFixed))
+  assertTrue "string-form craft keeps SRC_URI" ("archive/refs/tags/v${PV}.tar.gz" `T.isInfixOf` craftStringFixed)
+  assertTrue "string-form craft keeps LICENSE" ("LICENSE=\"MIT\"" `T.isInfixOf` craftStringFixed)
   let noGit =
         T.unlines
           [ "CRATES=\"\"",
@@ -2424,8 +2493,8 @@ gitCratesDecl =
       ")"
     ]
 
-testStorytoldPatchPinHookMissingPhase :: IO ()
-testStorytoldPatchPinHookMissingPhase = do
+testGitSourcesHookMissingPhase :: IO ()
+testGitSourcesHookMissingPhase = do
   let body =
         T.unlines
           [ "EAPI=8",
@@ -2436,27 +2505,29 @@ testStorytoldPatchPinHookMissingPhase = do
             "\tcargo_src_compile",
             "}"
           ]
-  rewritten <- assertRight "missing phase" (ensureStorytoldPatchPinHook "deckcraft" body)
+  rewritten <- assertRight "missing phase" (ensureStorytoldGitSourcesHook "deckcraft" body)
   assertTrue
     "inherit gains mndz-cargo after cargo"
     ("inherit cargo mndz-cargo desktop xdg" `T.isInfixOf` rewritten)
   let lns = T.lines rewritten
       prepare = dropWhile (not . isPrepare) lns
   case prepare of
-    def : defaultLine : hook : _ -> do
+    def : defaultLine : hook : close : _ -> do
       assertEq "phase header" "src_prepare() {" def
       assertEq "default first" "\tdefault" defaultLine
-      assertEq "hook after default" "\tmndz-cargo_rewrite_patch_git_pins" hook
+      assertEq "hook after default" "\tmndz-cargo_git_sources" hook
+      assertEq "phase closes" "}" close
     other -> do
       hPutStrLn stderr ("src_prepare shape: " <> show other)
       exitFailure
-  again <- assertRight "idempotent" (ensureStorytoldPatchPinHook "deckcraft" rewritten)
+  assertTrue "no old hook" (not ("mndz-cargo_rewrite_patch_git_pins" `T.isInfixOf` rewritten))
+  again <- assertRight "idempotent" (ensureStorytoldGitSourcesHook "deckcraft" rewritten)
   assertEq "second pass unchanged" rewritten again
   where
     isPrepare ln = "src_prepare()" `T.isPrefixOf` T.filter (not . isSpace) ln
 
-testStorytoldPatchPinHookExistingPhase :: IO ()
-testStorytoldPatchPinHookExistingPhase = do
+testGitSourcesHookExistingPhase :: IO ()
+testGitSourcesHookExistingPhase = do
   let body =
         T.unlines
           [ "inherit cargo desktop xdg",
@@ -2468,15 +2539,16 @@ testStorytoldPatchPinHookExistingPhase = do
             "\tsed -i 's/libz/libz64/' \"${S}/crates/vst3-host/src/lib.rs\" || die",
             "}"
           ]
-  rewritten <- assertRight "existing phase" (ensureStorytoldPatchPinHook "soundcraft" body)
+  rewritten <- assertRight "existing phase" (ensureStorytoldGitSourcesHook "soundcraft" body)
   let lns = T.lines rewritten
   assertTrue
     "inherit gains mndz-cargo after cargo"
     ("inherit cargo mndz-cargo desktop xdg" `T.isInfixOf` rewritten)
   let edit = "\tsed -i 's/libz/libz64/' \"${S}/crates/vst3-host/src/lib.rs\" || die"
   assertTrue "libz edit survives" (edit `elem` lns)
+  assertTrue "comment survives" ("\t# keep the libz edit" `elem` lns)
   let defaultAt = idx "\tdefault" lns
-      hookAt = idx "\tmndz-cargo_rewrite_patch_git_pins" lns
+      hookAt = idx "\tmndz-cargo_git_sources" lns
       editAt = idx edit lns
   assertEq "hook is the line after default" (defaultAt + 1) hookAt
   assertTrue "hook precedes the edit" (hookAt < editAt)
@@ -2484,8 +2556,8 @@ testStorytoldPatchPinHookExistingPhase = do
     idx :: T.Text -> [T.Text] -> Int
     idx needle lns = fromMaybe (-1) (elemIndex needle lns)
 
-testStorytoldPatchPinHookAlreadyCorrect :: IO ()
-testStorytoldPatchPinHookAlreadyCorrect = do
+testGitSourcesHookReplacesOldHook :: IO ()
+testGitSourcesHookReplacesOldHook = do
   let body =
         T.unlines
           [ "inherit cargo mndz-cargo desktop xdg",
@@ -2496,11 +2568,58 @@ testStorytoldPatchPinHookAlreadyCorrect = do
             "\tsed -i 's/libz/libz64/' \"${S}/src/lib.rs\" || die",
             "}"
           ]
-  rewritten <- assertRight "already correct" (ensureStorytoldPatchPinHook "soundcraft" body)
+      expected =
+        T.unlines
+          [ "inherit cargo mndz-cargo desktop xdg",
+            gitCratesDecl,
+            "src_prepare() {",
+            "\tdefault",
+            "\tmndz-cargo_git_sources",
+            "\tsed -i 's/libz/libz64/' \"${S}/src/lib.rs\" || die",
+            "}"
+          ]
+  rewritten <- assertRight "old hook" (ensureStorytoldGitSourcesHook "soundcraft" body)
+  assertEq "old call becomes the git-sources call" expected rewritten
+  -- An old call placed later in the phase is removed too.
+  let late =
+        T.unlines
+          [ "inherit cargo mndz-cargo desktop xdg",
+            "src_prepare() {",
+            "\tdefault",
+            "\tsed -i 's/libz/libz64/' \"${S}/src/lib.rs\" || die",
+            "\tmndz-cargo_rewrite_patch_git_pins",
+            "}"
+          ]
+  lateRewritten <- assertRight "late old hook" (ensureStorytoldGitSourcesHook "soundcraft" late)
+  assertEq
+    "late old call removed, new call after default"
+    ( T.unlines
+        [ "inherit cargo mndz-cargo desktop xdg",
+          "src_prepare() {",
+          "\tdefault",
+          "\tmndz-cargo_git_sources",
+          "\tsed -i 's/libz/libz64/' \"${S}/src/lib.rs\" || die",
+          "}"
+        ]
+    )
+    lateRewritten
+
+testGitSourcesHookAlreadyCorrect :: IO ()
+testGitSourcesHookAlreadyCorrect = do
+  let body =
+        T.unlines
+          [ "inherit cargo mndz-cargo desktop xdg",
+            "src_prepare() {",
+            "\tdefault",
+            "\tmndz-cargo_git_sources",
+            "\tsed -i 's/libz/libz64/' \"${S}/src/lib.rs\" || die",
+            "}"
+          ]
+  rewritten <- assertRight "already correct" (ensureStorytoldGitSourcesHook "soundcraft" body)
   assertEq "unchanged" body rewritten
 
-testStorytoldPatchPinHookNoGitCrates :: IO ()
-testStorytoldPatchPinHookNoGitCrates = do
+testGitSourcesHookNoGitCrates :: IO ()
+testGitSourcesHookNoGitCrates = do
   let body =
         T.unlines
           [ "CRATES=\"\"",
@@ -2509,13 +2628,12 @@ testStorytoldPatchPinHookNoGitCrates = do
             "\tcargo_src_compile",
             "}"
           ]
-  rewritten <- assertRight "no git crates" (ensureStorytoldPatchPinHook "wordcraft" body)
+  rewritten <- assertRight "no git crates" (ensureStorytoldGitSourcesHook "wordcraft" body)
   assertEq "unchanged" body rewritten
   assertTrue "no mndz-cargo inherit" (not ("mndz-cargo" `T.isInfixOf` rewritten))
-  assertTrue "no hook call" (not ("mndz-cargo_rewrite_patch_git_pins" `T.isInfixOf` rewritten))
 
-testStorytoldPatchPinHookCodex :: IO ()
-testStorytoldPatchPinHookCodex = do
+testGitSourcesHookCodex :: IO ()
+testGitSourcesHookCodex = do
   let body =
         T.unlines
           [ "CRATES=\"\"",
@@ -2525,11 +2643,13 @@ testStorytoldPatchPinHookCodex = do
             "\tcargo_src_compile",
             "}"
           ]
-  rewritten <- assertRight "codex" (ensureStorytoldPatchPinHook "codex" body)
-  assertEq "codex unchanged" body rewritten
+  forM_ ["codex", "cargo-llvm-cov"] $ \pn -> do
+    rewritten <- assertRight (T.unpack pn) (ensureStorytoldGitSourcesHook pn body)
+    assertEq (T.unpack pn <> " unchanged") body rewritten
+    assertTrue (T.unpack pn <> " does not inherit mndz-cargo") (not ("mndz-cargo" `T.isInfixOf` rewritten))
 
-testStorytoldPatchPinHookMissingDefault :: IO ()
-testStorytoldPatchPinHookMissingDefault = do
+testGitSourcesHookMissingDefault :: IO ()
+testGitSourcesHookMissingDefault = do
   let body =
         T.unlines
           [ "inherit cargo desktop xdg",
@@ -2538,16 +2658,16 @@ testStorytoldPatchPinHookMissingDefault = do
             "\tsed -i 's/a/b/' \"${S}/src/lib.rs\" || die",
             "}"
           ]
-  msg <- assertLeft "missing default" (ensureStorytoldPatchPinHook "deckcraft" body)
+  msg <- assertLeft "missing default" (ensureStorytoldGitSourcesHook "deckcraft" body)
   assertEq
     "names the missing default"
-    "cannot insert the patch-pin hook: src_prepare has no default call"
+    "cannot insert the git-sources hook: src_prepare has no default call"
     msg
   assertTrue "error is not a rewritten ebuild" (not ("mndz-cargo" `T.isInfixOf` msg))
   assertTrue "sed line is not the error body" (not ("sed -i" `T.isInfixOf` msg))
 
-testStorytoldPatchPinHookPackageSet :: IO ()
-testStorytoldPatchPinHookPackageSet = do
+testStorytoldCraftAppPackageSet :: IO ()
+testStorytoldCraftAppPackageSet = do
   let fromPolicies =
         Set.fromList
           [ pn
@@ -2556,9 +2676,86 @@ testStorytoldPatchPinHookPackageSet = do
             DepsAndAssets Cargo {cargoSource = CargoGitTag} <- [policyTechnique policy],
             Just (_, pn) <- [splitPackageKey key]
           ]
-  assertEq "set matches storytold Cargo GitTag policies" fromPolicies storytoldPatchPinPackageNames
-  assertEq "craft-fonts absent" False (Set.member "craft-fonts" storytoldPatchPinPackageNames)
-  assertEq "codex absent" False (Set.member "codex" storytoldPatchPinPackageNames)
+  assertEq "set matches storytold Cargo GitTag policies" fromPolicies storytoldCraftAppNames
+  assertEq "craft-fonts absent" False (Set.member "craft-fonts" storytoldCraftAppNames)
+  assertEq "codex absent" False (Set.member "codex" storytoldCraftAppNames)
+  assertEq "cargo-llvm-cov absent" False (Set.member "cargo-llvm-cov" storytoldCraftAppNames)
+
+-- | cargo-git-vendor "Craft ebuilds carry no GIT_CRATES": the cadcraft
+-- donor, with GIT_CRATES and the fetch line, rewritten into a newer PV.
+testCraftEbuildsCarryNoGitCrates :: IO ()
+testCraftEbuildsCarryNoGitCrates = do
+  let donor =
+        T.unlines
+          [ "CRATES=\"\"",
+            "",
+            "declare -A GIT_CRATES=(",
+            "\t[craft-ui]='https://github.com/storytold/craft-libs;92d392cff132eaf53e13afff77f38b5c11b73aa0;craft-libs-%commit%/crates/ui'",
+            "\t[winit]='https://github.com/storytold/winit;a517b3846ee8457d84ee4975110bfda6797c44dc;winit-%commit%'",
+            ")",
+            "",
+            "inherit cargo mndz-cargo desktop xdg",
+            "",
+            "SRC_URI=\"https://github.com/storytold/cadcraft/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz\"",
+            "SRC_URI+=\" https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/cadcraft-${PV}/cadcraft-${PV}-crates.tar.xz\"",
+            "SRC_URI+=\" ${CARGO_CRATE_URIS}\"",
+            "",
+            "LICENSE=\"|| ( MIT Apache-2.0 )\"",
+            "# Dependent crate licenses",
+            "LICENSE+=\" Apache-2.0 MIT\"",
+            "",
+            "src_prepare() {",
+            "\tdefault",
+            "\tmndz-cargo_rewrite_patch_git_pins",
+            "}"
+          ]
+  hooked <- assertRight "hook" (ensureStorytoldGitSourcesHook "cadcraft" donor)
+  let rewritten = ensureCargoAssetsSrcUri "cadcraft" hooked
+  assertTrue "no GIT_CRATES" (not ("GIT_CRATES" `T.isInfixOf` rewritten))
+  assertTrue "no CARGO_CRATE_URIS" (not ("CARGO_CRATE_URIS" `T.isInfixOf` rewritten))
+  assertTrue "license block kept" ("LICENSE+=\" Apache-2.0 MIT\"" `T.isInfixOf` rewritten)
+  assertTrue "git-sources hook" ("\tmndz-cargo_git_sources" `T.isInfixOf` rewritten)
+  assertTrue "no old hook" (not ("mndz-cargo_rewrite_patch_git_pins" `T.isInfixOf` rewritten))
+  assertEq
+    "SRC_URI is the tag archive plus the crates tarball"
+    [ "SRC_URI=\"https://github.com/storytold/cadcraft/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz\"",
+      "SRC_URI+=\" https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/cadcraft-${PV}/cadcraft-${PV}-crates.tar.xz\""
+    ]
+    (filter ("SRC_URI" `T.isPrefixOf`) (T.lines rewritten))
+
+-- | The committed cadcraft 0.20.1 and pdfcraft 0.21.1 ebuilds, rewritten in
+-- the OverlayWrite order, change only the git block, the fetch line, and the
+-- hook call. The donor body survives.
+testCraftCommittedEbuildGolden :: IO ()
+testCraftCommittedEbuildGolden =
+  forM_ [("cadcraft", "0.20.1"), ("pdfcraft", "0.21.1")] $ \(pn, pv) -> do
+    let dir = "test/fixtures/storytold-git-pins"
+        stem = T.unpack (pn <> "-" <> pv)
+        label = T.unpack pn <> ": "
+    committed <- TIO.readFile (dir </> stem <> ".ebuild")
+    expected <- TIO.readFile (dir </> stem <> ".vendored.ebuild")
+    hooked <- assertRight (label <> "hook") (ensureStorytoldGitSourcesHook pn (ensureEmptyCrates committed))
+    let rewritten = ensureCargoAssetsSrcUriFor CargoGitTag pn hooked
+    assertEq (label <> "golden") expected rewritten
+    forM_ ["src_compile", "src_test", "src_install"] $ \phase -> do
+      let before = phaseLines phase committed
+      assertTrue (label <> T.unpack phase <> " present") (not (null before))
+      assertEq (label <> T.unpack phase <> " survives") before (phaseLines phase rewritten)
+    assertEq
+      (label <> "IUSE survives")
+      (filter ("IUSE=" `T.isPrefixOf`) (T.lines committed))
+      (filter ("IUSE=" `T.isPrefixOf`) (T.lines rewritten))
+    assertEq
+      (label <> "CRAFT_FONTS_DIR survives")
+      (T.count "CRAFT_FONTS_DIR" committed)
+      (T.count "CRAFT_FONTS_DIR" rewritten)
+    again <- assertRight (label <> "hook again") (ensureStorytoldGitSourcesHook pn rewritten)
+    assertEq (label <> "second pass unchanged") rewritten (ensureCargoAssetsSrcUriFor CargoGitTag pn again)
+  where
+    phaseLines phase body =
+      case break ((phase <> "() {") ==) (T.lines body) of
+        (_, []) -> []
+        (_, start : rest) -> start : takeWhile (/= "}") rest
 
 testGitCratesConflicts :: IO ()
 testGitCratesConflicts = do
@@ -2580,9 +2777,10 @@ testGitCratesConflicts = do
         let conflict = gitCratesConflict (PackageKey key) pv body
         assertEq "fixture decision" blocked (isJust conflict)
         pure body
+  -- The literal check has no package exceptions; callers skip it for
+  -- Storytold craft apps, whose rewrite writes no GIT_CRATES.
   _ <- verify "app-text/pdfcraft" "pdfcraft" "0.22.0" True
   _ <- verify "app-office/deckcraft" "deckcraft" "0.19.1" True
   _ <- verify "media-video/effectcraft" "effectcraft" "0.25.1" True
-  old <- verify "app-text/pdfcraft" "pdfcraft" "0.21.1" False
-  let unverified = T.replace "bc06a7c48b768eb27a828c7986f6d2868b245ee0" (T.replicate 40 "a") old
-  assertTrue "unverified pin pair fails" (isJust (gitCratesConflict (PackageKey "app-text/pdfcraft") "0.21.1" unverified))
+  _ <- verify "app-text/pdfcraft" "pdfcraft" "0.21.1" True
+  pure ()

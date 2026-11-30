@@ -12,6 +12,7 @@ import Data.ByteString qualified as BS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isPrefixOf)
 import Data.Maybe (fromMaybe)
+import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
@@ -24,6 +25,7 @@ import System.Exit (exitFailure)
 import System.FilePath (takeBaseName, takeDirectory, takeFileName, (</>))
 import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
+import System.Process (callProcess)
 import Test.Assert (assertEq, assertTrue)
 import Test.Support
   ( dualArchGoCeilings,
@@ -121,6 +123,8 @@ integrationTests =
       testCase "cargo full-path staging crates then crates pack" testCargoFullPathStagingStatus,
       testCase "cargo reuse-path apply success" (testCargoReusePath False),
       testCase "cargo reuse rejects conflicting literal before write" (testCargoReusePath True),
+      testCase "craft reuse: release packed before vendoring hard-fails" (testCraftReuseLayout False),
+      testCase "craft reuse: vendored release is reused" (testCraftReuseLayout True),
       testCase "cargo harvest above ceiling hard-fails before write" testCargoHarvestAboveCeilingNoWrite,
       testCase "npm full-path materialize progress sequence" testNpmFullPathProgressSequence,
       testCase "go residual applyDepsAndAssets full path" testGoResidualApplyDepsAndAssets,
@@ -282,7 +286,7 @@ fakeCargoSuccessOps =
         body <- TIO.readFile ebuildPath
         TIO.writeFile ebuildPath (body <> "\n# pycargoebuild\n")
         pure (Right ()),
-      coPackCrates = \onStage onArchive _lock _dist _stage outPath -> do
+      coPackCrates = \_preArchive onStage onArchive _lock _dist _stage outPath -> do
         onStage 1
         onArchive
         BS.writeFile outPath cargoAssetBytes
@@ -290,7 +294,9 @@ fakeCargoSuccessOps =
       coCloneRecursiveSubmodules = \_ _ _ ->
         pure (Left "rusty_v8 clone should not run"),
       coPackTree = \_ _ ->
-        pure (Left "rusty_v8 pack should not run")
+        pure (Left "rusty_v8 pack should not run"),
+      coVendorGit = \_ _ -> pure (Right ()),
+      coCheckVendored = \_ _ -> pure (Right ())
     }
 
 ------------------------------------------------------------------------
@@ -431,6 +437,7 @@ mkMatEnv gitOps assetsRoot _overlayRoot ebuildRun releaseOps depsOps npmOps bunO
         aeBunCacheOps = bunOps,
         aeCargoOps = cargoOps,
         aeCargoCommits = mempty,
+        aeCargoGitLocks = mempty,
         aeMulti = fromMaybe (aeMulti env0) mMh
       }
 
@@ -1561,7 +1568,7 @@ testCargoReusePath conflict =
               coPycargoebuild = \_ _ _ _ -> do
                 atomicModifyIORef' pycargoCalls (\n -> (n + 1, ()))
                 pure (Left "pycargo should not run on reuse"),
-              coPackCrates = \_ _ _ _ _ _ -> do
+              coPackCrates = \_preArchive _ _ _ _ _ _ -> do
                 atomicModifyIORef' packCalls (\n -> (n + 1, ()))
                 pure (Left "pack should not run on reuse")
             }
@@ -1594,6 +1601,87 @@ testCargoReusePath conflict =
         assertEq "cargo pack skipped on reuse" 0 k
       other -> do
         hPutStrLn stderr ("cargo reuse: expected success, got " <> show other)
+        exitFailure
+
+-- | cargo-git-vendor "Reuse requires the vendored layout": a craft app's
+-- verified crates release must carry cargo_home/git/sources.toml when the
+-- PV's lock records git packages.
+testCraftReuseLayout :: Bool -> IO ()
+testCraftReuseLayout vendored =
+  withSystemTempDirectory "mndz-mat-craft-reuse-" $ \tmp -> do
+    let overlayRoot = tmp </> "overlay"
+        assetsRoot = tmp </> "assets"
+        pkgDir = overlayRoot </> "media-gfx" </> "cadcraft"
+        pn = "cadcraft" :: T.Text
+        key = mkPackageKey "media-gfx" "cadcraft"
+        entry =
+          PackageEntry
+            { peKey = key,
+              pePN = pn,
+              peLocal = parseEbuildVersion "0.40.0",
+              pePath = pkgDir </> "cadcraft-0.40.0.ebuild"
+            }
+        stage = tmp </> "stage"
+        tarball = tmp </> "cadcraft-0.50.0-crates.tar.xz"
+    -- A small crates tarball, with the vendored layout when @vendored@.
+    createDirectoryIfMissing True (stage </> "cargo_home" </> "gentoo" </> "serde-1.0.200")
+    TIO.writeFile (stage </> "cargo_home" </> "gentoo" </> "serde-1.0.200" </> "Cargo.toml") "[package]\n"
+    when vendored $ do
+      createDirectoryIfMissing True (stage </> "cargo_home" </> "git" </> "craft-libs-92d392cf" </> "craft-ui")
+      TIO.writeFile (stage </> "cargo_home" </> "git" </> "sources.toml") "[source.mndz-git-0]\n"
+    callProcess "tar" ["-cJf", tarball, "-C", stage, "cargo_home"]
+    assetBytes <- BS.readFile tarball
+    createDirectoryIfMissing True pkgDir
+    createDirectoryIfMissing True assetsRoot
+    TIO.writeFile (pePath entry) (cargoEbuildBody kwTilde "1.80.0")
+    TIO.writeFile (pkgDir </> "Manifest") "DIST cadcraft-0.40.0-crates.tar.xz 1 SHA512 deadbeef\n"
+    writeMatchingCachesForPackage overlayRoot "media-gfx" pn pkgDir
+    depsOps <-
+      mkDepsPlanOps
+        (listFixed ["0.50.0", "0.40.0"])
+        unusedGoMod
+        unusedNpm
+        unusedBun
+        (\_ _ _ _ _ -> pure (CargoTomlBody " [package]\nrust-version = \"1.85.0\"\n"))
+        (Just overlayRoot)
+    calls <- newIORef (0 :: Int)
+    let count = atomicModifyIORef' calls (\n -> (n + 1, ()))
+        cargoOps =
+          fakeCargoSuccessOps
+            { coClone = \_ _ _ -> count >> pure (Left "clone should not run on reuse"),
+              coPycargoebuild = \_ _ _ _ -> count >> pure (Left "pycargo should not run on reuse"),
+              coPackCrates = \_ _ _ _ _ _ _ -> count >> pure (Left "pack should not run on reuse"),
+              coVendorGit = \_ _ -> count >> pure (Left "vendor should not run on reuse")
+            }
+    env0 <-
+      mkMatEnv
+        cleanGitOps
+        assetsRoot
+        overlayRoot
+        (if vendored then manifestRunner pkgDir cratesKind assetBytes else \_ _ -> fail "old-format reuse reached Manifest")
+        (releaseFound cratesKind assetBytes)
+        depsOps
+        fakeNpmSuccessOps
+        fakeBunSuccessOps
+        cargoOps
+        unusedVendorOps
+        Nothing
+    let env = env0 {aeCargoGitLocks = Set.singleton (key, "0.50.0")}
+    outcomes <- applyPackagePhase1 env overlayRoot entry
+    n <- readIORef calls
+    assertEq "no full-path step ran" 0 n
+    case outcomes of
+      [ApplyHardFail _ reason False True] | not vendored -> do
+        assertTrue reason' ("assets release cadcraft-0.50.0 predates vendored git sources" `T.isInfixOf` reason)
+        assertTrue reason' ("remove the release cadcraft-0.50.0" `T.isInfixOf` reason)
+        assertEq "target ebuild unwritten" False =<< doesFileExist (pkgDir </> "cadcraft-0.50.0.ebuild")
+        where
+          reason' = T.unpack reason
+      [ApplySuccess _ sls _] | vendored -> do
+        assertTrue "reuse marks lines" (all slAssetsReused sls)
+        assertEq "target ebuild written" True =<< doesFileExist (pkgDir </> "cadcraft-0.50.0.ebuild")
+      other -> do
+        hPutStrLn stderr ("craft reuse (vendored=" <> show vendored <> "): got " <> show other)
         exitFailure
 
 testCargoSoftSkip :: IO ()
@@ -1700,7 +1788,7 @@ testCargoHarvestAboveCeilingNoWrite =
                   (dest </> "Cargo.toml")
                   "[package]\nname = \"hk\"\nrust-version = \"1.91\"\n"
                 pure (Right ()),
-              coPackCrates = \_onStage onArchive _lock _dist stage outPath -> do
+              coPackCrates = \_preArchive _onStage onArchive _lock _dist stage outPath -> do
                 let gentoo = stage </> "cargo_home" </> "gentoo" </> "kdl-6.7.1"
                 createDirectoryIfMissing True gentoo
                 TIO.writeFile

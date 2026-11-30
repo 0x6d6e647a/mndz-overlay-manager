@@ -29,6 +29,20 @@ module Update.Cargo.Crates
     cargoChecksumJson,
     packCratesTarball,
     packCratesTarballWith,
+    packCratesTarballVendoring,
+    -- Git vendor helpers (unit-tested)
+    GitRefKind (..),
+    GitSource (..),
+    GitPackage (..),
+    SourceGroup (..),
+    parseGitSourceGroups,
+    sourceDirName,
+    renderSourcesToml,
+    throwawayManifest,
+    duplicateReport,
+    vendorGitSources,
+    checkVendoredOffline,
+    checkReuseVendoredLayout,
   )
 where
 
@@ -51,6 +65,20 @@ import System.FilePath (takeDirectory, (</>))
 import Update.Assets.Layout
   ( rustyV8ReleaseTag,
     rustyV8SnapshotBasename,
+  )
+import Update.Cargo.GitVendor
+  ( GitPackage (..),
+    GitRefKind (..),
+    GitSource (..),
+    SourceGroup (..),
+    checkReuseVendoredLayout,
+    checkVendoredOffline,
+    duplicateReport,
+    parseGitSourceGroups,
+    renderSourcesToml,
+    sourceDirName,
+    throwawayManifest,
+    vendorGitSources,
   )
 import Update.Cargo.Lock
   ( GitCheckout (..),
@@ -80,10 +108,10 @@ import Update.Cargo.V8Deps
     parseV8DepsGcsLinux,
   )
 import Update.DiskSpace
-  ( MaterializeClass (FullCargo),
+  ( MaterializeClass (FullCargo, FullCargoGitVendor),
     checkPostCloneForClass,
   )
-import Update.EbuildEdit (gitCratesConflict, stripWindowsOnlyGitCrates)
+import Update.EbuildEdit (gitCratesConflict, isStorytoldCraftApp, stripWindowsOnlyGitCrates)
 import Update.Go.Vendor (githubCloneUrl, versionTag)
 import Update.Pack.XzTar (packTarXzAtomic)
 import Update.Process
@@ -139,9 +167,12 @@ data CargoOps = CargoOps
     coGenerateLockfile :: FilePath -> IO (Either Text ()),
     -- | Run pycargoebuild: ebuild path, lock root / pkg dir, tarball out path, temp distdir.
     coPycargoebuild :: FilePath -> FilePath -> FilePath -> FilePath -> IO (Either Text ()),
-    -- | Pack registry crates: staging callback (registry crate count),
-    -- archive-start, lock root, distdir, stage dir, final tarball path.
+    -- | Pack registry crates: a step run after staging and before the
+    -- archive (git vendoring for Storytold craft apps), staging callback
+    -- (registry crate count), archive-start, lock root, distdir, stage dir,
+    -- final tarball path.
     coPackCrates ::
+      IO (Either Text ()) ->
       (Int -> IO ()) ->
       IO () ->
       FilePath ->
@@ -152,7 +183,13 @@ data CargoOps = CargoOps
     -- | @git clone --recurse-submodules --depth 1 --branch@ (rusty_v8 harvest).
     coCloneRecursiveSubmodules :: Text -> Text -> FilePath -> IO (Either Text ()),
     -- | Hermetic tar/xz of a source tree to a dest path (rusty_v8 snapshot).
-    coPackTree :: FilePath -> FilePath -> IO (Either Text ())
+    coPackTree :: FilePath -> FilePath -> IO (Either Text ()),
+    -- | Vendor the lock root's git packages into the stage dir's
+    -- @cargo_home/git/@ (Storytold craft apps, after registry staging).
+    coVendorGit :: FilePath -> FilePath -> IO (Either Text ()),
+    -- | Offline locked resolve of the lock root against the stage dir's
+    -- registry crates and git sources, after the archive is written.
+    coCheckVendored :: FilePath -> FilePath -> IO (Either Text ())
   }
 
 data CargoProgress = CargoProgress
@@ -163,6 +200,8 @@ data CargoProgress = CargoProgress
     -- | Called once with the registry crate count before extraction.
     -- Skipped when that count is zero.
     cgpOnStageCrate :: Int -> IO (),
+    -- | Called before git vendoring (Storytold craft apps only).
+    cgpOnVendorStart :: IO (),
     cgpOnPackStart :: IO (),
     cgpOnPackDone :: IO ()
   }
@@ -181,9 +220,11 @@ mkCargoOps jobs threads slot run =
       coFetchUnpackCrate = fetchAndUnpackCrate run,
       coGenerateLockfile = runGenerateLockfile run,
       coPycargoebuild = runPycargoebuild run,
-      coPackCrates = packCratesTarballWith jobs threads slot run,
+      coPackCrates = packCratesTarballVendoring jobs threads slot run,
       coCloneRecursiveSubmodules = gitCloneRecursiveSubmodules run,
-      coPackTree = packRustyV8Tree threads slot run
+      coPackTree = packRustyV8Tree threads slot run,
+      coVendorGit = vendorGitSources run,
+      coCheckVendored = checkVendoredOffline run
     }
 
 -- | Fallback ops. An update passes the resolved @--jobs@ count and its slot.
@@ -279,7 +320,7 @@ buildCargoCratesTarball
       Right () -> do
         -- The source root is the clone (GitTag) or the unpacked crate tree
         -- (CratesIo); the unpack itself lands as srcDir/<p>/ in both cases.
-        spaceOk <- checkPostCloneForClass FullCargo srcDir
+        spaceOk <- checkPostCloneForClass (if isStorytoldCraftApp pn then FullCargoGitVendor else FullCargo) srcDir
         case spaceOk of
           Left err -> pure (Left err)
           Right () -> do
@@ -319,18 +360,30 @@ buildCargoCratesTarball
                     tomlBodies <- collectCargoTomlBodies lockRoot
                     let ebuildBody =
                           stripWindowsOnlyGitCrates pn lockBody tomlBodies ebuildBody0
-                    case if cargoSrc == CargoGitTag then gitCratesConflict key pv ebuildBody else Nothing of
+                        craftApp = isStorytoldCraftApp pn
+                    -- Craft apps write no GIT_CRATES, so their literal is not checked.
+                    case if cargoSrc == CargoGitTag && not craftApp then gitCratesConflict key pv ebuildBody else Nothing of
                       Just err -> pure (Left err)
                       Nothing -> do
-                        packed <-
+                        let vendorStep
+                              | craftApp = do
+                                  cgpOnVendorStart progress
+                                  coVendorGit ops lockRoot stageDir
+                              | otherwise = pure (Right ())
+                        packed0 <-
                           coPackCrates
                             ops
+                            vendorStep
                             (cgpOnStageCrate progress)
                             (cgpOnPackStart progress)
                             lockRoot
                             distDir
                             stageDir
                             outPath
+                        packed <- case packed0 of
+                          Right ()
+                            | craftApp -> coCheckVendored ops lockRoot stageDir
+                          _ -> pure packed0
                         case packed of
                           Left err -> pure (Left err)
                           Right () -> do
@@ -629,6 +682,33 @@ packCratesTarball ::
 packCratesTarball threads slot run =
   packCratesTarballWith threads threads slot run (\_ -> pure ()) (pure ())
 
+-- | Like 'packCratesTarballWith', running @preArchive@ after staging and
+-- before the archive. A 'Left' from it stops the pack with that error.
+packCratesTarballVendoring ::
+  Int ->
+  Int ->
+  PackSlot ->
+  CommandRunner ->
+  IO (Either Text ()) ->
+  (Int -> IO ()) ->
+  IO () ->
+  FilePath ->
+  FilePath ->
+  FilePath ->
+  FilePath ->
+  IO (Either Text ())
+packCratesTarballVendoring jobs threads slot run preArchive onStage onArchiveStart lockRoot distDir stageDir outPath = do
+  let lockPath = lockRoot </> "Cargo.lock"
+  hasLock <- doesFileExist lockPath
+  if not hasLock
+    then pure $ Left ("cargo crates pack failed: Cargo.lock not found at " <> T.pack lockPath)
+    else do
+      body <- TIO.readFile lockPath
+      case parseRegistryPackages body of
+        Left err -> pure $ Left ("cargo crates pack failed: " <> err)
+        Right pkgs ->
+          stageAndArchive jobs threads slot run preArchive onStage onArchiveStart pkgs distDir stageDir outPath
+
 -- | Like 'packCratesTarball' with a staging-count hook and an archive-start hook.
 -- The staging hook runs once, with the registry crate count, and only when
 -- that count is at least 1.
@@ -644,23 +724,15 @@ packCratesTarballWith ::
   FilePath ->
   FilePath ->
   IO (Either Text ())
-packCratesTarballWith jobs threads slot run onStage onArchiveStart lockRoot distDir stageDir outPath = do
-  let lockPath = lockRoot </> "Cargo.lock"
-  hasLock <- doesFileExist lockPath
-  if not hasLock
-    then pure $ Left ("cargo crates pack failed: Cargo.lock not found at " <> T.pack lockPath)
-    else do
-      body <- TIO.readFile lockPath
-      case parseRegistryPackages body of
-        Left err -> pure $ Left ("cargo crates pack failed: " <> err)
-        Right pkgs ->
-          stageAndArchive jobs threads slot run onStage onArchiveStart pkgs distDir stageDir outPath
+packCratesTarballWith jobs threads slot run =
+  packCratesTarballVendoring jobs threads slot run (pure (Right ()))
 
 stageAndArchive ::
   Int ->
   Int ->
   PackSlot ->
   CommandRunner ->
+  IO (Either Text ()) ->
   (Int -> IO ()) ->
   IO () ->
   [RegistryPackage] ->
@@ -668,7 +740,7 @@ stageAndArchive ::
   FilePath ->
   FilePath ->
   IO (Either Text ())
-stageAndArchive jobs threads slot run onStage onArchiveStart pkgs distDir stageDir outPath = do
+stageAndArchive jobs threads slot run preArchive onStage onArchiveStart pkgs distDir stageDir outPath = do
   let gentooDir = stageDir </> "cargo_home" </> "gentoo"
       errDir = takeDirectory stageDir </> "crate-errors"
       unitDir = takeDirectory (takeDirectory stageDir)
@@ -702,8 +774,12 @@ stageAndArchive jobs threads slot run onStage onArchiveStart pkgs distDir stageD
                 [] -> archiveStaged
   where
     archiveStaged = do
-      onArchiveStart
-      createArchiveAtomic threads slot run stageDir outPath
+      prepared <- preArchive
+      case prepared of
+        Left err -> pure (Left err)
+        Right () -> do
+          onArchiveStart
+          createArchiveAtomic threads slot run stageDir outPath
 
 -- | One lock-listed crate that is not in the distdir. Lock order is the
 -- traversal order of 'stageAndArchive'.

@@ -56,8 +56,9 @@ module Update.EbuildEdit
     ensureCargoAssetsSrcUri,
     ensureCargoAssetsSrcUriFor,
     ensureCargoAssetsSrcUriForHost,
-    ensureStorytoldPatchPinHook,
-    storytoldPatchPinPackageNames,
+    ensureStorytoldGitSourcesHook,
+    storytoldCraftAppNames,
+    isStorytoldCraftApp,
     stripWindowsOnlyGitCrates,
     gitCratesConflict,
     hasCleanCratesIoSourceLine,
@@ -76,11 +77,8 @@ where
 import Control.Applicative ((<|>))
 import Data.Char (isAlpha, isAlphaNum, isDigit, isSpace)
 import Data.List (dropWhileEnd)
-import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Maybe qualified as Maybe
-import Data.Set (Set)
-import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Overlay.Version (EbuildVersion (..), renderPV, samePV)
@@ -92,17 +90,12 @@ import Update.Cargo.Msrv
     rustMinVerTooLow,
     windowsOnlyDepNames,
   )
-import Update.Hardcoded (hardcodedPolicies)
+import Update.Hardcoded (isStorytoldCraftApp, storytoldCraftAppNames)
 import Update.Manifest.Dist (exactDistSHA512, manifestHasExactDist)
 import Update.TextUtil (stripSurroundingQuotes)
 import Update.Types
   ( CargoSource (..),
-    EcosystemSpec (..),
     PackageKey,
-    PackagePolicy (..),
-    UpdateSource (..),
-    UpdateTechnique (..),
-    splitPackageKey,
   )
 
 -- | GitHub owner/repo for assets-repository SRC_URI (from @assets-path@ origin).
@@ -584,7 +577,7 @@ ensureCargoAssetsSrcUri :: Text -> Text -> Text
 ensureCargoAssetsSrcUri = ensureCargoAssetsSrcUriHost defaultAssetsHost
 
 ensureCargoAssetsSrcUriHost :: AssetsHost -> Text -> Text -> Text
-ensureCargoAssetsSrcUriHost host pn content
+ensureCargoAssetsSrcUriHost host pn content0
   -- Already in clean single-line source + crates form: only parameterize.
   -- Extra companion SRC_URI+= lines (V8 snapshot, GCS clang, git-crate URIs)
   -- are part of the assignment block; skip rewrite when the primary+crates
@@ -592,7 +585,7 @@ ensureCargoAssetsSrcUriHost host pn content
   | hasCratesAssetsSrcUriFor host content
       && hasCleanGithubSourceLineFor host content
       && not (hasListEraCargoDeps content) =
-      ensureGitCrateSrcUri (parameterizeAssetsSrcUriFor host pn content)
+      ensureGitCrateSrcUri pn (parameterizeAssetsSrcUriFor host pn content)
   | otherwise =
       let (pre, oldBlock, post) = splitSrcUriAssignment (T.lines content)
           mSource = extractGithubSourceArchiveUriFor host content
@@ -600,15 +593,23 @@ ensureCargoAssetsSrcUriHost host pn content
             Just uri -> "SRC_URI=\"" <> uri <> "\""
             Nothing -> "SRC_URI=\"\""
           cratesLine = cargoCratesSrcUriLineFor host pn
-          extras = extraCargoSrcUriLines host pn (hasListEraCargoDeps content) oldBlock
+          dropCrateUris = hasListEraCargoDeps content || isStorytoldCraftApp pn
+          extras = extraCargoSrcUriLines host pn dropCrateUris oldBlock
           rebuilt = T.unlines (pre <> [sourceLine, cratesLine] <> extras <> post)
-       in ensureGitCrateSrcUri (parameterizeAssetsSrcUriFor host pn rebuilt)
+       in ensureGitCrateSrcUri pn (parameterizeAssetsSrcUriFor host pn rebuilt)
+  where
+    content
+      | isStorytoldCraftApp pn = stripCraftGitCrates content0
+      | otherwise = content0
 
 -- | Empty @CRATES@ plus a @GIT_CRATES@ block needs @${CARGO_CRATE_URIS}@ so
 -- cargo.eclass fetches the git archive tarballs. A donor that already has the
 -- clean source and crates-tarball lines does not otherwise grow that line.
-ensureGitCrateSrcUri :: Text -> Text
-ensureGitCrateSrcUri content
+-- Storytold craft apps take git crates from the crates tarball instead, so
+-- they never gain the line.
+ensureGitCrateSrcUri :: Text -> Text -> Text
+ensureGitCrateSrcUri pn content
+  | isStorytoldCraftApp pn = content
   | hasListEraCargoDeps content = content
   | not (hasGitCratesDecl content) = content
   | "CARGO_CRATE_URIS" `T.isInfixOf` content = content
@@ -633,38 +634,67 @@ hasGitCratesDecl content =
     )
     (T.lines content)
 
--- | Package names of Cargo GitTag policies whose GitHub owner is @storytold@.
-storytoldPatchPinPackageNames :: Set Text
-storytoldPatchPinPackageNames =
-  Set.fromList
-    [ pn
-    | (key, policy) <- Map.toList hardcodedPolicies,
-      GitHub {ghOwner = "storytold"} <- [policySource policy],
-      DepsAndAssets Cargo {cargoSource = CargoGitTag} <- [policyTechnique policy],
-      Just (_, pn) <- [splitPackageKey key]
-    ]
+-- | Remove the @GIT_CRATES@ declaration and any @SRC_URI+=" ${CARGO_CRATE_URIS}"@
+-- line. One blank line that followed the declaration goes with it.
+stripCraftGitCrates :: Text -> Text
+stripCraftGitCrates content =
+  let lns = filter (not . isGitCrateUriLine) (T.lines content)
+      stripped = dropGitCratesDecl lns
+   in if stripped == T.lines content then content else T.unlines stripped
+  where
+    isGitCrateUriLine ln =
+      T.filter (not . isSpace) ln == "SRC_URI+=\"${CARGO_CRATE_URIS}\""
+    dropGitCratesDecl lns =
+      case break isGitCratesStart lns of
+        (_, []) -> lns
+        (pre, first : rest0) ->
+          let rest1 = dropDeclBody first rest0
+              rest2 = case (reverse pre, rest1) of
+                (prev : _, next : more)
+                  | T.null (T.strip prev) && T.null (T.strip next) -> more
+                _ -> rest1
+           in pre <> rest2
+    dropDeclBody first rest =
+      case T.uncons (rhs first) of
+        Just ('(', _)
+          | ")" `T.isSuffixOf` rhs first -> rest
+          | otherwise -> drop 1 (dropWhile ((/= ")") . T.strip) rest)
+        Just (q, body)
+          | q == '"' || q == '\'', T.singleton q `T.isInfixOf` body -> rest
+          | q == '"' || q == '\'' -> drop 1 (dropWhile (not . closesQuote) rest)
+        _ -> rest
+    rhs ln = T.strip (T.drop 1 (T.dropWhile (/= '=') ln))
+    closesQuote ln =
+      let t = T.stripEnd ln
+       in not (T.null t) && (T.last t == '"' || T.last t == '\'')
 
--- | Eclass helper a Storytold @src_prepare@ calls after @default@.
+-- | Eclass helper a Storytold craft @src_prepare@ calls after @default@.
+gitSourcesHookCall :: Text
+gitSourcesHookCall = "mndz-cargo_git_sources"
+
+-- | Helper older craft ebuilds call; replaced by 'gitSourcesHookCall'.
 patchPinHookCall :: Text
 patchPinHookCall = "mndz-cargo_rewrite_patch_git_pins"
 
 mndzCargoEclass :: Text
 mndzCargoEclass = "mndz-cargo"
 
--- | Keep a Storytold GitTag ebuild that declares @GIT_CRATES@ calling the
--- patch-pin helper. Other packages, and Storytold ebuilds with no
--- @GIT_CRATES@ declaration, are returned unchanged. A declared @GIT_CRATES@
--- whose @inherit@ line has no @cargo@ token, or whose @src_prepare@ has no
--- @default@ call, is an error and does not rewrite the body.
-ensureStorytoldPatchPinHook :: Text -> Text -> Either Text Text
-ensureStorytoldPatchPinHook pn content
-  | pn `Set.notMember` storytoldPatchPinPackageNames = Right content
-  | not (hasGitCratesDecl content) = Right content
+-- | Make a Storytold craft ebuild inherit @mndz-cargo@ after @cargo@ and call
+-- 'gitSourcesHookCall' right after @default@ in @src_prepare@, replacing any
+-- 'patchPinHookCall'. Other packages are returned unchanged, and so is a craft
+-- ebuild that declares no @GIT_CRATES@ and calls neither hook, since its lock
+-- has no git package to vendor. An @inherit@ line with no @cargo@ token, or a
+-- @src_prepare@ with no @default@ call, is an error and does not rewrite the
+-- body. Run it before the @SRC_URI@ rewrite strips @GIT_CRATES@.
+ensureStorytoldGitSourcesHook :: Text -> Text -> Either Text Text
+ensureStorytoldGitSourcesHook pn content
+  | not (isStorytoldCraftApp pn) = Right content
+  | not (hasGitCratesDecl content || any isAnyHookCall (T.lines content)) = Right content
   | otherwise =
       case ensureMndzCargoInherit (T.lines content) of
         Left err -> Left err
         Right inherited ->
-          case ensurePatchPinPrepare inherited of
+          case ensureGitSourcesPrepare inherited of
             Left err -> Left err
             Right prepared ->
               Right
@@ -676,7 +706,7 @@ ensureStorytoldPatchPinHook pn content
 ensureMndzCargoInherit :: [Text] -> Either Text [Text]
 ensureMndzCargoInherit lns =
   case break isCargoInheritLine lns of
-    (_, []) -> Left "cannot insert the patch-pin hook: the inherit line has no cargo token"
+    (_, []) -> Left "cannot insert the git-sources hook: the inherit line has no cargo token"
     (pre, line : post) ->
       Right (pre <> [rewriteInheritLine line] <> post)
 
@@ -701,21 +731,27 @@ insertMndzCargo toks = go (filter (/= mndzCargoEclass) toks)
       | t == "cargo" = t : mndzCargoEclass : ts
       | otherwise = t : go ts
 
-ensurePatchPinPrepare :: [Text] -> Either Text [Text]
-ensurePatchPinPrepare lns =
+ensureGitSourcesPrepare :: [Text] -> Either Text [Text]
+ensureGitSourcesPrepare lns =
   case findSrcPrepare lns of
     Nothing -> Right (insertPreparePhase lns)
     Just start ->
       case functionEnd lns start of
         Nothing ->
-          Left "cannot insert the patch-pin hook: src_prepare is not closed"
+          Left "cannot insert the git-sources hook: src_prepare is not closed"
         Just end ->
-          case firstDefault (drop (start + 1) (take end lns)) of
-            Nothing ->
-              Left "cannot insert the patch-pin hook: src_prepare has no default call"
-            Just rel ->
-              let defaultIdx = start + 1 + rel
-               in Right (insertHookAfter defaultIdx lns)
+          let (before, rest) = splitAt (start + 1) lns
+              (body, after) = splitAt (end - start - 1) rest
+           in case firstDefault body of
+                Nothing ->
+                  Left "cannot insert the git-sources hook: src_prepare has no default call"
+                Just rel ->
+                  let (upTo, beyond) = splitAt (rel + 1) body
+                      body' =
+                        filter (not . isAnyHookCall) upTo
+                          <> ["\t" <> gitSourcesHookCall]
+                          <> filter (not . isAnyHookCall) beyond
+                   in Right (before <> body' <> after)
 
 findSrcPrepare :: [Text] -> Maybe Int
 findSrcPrepare = go 0
@@ -754,19 +790,10 @@ isDefaultCall ln =
     "default" : _ -> True
     _ -> False
 
-insertHookAfter :: Int -> [Text] -> [Text]
-insertHookAfter defaultIdx lns =
-  case drop (defaultIdx + 1) lns of
-    next : _
-      | isHookCall next -> lns
-    _ ->
-      let (pre, post) = splitAt (defaultIdx + 1) lns
-       in pre <> ["\t" <> patchPinHookCall] <> post
-
-isHookCall :: Text -> Bool
-isHookCall ln =
+isAnyHookCall :: Text -> Bool
+isAnyHookCall ln =
   case T.words ln of
-    call : _ -> call == patchPinHookCall
+    call : _ -> call == gitSourcesHookCall || call == patchPinHookCall
     _ -> False
 
 insertPreparePhase :: [Text] -> [Text]
@@ -775,7 +802,7 @@ insertPreparePhase lns =
       block =
         [ "src_prepare() {",
           "\tdefault",
-          "\t" <> patchPinHookCall,
+          "\t" <> gitSourcesHookCall,
           "}"
         ]
       trimmed = dropWhileEnd T.null pre

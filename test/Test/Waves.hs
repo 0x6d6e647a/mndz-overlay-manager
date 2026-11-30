@@ -567,15 +567,17 @@ testProviderHardFailCascade =
     let overlay = tmp </> "ov"
         assets = tmp </> "assets"
         dist = tmp </> "dist"
-        pdfDir = overlay </> "app-text" </> "pdfcraft"
-        pdfPath = pdfDir </> "pdfcraft-0.21.1.ebuild"
-        pdfKey = PackageKey "app-text/pdfcraft"
+        -- A non-craft Cargo GitTag package whose lock pins one crate name at
+        -- several commits (Storytold craft apps are exempt from this check).
+        pdfDir = overlay </> "dev-util" </> "hk"
+        pdfPath = pdfDir </> "hk-0.21.1.ebuild"
+        pdfKey = PackageKey "dev-util/hk"
         pdfLatest = parseEbuildVersion "0.22.0"
     bunPath <- seedBunBin overlay "1.1.0"
     ralphPath <- seedRalph overlay
     createDirectoryIfMissing True pdfDir
     let fixture = "test/fixtures/storytold-git-pins"
-    TIO.readFile (fixture </> "pdfcraft-0.21.1.ebuild") >>= TIO.writeFile pdfPath
+    TIO.writeFile pdfPath "EAPI=8\nKEYWORDS=\"~amd64 ~arm64\"\n"
     pdfLock <- TIO.readFile (fixture </> "pdfcraft-0.22.0.lock")
     initGitDir assets
     createDirectoryIfMissing True dist
@@ -584,7 +586,7 @@ testProviderHardFailCascade =
             then pure (Left "bun-bin manifest failed")
             else fakeEbuildRun pkgDir name
         (_, baseEbuilds) = mkEntries bunPath ralphPath
-        ebuilds = Ebuild "app-text" "pdfcraft" "0.21.1" pdfPath : baseEbuilds
+        ebuilds = Ebuild "dev-util" "hk" "0.21.1" pdfPath : baseEbuilds
         entries = groupNewest ebuilds
     deps0 <-
       baseSpine overlay assets dist cleanGit releaseMissing 2 preflightNoDocker
@@ -596,13 +598,13 @@ testProviderHardFailCascade =
             { usdEbuildRunner = \key ->
                 if key == pdfKey then \_ _ -> fail "rejected Cargo work reached Manifest" else failBunManifest,
               usdFetcher = \src -> case src of
-                GitHub "storytold" "pdfcraft" _ -> pure (Right pdfLatest)
+                GitHub "jdx" "hk" _ -> pure (Right pdfLatest)
                 _ -> usdFetcher deps0 src,
               usdFetchCargoLock = \_ _ _ _ -> pure (Right (T.replicate 40 "a", pdfLock)),
               usdDepsPlanOps =
                 ops
                   { dpoListVersions = \src -> case src of
-                      GitHub "storytold" "pdfcraft" _ -> pure (Right [pdfLatest])
+                      GitHub "jdx" "hk" _ -> pure (Right [pdfLatest])
                       _ -> dpoListVersions ops src,
                     dpoFetchCargoToml = \_ _ _ _ _ -> pure (CargoTomlBody "[package]\nrust-version = \"1.85.0\"\n")
                   }
@@ -628,8 +630,8 @@ testProviderHardFailCascade =
             assertTrue "ralph names bun-bin" ("dev-lang/bun-bin" `T.isInfixOf` msg)
           [] -> assertFailure "expected ralph cascade hard-fail"
         case [m | ApplyHardFail k m False False <- outs, k == pdfKey] of
-          [msg] -> assertTrue "pdfcraft rejected independently" ("craft-cms" `T.isInfixOf` msg)
-          _ -> assertFailure "expected one pdfcraft lock rejection"
+          [msg] -> assertTrue "hk rejected independently" ("craft-cms" `T.isInfixOf` msg)
+          _ -> assertFailure "expected one hk lock rejection"
         still <- doesFileExist ralphPath
         assertTrue "ralph not mutated" still
 
@@ -2768,6 +2770,7 @@ testCargoLockPreflight =
     let fixture = "test/fixtures/storytold-git-pins"
     TIO.readFile (fixture </> "pdfcraft-0.21.1.ebuild") >>= TIO.writeFile ebuildPath
     conflict <- TIO.readFile (fixture </> "pdfcraft-0.22.0.lock")
+    initGitDir assets
     base <- baseSpine overlay assets dist cleanGit release 2 preflightNoDocker
     let ops = usdDepsPlanOps base
         rustLimits = (dualArchGoCeilings (Just "1.95.0") (Just "1.95.0")) {rcAtom = "dev-lang/rust|rust-bin"}
@@ -2789,23 +2792,54 @@ testCargoLockPreflight =
               usdPushOverlay = const (noCall "push"),
               usdHeldRoot = held
             }
+        classified = release {roGetReleaseByTag = \_ _ _ -> pure (Left "classified after provisional lock")}
         exercise expected resolved = do
           requests <- newIORef ([] :: [(T.Text, T.Text, T.Text, FilePath)])
           let fetch owner repo tag path = do
                 modifyIORef' requests ((owner, repo, tag, path) :)
                 pure resolved
-          result <- runUpdatePhases deps {usdFetchCargoLock = fetch} entries ebuilds entries
+              -- A craft app that passes preflight stops at reuse classification.
+              craftDeps =
+                deps
+                  { usdFetchCargoLock = fetch,
+                    usdReleaseOps = classified,
+                    usdMkReleaseOps = const (pure classified)
+                  }
+          result <- runUpdatePhases craftDeps entries ebuilds entries
           case result of
             Right UpdateSpineResult {usrOutcomes = [ApplyHardFail key reason False False]} -> do
               assertEq "package" (PackageKey "app-text/pdfcraft") key
               assertTrue (T.unpack reason) (expected `T.isInfixOf` reason)
-            other -> assertFailure ("expected one pre-admission failure, got " <> show other)
+            other -> assertFailure ("expected one hard failure, got " <> show other)
           assertEq "selected tag and policy lock root" [("storytold", "pdfcraft", "v0.22.0", "Cargo.lock")] =<< readIORef requests
           assertEq "no held entries" False =<< doesDirectoryExist held
         commit = T.replicate 40 "a"
-    exercise "winprint [" (Right (commit, conflict))
+    -- Multi-revision craft releases proceed: the lock is still fetched and
+    -- parsed, but distinct commits of one crate name are not rejected.
+    exercise "classified after provisional lock" (Right (commit, conflict))
     exercise "@v0.22.0:Cargo.lock: offline" (Left "offline")
     exercise "@v0.22.0:Cargo.lock: invalid Cargo.lock" (Right (commit, "{"))
+
+    -- A non-craft lock conflict still fails before clone or container admission.
+    let hkDir = overlay </> "dev-util" </> "hk"
+        hkPath = hkDir </> "hk-0.21.1.ebuild"
+        hkEbuilds = [Ebuild "dev-util" "hk" "0.21.1" hkPath]
+        hkEntries = groupNewest hkEbuilds
+        hkDeps =
+          deps
+            { usdFetchCargoLock = \owner repo tag path -> do
+                assertEq "hk lock" ("jdx", "hk", "v0.22.0", "Cargo.lock") (owner, repo, tag, path)
+                pure (Right (commit, conflict))
+            }
+    createDirectoryIfMissing True hkDir
+    TIO.writeFile hkPath "EAPI=8\nKEYWORDS=\"~amd64 ~arm64\"\n"
+    hk <- runUpdatePhases hkDeps hkEntries hkEbuilds hkEntries
+    case hk of
+      Right UpdateSpineResult {usrOutcomes = [ApplyHardFail key reason False False]} -> do
+        assertEq "hk package" (PackageKey "dev-util/hk") key
+        assertTrue (T.unpack reason) ("GIT_CRATES supports one checkout per crate name" `T.isInfixOf` reason)
+        assertTrue (T.unpack reason) ("winprint [" `T.isInfixOf` reason)
+      other -> assertFailure ("expected hk to fail preflight, got " <> show other)
 
     let codexDir = overlay </> "dev-util" </> "codex"
         codexPath = codexDir </> "codex-0.21.1.ebuild"
@@ -2822,7 +2856,6 @@ testCargoLockPreflight =
             }
     createDirectoryIfMissing True codexDir
     TIO.writeFile codexPath "EAPI=8\nKEYWORDS=\"~amd64 ~arm64\"\n"
-    initGitDir assets
     codex <- runUpdatePhases codexDeps codexEntries codexEbuilds codexEntries
     case codex of
       Right UpdateSpineResult {usrOutcomes = [ApplyHardFail key reason False False]} -> do

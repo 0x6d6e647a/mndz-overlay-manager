@@ -221,6 +221,7 @@ isFull u = case cpuClass u of
   GitMvFetch -> False
   FullGo -> True
   FullCargo -> True
+  FullCargoGitVendor -> True
   FullNpmBun -> True
   FullSbcl -> True
   FullUv -> True

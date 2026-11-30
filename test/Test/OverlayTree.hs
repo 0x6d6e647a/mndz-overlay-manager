@@ -185,6 +185,8 @@ nonEbuildAllowlist =
     "src/Update/Assets/Verify.hs",
     "src/Update/Bun/Cache.hs",
     "src/Update/Cargo/Crates.hs",
+    -- Throwaway projects and vendor output under the unit work directory.
+    "src/Update/Cargo/GitVendor.hs",
     "src/Update/Cargo/Msrv.hs",
     "src/Update/DiskSpace.hs",
     "src/Update/Distfiles.hs",

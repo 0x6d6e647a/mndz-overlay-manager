@@ -11,6 +11,7 @@ module Update.DiskSpace
     safetyMarginBytes,
     factorGoFull,
     factorCargo,
+    factorCargoGitVendor,
     factorNpmBun,
     factorSbcl,
     factorUv,
@@ -19,6 +20,7 @@ module Update.DiskSpace
     factorDistDirFetch,
     floorGoTemp,
     floorCargoTemp,
+    floorCargoGitVendorTemp,
     floorNpmBunTemp,
     floorSbclTemp,
     floorUvTemp,
@@ -30,6 +32,7 @@ module Update.DiskSpace
     MaterializeClass (..),
     materializeClassForEcosystem,
     materializeClassFull,
+    materializeClassFullFor,
 
     -- * Pure estimates
     estimateNeedBytes,
@@ -130,9 +133,11 @@ import System.Posix.Files
   )
 import System.Posix.Types (DeviceID)
 import Update.DiskSpace.StatVfs (freeBytesStatvfs)
+import Update.Hardcoded (isStorytoldCraftApp)
 import Update.Types
   ( EcosystemSpec (..),
     PackageKey (..),
+    splitPackageKey,
   )
 
 ------------------------------------------------------------------------
@@ -148,6 +153,12 @@ factorGoFull = 5
 
 factorCargo :: Rational
 factorCargo = 12
+
+-- | 'factorCargo' plus the transient @cargo vendor@ copy of the staged
+-- registry crates (design R1). Measured on designcraft 0.21.1: 654,475,038
+-- bytes of staged crates for a 50,580,748-byte crates tarball, 12.9x.
+factorCargoGitVendor :: Rational
+factorCargoGitVendor = factorCargo + 13
 
 factorNpmBun :: Rational
 factorNpmBun = 4
@@ -173,6 +184,10 @@ floorGoTemp = 3 * giB
 
 floorCargoTemp :: Integer
 floorCargoTemp = (3 * giB) `div` 2
+
+-- | 'floorCargoTemp' plus one staged-crates copy for git vendoring.
+floorCargoGitVendorTemp :: Integer
+floorCargoGitVendorTemp = floorCargoTemp + giB
 
 floorNpmBunTemp :: Integer
 floorNpmBunTemp = (3 * giB) `div` 2
@@ -204,6 +219,9 @@ giB = 1024 * 1024 * 1024
 data MaterializeClass
   = FullGo
   | FullCargo
+  | -- | Full-path Cargo for a Storytold craft app, which also vendors git
+    -- crates (a transient copy of the staged registry crates).
+    FullCargoGitVendor
   | FullNpmBun
   | FullSbcl
   | FullUv
@@ -227,6 +245,13 @@ materializeClassForEcosystem eco =
 materializeClassFull :: EcosystemSpec -> MaterializeClass
 materializeClassFull = materializeClassForEcosystem
 
+-- | Full-path class for one package: Storytold craft apps vendor git crates.
+materializeClassFullFor :: PackageKey -> EcosystemSpec -> MaterializeClass
+materializeClassFullFor key eco =
+  case (materializeClassFull eco, splitPackageKey key) of
+    (FullCargo, Just (_, pn)) | isStorytoldCraftApp pn -> FullCargoGitVendor
+    (cls, _) -> cls
+
 ------------------------------------------------------------------------
 -- Pure estimates
 ------------------------------------------------------------------------
@@ -243,6 +268,7 @@ factorFor :: MaterializeClass -> Rational
 factorFor = \case
   FullGo -> factorGoFull
   FullCargo -> factorCargo
+  FullCargoGitVendor -> factorCargoGitVendor
   FullNpmBun -> factorNpmBun
   FullSbcl -> factorSbcl
   FullUv -> factorUv
@@ -254,6 +280,7 @@ floorFor :: MaterializeClass -> Integer
 floorFor = \case
   FullGo -> floorGoTemp
   FullCargo -> floorCargoTemp
+  FullCargoGitVendor -> floorCargoGitVendorTemp
   FullNpmBun -> floorNpmBunTemp
   FullSbcl -> floorSbclTemp
   FullUv -> floorUvTemp
@@ -342,6 +369,7 @@ lookupManifestBaselineForClass content cls =
   case cls of
     FullGo -> lookupManifestBaselineBySuffix content "-vendor.tar.xz"
     FullCargo -> lookupManifestBaselineBySuffix content "-crates.tar.xz"
+    FullCargoGitVendor -> lookupManifestBaselineBySuffix content "-crates.tar.xz"
     FullNpmBun -> lookupManifestBaselineBySuffix content "-deps.tar.xz"
     FullSbcl -> lookupManifestBaselineBySuffix content "-deps.tar.xz"
     FullUv -> lookupManifestBaselineBySuffix content "-deps.tar.xz"
@@ -1156,6 +1184,7 @@ postCloneRemainingEstimate cls =
   -- (manager-owned pack), so budget ~2× the floor body after clone.
   case cls of
     FullCargo -> 2 * floorCargoTemp + safetyMarginBytes
+    FullCargoGitVendor -> 2 * floorCargoTemp + giB + safetyMarginBytes
     FullUv -> floorUvTemp + safetyMarginBytes
     FullPdm -> floorPdmTemp + safetyMarginBytes
     FullGo -> floorFor cls + safetyMarginBytes

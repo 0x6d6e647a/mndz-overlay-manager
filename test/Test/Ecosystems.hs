@@ -231,6 +231,7 @@ unitTests =
           testCase "GitTag generated conflict stops before pack and uses pinned commit" testCargoLiteralStopsPack,
           testCase "Codex filters a target-only conflict before validation" testCargoLiteralCodexFilter,
           testCase "buildCargoCratesTarball success + progress" testCargoBuilderSuccess,
+          testCase "buildCargoCratesTarball vendors git crates for craft apps only" testCargoBuilderCraftVendoring,
           testCase "clone harvest ignores benches and xtask" testCargoCloneHarvestIgnoresBenches,
           testCase "registry harvest raises build floor" testCargoRegistryHarvestRaisesFloor,
           testCase "buildCargoCratesTarball clone failure" testCargoBuilderCloneFail,
@@ -898,6 +899,7 @@ noopCargoProgress =
       cgpOnPycargoStart = pure (),
       cgpOnPycargoDone = pure (),
       cgpOnStageCrate = \_ -> pure (),
+      cgpOnVendorStart = pure (),
       cgpOnPackStart = pure (),
       cgpOnPackDone = pure ()
     }
@@ -1313,14 +1315,16 @@ fakeCargoSuccessOps =
         -- Simulate inplace ebuild update; pack step writes the tarball.
         TIO.writeFile ebuildPath (donorEbuild <> "\n# pycargoebuild\n")
         pure (Right ()),
-      coPackCrates = \_onStage onArchive _lock _dist _stage outPath -> do
+      coPackCrates = \_preArchive _onStage onArchive _lock _dist _stage outPath -> do
         onArchive
         writeFile outPath "crates-tarball"
         pure (Right ()),
       coCloneRecursiveSubmodules = \_ _ _ ->
         pure (Left "rusty_v8 clone should not run"),
       coPackTree = \_ _ ->
-        pure (Left "rusty_v8 pack should not run")
+        pure (Left "rusty_v8 pack should not run"),
+      coVendorGit = \_ _ -> pure (Right ()),
+      coCheckVendored = \_ _ -> pure (Right ())
     }
 
 testCargoBuilderSuccess :: IO ()
@@ -1336,6 +1340,7 @@ testCargoBuilderSuccess =
               cgpOnPycargoDone = logEv "pycargo-done",
               cgpOnStageCrate = \n ->
                 logEv ("stage-" <> T.pack (show n)),
+              cgpOnVendorStart = logEv "vendor-start",
               cgpOnPackStart = logEv "pack-start",
               cgpOnPackDone = logEv "pack-done"
             }
@@ -1401,6 +1406,96 @@ testCargoBuilderSuccess =
           outDir
           "pkg-0.1.0-crates-noop.tar.xz"
 
+-- | A Storytold craft app vendors between staging and the archive, then runs
+-- the offline check; any other package does neither.
+testCargoBuilderCraftVendoring :: IO ()
+testCargoBuilderCraftVendoring = do
+  forM_ [("cadcraft", "media-gfx/cadcraft", True), ("pkg", "test/pkg", False)] $ \(pn, key, craft) ->
+    withSystemTempDirectory "mndz-cargo-vendor-" $ \outDir -> do
+      events <- newIORef ([] :: [T.Text])
+      let logEv e = atomicModifyIORef' events (\es -> (e : es, ()))
+          ops =
+            fakeCargoSuccessOps
+              { coPackCrates = \preArchive _onStage onArchive _lock _dist _stage outPath -> do
+                  logEv "staged"
+                  prepared <- preArchive
+                  case prepared of
+                    Left err -> pure (Left err)
+                    Right () -> do
+                      onArchive
+                      writeFile outPath "crates-tarball"
+                      pure (Right ()),
+                coVendorGit = \_lock stage -> do
+                  logEv ("vendor " <> T.pack (takeFileName stage))
+                  pure (Right ()),
+                coCheckVendored = \_lock _stage -> do
+                  logEv "check"
+                  pure (Right ())
+              }
+          progress = noopCargoProgress {cgpOnVendorStart = logEv "vendor-start", cgpOnPackStart = logEv "pack-start"}
+      void $
+        assertRight "build"
+          =<< buildCargoCratesTarball
+            ops
+            progress
+            "storytold"
+            pn
+            "v"
+            "0.1.0"
+            Nothing
+            Nothing
+            CargoGitTag
+            donorEbuild
+            Nothing
+            False
+            (PackageKey key)
+            Nothing
+            pn
+            outDir
+            outDir
+            (T.unpack pn <> "-0.1.0-crates.tar.xz")
+      evs <- reverse <$> readIORef events
+      assertEq
+        (T.unpack pn <> " pack order")
+        ( if craft
+            then ["staged", "vendor-start", "vendor stage", "pack-start", "check"]
+            else ["staged", "pack-start"]
+        )
+        evs
+  -- A vendor or check failure fails the build with its message.
+  forM_
+    [ ( fakeCargoSuccessOps {coPackCrates = \pre _ _ _ _ _ _ -> pre, coVendorGit = \_ _ -> pure (Left "cargo git vendor failed: x")},
+        "cargo git vendor failed: x"
+      ),
+      ( fakeCargoSuccessOps {coCheckVendored = \_ _ -> pure (Left "cargo offline resolve of vendored git sources failed: y")},
+        "cargo offline resolve of vendored git sources failed: y"
+      )
+    ]
+    $ \(ops, expected) ->
+      withSystemTempDirectory "mndz-cargo-vendor-" $ \outDir -> do
+        result <-
+          buildCargoCratesTarball
+            ops
+            noopCargoProgress
+            "storytold"
+            "cadcraft"
+            "v"
+            "0.1.0"
+            Nothing
+            Nothing
+            CargoGitTag
+            donorEbuild
+            Nothing
+            False
+            (PackageKey "media-gfx/cadcraft")
+            Nothing
+            "cadcraft"
+            outDir
+            outDir
+            "cadcraft-0.1.0-crates.tar.xz"
+        err <- assertLeft "build fails" (crTarballPath <$> result)
+        assertEq "error" expected err
+
 testCargoCloneHarvestIgnoresBenches :: IO ()
 testCargoCloneHarvestIgnoresBenches =
   withSystemTempDirectory "mndz-cargo-hclone-" $ \outDir -> do
@@ -1465,7 +1560,7 @@ testCargoRegistryHarvestRaisesFloor =
                   (dest </> "Cargo.toml")
                   "[package]\nname = \"pkg\"\nrust-version = \"1.91\"\n"
                 pure (Right ()),
-              coPackCrates = \_onStage onArchive _lock _dist stage outPath -> do
+              coPackCrates = \_preArchive _onStage onArchive _lock _dist stage outPath -> do
                 let gentoo = stage </> "cargo_home" </> "gentoo" </> "kdl-6.7.1"
                 createDirectoryIfMissing True gentoo
                 TIO.writeFile
@@ -1507,9 +1602,11 @@ testCargoBuilderCloneFail = withSystemTempDirectory "mndz-eco-tmp-" $ \tmp -> do
             coFetchUnpackCrate = \_ _ _ _ -> pure (Left "should not fetch"),
             coGenerateLockfile = \_ -> pure (Left "should not generate"),
             coPycargoebuild = \_ _ _ _ -> pure (Left "should not run"),
-            coPackCrates = \_ _ _ _ _ _ -> pure (Left "should not pack"),
+            coPackCrates = \_preArchive _ _ _ _ _ _ -> pure (Left "should not pack"),
             coCloneRecursiveSubmodules = \_ _ _ -> pure (Left "should not harvest"),
-            coPackTree = \_ _ -> pure (Left "should not pack tree")
+            coPackTree = \_ _ -> pure (Left "should not pack tree"),
+            coVendorGit = \_ _ -> pure (Left "should not vendor"),
+            coCheckVendored = \_ _ -> pure (Left "should not check")
           }
   result <-
     buildCargoCratesTarball
@@ -1548,9 +1645,11 @@ testCargoBuilderMissingLock = withSystemTempDirectory "mndz-eco-tmp-" $ \tmp -> 
               atomicModifyIORef' generateCalls (\n -> (n + 1, ()))
               pure (Left "should not generate"),
             coPycargoebuild = \_ _ _ _ -> pure (Left "should not run"),
-            coPackCrates = \_ _ _ _ _ _ -> pure (Left "should not pack"),
+            coPackCrates = \_preArchive _ _ _ _ _ _ -> pure (Left "should not pack"),
             coCloneRecursiveSubmodules = \_ _ _ -> pure (Left "should not harvest"),
-            coPackTree = \_ _ -> pure (Left "should not pack tree")
+            coPackTree = \_ _ -> pure (Left "should not pack tree"),
+            coVendorGit = \_ _ -> pure (Left "should not vendor"),
+            coCheckVendored = \_ _ -> pure (Left "should not check")
           }
   result <-
     buildCargoCratesTarball
@@ -1701,7 +1800,7 @@ testGenerateLockFailureSkipsPack =
               coPycargoebuild = \_ _ _ _ -> do
                 atomicModifyIORef' pycargoCalls (\n -> (n + 1, ()))
                 pure (Left "should not run"),
-              coPackCrates = \_ _ _ _ _ _ -> do
+              coPackCrates = \_preArchive _ _ _ _ _ _ -> do
                 atomicModifyIORef' packCalls (\n -> (n + 1, ()))
                 pure (Left "should not pack")
             }
@@ -1801,7 +1900,7 @@ testCargoBuilderPycargoFail = withSystemTempDirectory "mndz-eco-tmp-" $ \tmp -> 
   let ops =
         fakeCargoSuccessOps
           { coPycargoebuild = \_ _ _ _ -> pure (Left "pycargoebuild failed: boom"),
-            coPackCrates = \_ _ _ _ _ _ -> do
+            coPackCrates = \_preArchive _ _ _ _ _ _ -> do
               atomicModifyIORef' packCalls (\n -> (n + 1, ()))
               pure (Left "should not pack after pycargo fail")
           }
@@ -1837,7 +1936,7 @@ testCargoBuilderPackFail :: IO ()
 testCargoBuilderPackFail = withSystemTempDirectory "mndz-eco-tmp-" $ \tmp -> do
   let ops =
         fakeCargoSuccessOps
-          { coPackCrates = \_ _ _ _ _ _ ->
+          { coPackCrates = \_preArchive _ _ _ _ _ _ ->
               pure (Left "cargo crates pack failed: missing registry crate serde-1.0.0.crate")
           }
   result <-
@@ -4258,6 +4357,7 @@ testCargoCratesIoLaneOps =
               cgpOnPycargoStart = logEv "pycargo-start",
               cgpOnPycargoDone = logEv "pycargo-done",
               cgpOnStageCrate = \_ -> pure (),
+              cgpOnVendorStart = pure (),
               cgpOnPackStart = logEv "pack-start",
               cgpOnPackDone = logEv "pack-done"
             }
@@ -4290,7 +4390,7 @@ testCargoCratesIoLaneOps =
                 body <- TIO.readFile ebuildPath
                 TIO.writeFile ebuildPath (body <> "\n# pycargo\n")
                 pure (Right ()),
-              coPackCrates = \_onStage onArchive _lock _dist stage outPath -> do
+              coPackCrates = \_preArchive _onStage onArchive _lock _dist stage outPath -> do
                 logEv "pack"
                 -- Staged registry crate declares rust-version 1.80.
                 let gentoo = stage </> "cargo_home" </> "gentoo" </> "hexagex-0.2.3"
@@ -4304,7 +4404,9 @@ testCargoCratesIoLaneOps =
               coCloneRecursiveSubmodules = \_ _ _ ->
                 pure (Left "rusty_v8 clone should not run"),
               coPackTree = \_ _ ->
-                pure (Left "rusty_v8 pack should not run")
+                pure (Left "rusty_v8 pack should not run"),
+              coVendorGit = \_ _ -> pure (Right ()),
+              coCheckVendored = \_ _ -> pure (Right ())
             }
     res <-
       assertRight "cratesio lane"
@@ -4362,6 +4464,7 @@ testCargoGitTagLaneOps =
               cgpOnPycargoStart = logEv "pycargo-start",
               cgpOnPycargoDone = logEv "pycargo-done",
               cgpOnStageCrate = \_ -> pure (),
+              cgpOnVendorStart = pure (),
               cgpOnPackStart = logEv "pack-start",
               cgpOnPackDone = logEv "pack-done"
             }
@@ -4595,25 +4698,24 @@ testCargoCratesIoFixtureLockPack =
       "bundled WFA2-lib C sources"
       ("biodiff-wfa2-sys-2.3.4-cf3eb92/WFA2-lib/CMakeLists.txt" `T.isInfixOf` listing)
 
+-- | The lock check names every crate with distinct locked commits. It has no
+-- package exceptions; the spine skips it for Storytold craft apps.
 testStorytoldLockConflicts :: IO ()
 testStorytoldLockConflicts = do
-  verify "app-text/pdfcraft" "pdfcraft" "0.22.0" 14 13
-  verify "app-office/deckcraft" "deckcraft" "0.19.1" 2 2
-  verify "media-video/effectcraft" "effectcraft" "0.25.1" 8 8
-  verify "app-text/pdfcraft" "pdfcraft" "0.21.1" 1 0
+  verify "pdfcraft" "0.22.0" 14
+  verify "deckcraft" "0.19.1" 2
+  verify "effectcraft" "0.25.1" 8
+  verify "pdfcraft" "0.21.1" 1
   where
-    verify key pn pv duplicateCount blockingCount = do
+    verify pn pv duplicateCount = do
       body <- TIO.readFile ("test/fixtures/storytold-git-pins" </> T.unpack (pn <> "-" <> pv <> ".lock"))
       rows <- assertRight "Cargo.lock parses" (parseGitCheckouts body)
-      let result = gitLockConflict (PackageKey key) pv rows
-      if blockingCount == (0 :: Int)
-        then assertEq "verified pair passes" Nothing result
-        else case result of
-          Nothing -> fail "expected conflicting git checkouts"
-          Just reason -> do
-            assertEq "reported names" duplicateCount (T.count " [" reason)
-            assertEq "annotated exemptions" (duplicateCount - blockingCount) (T.count "(exempt)" reason)
-            assertTrue "diagnostic includes the bug pack" ("storytold-multi-rev-git-pins.typ" `T.isInfixOf` reason)
+      case gitLockConflict (PackageKey "dev-util/hk") pv rows of
+        Nothing -> fail "expected conflicting git checkouts"
+        Just reason -> do
+          assertEq "reported names" duplicateCount (T.count " [" reason)
+          assertTrue "no exemptions" (not ("(exempt)" `T.isInfixOf` reason))
+          assertTrue "no bug pack pointer" (not ("storytold-multi-rev-git-pins" `T.isInfixOf` reason))
 
 testCargoLockSelectors :: IO ()
 testCargoLockSelectors = do
@@ -4647,7 +4749,7 @@ testCargoLiteralStopsPack =
               coPycargoebuild = \ebuildPath _ _ _ -> do
                 TIO.writeFile ebuildPath "GIT_CRATES=\"example;url;rev1 example;url;rev2\""
                 pure (Right ()),
-              coPackCrates = \_ _ _ _ _ _ -> fail "conflicting literal reached the packer"
+              coPackCrates = \_preArchive _ _ _ _ _ _ -> fail "conflicting literal reached the packer"
             }
     result <-
       buildCargoCratesTarball
@@ -4672,6 +4774,37 @@ testCargoLiteralStopsPack =
     case result of
       Left reason -> assertTrue "literal conflict identified" ("example [rev1" `T.isInfixOf` reason)
       Right _ -> fail "expected generated ebuild rejection"
+    -- Craft app donor with duplicate winprint rows: literal validation does
+    -- not reject a Storytold craft app (the rewrite drops GIT_CRATES).
+    donor <- TIO.readFile "test/fixtures/storytold-git-pins/pdfcraft-0.21.1.ebuild"
+    let craftOps =
+          fakeCargoSuccessOps
+            { coPycargoebuild = \ebuildPath _ _ _ -> do
+                TIO.writeFile ebuildPath donor
+                pure (Right ())
+            }
+    built <-
+      buildCargoCratesTarball
+        craftOps
+        noopCargoProgress
+        "storytold"
+        "pdfcraft"
+        "v"
+        "0.22.0"
+        Nothing
+        Nothing
+        CargoGitTag
+        donor
+        Nothing
+        False
+        (PackageKey "app-text/pdfcraft")
+        Nothing
+        "pdfcraft"
+        (tmp </> "craft")
+        (tmp </> "craft")
+        "pdfcraft-0.22.0-crates.tar.xz"
+    craftPath <- assertRight "craft literal accepted" (crTarballPath <$> built)
+    assertTrue "craft tarball path" ("pdfcraft-0.22.0-crates.tar.xz" `T.isSuffixOf` T.pack craftPath)
 
 testCargoLiteralCodexFilter :: IO ()
 testCargoLiteralCodexFilter =

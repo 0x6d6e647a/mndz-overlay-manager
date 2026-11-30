@@ -50,9 +50,10 @@ import Update.EbuildEdit
     ensurePythonSlot,
     ensureRustMinVer,
     ensureSbclAtom,
-    ensureStorytoldPatchPinHook,
+    ensureStorytoldGitSourcesHook,
     ensureUvArchiveTag,
     gitCratesConflict,
+    isStorytoldCraftApp,
     parameterizeAssetsSrcUriFor,
     rewriteBunExactInvocations,
     setKeywords,
@@ -249,40 +250,45 @@ publishPrepared
               ahRepo = aeAssetsRepo env
             }
     let conflict = case eco of
-          Cargo {cargoSource = CargoGitTag} -> gitCratesConflict key (renderPVNoRev targetVer) content
+          Cargo {cargoSource = CargoGitTag}
+            -- Craft apps write no GIT_CRATES, so their literal is not checked.
+            | isStorytoldCraftApp pn -> Nothing
+            | otherwise -> gitCratesConflict key (renderPVNoRev targetVer) content
           _ -> Nothing
     case conflict <|> assetsOwnedTagCollisionFor assetsHost pn prepared of
       Just err -> pure $ ApplyHardFail key err False orphan
       Nothing -> do
-        let withAssets = case eco of
+        -- Before the SRC_URI rewrite strips a craft app's GIT_CRATES, which
+        -- tells the hook that the lock has git packages. A hook error must
+        -- not write the ebuild, Manifest, or commit.
+        let hookedOrErr = case eco of
+              Cargo {cargoSource = CargoGitTag} ->
+                ensureStorytoldGitSourcesHook pn prepared
+              -- The craft app set is GitTag-only, so cargo-llvm-cov is
+              -- returned unchanged.
+              Cargo {cargoSource = CargoGitTagGenerateLock} ->
+                ensureStorytoldGitSourcesHook pn prepared
+              Cargo {cargoSource = CargoCratesIo} -> Right prepared
+              Go _ -> Right prepared
+              NpmEco -> Right prepared
+              Bun -> Right prepared
+              Sbcl -> Right prepared
+              Uv _ -> Right prepared
+              Pdm _ -> Right prepared
+            pinnedOrErr = withAssetsFor <$> hookedOrErr
+            withAssetsFor hooked = case eco of
               Cargo {} ->
                 ensureCargoAssetsSrcUriForHost
                   assetsHost
                   (cargoSource eco)
                   pn
-                  prepared
-              Go _ -> parameterizeAssetsSrcUriFor assetsHost pn prepared
-              NpmEco -> parameterizeAssetsSrcUriFor assetsHost pn prepared
-              Bun -> parameterizeAssetsSrcUriFor assetsHost pn prepared
-              Sbcl -> parameterizeAssetsSrcUriFor assetsHost pn prepared
-              Uv _ -> parameterizeAssetsSrcUriFor assetsHost pn prepared
-              Pdm _ -> parameterizeAssetsSrcUriFor assetsHost pn prepared
-            -- After the git-crate fetch line. A hook error must not write
-            -- the ebuild, Manifest, or commit.
-            pinnedOrErr = case eco of
-              Cargo {cargoSource = CargoGitTag} ->
-                ensureStorytoldPatchPinHook pn withAssets
-              -- Same hook call as CargoGitTag. The package set is still
-              -- GitTag-only, so cargo-llvm-cov is returned unchanged.
-              Cargo {cargoSource = CargoGitTagGenerateLock} ->
-                ensureStorytoldPatchPinHook pn withAssets
-              Cargo {cargoSource = CargoCratesIo} -> Right withAssets
-              Go _ -> Right withAssets
-              NpmEco -> Right withAssets
-              Bun -> Right withAssets
-              Sbcl -> Right withAssets
-              Uv _ -> Right withAssets
-              Pdm _ -> Right withAssets
+                  hooked
+              Go _ -> parameterizeAssetsSrcUriFor assetsHost pn hooked
+              NpmEco -> parameterizeAssetsSrcUriFor assetsHost pn hooked
+              Bun -> parameterizeAssetsSrcUriFor assetsHost pn hooked
+              Sbcl -> parameterizeAssetsSrcUriFor assetsHost pn hooked
+              Uv _ -> parameterizeAssetsSrcUriFor assetsHost pn hooked
+              Pdm _ -> parameterizeAssetsSrcUriFor assetsHost pn hooked
         case pinnedOrErr of
           Left err -> pure (ApplyHardFail key err False orphan)
           Right pinned -> do

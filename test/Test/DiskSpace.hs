@@ -81,6 +81,7 @@ import Update.DiskSpace
     lookupManifestBaselineForClass,
     manifestFetchFiles,
     materializeClassForEcosystem,
+    materializeClassFullFor,
     maxNeed,
     newDiskAdmission,
     parseManifestDistEntries,
@@ -99,7 +100,8 @@ import Update.Go.Lanes
     RuntimeLanePlan (..),
   )
 import Update.Types
-  ( EcosystemSpec (..),
+  ( CargoSource (..),
+    EcosystemSpec (..),
     PackageKey (..),
     UpdateSource (..),
     mkPackageKey,
@@ -111,6 +113,7 @@ tests =
     "DiskSpace"
     [ testCase "margin and floors include 256 MiB" testMarginAndFloors,
       testCase "baseline times factors" testFactors,
+      testCase "craft app estimate covers the git vendor copy" testCraftGitVendorEstimate,
       testCase "max and concurrent sum jobs 1 and 2" testMaxAndConcurrent,
       testCase "same-device combined needs" testSameDeviceCombine,
       testCase "same-device gates probe free bytes once" testSameDeviceProbe,
@@ -180,6 +183,29 @@ testMarginAndFloors = do
   assertEq "pdm floor+margin" (floorPdmTemp + safetyMarginBytes) (estimateNeedBytes FullPdm Nothing)
   assertEq "reuse without size" (floorReuseTemp + safetyMarginBytes) (estimateNeedBytes ReusePath Nothing)
   assertEq "gitmv floor+margin" (floorGitMvDist + safetyMarginBytes) (estimateNeedBytes GitMvFetch Nothing)
+
+-- | A Storytold craft app's full-path estimate exceeds a non-craft Cargo
+-- unit's for the same baseline, by the transient vendor copy (design R1).
+testCraftGitVendorEstimate :: IO ()
+testCraftGitVendorEstimate = do
+  let base = 50580748 -- designcraft 0.21.1 crates tarball
+      cargo = Cargo Nothing Nothing CargoGitTag
+      craftCls = materializeClassFullFor (PackageKey "app-office/designcraft") cargo
+      plainCls = materializeClassFullFor (PackageKey "dev-util/hk") cargo
+      codexCls = materializeClassFullFor (PackageKey "dev-util/codex") cargo
+  assertEq "craft class" FullCargoGitVendor craftCls
+  assertEq "non-craft class" FullCargo plainCls
+  assertEq "codex class" FullCargo codexCls
+  let craftNeed = estimateNeedBytes craftCls (Just base)
+      plainNeed = estimateNeedBytes plainCls (Just base)
+      -- Measured on that unit: staged registry crates.
+      stagedCrates = 654475038
+  assertTrue "craft estimate exceeds non-craft" (craftNeed > plainNeed)
+  assertTrue "difference covers one staged-crates copy" (craftNeed - plainNeed >= stagedCrates)
+  assertTrue
+    "craft floor exceeds non-craft floor"
+    (estimateNeedBytes craftCls Nothing > estimateNeedBytes plainCls Nothing)
+  assertEq "go stays Go" FullGo (materializeClassFullFor (PackageKey "app-office/designcraft") (Go Nothing))
 
 testFactors :: IO ()
 testFactors = do

@@ -19,6 +19,7 @@ import CLI.Progress (MultiHandle)
 import Control.Concurrent.MVar (MVar, withMVar)
 import Data.IORef (IORef, newIORef, readIORef)
 import Data.Map.Strict (Map)
+import Data.Set (Set)
 import Data.Text (Text)
 import Data.Text qualified as T
 import System.Directory (makeAbsolute)
@@ -107,6 +108,9 @@ data ApplyEnv = ApplyEnv
     aeBunCacheOps :: BunCacheOps,
     aeCargoOps :: CargoOps,
     aeCargoCommits :: Map (PackageKey, Text) Text,
+    -- | Cargo GitTag PVs whose selected lock records git packages (from
+    -- the lock preflight).
+    aeCargoGitLocks :: Set (PackageKey, Text),
     aeSbclDepsOps :: SbclDepsOps,
     aeUvDepsOps :: UvDepsOps,
     aePdmDepsOps :: PdmDepsOps,

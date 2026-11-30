@@ -22,6 +22,7 @@ import Test.GatedPublish qualified as GatedPublish
 import Test.GentooTree qualified as GentooTree
 import Test.Git qualified as Git
 import Test.GitHubResilience qualified as GitHubResilience
+import Test.GitVendor qualified as GitVendor
 import Test.Gpg qualified as Gpg
 import Test.Held qualified as Held
 import Test.Lanes qualified as Lanes
@@ -121,6 +122,7 @@ main = do
                   Priority.tests,
                   Assets.tests,
                   EbuildEdit.tests,
+                  GitVendor.tests,
                   Gastown.tests,
                   Ssh.tests,
                   Gpg.tests,
