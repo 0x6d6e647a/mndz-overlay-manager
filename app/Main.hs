@@ -77,6 +77,7 @@ import Smoke.CompileCache
     prepareCompileCache,
     recordCacheReport,
     recordCleanup,
+    withPackageCache,
   )
 import Smoke.Container
   ( FailStage (..),
@@ -945,6 +946,7 @@ mkSmokeEnv rt cfg run overlay tree ebuilds priority = do
               sicUname = uname,
               sicGentooTree = gentooTreePath tree,
               sicGentooCommit = gentooTreeCommit tree,
+              sicOverlay = overlay,
               sicNow = getCurrentTime,
               sicStage3Digest = stage3DigestWith (httpLbsEither mgr),
               sicBaseCheckInterval = materializeBaseCheckInterval cfg,
@@ -1031,8 +1033,9 @@ smokeRunIn rt senv mount progress cache smokeRun def dir =
   withSpan m "smoke.run" ["atom" .= runAtom smokeRun] $ do
     let runCfg = (seContainer senv) {sccCache = cache, sccOverlay = mount}
     r <-
-      withSmokeContainer m productionCgroupRoots run runCfg smokeRun $ \session ->
-        performRun session runCfg (seGoChecks senv) (srKey smokeRun) def smokeRun dir (progress (runAtom smokeRun))
+      withPackageCache (usingLoggerT (rtLogger rt) . logInfo) (seCacheDir senv) cache (srKey smokeRun) $
+        withSmokeContainer m productionCgroupRoots run runCfg smokeRun $ \session ->
+          performRun session runCfg (seGoChecks senv) (srKey smokeRun) def smokeRun dir (progress (runAtom smokeRun))
     case r of
       Right res -> do
         for_ (roCache res) (recordCacheReport m (runAtom smokeRun))

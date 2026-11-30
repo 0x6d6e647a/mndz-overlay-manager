@@ -13,6 +13,8 @@ module Smoke.CompileCache
     compileCacheLockPath,
     compileCacheMount,
     CacheUse (..),
+    packageCacheLockPath,
+    withPackageCache,
 
     -- * Run configuration
     ccacheConfPath,
@@ -57,6 +59,7 @@ module Smoke.CompileCache
     planCleanup,
     effectiveBudget,
     packageCcacheSize,
+    packageSccacheSize,
 
     -- * Helper container
     HelperCfg (..),
@@ -69,22 +72,27 @@ module Smoke.CompileCache
   )
 where
 
-import Control.Exception (SomeException, displayException, try)
-import Data.Aeson ((.=))
+import Control.Exception (SomeException, bracket, displayException, try)
+import Data.Aeson (Key, Object, decodeStrict', withObject, (.!=), (.:), (.:?), (.=))
+import Data.Aeson.Types (Parser, parseMaybe)
 import Data.Either (lefts, rights)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.List (sortOn)
-import Data.Maybe (fromMaybe, maybeToList)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
 import Data.Text.Read qualified as TR
 import Metrics.Core (Metrics (..), SpanId (..))
+import Smoke.Recipe (rustcWrapper, sccacheBinary)
 import Smoke.Tree (shellQuote)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
-import Update.FileLock (LockMode (..), withFileLock)
+import Update.FileLock (LockMode (..), acquireFileLock, releaseFileLock, tryAcquireFileLock, withFileLock)
 import Update.Process
   ( CommandRunner,
     Measure (..),
@@ -114,6 +122,29 @@ compileCacheDir = "/var/cache/mndz-compile"
 compileCacheLockPath :: FilePath -> FilePath
 compileCacheLockPath smokeCacheDir = smokeCacheDir </> "compile-cache.lock"
 
+-- | Host lock of one package's cache, held by the run using it:
+-- @\<smoke cache\>/compile-cache.d/\<category\>/\<package\>.lock@.
+packageCacheLockPath :: FilePath -> PackageKey -> FilePath
+packageCacheLockPath smokeCacheDir key =
+  smokeCacheDir </> "compile-cache.d" </> (T.unpack (packageKeyText key) <> ".lock")
+
+-- | Run @act@ (one run) holding its package's cache lock when the cache is
+-- on, so two runs never share a package cache, also across commands. When
+-- another holder has it, @say@ gets a waiting message before blocking.
+withPackageCache :: (Text -> IO ()) -> FilePath -> CacheUse -> PackageKey -> IO a -> IO a
+withPackageCache _ _ CacheOff _ act = act
+withPackageCache say smokeCacheDir (CacheOn _) key act =
+  bracket acquire releaseFileLock (const act)
+  where
+    path = packageCacheLockPath smokeCacheDir key
+    acquire = do
+      held <- tryAcquireFileLock ExclusiveLock path
+      case held of
+        Just lock -> pure lock
+        Nothing -> do
+          say ("waiting for the compile cache of " <> packageKeyText key <> ", in use by another command")
+          acquireFileLock ExclusiveLock path
+
 -- | @--mount@ value for a run of @key@: only that package's subdirectory.
 compileCacheMount :: PackageKey -> String
 compileCacheMount key =
@@ -124,8 +155,9 @@ compileCacheMount key =
     <> ",volume-subpath="
     <> T.unpack (packageKeyText key)
 
--- | Whether a command's runs use the cache, and ccache's size limit (bytes)
--- for each package when they do.
+-- | Whether a command's runs use the cache, and the effective budget
+-- (bytes) when they do; each package's ccache and sccache limits derive
+-- from it.
 data CacheUse
   = CacheOff
   | CacheOn Integer
@@ -133,6 +165,10 @@ data CacheUse
 
 gib :: Integer
 gib = 1024 * 1024 * 1024
+
+-- | Cache subdirectories of each package directory.
+cacheSubdirs :: [Text]
+cacheSubdirs = ["ccache", "go", "autoconf", "zig", "sccache"]
 
 day :: Integer
 day = 24 * 60 * 60
@@ -152,28 +188,37 @@ confcacheMarkerDir = "/var/tmp/mndz-confcache-used"
 goEntriesBeforeFile :: Text
 goEntriesBeforeFile = "/var/tmp/mndz-go-entries-before"
 
+-- | Per-phase sccache statistics (@\<category\>_\<pf\>.\<phase\>.json@).
+sccacheStatsDir :: Text
+sccacheStatsDir = "/var/tmp/mndz-sccache-stats"
+
+-- | sccache's size syntax: whole MiB with an @M@ suffix, at least @1M@.
+sccacheSize :: Integer -> Text
+sccacheSize bytes = tshow (max 1 (bytes `div` (1024 * 1024))) <> "M"
+
 -- | ccache's size syntax: KiB with a suffix (a bare number means GiB, and
 -- 0 means unlimited, so the value is at least @1Ki@).
 ccacheSize :: Integer -> Text
 ccacheSize bytes = tshow (max 1 (bytes `div` 1024)) <> "Ki"
 
--- | @/etc/mndz-ccache.conf@: the only file ccache reads, outside the cache.
+-- | @/etc/mndz-ccache.conf@ for a budget: the only file ccache reads,
+-- outside the cache.
 ccacheConf :: Integer -> Text
-ccacheConf size =
+ccacheConf budget =
   T.unlines
     [ "cache_dir = " <> compileCacheDir <> "/ccache",
       "compiler_check = %compiler% -v",
       "hash_dir = false",
       "base_dir = /var/tmp/portage",
       "umask = 002",
-      "max_size = " <> ccacheSize size
+      "max_size = " <> ccacheSize (packageCcacheSize budget)
     ]
 
--- | @make.conf@ lines besides @FEATURES@: the ccache settings again as
--- environment (which outranks any configuration file), the stats log, and
--- the run's lane for the configure cache.
+-- | @make.conf@ lines for a budget besides @FEATURES@: the ccache settings
+-- again as environment (which outranks any configuration file), the stats
+-- log, the run's lane for the configure cache, and the sccache size limit.
 cacheMakeConfLines :: Integer -> Maybe KeywordTier -> [Text]
-cacheMakeConfLines size tier =
+cacheMakeConfLines budget tier =
   [ k <> "=\"" <> v <> "\""
   | (k, v) <-
       [ ("CCACHE_DIR", compileCacheDir <> "/ccache"),
@@ -182,9 +227,10 @@ cacheMakeConfLines size tier =
         ("CCACHE_NOHASHDIR", "1"),
         ("CCACHE_BASEDIR", "/var/tmp/portage"),
         ("CCACHE_UMASK", "002"),
-        ("CCACHE_MAXSIZE", ccacheSize size),
+        ("CCACHE_MAXSIZE", ccacheSize (packageCcacheSize budget)),
         ("CCACHE_STATSLOG", ccacheStatsLog),
-        ("MNDZ_SMOKE_LANE", laneName tier)
+        ("MNDZ_SMOKE_LANE", laneName tier),
+        ("MNDZ_SCCACHE_SIZE", sccacheSize (packageSccacheSize budget))
       ]
   ]
 
@@ -204,6 +250,11 @@ laneName = \case
 --   @econf@ evaluates @EXTRA_ECONF@), loaded from and saved to the
 --   package's per-lane directory, without environment, library, or install
 --   program results.
+-- * Rust (@src_compile@ and @src_install@, not for @dev-util/sccache@
+--   itself or as root): @RUSTC_WRAPPER@ through sccache, one server per
+--   phase on a socket in @${T}@, base directories and @rustc@ path remaps
+--   for @${PORTAGE_BUILDDIR}@ then @${S}@ (the last matching remap wins).
+--   After the phase, its statistics are saved and its server stopped.
 portageBashrc :: Text
 portageBashrc =
   T.unlines
@@ -250,17 +301,43 @@ portageBashrc =
       "\t\t\tmv -f \"${saved}/.${f##*/}.$$\" \"${saved}/${f##*/}\"",
       "\tdone",
       "}",
-      "pre_src_compile() { mndz_cache_hook; }",
+      "mndz_sccache_hook() {",
+      "\tlocal root=" <> compileCacheDir,
+      "\tif [[ ${EUID} -eq 0 || ${CATEGORY}/${PN} == dev-util/sccache || ! -x " <> sccacheBinary <> " || ! -d ${root}/sccache ]]; then",
+      "\t\tunset RUSTC_WRAPPER",
+      "\t\treturn 0",
+      "\tfi",
+      "\texport RUSTC_WRAPPER=" <> rustcWrapper,
+      "\texport SCCACHE_DIR=${root}/sccache",
+      "\texport SCCACHE_SERVER_UDS=${T}/sccache-${EBUILD_PHASE}.sock SCCACHE_IDLE_TIMEOUT=0",
+      "\texport SCCACHE_BASEDIRS=${S}:${PORTAGE_BUILDDIR}",
+      "\texport SCCACHE_CACHE_SIZE=${MNDZ_SCCACHE_SIZE} SCCACHE_MAX_FRAME_LENGTH=104857600",
+      "\t[[ ${RUSTFLAGS} == *\"--remap-path-prefix=${PORTAGE_BUILDDIR}=/build \"* ]] ||",
+      "\t\texport RUSTFLAGS=\"${RUSTFLAGS} --remap-path-prefix=${PORTAGE_BUILDDIR}=/build --remap-path-prefix=${S}=/build/src\"",
+      "\taddwrite \"${SCCACHE_DIR}\"",
+      "\taddwrite " <> sccacheStatsDir,
+      "}",
+      "mndz_sccache_stats() {",
+      "\t[[ ${RUSTC_WRAPPER} == " <> rustcWrapper <> " && -S ${SCCACHE_SERVER_UDS} ]] || return 0",
+      "\tlocal out=" <> sccacheStatsDir <> "/${CATEGORY}_${PF}.${EBUILD_PHASE}.json",
+      "\t" <> sccacheBinary <> " --show-stats --stats-format json > \"${out}.$$\" 2>/dev/null && mv -f \"${out}.$$\" \"${out}\"",
+      "\t" <> sccacheBinary <> " --stop-server >/dev/null 2>&1",
+      "\treturn 0",
+      "}",
+      "pre_src_compile() { mndz_cache_hook; mndz_sccache_hook; }",
+      "post_src_compile() { mndz_sccache_stats; }",
       "pre_src_test() { mndz_cache_hook; }",
-      "pre_src_install() { mndz_cache_hook; }"
+      "pre_src_install() { mndz_cache_hook; mndz_sccache_hook; }",
+      "post_src_install() { mndz_sccache_stats; }"
     ]
 
--- | Root setup commands: the configure marker directory and the empty stats
--- log (both writable by Portage's build user), the cache's last-used time,
--- and the Go entry count before the run.
+-- | Root setup commands: the configure marker and sccache statistics
+-- directories and the empty stats log (all writable by Portage's build
+-- user), the cache's last-used time, and the Go entry count before the run.
 cacheSetupLines :: [Text]
 cacheSetupLines =
   [ "install -d -m 2775 -o root -g portage " <> confcacheMarkerDir,
+    "install -d -m 2775 -o root -g portage " <> sccacheStatsDir,
     "install -m 0664 -o root -g portage /dev/null " <> ccacheStatsLog,
     "date +%s > " <> compileCacheDir <> "/.last-used",
     goEntryCount <> " > " <> goEntriesBeforeFile
@@ -389,6 +466,11 @@ configureCacheNote =
 data CacheReport = CacheReport
   { crCcacheHits :: Int,
     crCcacheMisses :: Int,
+    -- | Rust compiles sccache answered from the cache, summed over phases.
+    crRustHits :: Int,
+    crRustMisses :: Int,
+    -- | Rust compiles sccache could not cache, by sccache's reason.
+    crRustNotCached :: Map Text Int,
     -- | Go cache entries added by the run.
     crGoAdded :: Int,
     -- | Go version and result, when this run checked trimming.
@@ -396,39 +478,79 @@ data CacheReport = CacheReport
   }
   deriving (Eq, Show)
 
--- | Prints ccache's per-run counters (from the stats log) and the Go entry
--- counts before and after the run.
+-- | Marker line before each sccache statistics file in the report.
+sccacheStatsMarker :: Text
+sccacheStatsMarker = "sccache-stats"
+
+-- | Prints ccache's per-run counters (from the stats log), the Go entry
+-- counts before and after the run, then each saved sccache statistics
+-- file after a marker line.
 reportScript :: Text
 reportScript =
   T.unlines
     [ "CCACHE_CONFIGPATH=" <> ccacheConfPath <> " CCACHE_STATSLOG=" <> ccacheStatsLog <> " ccache --print-log-stats 2>/dev/null | sed 's/^/ccache /'",
       "printf 'go-before %s\\n' \"$(cat " <> goEntriesBeforeFile <> " 2>/dev/null || echo 0)\"",
-      "printf 'go-after %s\\n' \"$(" <> goEntryCount <> ")\""
+      "printf 'go-after %s\\n' \"$(" <> goEntryCount <> ")\"",
+      "for f in " <> sccacheStatsDir <> "/*.json; do [ -f \"$f\" ] || continue; printf '" <> sccacheStatsMarker <> " %s\\n' \"${f##*/}\"; cat \"$f\"; echo; done"
     ]
 
--- | Lenient: missing counters are 0.
+-- | Lenient: missing counters are 0, and a missing or unparsable sccache
+-- statistics file counts as zero.
 parseReport :: Text -> Maybe (Text, TrimCheck) -> CacheReport
 parseReport out trim =
   CacheReport
     { crCcacheHits = ccache "direct_cache_hit" + ccache "preprocessed_cache_hit",
       crCcacheMisses = ccache "cache_miss",
+      crRustHits = sum [h | (h, _, _) <- sccache],
+      crRustMisses = sum [m | (_, m, _) <- sccache],
+      crRustNotCached = Map.unionsWith (+) [n | (_, _, n) <- sccache],
       crGoAdded = max 0 (field ["go-after"] - field ["go-before"]),
       crTrimCheck = trim
     }
   where
-    rows = map T.words (T.lines out)
+    (counters, statsSections) = break isMarker (T.lines out)
+    isMarker l = (sccacheStatsMarker <> " ") `T.isPrefixOf` l
+    sccache = mapMaybe (parseSccacheStats . T.unlines) (sections statsSections)
+    sections ls = case ls of
+      _ : rest -> let (body, next) = break isMarker rest in body : sections next
+      [] -> []
+    rows = map T.words counters
     field key = fromMaybe 0 (lookup key [(init ws, n) | ws@(_ : _ : _) <- rows, Right (n, "") <- [TR.decimal (last ws)]])
     ccache name = field ["ccache", name]
 
--- | @compile cache: ccache H hits, M misses; go cache +N entries[; go trim
--- check R (V)]@.
+-- | Rust hits, Rust misses, and not-cached counts of one
+-- @sccache --show-stats --stats-format json@ file.
+parseSccacheStats :: Text -> Maybe (Int, Int, Map Text Int)
+parseSccacheStats body = decodeStrict' (TE.encodeUtf8 body) >>= parseMaybe stats
+  where
+    stats = withObject "sccache stats" $ \o -> do
+      st <- o .: "stats"
+      hits <- rust st "cache_hits"
+      misses <- rust st "cache_misses"
+      notCached <- st .:? "not_cached" .!= Map.empty
+      pure (hits, misses, notCached)
+    rust :: Object -> Key -> Parser Int
+    rust st key = do
+      counts <- st .:? key
+      case counts of
+        Nothing -> pure 0
+        Just c -> do
+          inner <- c .:? "counts"
+          maybe (pure 0) (\i -> i .:? "Rust" .!= 0) inner
+
+-- | @compile cache: ccache H hits, M misses; rust RH/RM; go cache +N
+-- entries[; go trim check R (V)]@.
 reportLine :: CacheReport -> Text
 reportLine r =
   "compile cache: ccache "
     <> tshow (crCcacheHits r)
     <> " hits, "
     <> tshow (crCcacheMisses r)
-    <> " misses; go cache +"
+    <> " misses; rust "
+    <> tshow (crRustHits r)
+    <> "/"
+    <> tshow (crRustMisses r)
+    <> "; go cache +"
     <> tshow (crGoAdded r)
     <> " entries"
     <> maybe "" (\(v, c) -> "; go trim check " <> renderTrimCheck c <> " (" <> v <> ")") (crTrimCheck r)
@@ -454,6 +576,9 @@ recordCacheReport m atom r = do
       "atom" .= atom,
       "ccache_hits" .= crCcacheHits r,
       "ccache_misses" .= crCcacheMisses r,
+      "rust_hits" .= crRustHits r,
+      "rust_misses" .= crRustMisses r,
+      "rust_not_cached" .= crRustNotCached r,
       "go_entries_added" .= crGoAdded r
     ]
       <> concat
@@ -577,6 +702,10 @@ effectiveBudget maxSize total available = max 0 (min maxSize (total + available 
 packageCcacheSize :: Integer -> Integer
 packageCcacheSize = min gib
 
+-- | sccache limit per package: @min(4 GiB, budget)@.
+packageSccacheSize :: Integer -> Integer
+packageSccacheSize = min (4 * gib)
+
 -- | Remove, in order: reset packages; packages not in the inventory;
 -- caches unused for 30 days; then least recently used caches until the
 -- total fits the effective budget, never one used within 24 hours.
@@ -667,7 +796,8 @@ helperArgs cfg script =
 
 -- | The apply helper's script. Package directories are root:root 0755 and
 -- their cache subdirectories root:portage 2775, so a build writes only its
--- caches and never @.last-used@.
+-- caches and never @.last-used@. Every created or stamped package gets any
+-- missing cache subdirectory, so older caches gain new ones.
 applyScript :: Apply -> Text
 applyScript ap =
   T.unlines $
@@ -676,12 +806,10 @@ applyScript ap =
         [ ["rm -rf -- " <> q k, "rmdir -- " <> q (category k) <> " 2>/dev/null || true"]
         | k <- apRemove ap
         ]
-      <> concat
-        [ [ "install -d -o root -g root -m 0755 -- " <> q (category k) <> " " <> q k,
-            "for s in ccache go autoconf zig; do install -d -o root -g portage -m 2775 -- " <> q k <> "/$s; done"
-          ]
-        | k <- apCreate ap
-        ]
+      <> ["install -d -o root -g root -m 0755 -- " <> q (category k) <> " " <> q k | k <- apCreate ap]
+      <> [ "for s in " <> T.unwords cacheSubdirs <> "; do install -d -o root -g portage -m 2775 -- " <> q k <> "/$s; done"
+         | k <- apCreate ap <> filter (`notElem` apCreate ap) (apStamp ap)
+         ]
       <> ["date +%s > " <> q (k <> "/.last-used") | k <- apStamp ap]
       <> ( if apPrune ap
              then
@@ -745,7 +873,7 @@ prepareCompileCache cfg
             Left err -> off ("could not clean the compile cache: " <> err)
             Right _ ->
               PrepareResult
-                { prUse = CacheOn (packageCcacheSize (cpBudget plan)),
+                { prUse = CacheOn (cpBudget plan),
                   prPlan = Just plan,
                   prWarnings = maybeToList (cpWarning plan)
                 }

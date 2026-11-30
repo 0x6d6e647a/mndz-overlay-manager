@@ -204,8 +204,8 @@ testCacheReportLogged = withSystemTempDirectory "om-smoke-report" $ \tmp -> do
   t <- newTrace
   used <- newIORef []
   let report run = case srCap run of
-        Just cap | capTier cap == Plain -> CacheReport 3 4 12 (Just ("go1.27.3", TrimFail))
-        _ -> CacheReport 0 1 0 Nothing
+        Just cap | capTier cap == Plain -> CacheReport 3 4 7 1 Map.empty 12 (Just ("go1.27.3", TrimFail))
+        _ -> CacheReport 0 1 0 0 Map.empty 0 Nothing
       ops =
         (fakeOps t (\_ -> pure RunPass))
           { soPrepareCache = pure (CacheOn 1024),
@@ -226,7 +226,7 @@ testCacheReportLogged = withSystemTempDirectory "om-smoke-report" $ \tmp -> do
   logs <- readIORef (tErrors t)
   assertTrue
     "report names atom and lane"
-    ( "info: dev-util/beads-1.3.4 (dev-lang/go amd64): compile cache: ccache 3 hits, 4 misses; go cache +12 entries; go trim check fail (go1.27.3)"
+    ( "info: dev-util/beads-1.3.4 (dev-lang/go amd64): compile cache: ccache 3 hits, 4 misses; rust 7/1; go cache +12 entries; go trim check fail (go1.27.3)"
         `elem` logs
     )
   assertEq "one report per run" 3 (length (filter ("info: " `T.isPrefixOf`) logs))

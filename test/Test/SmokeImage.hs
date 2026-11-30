@@ -8,6 +8,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isPrefixOf)
+import Data.Maybe (isNothing)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (UTCTime (..), addUTCTime, fromGregorian)
@@ -18,6 +19,7 @@ import Smoke.Image
     decodeSmokeSidecar,
     encodeSmokeSidecar,
     ensureSmokeImage,
+    overlaySccacheVersion,
     smokeCacheDirFromEnv,
     smokeImageTag,
     smokeSidecarPath,
@@ -25,16 +27,17 @@ import Smoke.Image
   )
 import Smoke.Preflight (checkDockerVersion, checkImageStore, smokePreflight)
 import Smoke.Recipe (renderSmokeDockerfile, smokeGeneratorId)
-import System.Directory (createDirectoryIfMissing, doesFileExist)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, removeFile)
 import System.Exit (ExitCode (..))
-import System.FilePath ((</>))
+import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
+import System.Process (callProcess)
 import Test.Assert (assertEq, assertLeft, assertTrue)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.DiskSpace (DiskSpaceProbe (..))
 import Update.Materialize (DockerInfoFacts (..), RecipeArch (..), lookupRecipeArch, renderMaterializeDockerfile)
-import Update.Process (ProcessMode (..), ProcessRequest (..), ProcessResult (..))
+import Update.Process (ProcessMode (..), ProcessRequest (..), ProcessResult (..), productionCommandRunner)
 
 tests :: TestTree
 tests =
@@ -44,6 +47,8 @@ tests =
         "recipe"
         [ testCase "FROM is digest-pinned to the OpenRC stage3" testRecipeFrom,
           testCase "Portage RUN binds the managed tree" testRecipeTreeBind,
+          testCase "three stages; only the builder binds the overlay" testRecipeStages,
+          testCase "final stage copies only the sccache binary and wrapper" testRecipeFinalStage,
           testCase "updates @world and installs GNU time and ccache only" testRecipeContents,
           testCase "builds binary packages into a smoke-only cache" testRecipeBinpkgs,
           testCase "no sandbox opt-out" testRecipeSandboxes,
@@ -63,6 +68,16 @@ tests =
           testCase "unmapped arch fails" testUnmappedArch,
           testCase "disk gate fails before docker build" testDiskGate,
           testCase "same-digest check records its time" testSameDigestRecords,
+          testCase "build gets the committed overlay as the mndz context" testOverlayContext,
+          testCase "uncommitted overlay edits are not in the context" testUncommittedEdit,
+          testCase "sidecar round trip with and without sccache" testSidecarRoundTrip,
+          testCase "sccache version change builds" testSccacheVersionChange,
+          testCase "overlay HEAD moved alone does not build" testOverlayHeadMoved,
+          testCase "old sidecar without the sccache field builds" testOldSidecar,
+          testCase "no sccache ebuild at HEAD is recorded as null" testNoSccacheEbuild,
+          testCase "highest sccache PVR at HEAD" testSccacheVersionOrder,
+          testCase "unreadable overlay HEAD names sccache" testOverlayReadFailure,
+          testCase "failed sccache stage names sccache" testSccacheBuildFailure,
           testCase "cache dir under XDG and HOME" testCacheDir
         ],
       testGroup
@@ -83,16 +98,48 @@ recipe = renderSmokeDockerfile amd64 "sha256:abc"
 
 testRecipeFrom :: IO ()
 testRecipeFrom =
-  assertTrue "FROM" ("FROM gentoo/stage3:amd64-openrc@sha256:abc" `elem` T.lines recipe)
+  assertTrue "FROM" ("FROM gentoo/stage3:amd64-openrc@sha256:abc AS base" `elem` T.lines recipe)
 
 testRecipeTreeBind :: IO ()
 testRecipeTreeBind = do
   let runs = [l | l <- T.lines recipe, "RUN --mount=" `T.isPrefixOf` l]
-  assertEq "one emerge RUN" 1 (length runs)
+  assertEq "two emerge RUNs" 2 (length runs)
   assertTrue
     "tree bind"
     (all ("--mount=type=bind,from=gentoo,target=/var/db/repos/gentoo" `T.isInfixOf`) runs)
   assertTrue "no sync" (not ("emerge --sync" `T.isInfixOf` recipe || "emaint" `T.isInfixOf` recipe))
+
+-- | The recipe split at its @FROM@ lines.
+stages :: [Text]
+stages = drop 1 (T.splitOn "\nFROM " recipe)
+
+testRecipeStages :: IO ()
+testRecipeStages = do
+  assertEq "three stages" 3 (length (filter ("FROM " `T.isPrefixOf`) (T.lines recipe)))
+  case stages of
+    [base, builder, final] -> do
+      assertTrue "base named" ("AS base\n" `T.isInfixOf` base)
+      assertTrue "builder from base" ("base AS sccache" `T.isPrefixOf` builder)
+      assertTrue "final from base" ("base\n" `T.isPrefixOf` final)
+      let bindsMndz = ("from=mndz,target=/var/db/repos/mndz" `T.isInfixOf`)
+      assertEq "only the builder binds mndz" [False, True, False] (map bindsMndz [base, builder, final])
+      assertTrue "builder repos.conf" ("location = /var/db/repos/mndz" `T.isInfixOf` builder)
+      assertTrue "builder keyword" ("dev-util/sccache ~amd64" `T.isInfixOf` builder)
+      assertTrue "builder license" ("dev-util/sccache *' > /etc/portage/package.license/sccache" `T.isInfixOf` builder)
+      assertTrue "builder emerge" ("emerge --oneshot \">=dev-util/sccache-0.20.0\"" `T.isInfixOf` builder)
+      assertTrue "builder copies out" ("install -D -m 0755 /usr/bin/sccache /out/sccache" `T.isInfixOf` builder)
+      assertTrue "builder uses smoke caches" ("id=mndz-smoke-build-binpkgs" `T.isInfixOf` builder)
+    other -> assertFailure ("expected three stages, got " <> show (length other))
+
+testRecipeFinalStage :: IO ()
+testRecipeFinalStage = case stages of
+  [_, _, final] -> do
+    assertTrue "copy" ("COPY --from=sccache /out/sccache /opt/mndz-compile/bin/sccache" `T.isInfixOf` final)
+    assertTrue "wrapper" ("'exec /opt/mndz-compile/bin/sccache \"$@\"' > /opt/mndz-compile/bin/mndz-rustc-wrapper" `T.isInfixOf` final)
+    assertTrue "wrapper mode" ("chmod 0755 /opt/mndz-compile/bin/mndz-rustc-wrapper" `T.isInfixOf` final)
+    assertTrue "version check" ("/opt/mndz-compile/bin/sccache --version" `T.isInfixOf` final)
+    assertTrue "no emerge in the final stage" (not ("emerge" `T.isInfixOf` final))
+  other -> assertFailure ("expected three stages, got " <> show (length other))
 
 testRecipeContents :: IO ()
 testRecipeContents = do
@@ -122,7 +169,7 @@ testRecipeBinpkgs = do
   assertTrue
     "binpkgs cache mount on the Portage RUN"
     ("--mount=type=cache,id=mndz-smoke-build-binpkgs,target=/var/cache/binpkgs" `T.isInfixOf` recipe)
-  assertEq "generator id" "mndz-overlay-manager-smoke-3" smokeGeneratorId
+  assertEq "generator id" "mndz-overlay-manager-smoke-4" smokeGeneratorId
 
 testRecipeSandboxes :: IO ()
 testRecipeSandboxes = do
@@ -145,11 +192,13 @@ data Fake = Fake
   { fImage :: IORef (Maybe String),
     fBuildOk :: Bool,
     fCalls :: IORef [[String]],
-    fNextId :: String
+    fNextId :: String,
+    -- | @docker build@ output when the build fails.
+    fBuildError :: String
   }
 
 newFake :: Maybe String -> Bool -> IO Fake
-newFake img ok = Fake <$> newIORef img <*> pure ok <*> newIORef [] <*> pure "sha256:new"
+newFake img ok = Fake <$> newIORef img <*> pure ok <*> newIORef [] <*> pure "sha256:new" <*> pure "emerge failed"
 
 run :: Fake -> ProcessRequest -> IO ProcessResult
 run fake req = case prMode req of
@@ -167,9 +216,12 @@ run fake req = case prMode req of
         | fBuildOk fake -> do
             writeIORef (fImage fake) (Just (fNextId fake))
             pure (ok "")
-        | otherwise -> pure (bad "emerge failed")
+        | otherwise -> pure (bad (fBuildError fake))
       "rmi" : _ -> pure (ok "")
       _ -> pure (bad ("unexpected docker " <> unwords args))
+  -- The overlay is a real repository in the test's directory.
+  ExecCmd "git" _ -> productionCommandRunner req
+  ExecCmd "tar" _ -> productionCommandRunner req
   _ -> pure (bad "unexpected command")
   where
     ok out = ProcessResult ExitSuccess out ""
@@ -193,6 +245,7 @@ mkCfg dir fake probe digest warns =
       sicUname = "x86_64",
       sicGentooTree = "/tree",
       sicGentooCommit = "c0ffee",
+      sicOverlay = overlayOf dir,
       sicNow = pure (addUTCTime (10 * 24 * 3600) epoch),
       sicStage3Digest = digest,
       sicBaseCheckInterval = 3 * 24 * 3600,
@@ -214,6 +267,7 @@ sidecar iid gen digest lastCheck =
       ssGenerator = gen,
       ssStage3Digest = digest,
       ssTreeCommit = "old-commit",
+      ssSccacheOverlayVersion = Just "0.20.1",
       ssBuiltAt = epoch,
       ssLastBaseCheck = lastCheck
     }
@@ -235,8 +289,38 @@ builds fake = filter (\a -> take 1 a == ["build"]) <$> readIORef (fCalls fake)
 recent :: Maybe UTCTime
 recent = Just (addUTCTime (9 * 24 * 3600) epoch)
 
+-- | The smoke cache directory @\<tmp\>/smoke@, next to a committed overlay
+-- @\<tmp\>/overlay@ with @dev-util/sccache-0.20.1@.
 withDir :: (FilePath -> IORef [Text] -> IO ()) -> IO ()
-withDir k = withSystemTempDirectory "om-smoke-image" $ \tmp -> newIORef [] >>= k (tmp </> "smoke")
+withDir k = withSystemTempDirectory "om-smoke-image" $ \tmp -> do
+  let dir = tmp </> "smoke"
+  seedOverlay (overlayOf dir)
+  newIORef [] >>= k dir
+
+overlayOf :: FilePath -> FilePath
+overlayOf dir = takeDirectory dir </> "overlay"
+
+overlayGit :: FilePath -> [String] -> IO ()
+overlayGit repo args =
+  callProcess "git" (["-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false"] <> args)
+
+writeOverlay :: FilePath -> FilePath -> Text -> IO ()
+writeOverlay repo path body = do
+  createDirectoryIfMissing True (takeDirectory (repo </> path))
+  writeFile (repo </> path) (T.unpack body)
+
+seedOverlay :: FilePath -> IO ()
+seedOverlay repo = do
+  createDirectoryIfMissing True repo
+  overlayGit repo ["init", "-q"]
+  writeOverlay repo "dev-util/sccache/sccache-0.20.1.ebuild" "EAPI=8\n"
+  writeOverlay repo "dev-util/sccache/Manifest" "DIST sccache 1\n"
+  writeOverlay repo "metadata/layout.conf" "masters = gentoo\n"
+  overlayGit repo ["add", "."]
+  overlayGit repo ["commit", "-q", "-m", "seed"]
+
+commitAll :: FilePath -> String -> IO ()
+commitAll repo msg = overlayGit repo ["add", "-A"] >> overlayGit repo ["commit", "-q", "-m", msg]
 
 testFirstBuild :: IO ()
 testFirstBuild = withDir $ \dir warns -> do
@@ -255,7 +339,8 @@ testFirstBuild = withDir $ \dir warns -> do
     [b] -> do
       assertTrue "tag" ("-t" `elem` b && smokeImageTag `elem` b)
       assertTrue "gentoo context" ("gentoo=/tree" `elem` b)
-      assertTrue "no overlay context" (not (any ("overlay=" `isPrefixOf`) b))
+      assertTrue "mndz context" (("mndz=" <> (dir </> "overlay-context")) `elem` b)
+      assertTrue "no other overlay context" (not (any ("overlay=" `isPrefixOf`) b))
     other -> assertFailure ("expected one build, got " <> show other)
 
 testReuse :: IO ()
@@ -408,3 +493,149 @@ testPreflightOrder = do
   case classicRes of
     Left err -> assertTrue "image store" ("containerd image store" `T.isInfixOf` err)
     Right () -> assertFailure "classic store should fail"
+
+testOverlayContext :: IO ()
+testOverlayContext = withDir $ \dir warns -> do
+  fake <- newFake Nothing True
+  got <- ensureSmokeImage (mkCfg dir fake plenty (registry "sha256:d1") warns)
+  assertEq "built" (Right SmokeImageBuilt) got
+  let ctx = dir </> "overlay-context"
+  ebuild <- doesFileExist (ctx </> "dev-util/sccache/sccache-0.20.1.ebuild")
+  assertTrue "committed ebuild exported" ebuild
+  gitDir <- doesDirectoryExist (ctx </> ".git")
+  assertTrue "no git metadata" (not gitDir)
+  tarball <- doesFileExist (ctx <> ".tar")
+  assertTrue "archive removed" (not tarball)
+  side <- readSide dir
+  assertEq "sccache version" (Just "0.20.1") (ssSccacheOverlayVersion side)
+
+testUncommittedEdit :: IO ()
+testUncommittedEdit = withDir $ \dir warns -> do
+  let repo = overlayOf dir
+      ctx = dir </> "overlay-context"
+  -- A stale file from an earlier export is not kept.
+  createDirectoryIfMissing True ctx
+  writeFile (ctx </> "stale") "x"
+  writeOverlay repo "dev-util/sccache/sccache-0.20.1.ebuild" "EAPI=8\n# uncommitted\n"
+  writeOverlay repo "dev-util/sccache/sccache-0.20.2.ebuild" "EAPI=8\n"
+  fake <- newFake Nothing True
+  got <- ensureSmokeImage (mkCfg dir fake plenty (registry "sha256:d1") warns)
+  assertEq "built" (Right SmokeImageBuilt) got
+  body <- readFile (ctx </> "dev-util/sccache/sccache-0.20.1.ebuild")
+  assertEq "committed content" "EAPI=8\n" body
+  newer <- doesFileExist (ctx </> "dev-util/sccache/sccache-0.20.2.ebuild")
+  assertTrue "untracked ebuild absent" (not newer)
+  stale <- doesFileExist (ctx </> "stale")
+  assertTrue "context recreated" (not stale)
+  side <- readSide dir
+  assertEq "version from HEAD" (Just "0.20.1") (ssSccacheOverlayVersion side)
+
+testSidecarRoundTrip :: IO ()
+testSidecarRoundTrip = do
+  let with = sidecar "sha256:cur" smokeGeneratorId "sha256:d1" recent
+      without = with {ssSccacheOverlayVersion = Nothing}
+      enc = LBS.toStrict . encodeSmokeSidecar
+  assertEq "with version" (Right with) (decodeSmokeSidecar (enc with))
+  assertEq "without version" (Right without) (decodeSmokeSidecar (enc without))
+  assertTrue "null is written" ("\"sccache_overlay_version\":null" `BS.isInfixOf` enc without)
+  assertEq "schema version" 2 smokeSidecarSchemaVersion
+
+testSccacheVersionChange :: IO ()
+testSccacheVersionChange = withDir $ \dir warns -> do
+  writeSide dir (sidecar "sha256:cur" smokeGeneratorId "sha256:d1" recent)
+  let repo = overlayOf dir
+  overlayGit repo ["mv", "dev-util/sccache/sccache-0.20.1.ebuild", "dev-util/sccache/sccache-0.20.2.ebuild"]
+  commitAll repo "bump"
+  fake <- newFake (Just "sha256:cur") True
+  got <- ensureSmokeImage (mkCfg dir fake plenty (registry "sha256:d1") warns)
+  assertEq "built" (Right SmokeImageBuilt) got
+  side <- readSide dir
+  assertEq "new version recorded" (Just "0.20.2") (ssSccacheOverlayVersion side)
+
+testOverlayHeadMoved :: IO ()
+testOverlayHeadMoved = withDir $ \dir warns -> do
+  writeSide dir (sidecar "sha256:cur" smokeGeneratorId "sha256:d1" recent)
+  let repo = overlayOf dir
+  writeOverlay repo "dev-util/hk/hk-2.14.0.ebuild" "EAPI=8\n"
+  writeOverlay repo "dev-util/sccache/Manifest" "DIST sccache 2\n"
+  commitAll repo "unrelated"
+  fake <- newFake (Just "sha256:cur") True
+  got <- ensureSmokeImage (mkCfg dir fake plenty (registry "sha256:d1") warns)
+  assertEq "reused" (Right SmokeImageReused) got
+  bs <- builds fake
+  assertEq "no build" [] bs
+
+testOldSidecar :: IO ()
+testOldSidecar = withDir $ \dir warns -> do
+  createDirectoryIfMissing True dir
+  BS.writeFile
+    (smokeSidecarPath dir)
+    "{\"version\":1,\"id\":\"sha256:cur\",\"tag\":\"mndz-overlay-manager/smoke:local\",\"generator\":\"mndz-overlay-manager-smoke-4\",\"stage3_digest\":\"sha256:d1\",\"tree_commit\":\"old\",\"built_at\":\"2026-11-01T00:00:00Z\"}"
+  fake <- newFake (Just "sha256:cur") True
+  got <- ensureSmokeImage (mkCfg dir fake plenty (registry "sha256:d1") warns)
+  assertEq "built" (Right SmokeImageBuilt) got
+  side <- readSide dir
+  assertEq "version recorded" (Just "0.20.1") (ssSccacheOverlayVersion side)
+
+testNoSccacheEbuild :: IO ()
+testNoSccacheEbuild = withDir $ \dir warns -> do
+  let repo = overlayOf dir
+  overlayGit repo ["rm", "-q", "-r", "dev-util/sccache"]
+  commitAll repo "drop sccache"
+  fake <- newFake Nothing True
+  got <- ensureSmokeImage (mkCfg dir fake plenty (registry "sha256:d1") warns)
+  assertEq "built" (Right SmokeImageBuilt) got
+  side <- readSide dir
+  assertTrue "null version" (isNothing (ssSccacheOverlayVersion side))
+  -- The recorded null matches the next ensure.
+  again <- ensureSmokeImage (mkCfg dir fake plenty (registry "sha256:d1") warns)
+  assertEq "reused" (Right SmokeImageReused) again
+
+testSccacheVersionOrder :: IO ()
+testSccacheVersionOrder = withDir $ \dir _ -> do
+  let repo = overlayOf dir
+  writeOverlay repo "dev-util/sccache/sccache-0.20.1-r1.ebuild" "EAPI=8\n"
+  writeOverlay repo "dev-util/sccache/sccache-0.9.0.ebuild" "EAPI=8\n"
+  writeOverlay repo "dev-util/sccache/sccache-9999.ebuild" "EAPI=8\n"
+  writeOverlay repo "dev-util/sccache/files/sccache-0.99.0.ebuild" "not an ebuild of HEAD's package dir\n"
+  commitAll repo "more"
+  got <- overlaySccacheVersion productionCommandRunner repo
+  assertEq "highest non-live PVR" (Right (Just "0.20.1-r1")) got
+
+testOverlayReadFailure :: IO ()
+testOverlayReadFailure = withDir $ \dir warns -> do
+  removeFile (overlayOf dir </> ".git" </> "HEAD")
+  fake <- newFake Nothing True
+  got <- ensureSmokeImage (mkCfg dir fake plenty (registry "sha256:d1") warns)
+  err <- assertLeft "fails" got
+  assertTrue "names sccache" ("sccache build" `T.isInfixOf` err)
+  bs <- builds fake
+  assertEq "no build" [] bs
+
+testSccacheBuildFailure :: IO ()
+testSccacheBuildFailure = withDir $ \dir warns -> do
+  fake0 <- newFake Nothing False
+  let fake =
+        fake0
+          { fBuildError =
+              unlines
+                [ "#9 [sccache 1/1] RUN --mount=type=bind,from=gentoo,target=/var/db/repos/gentoo",
+                  "#9 ERROR: process did not complete successfully: exit code: 1",
+                  "------",
+                  " > [sccache 1/1] RUN --mount=type=bind,from=gentoo,target=/var/db/repos/gentoo ...:",
+                  "------",
+                  "ERROR: failed to solve: process \"/bin/sh -c emerge\" did not complete successfully: exit code: 1"
+                ]
+          }
+  got <- ensureSmokeImage (mkCfg dir fake plenty (registry "sha256:d1") warns)
+  err <- assertLeft "fails" got
+  assertTrue "names the sccache build" ("the sccache build failed" `T.isInfixOf` err)
+  exists <- doesFileExist (smokeSidecarPath dir)
+  assertTrue "no sidecar" (not exists)
+  -- A failure in the base stage does not name sccache.
+  base <- newFake Nothing False
+  gotBase <-
+    ensureSmokeImage
+      (mkCfg dir base {fBuildError = " > [base 4/4] RUN --mount=type=bind ...:\nERROR: failed to solve"} plenty (registry "sha256:d1") warns)
+  errBase <- assertLeft "fails" gotBase
+  assertTrue "base failure" (not ("sccache" `T.isInfixOf` errBase))

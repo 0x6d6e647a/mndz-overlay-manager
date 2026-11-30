@@ -5,15 +5,17 @@
 -- cleanup planner, and the helper container over scripted Docker fakes.
 module Test.SmokeCompileCache (tests) where
 
+import Config.Types (defaultSmokeCompileCacheMaxSize)
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.List (isInfixOf)
+import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Smoke.CompileCache
-import System.Directory (findExecutable)
+import System.Directory (doesPathExist, findExecutable)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
@@ -24,6 +26,7 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase, testCaseInfo)
 import Update.FileLock (LockMode (..), acquireFileLock, releaseFileLock)
 import Update.Process (ProcessMode (..), ProcessRequest (..), ProcessResult (..))
+import Update.Types (mkPackageKey)
 
 tests :: TestTree
 tests =
@@ -47,6 +50,7 @@ tests =
           testCase "concurrent command's cache is kept" testPlanConcurrent,
           testCase "little free space" testPlanLittleSpace,
           testCase "default budget" testPlanDefaultBudget,
+          testCase "per-package sccache limit" testSccacheSize,
           testCase "reset one package" testPlanReset,
           testCase "directories to create and stamp" testPlanCreate
         ],
@@ -61,8 +65,22 @@ tests =
           testCase "reset with no compile cache" testResetNoCache
         ],
       testGroup
+        "package cache lock"
+        [ testCase "a held package cache waits and logs" testPackageLockWaits,
+          testCase "different packages do not wait" testPackageLockOther,
+          testCase "no lock without the cache" testPackageLockOff
+        ],
+      testGroup
+        "rust hook"
+        [ testCase "exports, remap order, and guards" testSccacheHook,
+          testCase "per-phase statistics" testSccacheStats,
+          testCase "bashrc is valid bash" testBashrcSyntax
+        ],
+      testGroup
         "report"
         [ testCase "parse and line" testReport,
+          testCase "rust statistics summed over phase files" testReportRust,
+          testCase "invalid rust statistics count as zero" testReportRustInvalid,
           testCase "trim check warning names the version" testReportWarning
         ]
     ]
@@ -227,8 +245,76 @@ testPlanLittleSpace = do
 testPlanDefaultBudget :: IO ()
 testPlanDefaultBudget = do
   assertEq "max size when space allows" (3 * gib) (cpBudget (planCleanup (input [])))
+  assertEq "default 24 GiB when space allows" (24 * gib) (cpBudget (planCleanup (input []) {ciMaxSize = defaultSmokeCompileCacheMaxSize}))
   assertEq "ccache per package capped at 1 GiB" gib (packageCcacheSize (3 * gib))
   assertEq "ccache per package within a small budget" (gib `div` 2) (packageCcacheSize (gib `div` 2))
+
+testSccacheSize :: IO ()
+testSccacheSize = do
+  assertEq "capped at 4 GiB" (4 * gib) (packageSccacheSize (24 * gib))
+  assertEq "within a small budget" (3 * gib) (packageSccacheSize (3 * gib))
+  let confLines budget = cacheMakeConfLines budget Nothing
+  assertTrue "24 GiB budget" ("MNDZ_SCCACHE_SIZE=\"4096M\"" `elem` confLines (24 * gib))
+  assertTrue "3 GiB budget" ("MNDZ_SCCACHE_SIZE=\"3072M\"" `elem` confLines (3 * gib))
+  assertTrue "ccache still 1 GiB" ("CCACHE_MAXSIZE=\"1048576Ki\"" `elem` confLines (24 * gib))
+  assertTrue "ccache.conf from the budget" ("max_size = 1048576Ki" `T.isInfixOf` ccacheConf (24 * gib))
+
+-- | The body of one bashrc function.
+bashrcFunction :: Text -> [Text]
+bashrcFunction name =
+  takeWhile (/= "}") (drop 1 (dropWhile (/= (name <> "() {")) (T.lines portageBashrc)))
+
+testSccacheHook :: IO ()
+testSccacheHook = do
+  let hook = bashrcFunction "mndz_sccache_hook"
+      body = T.unlines hook
+  case hook of
+    root : guard : _ -> do
+      assertEq "cache root" "\tlocal root=/var/cache/mndz-compile" root
+      mapM_
+        (\needle -> assertTrue ("guard has " <> T.unpack needle) (needle `T.isInfixOf` guard))
+        ["${EUID} -eq 0", "${CATEGORY}/${PN} == dev-util/sccache", "! -x /opt/mndz-compile/bin/sccache", "! -d ${root}/sccache"]
+    _ -> assertFailure "empty sccache hook"
+  mapM_
+    (\needle -> assertTrue ("hook has " <> T.unpack needle) (needle `T.isInfixOf` body))
+    [ "unset RUSTC_WRAPPER",
+      "export RUSTC_WRAPPER=/opt/mndz-compile/bin/mndz-rustc-wrapper",
+      "export SCCACHE_DIR=${root}/sccache",
+      "SCCACHE_SERVER_UDS=${T}/sccache-${EBUILD_PHASE}.sock",
+      "SCCACHE_IDLE_TIMEOUT=0",
+      "export SCCACHE_BASEDIRS=${S}:${PORTAGE_BUILDDIR}",
+      "SCCACHE_CACHE_SIZE=${MNDZ_SCCACHE_SIZE}",
+      "SCCACHE_MAX_FRAME_LENGTH=104857600",
+      "addwrite \"${SCCACHE_DIR}\"",
+      "addwrite /var/tmp/mndz-sccache-stats"
+    ]
+  let builddir = "--remap-path-prefix=${PORTAGE_BUILDDIR}=/build"
+      src = "--remap-path-prefix=${S}=/build/src"
+      (beforeSrc, _) = T.breakOn src body
+  assertTrue "both remaps" (builddir `T.isInfixOf` body && src `T.isInfixOf` body)
+  assertTrue "build directory remap before the source remap" (builddir `T.isInfixOf` beforeSrc)
+  assertTrue "the guard returns before any export" (T.breakOn "return 0" body `before` "export RUSTC_WRAPPER")
+  assertTrue "compile and install phases only" (not ("pre_src_test() { mndz_cache_hook; mndz_sccache_hook" `T.isInfixOf` portageBashrc))
+  where
+    before (pre, _) needle = not (needle `T.isInfixOf` pre)
+
+testSccacheStats :: IO ()
+testSccacheStats = do
+  let stats = T.unlines (bashrcFunction "mndz_sccache_stats")
+  mapM_
+    (\needle -> assertTrue ("stats has " <> T.unpack needle) (needle `T.isInfixOf` stats))
+    [ "[[ ${RUSTC_WRAPPER} == /opt/mndz-compile/bin/mndz-rustc-wrapper && -S ${SCCACHE_SERVER_UDS} ]] || return 0",
+      "/var/tmp/mndz-sccache-stats/${CATEGORY}_${PF}.${EBUILD_PHASE}.json",
+      "/opt/mndz-compile/bin/sccache --show-stats --stats-format json",
+      "/opt/mndz-compile/bin/sccache --stop-server"
+    ]
+
+testBashrcSyntax :: IO ()
+testBashrcSyntax = withSystemTempDirectory "om-bashrc" $ \tmp -> do
+  let file = tmp </> "bashrc"
+  TIO.writeFile file portageBashrc
+  (code, _, err) <- readCreateProcessWithExitCode (proc "bash" ["-n", file]) ""
+  assertEq ("bash -n: " <> err) ExitSuccess code
 
 testPlanReset :: IO ()
 testPlanReset = do
@@ -275,11 +361,20 @@ testApplyScript = do
     (\needle -> assertTrue ("apply has " <> T.unpack needle) (needle `T.isInfixOf` s))
     [ "rm -rf -- 'dev-util/old'",
       "install -d -o root -g root -m 0755 -- 'dev-util' 'dev-util/crush'",
-      "for s in ccache go autoconf zig; do install -d -o root -g portage -m 2775 -- 'dev-util/crush'/$s; done",
+      "for s in ccache go autoconf zig sccache; do install -d -o root -g portage -m 2775 -- 'dev-util/crush'/$s; done",
       "date +%s > 'dev-util/crush/.last-used'",
       "find /cache -path '/cache/*/*/go/??/*' -type f -name '*-[ad]' -mmin +43200 -delete",
       "find /cache -path '/cache/*/*/zig/*' -type f -mmin +43200 -delete"
     ]
+  let existing = applyScript (Apply [] [] ["dev-util/beads"] False)
+  assertTrue
+    "an existing cache gains missing subdirectories"
+    ("for s in ccache go autoconf zig sccache; do install -d -o root -g portage -m 2775 -- 'dev-util/beads'/$s; done" `T.isInfixOf` existing)
+  assertTrue "an existing package directory is not recreated" (not ("-m 0755" `T.isInfixOf` existing))
+  assertEq
+    "a created package gets its subdirectories once"
+    1
+    (length (filter ("for s in " `T.isPrefixOf`) (T.lines (applyScript (Apply [] ["dev-util/crush"] ["dev-util/crush"] False)))))
   let resetOnly = applyScript (Apply ["dev-util/crush"] [] [] False)
   assertTrue "reset removes" ("rm -rf -- 'dev-util/crush'" `T.isInfixOf` resetOnly)
   assertTrue "reset does not prune" (not ("find " `T.isInfixOf` resetOnly))
@@ -332,7 +427,7 @@ testPrepare =
   withSystemTempDirectory "om-cc-prepare" $ \tmp -> do
     fake <- newFake (helperFake "pkg 100 1794899000 dev-util/crush\npkg 50 - dev-util/old\nfs 107374182400 214748364800\n")
     r <- prepareCompileCache (prepareCfg fake (tmp </> "compile-cache.lock"))
-    assertEq "cache on with 1 GiB ccache" (CacheOn gib) (prUse r)
+    assertEq "cache on with the 3 GiB budget" (CacheOn (3 * gib)) (prUse r)
     assertEq "no warnings" [] (prWarnings r)
     assertEq "old package removed" (Just [("dev-util/old", RemovedNotInInventory)]) (cpRemoved <$> prPlan r)
     calls <- readIORef (fCalls fake)
@@ -373,7 +468,7 @@ testPrepareLock =
     assertEq "no helper while another cleanup holds the lock" 0 (length waiting)
     releaseFileLock held
     r <- takeMVar done
-    assertEq "cache on after the lock is released" (CacheOn gib) (prUse r)
+    assertEq "cache on after the lock is released" (CacheOn (3 * gib)) (prUse r)
     calls <- readIORef (fCalls fake)
     assertEq "inspect and apply ran" 2 (length calls)
 
@@ -401,6 +496,53 @@ testResetNoCache =
       other -> assertFailure ("expected one apply, got " <> show (length other))
 
 ------------------------------------------------------------------------
+-- Package cache lock
+
+testPackageLockWaits :: IO ()
+testPackageLockWaits =
+  withSystemTempDirectory "om-cc-pkglock" $ \tmp -> do
+    let hk = mkPackageKey "dev-util" "hk"
+    assertEq "lock path" (tmp </> "compile-cache.d/dev-util/hk.lock") (packageCacheLockPath tmp hk)
+    held <- acquireFileLock ExclusiveLock (packageCacheLockPath tmp hk)
+    logs <- newIORef []
+    started <- newIORef False
+    done <- newEmptyMVar
+    _ <- forkIO $ do
+      withPackageCache (\l -> modifyIORef' logs (++ [l])) tmp (CacheOn gib) hk (modifyIORef' started (const True))
+      putMVar done ()
+    threadDelay 200000
+    waiting <- readIORef logs
+    assertEq "logs the wait" ["waiting for the compile cache of dev-util/hk, in use by another command"] waiting
+    early <- readIORef started
+    assertTrue "the run does not start while the cache is held" (not early)
+    releaseFileLock held
+    takeMVar done
+    ran <- readIORef started
+    assertTrue "the run starts after release" ran
+
+testPackageLockOther :: IO ()
+testPackageLockOther =
+  withSystemTempDirectory "om-cc-pkglock" $ \tmp -> do
+    held <- acquireFileLock ExclusiveLock (packageCacheLockPath tmp (mkPackageKey "dev-util" "hk"))
+    logs <- newIORef []
+    r <- withPackageCache (\l -> modifyIORef' logs (++ [l])) tmp (CacheOn gib) (mkPackageKey "dev-util" "usage") (pure (42 :: Int))
+    assertEq "ran" 42 r
+    said <- readIORef logs
+    assertEq "no wait" [] said
+    releaseFileLock held
+
+testPackageLockOff :: IO ()
+testPackageLockOff =
+  withSystemTempDirectory "om-cc-pkglock" $ \tmp -> do
+    let hk = mkPackageKey "dev-util" "hk"
+    held <- acquireFileLock ExclusiveLock (packageCacheLockPath tmp hk)
+    r <- withPackageCache (const (pure ())) (tmp </> "other") CacheOff hk (pure (7 :: Int))
+    assertEq "ran without the lock" 7 r
+    exists <- doesPathExist (tmp </> "other")
+    assertTrue "no lock file" (not exists)
+    releaseFileLock held
+
+------------------------------------------------------------------------
 -- Report
 
 testReport :: IO ()
@@ -409,18 +551,67 @@ testReport = do
         "ccache cache_miss\t73\nccache direct_cache_hit\t17\nccache preprocessed_cache_hit\t16\n\
         \ccache local_storage_hit\t33\ngo-before 839\ngo-after 851\n"
       r = parseReport out (Just ("go1.27.3", TrimOk))
-  assertEq "report" (CacheReport 33 73 12 (Just ("go1.27.3", TrimOk))) r
+  assertEq "report" (CacheReport 33 73 0 0 Map.empty 12 (Just ("go1.27.3", TrimOk))) r
   assertEq
     "line"
-    "compile cache: ccache 33 hits, 73 misses; go cache +12 entries; go trim check ok (go1.27.3)"
+    "compile cache: ccache 33 hits, 73 misses; rust 0/0; go cache +12 entries; go trim check ok (go1.27.3)"
     (reportLine r)
-  assertEq "missing counters are zero" (CacheReport 0 0 0 Nothing) (parseReport "" Nothing)
+  assertEq "missing counters are zero" (CacheReport 0 0 0 0 Map.empty 0 Nothing) (parseReport "" Nothing)
+  assertTrue
+    "script prints each stats file after a marker"
+    ("for f in /var/tmp/mndz-sccache-stats/*.json; do [ -f \"$f\" ] || continue; printf 'sccache-stats %s\\n' \"${f##*/}\"; cat \"$f\"; echo; done" `T.isInfixOf` reportScript)
+
+-- | Shaped like sccache 0.20.1 @--show-stats --stats-format json@.
+sccacheJson :: Int -> Int -> Text -> Text
+sccacheJson hits misses notCached =
+  "{\"stats\":{\"compile_requests\":120,\"requests_executed\":90,\
+  \\"cache_hits\":{\"counts\":{\"Rust\":"
+    <> tshow' hits
+    <> "},\"adv_counts\":{\"rust\":"
+    <> tshow' hits
+    <> "}},\"cache_misses\":{\"counts\":{\"Rust\":"
+    <> tshow' misses
+    <> "},\"adv_counts\":{}},\"cache_timeouts\":0,\"not_cached\":{"
+    <> notCached
+    <> "},\"cache_write_errors\":0},\"cache_location\":\"Local disk: \\\"/var/cache/mndz-compile/sccache\\\"\",\"version\":\"0.20.1\"}"
+  where
+    tshow' = T.pack . show
+
+testReportRust :: IO ()
+testReportRust = do
+  let out =
+        "ccache cache_miss\t2\ngo-before 0\ngo-after 0\n"
+          <> "sccache-stats dev-util_hk-2.14.0.compile.json\n"
+          <> sccacheJson 80 12 "\"crate-type (bin)\":62,\"crate-type (proc-macro)\":4"
+          <> "\n"
+          <> "sccache-stats dev-util_hk-2.14.0.install.json\n"
+          <> sccacheJson 3 1 "\"crate-type (bin)\":1"
+          <> "\n"
+      r = parseReport out Nothing
+  assertEq "rust hits" 83 (crRustHits r)
+  assertEq "rust misses" 13 (crRustMisses r)
+  assertEq "not cached by reason" (Map.fromList [("crate-type (bin)", 63), ("crate-type (proc-macro)", 4)]) (crRustNotCached r)
+  assertEq "ccache still parsed" 2 (crCcacheMisses r)
+  assertEq "line" "compile cache: ccache 0 hits, 2 misses; rust 83/13; go cache +0 entries" (reportLine r)
+
+testReportRustInvalid :: IO ()
+testReportRustInvalid = do
+  let out =
+        "sccache-stats a.compile.json\n{not json\n"
+          <> "sccache-stats b.compile.json\n"
+          <> sccacheJson 5 2 ""
+          <> "\nsccache-stats c.install.json\n\n"
+          <> "sccache-stats d.install.json\n{\"stats\":{}}\n"
+      r = parseReport out Nothing
+  assertEq "only the valid file counts" (5, 2) (crRustHits r, crRustMisses r)
+  assertEq "no reasons" Map.empty (crRustNotCached r)
+  assertEq "no files is zero" (0, 0) (crRustHits (parseReport "ccache cache_miss\t1\n" Nothing), crRustMisses (parseReport "" Nothing))
 
 testReportWarning :: IO ()
 testReportWarning = do
-  assertEq "ok has no warning" Nothing (reportWarning (CacheReport 0 0 0 (Just ("go1.27.3", TrimOk))))
-  assertEq "inconclusive has no warning" Nothing (reportWarning (CacheReport 0 0 0 (Just ("go1.27.3", TrimInconclusive))))
-  case reportWarning (CacheReport 0 0 0 (Just ("go1.28.0", TrimFail))) of
+  assertEq "ok has no warning" Nothing (reportWarning (CacheReport 0 0 0 0 Map.empty 0 (Just ("go1.27.3", TrimOk))))
+  assertEq "inconclusive has no warning" Nothing (reportWarning (CacheReport 0 0 0 0 Map.empty 0 (Just ("go1.27.3", TrimInconclusive))))
+  case reportWarning (CacheReport 0 0 0 0 Map.empty 0 (Just ("go1.28.0", TrimFail))) of
     Just w -> assertTrue "names the version" ("not suppressed for go1.28.0" `T.isInfixOf` w)
     Nothing -> assertFailure "expected a warning"
 

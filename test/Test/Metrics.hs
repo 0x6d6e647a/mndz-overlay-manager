@@ -2051,7 +2051,7 @@ testCompileCacheRunStats :: IO ()
 testCompileCacheRunStats = do
   ((), evs) <- withRecorded $ \m ->
     withSpan m "smoke.run" [] $
-      recordCacheReport m "dev-util/crush-0.101.0" (CacheReport 33 73 12 Nothing)
+      recordCacheReport m "dev-util/crush-0.101.0" (CacheReport 33 73 5 2 (Map.fromList [("crate-type (bin)", 3)]) 12 Nothing)
   runSpan <- firstId "smoke.run" evs
   case compileCacheEvents evs of
     [e] -> do
@@ -2061,13 +2061,16 @@ testCompileCacheRunStats = do
       assertEq "hits" (Just (Number 33)) (field "ccache_hits" e)
       assertEq "misses" (Just (Number 73)) (field "ccache_misses" e)
       assertEq "go entries" (Just (Number 12)) (field "go_entries_added" e)
+      assertEq "rust hits" (Just (Number 5)) (field "rust_hits" e)
+      assertEq "rust misses" (Just (Number 2)) (field "rust_misses" e)
+      assertEq "rust not cached" (Just (object ["crate-type (bin)" .= (3 :: Int)])) (field "rust_not_cached" e)
       assertEq "no trim check" Nothing (field "go_trim_check" e)
     other -> assertFailure ("expected one compile-cache event, got " <> show (length other))
 
 testCompileCacheTrimFail :: IO ()
 testCompileCacheTrimFail = do
   ((), evs) <- withRecorded $ \m ->
-    recordCacheReport m "dev-util/crush-0.101.0" (CacheReport 0 0 0 (Just ("go1.28.0", TrimFail)))
+    recordCacheReport m "dev-util/crush-0.101.0" (CacheReport 0 0 0 0 Map.empty 0 (Just ("go1.28.0", TrimFail)))
   case compileCacheEvents evs of
     [e] -> do
       assertEq "result" (Just (String "fail")) (field "go_trim_check" e)

@@ -278,7 +278,7 @@ makeConfLines cache run =
     "ACCEPT_LICENSE=\"*\""
   ]
     <> case cache of
-      CacheOn size -> cacheMakeConfLines size (capTier <$> srCap run)
+      CacheOn budget -> cacheMakeConfLines budget (capTier <$> srCap run)
       CacheOff -> []
 
 -- | Files written under @/etc/portage@ for a run: the @mndz@ repository, the
@@ -328,7 +328,7 @@ setupScript uid jobs cache run extraAccepts uses =
       ]
     q = T.pack . shellQuote . T.unpack
     cacheFiles = case cache of
-      CacheOn size -> [(T.unpack ccacheConfPath, ccacheConf size), ("/etc/portage/bashrc", portageBashrc)]
+      CacheOn budget -> [(T.unpack ccacheConfPath, ccacheConf budget), ("/etc/portage/bashrc", portageBashrc)]
       CacheOff -> []
 
 -- | The setup script of one run: the priority tool check (when a priority

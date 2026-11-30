@@ -9,6 +9,7 @@ import Control.Monad (forM_)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.List (isInfixOf, isPrefixOf)
 import Data.List.NonEmpty (NonEmpty (..))
+import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -912,20 +913,24 @@ testCacheSetupPlain = do
       "'CCACHE_MAXSIZE=\"1048576Ki\"'",
       "'CCACHE_STATSLOG=\"/var/tmp/mndz-ccache-stats.log\"'",
       "'MNDZ_SMOKE_LANE=\"plain\"'",
+      "'MNDZ_SCCACHE_SIZE=\"1024M\"'",
       "> '/etc/mndz-ccache.conf'",
       "max_size = 1048576Ki",
       "> '/etc/portage/bashrc'",
       "date +%s > /var/cache/mndz-compile/.last-used",
       "> /var/tmp/mndz-go-entries-before",
       "install -m 0664 -o root -g portage /dev/null /var/tmp/mndz-ccache-stats.log",
-      "install -d -m 2775 -o root -g portage /var/tmp/mndz-confcache-used"
+      "install -d -m 2775 -o root -g portage /var/tmp/mndz-confcache-used",
+      "install -d -m 2775 -o root -g portage /var/tmp/mndz-sccache-stats"
     ]
-  assertTrue "no CCACHE_SIZE (Portage would rewrite the config)" (not ("CCACHE_SIZE" `T.isInfixOf` script))
+  assertTrue "no CCACHE_SIZE (Portage would rewrite the config)" (not ("CCACHE_SIZE" `T.isInfixOf` T.replace "MNDZ_SCCACHE_SIZE" "" script))
   mapM_
     (\needle -> assertTrue ("bashrc has " <> T.unpack needle) (needle `T.isInfixOf` portageBashrc))
-    [ "pre_src_compile() { mndz_cache_hook; }",
+    [ "pre_src_compile() { mndz_cache_hook; mndz_sccache_hook; }",
+      "post_src_compile() { mndz_sccache_stats; }",
       "pre_src_test() { mndz_cache_hook; }",
-      "pre_src_install() { mndz_cache_hook; }",
+      "pre_src_install() { mndz_cache_hook; mndz_sccache_hook; }",
+      "post_src_install() { mndz_sccache_stats; }",
       "export GOCACHE=${root}/go",
       "export GOFLAGS=\"${GOFLAGS} -trimpath\"",
       "trim.txt",
@@ -947,7 +952,7 @@ testCacheSetupOff = do
   assertTrue "no ccache feature" ("'FEATURES=\"getbinpkg buildpkg\"'" `T.isInfixOf` script)
   mapM_
     (\needle -> assertTrue ("off has no " <> T.unpack needle) (not (needle `T.isInfixOf` script)))
-    ["ccache", "CCACHE", "bashrc", "mndz-compile", "MNDZ_SMOKE_LANE"]
+    ["ccache", "CCACHE", "bashrc", "mndz-compile", "MNDZ_SMOKE_LANE", "SCCACHE", "RUSTC_WRAPPER"]
 
 -- | A session whose container has @go1.27.3@ and whose trim check prints
 -- @verdict@; build steps succeed.
@@ -1048,7 +1053,7 @@ testReportCollected =
     (session, _) <- scriptedSession respond
     checks <- newGoChecks
     on <- performRun session cacheCfg checks (srKey crushPlain) defOneCheck crushPlain (tmp </> "on") (\_ -> pure ())
-    assertEq "report" (Just (CacheReport 6 2 4 Nothing)) (roCache on)
+    assertEq "report" (Just (CacheReport 6 2 0 0 Map.empty 4 Nothing)) (roCache on)
     (offSession, offSeen) <- scriptedSession respond
     off <- performRun offSession cfg checks (srKey crushPlain) defOneCheck crushPlain (tmp </> "off") (\_ -> pure ())
     assertEq "no report with the cache off" Nothing (roCache off)

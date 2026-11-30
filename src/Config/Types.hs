@@ -59,9 +59,9 @@ defaultGentooTreeMaxAge = 6 * 60 * 60
 defaultMaterializeBaseCheckInterval :: NominalDiffTime
 defaultMaterializeBaseCheckInterval = 3 * 24 * 60 * 60
 
--- | Default when @smoke-compile-cache-max-size@ is omitted: 3 GiB.
+-- | Default when @smoke-compile-cache-max-size@ is omitted: 24 GiB.
 defaultSmokeCompileCacheMaxSize :: Integer
-defaultSmokeCompileCacheMaxSize = 3 * 1024 * 1024 * 1024
+defaultSmokeCompileCacheMaxSize = 24 * 1024 * 1024 * 1024
 
 -- | Byte-size parser: a non-negative integer with an optional
 -- case-insensitive @KiB@, @MiB@, or @GiB@ suffix (for example @3GiB@,

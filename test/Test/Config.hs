@@ -565,7 +565,7 @@ testConfigCompileCacheMaxSize =
           loadConfig (Just path)
         key = "smoke-compile-cache-max-size"
     dflt <- assertRight "omitted" =<< load "d.toml" ""
-    assertEq "default 3GiB" (3 * 1024 * 1024 * 1024) (smokeCompileCacheMaxSize dflt)
+    assertEq "default 24GiB" (24 * 1024 * 1024 * 1024) (smokeCompileCacheMaxSize dflt)
     assertEq "default constant" defaultSmokeCompileCacheMaxSize (smokeCompileCacheMaxSize dflt)
     set <- assertRight "512MiB" =<< load "s.toml" (key <> " = \"512MiB\"\n")
     assertEq "512MiB" (512 * 1024 * 1024) (smokeCompileCacheMaxSize set)
