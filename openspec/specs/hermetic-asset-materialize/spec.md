@@ -111,7 +111,7 @@ The materialize container SHALL use a generic home directory `HOME=/home/builder
 
 ### Requirement: Host keeps publish and Manifest
 
-After a successful full-path container materialize, the host CLI SHALL hash sidecars, create the GPG-signed assets commit, `git push` the assets worktree, upload the GitHub release, then rewrite the overlay ebuild and run `ebuild … manifest` and md5-cache through the Portage tools container specified by `portage-tools-container`, as already specified by `assets-publish` and the ecosystem capabilities. The materialize session SHALL NOT run those steps. Neither container SHALL receive the GitHub token, GPG agent, or SSH agent solely to perform those steps.
+After a successful full-path container materialize, the host CLI SHALL prepare the overlay ebuild and orchestrate `ebuild … manifest` and md5-cache through the Portage tools container specified by `portage-tools-container`. After the gate passes as specified by `update-smoke-gate`, the host CLI SHALL write the checksum sidecars, sign the assets commit, push the assets worktree, and upload the release as specified by `assets-publish`. The materialize session SHALL NOT run those steps. Neither container SHALL receive the GitHub token, GPG agent, or SSH agent solely to perform those steps.
 
 #### Scenario: Token stays on the host
 

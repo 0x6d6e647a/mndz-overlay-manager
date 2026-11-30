@@ -117,7 +117,7 @@ import System.IO (hFlush, stdout)
 import System.Posix.Process (getProcessID)
 import System.Posix.User (getRealUserID)
 import Update.Apply (foldExitHardFail, productionEbuildRunner)
-import Update.Assets.Release (ReleaseOps (..), productionReleaseOpsWithLatch)
+import Update.Assets.Release (ReleaseFailure (..), ReleaseOps (..), productionReleaseOpsWithLatch)
 import Update.Assets.Verify (verifyPublishedAsset, verifyUnitAssets)
 import Update.Auth
   ( decryptConfigEnvelope,
@@ -558,7 +558,7 @@ runUpdate rt0 refresh pkgArgs excludeArgs noCompileCache = do
               ReleaseOps
                 { roGetReleaseByTag = \_ _ _ -> pure (Left "GitHub token required"),
                   roDownloadAsset = \_ _ -> pure (Left "GitHub token required"),
-                  roCreateReleaseWithAssets = \_ _ -> pure (Left "GitHub token required")
+                  roCreateReleaseWithAssets = \_ _ -> pure (Left (ReleaseCreateFailed "GitHub token required"))
                 }
     let run = timedRunner (rtMetrics rt) productionCommandRunner
         gpgOps =

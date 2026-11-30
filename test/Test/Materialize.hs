@@ -20,7 +20,7 @@ import Metrics.Core (noopMetrics)
 import Network.HTTP.Client (newManager)
 import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Overlay.Version (EbuildVersion, parseEbuildVersion, renderPV)
-import System.Directory (createDirectoryIfMissing, doesFileExist)
+import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory)
 import System.Exit (exitFailure)
 import System.FilePath (takeBaseName, takeDirectory, takeFileName, (</>))
 import System.IO (hPutStrLn, stderr)
@@ -38,6 +38,8 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
   ( ApplyEnv (..),
+    HoldRequest (..),
+    PublishControl (..),
     applyPackagePhase1,
   )
 import Update.Apply.Errors
@@ -60,6 +62,8 @@ import Update.Assets.Layout
   )
 import Update.Assets.Release
   ( ReleaseAsset (..),
+    ReleaseCleanup (..),
+    ReleaseFailure (..),
     ReleaseInfo (..),
     ReleaseMeta (..),
     ReleaseOps (..),
@@ -75,6 +79,7 @@ import Update.Go.Lanes (PlannedEbuild (..))
 import Update.Go.ModFetch (GoModKey (..))
 import Update.Go.Plan (PlanOps (..))
 import Update.Go.Vendor (VendorOps (..))
+import Update.Held (HeldReason (..), ReleaseRecord (..))
 import Update.Npm.Cache (NpmCacheOps (..))
 import Update.Runtime.Ceilings (RuntimeCeilings (..))
 import Update.Types
@@ -117,7 +122,8 @@ integrationTests =
       testCase "assets target_commitish is sidecar SHA not later HEAD" testTargetCommitishSidecarSha,
       testCase "codex same-pin reuses rusty-v8 and publishes crates" testCodexSamePinReusesRustyV8,
       testCase "codex missing pin harvests rusty-v8 release" testCodexPinChangeHarvestsRustyV8,
-      testCase "codex harvest stages both distfiles and publishes after the gate" testCodexHarvestGated,
+      testCase "codex harvest stages both distfiles and publishes after the gate" (testCodexHarvestGated False),
+      testCase "codex secondary upload failure records both releases" (testCodexHarvestGated True),
       testCase "hk full-path does not harvest rusty-v8" testHkDoesNotHarvestRustyV8,
       testCase "codex crates tag without rusty-v8 is not partial" testCodexCratesTagWithoutRustyV8NotPartial,
       testCase "cargo full-path staging crates then crates pack" testCargoFullPathStagingStatus,
@@ -375,7 +381,7 @@ releaseFound kindSuffix assetBytes =
       roDownloadAsset = \_url dest -> do
         BS.writeFile dest assetBytes
         pure (Right ()),
-      roCreateReleaseWithAssets = \_ _ -> pure (Left "should not create on reuse")
+      roCreateReleaseWithAssets = \_ _ -> pure (Left (ReleaseCreateFailed "should not create on reuse"))
     }
 
 recordingMulti :: IORef [T.Text] -> MultiHandle
@@ -1167,7 +1173,7 @@ releaseDepsOnlyOpencode =
       roDownloadAsset = \_ dest -> do
         BS.writeFile dest bunAssetBytes
         pure (Right ()),
-      roCreateReleaseWithAssets = \_ _ -> pure (Left "should not create on reuse")
+      roCreateReleaseWithAssets = \_ _ -> pure (Left (ReleaseCreateFailed "should not create on reuse"))
     }
 
 releaseDepsPlusUnusedModelsOpencode :: ReleaseOps
@@ -2446,6 +2452,14 @@ testCodexSamePinReusesRustyV8 =
       "rusty-v8 src tag"
       ("/rusty-v8-${RUSTY_V8_VER}/" `T.isInfixOf` body)
 
+codexHarvestManifest :: FilePath -> EbuildRunnerLike
+codexHarvestManifest pkgDir pkg name = do
+  result <- manifestRunner pkgDir cratesKind cargoAssetBytes pkg name
+  TIO.appendFile
+    (pkgDir </> "Manifest")
+    ("DIST " <> T.pack (rustyV8SnapshotBasename "150.5.0") <> " 1 SHA512 " <> digestSHA512 (hashBytes rustyV8Bytes) <> "\n")
+  pure result
+
 testCodexPinChangeHarvestsRustyV8 :: IO ()
 testCodexPinChangeHarvestsRustyV8 =
   withSystemTempDirectory "mndz-mat-codex-harvest-" $ \tmp -> do
@@ -2491,7 +2505,7 @@ testCodexPinChangeHarvestsRustyV8 =
         cleanGitOps
         assetsRoot
         overlayRoot
-        (manifestRunner pkgDir cratesKind cargoAssetBytes)
+        (codexHarvestManifest pkgDir)
         (rustyV8ReleaseOps False rustyV8Bytes metas)
         depsOps
         fakeNpmSuccessOps
@@ -2655,8 +2669,8 @@ testCodexCratesTagWithoutRustyV8NotPartial =
 
 -- | Both the crates tarball and the harvested rusty_v8 snapshot are staged
 -- for one gate, and no release exists while the gate runs.
-testCodexHarvestGated :: IO ()
-testCodexHarvestGated =
+testCodexHarvestGated :: Bool -> IO ()
+testCodexHarvestGated failSecondary =
   withSystemTempDirectory "mndz-mat-codex-gated-" $ \tmp -> do
     let overlayRoot = tmp </> "overlay"
         assetsRoot = tmp </> "assets"
@@ -2670,7 +2684,41 @@ testCodexHarvestGated =
               pePath = pkgDir </> "codex-0.153.3.ebuild"
             }
     metas <- newIORef ([] :: [ReleaseMeta])
-    gated <- newIORef ([] :: [([FilePath], Int)])
+    events <- newIORef ([] :: [T.Text])
+    held <- newIORef ([] :: [HoldRequest])
+    let note event = modifyIORef' events (++ [event])
+        cratesTag = "codex-0.153.4"
+        rustyTag = "rusty-v8-150.5.0"
+        cratesFile = "codex-0.153.4-crates.tar.xz"
+        rustyFile = rustyV8SnapshotBasename "150.5.0"
+        releases = rustyV8ReleaseOps False rustyV8Bytes metas
+        releaseOps =
+          releases
+            { roCreateReleaseWithAssets = \meta paths -> do
+                let tag = rmTag meta
+                assertEq "release gets its own distfile" [if tag == cratesTag then cratesFile else rustyFile] (map takeFileName paths)
+                note ("release " <> tag)
+                if failSecondary && tag == rustyTag
+                  then pure (Left (ReleaseUploadFailed "injected upload failure" (ReleaseCleanupUnconfirmed "delete response lost")))
+                  else roCreateReleaseWithAssets releases meta paths
+            }
+        git =
+          cleanGitOps
+            { goAddAndCommit = \root paths msg -> do
+                if root == assetsRoot
+                  then do
+                    assertEq "three checksum sidecars per cycle" 3 (length paths)
+                    mapM_ (\path -> assertTrue "sidecar exists before commit" =<< doesFileExist (root </> path)) paths
+                    note ("sidecars " <> msg)
+                    note ("assets commit " <> msg)
+                  else note ("overlay commit " <> msg)
+                pure (Right ()),
+              goPush = \_ -> note "assets push" >> pure (Right ())
+            }
+        manifest pkg name = do
+          result <- codexHarvestManifest pkgDir pkg name
+          note "manifest"
+          pure result
     createDirectoryIfMissing True assetsRoot
     seedCodexLocalOk overlayRoot pkgDir pn
     depsOps <-
@@ -2695,11 +2743,11 @@ testCodexHarvestGated =
             }
     env0 <-
       mkMatEnv
-        cleanGitOps
+        git
         assetsRoot
         overlayRoot
-        (manifestRunner pkgDir cratesKind cargoAssetBytes)
-        (rustyV8ReleaseOps False rustyV8Bytes metas)
+        manifest
+        releaseOps
         depsOps
         fakeNpmSuccessOps
         fakeBunSuccessOps
@@ -2709,18 +2757,67 @@ testCodexHarvestGated =
     let gate =
           passThroughGate
             { ghGate = \req -> do
-                published <- length <$> readIORef metas
-                modifyIORef' gated (++ [(map takeFileName (grStaged req), published)])
+                assertEq "both distfiles reach one gate" [cratesFile, rustyFile] (map takeFileName (grStaged req))
+                assertEq "both release tags reach one gate" [cratesTag, rustyTag] (grPublishTags req)
+                assertEq "nothing published at the gate" [] =<< readIORef metas
+                assertEq "no sidecar directory at the gate" [] =<< listDirectory assetsRoot
+                note "gate"
                 pure (GatePassed [] [])
             }
-    outcomes <- applyPackagePhase1 env0 {aeGate = gate} overlayRoot entry
-    expectSuccess "codex gated harvest" outcomes
-    seen <- readIORef gated
-    case seen of
-      [(staged, publishedAtGate)] -> do
-        assertTrue "crates staged" ("codex-0.153.4-crates.tar.xz" `elem` staged)
-        assertTrue "rusty_v8 staged" (any ("rusty-v8-150.5.0" `isPrefixOf`) staged)
-        assertEq "nothing published at the gate" 0 publishedAtGate
-      other -> assertFailure ("expected one gate, got " <> show other)
-    recorded <- readIORef metas
-    assertEq "both releases after the gate" 2 (length recorded)
+        publish =
+          (aePublish env0)
+            { pcVerify = \_ _ _ _ names -> do
+                assertEq "both published distfiles verified" [T.pack cratesFile, T.pack rustyFile] names
+                note "verify"
+                pure (Right ()),
+              pcPushOverlay = \_ -> note "overlay push" >> pure (Right ())
+            }
+        env =
+          env0
+            { aeGate = gate,
+              aePublish = publish,
+              aeEgencacheRunner = \req -> do
+                result <- aeEgencacheRunner env0 req
+                note "cache"
+                pure result,
+              aeHold = \req -> do
+                modifyIORef' held (++ [req])
+                note "hold"
+                pure (Right "/held/codex")
+            }
+        cycles =
+          [ "manifest",
+            "cache",
+            "gate",
+            "sidecars dev-util/codex: 0.153.4",
+            "assets commit dev-util/codex: 0.153.4",
+            "assets push",
+            "release " <> cratesTag,
+            "sidecars rusty-v8: 150.5.0",
+            "assets commit rusty-v8: 150.5.0",
+            "assets push",
+            "release " <> rustyTag
+          ]
+    outcomes <- applyPackagePhase1 env overlayRoot entry
+    if failSecondary
+      then do
+        expectHardFail "secondary upload" "rusty-v8-150.5.0 (upload)" outcomes
+        assertEq "stops before download verification and overlay commit" (cycles ++ ["hold"]) =<< readIORef events
+        assertEq "only primary release completed" [cratesTag] . map rmTag =<< readIORef metas
+        requests <- readIORef held
+        case requests of
+          [req] -> do
+            assertEq "publish hold" HeldPublish (hrReason req)
+            assertEq "both staged distfiles captured" [cratesFile, rustyFile] (map takeFileName (hrDistfiles req))
+            assertEq
+              "records completed primary and uncertain secondary"
+              [ ReleaseRecord cratesTag [T.pack cratesFile] "completed" ["sidecars", "commit", "commit-head", "push", "create", "upload"] Nothing Nothing False,
+                ReleaseRecord rustyTag [T.pack rustyFile] "failed" ["sidecars", "commit", "commit-head", "push", "create"] (Just "upload") (Just (ReleaseCleanupUnconfirmed "delete response lost")) True
+              ]
+              (hrReleases req)
+          other -> assertFailure ("expected one held unit, got " <> show other)
+      else do
+        expectSuccess "codex gated harvest" outcomes
+        let unitEvents = cycles ++ ["verify", "overlay commit dev-util/codex: 0.153.4", "overlay push"]
+        assertEq "both cycles finish before verification and overlay publication" unitEvents . take (length unitEvents) =<< readIORef events
+        assertEq "both releases completed" [cratesTag, rustyTag] . map rmTag =<< readIORef metas

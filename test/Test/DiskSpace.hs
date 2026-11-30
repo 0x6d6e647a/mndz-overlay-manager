@@ -35,6 +35,7 @@ import Update.Apply
   )
 import Update.Assets.Release
   ( ReleaseAsset (..),
+    ReleaseFailure (..),
     ReleaseInfo (..),
     ReleaseOps (..),
   )
@@ -1248,7 +1249,7 @@ fakeReleaseOps getTag =
   ReleaseOps
     { roGetReleaseByTag = \_ _ _ -> getTag,
       roDownloadAsset = \_ _ -> pure (Left "unused"),
-      roCreateReleaseWithAssets = \_ _ -> pure (Left "unused")
+      roCreateReleaseWithAssets = \_ _ -> pure (Left (ReleaseCreateFailed "unused"))
     }
 
 mkDepsWork :: EcosystemSpec -> [EbuildVersion] -> PlannedWork

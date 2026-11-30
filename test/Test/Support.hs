@@ -108,6 +108,7 @@ import Update.Assets.Hash (FileDigests (..), digestSHA512, hashBytes, sidecarLin
 import Update.Assets.Layout (cratesTarballName, depsTarballName, vendorTarballName)
 import Update.Assets.Release
   ( ReleaseAsset (..),
+    ReleaseFailure (..),
     ReleaseInfo (..),
     ReleaseOps (..),
     findAssetByName,
@@ -420,5 +421,5 @@ unusedReleaseOps =
   ReleaseOps
     { roGetReleaseByTag = \_ _ _ -> pure (Right Nothing),
       roDownloadAsset = \_ _ -> pure (Left "unused"),
-      roCreateReleaseWithAssets = \_ _ -> pure (Left "unused")
+      roCreateReleaseWithAssets = \_ _ -> pure (Left (ReleaseCreateFailed "unused"))
     }

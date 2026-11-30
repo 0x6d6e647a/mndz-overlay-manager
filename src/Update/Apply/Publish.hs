@@ -9,6 +9,7 @@ module Update.Apply.Publish
   ( UnitTail (..),
     AfterGateStop (..),
     UnitCtx (..),
+    publicationStages,
     GatedUnit,
     finishUnit,
     gateUnitStep,
@@ -25,7 +26,9 @@ import Control.Concurrent.MVar (withMVar)
 import Data.Either (fromRight)
 import Data.Foldable (for_)
 import Data.IORef (atomicModifyIORef', readIORef)
+import Data.List (find)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (getCurrentTime)
@@ -42,6 +45,7 @@ import Update.Held
     HeldInput (..),
     HeldMeta (..),
     HeldReason (..),
+    ReleaseRecord (..),
     heldEntryPath,
     holdUnit,
   )
@@ -61,6 +65,7 @@ data UnitTail = UnitTail
     utPublishTags :: [Text],
     utRelease :: Maybe Text,
     utAssetNames :: [Text],
+    utReleasePlans :: [(Text, [Text])],
     -- | Whether the unit's assets were already published before its gate
     -- (reuse path).
     utPublishedBefore :: Bool,
@@ -73,11 +78,11 @@ data UnitTail = UnitTail
 -- | Why the publish step after a passed gate stopped the unit.
 data AfterGateStop
   = -- | Sidecars, assets commit, push, or release failed.
-    StopPublishFailed Text
+    StopPublishFailed Text [ReleaseRecord]
   | -- | A published asset did not verify: the URL and the mismatch.
     StopVerifyFailed Text Text
   | -- | Publishing halted before this unit published.
-    StopHalted Text
+    StopHalted Text [ReleaseRecord]
   deriving (Eq, Show)
 
 -- | A tail with nothing to publish after the gate.
@@ -90,6 +95,7 @@ noPublish technique path =
       utPublishTags = [],
       utRelease = Nothing,
       utAssetNames = [],
+      utReleasePlans = [],
       utPublishedBefore = False,
       utAfterGate = pure (Right ()),
       utStepDone = \_ -> pure ()
@@ -160,6 +166,7 @@ gateUnitStep env ctx = do
           (gfRuns failure)
           (gfLogDirs failure)
           (utPublishedBefore unitTail)
+          []
           (gateFailureText failure)
     GatePassed runs logs -> do
       utStepDone unitTail smokeTestingStatus
@@ -177,7 +184,8 @@ publishAndCommit env overlayRoot ctx gated = do
   let key = ucKey ctx
       unitTail = ucTail ctx
       before = utPublishedBefore unitTail
-      hold reason = holdUnitAs env ctx reason (guRuns gated) (guLogs gated)
+      holdWithRecords reason = holdUnitAs env ctx reason (guRuns gated) (guLogs gated)
+      hold reason published = holdWithRecords reason published []
   halted <- readIORef (pcHalted (aePublish env))
   case halted of
     Just cause -> hold HeldHalted before (applyUnitErrorMessage (ApplyPublishingHalted cause))
@@ -185,12 +193,12 @@ publishAndCommit env overlayRoot ctx gated = do
       after <- utAfterGate unitTail
       let published = before || (not (null (utAssetNames unitTail)) && either (const False) (const True) after)
       case after of
-        Left (StopPublishFailed err) ->
-          pure (ApplyHardFail key ("assets publish failed: " <> err) True False)
+        Left (StopPublishFailed err records) ->
+          holdWithRecords HeldPublish False records ("assets publish failed: " <> err)
         Left (StopVerifyFailed url why) ->
           hold HeldVerify True (applyUnitErrorMessage (ApplyVerifyFailed url why))
-        Left (StopHalted cause) ->
-          hold HeldHalted before (applyUnitErrorMessage (ApplyPublishingHalted cause))
+        Left (StopHalted cause records) ->
+          holdWithRecords HeldHalted before records (applyUnitErrorMessage (ApplyPublishingHalted cause))
         Right () -> do
           mhStatus (aeMulti env) key committingOverlayStatus
           committed <- commitAndPushOverlay env overlayRoot key (ucPaths ctx) (ucMessage ctx)
@@ -210,7 +218,7 @@ gateFailureText failure = case gfReason failure of
 -- | Hold the unit for a reason found outside its gate (an interrupt).
 holdForStop :: ApplyEnv -> UnitCtx -> HeldReason -> Text -> IO ApplyOutcome
 holdForStop env ctx reason =
-  holdUnitAs env ctx reason [] [] (utPublishedBefore (ucTail ctx))
+  holdUnitAs env ctx reason [] [] (utPublishedBefore (ucTail ctx)) []
 
 -- | Capture and roll back; the hard-fail names the held entry, or says the
 -- work was left in place when the capture failed. Held units never get the
@@ -222,11 +230,21 @@ holdUnitAs ::
   [GateRunRecord] ->
   [FilePath] ->
   Bool ->
+  [ReleaseRecord] ->
   Text ->
   IO ApplyOutcome
-holdUnitAs env ctx reason runs logs published detail = do
+holdUnitAs env ctx reason runs logs published records detail = do
   let unitTail = ucTail ctx
       key = ucKey ctx
+      releases =
+        [ fromMaybe (defaultRecord tag names) (find ((== tag) . rrTag) records)
+        | (tag, names) <- utReleasePlans unitTail
+        ]
+      defaultRecord tag names
+        | utPublishedBefore unitTail = ReleaseRecord tag names "existing" [] Nothing Nothing False
+        | published = ReleaseRecord tag names "completed" publicationStages Nothing Nothing False
+        | otherwise = ReleaseRecord tag names "unattempted" [] Nothing Nothing False
+      publishedNames = concatMap rrAssets (filter ((== "completed") . rrStatus) records)
       -- The interrupt sweep runs after package workers have been joined.
       lockHold action
         | reason == HeldInterrupted = withMVar (aeOverlayLock env) (const action)
@@ -244,7 +262,8 @@ holdUnitAs env ctx reason runs logs published detail = do
             hrReason = reason,
             hrDetail = detail,
             hrRelease = utRelease unitTail,
-            hrAssets = [AssetRecord n published | n <- utAssetNames unitTail],
+            hrAssets = [AssetRecord n (published || n `elem` publishedNames) | n <- utAssetNames unitTail],
+            hrReleases = releases,
             hrPaths = ucPaths ctx,
             hrDistfiles = utStaged unitTail,
             hrLogDirs = logs
@@ -252,6 +271,9 @@ holdUnitAs env ctx reason runs logs published detail = do
   pure $ case held of
     Right entry -> ApplyHardFail key (detail <> "; held in " <> T.pack entry) False published
     Left err -> ApplyHardFail key (detail <> "; " <> err) False published
+
+publicationStages :: [Text]
+publicationStages = ["sidecars", "commit", "commit-head", "push", "create", "upload"]
 
 -- | Production hold: under the overlay critical section and the ebuild
 -- exclusion (rollback removes and restores ebuilds), record the base
@@ -280,6 +302,7 @@ mkHold run treeLock overlayRoot heldRoot runId req =
               hmBaseHead = fromRight "unknown" base,
               hmRelease = hrRelease req,
               hmAssets = hrAssets req,
+              hmReleases = hrReleases req,
               hmPaths = hrPaths req,
               hmRunId = runId,
               hmTime = now

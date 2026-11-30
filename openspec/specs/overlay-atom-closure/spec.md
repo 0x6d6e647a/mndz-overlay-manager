@@ -106,7 +106,7 @@ Before overlay mutation (ebuild rewrite or GitMv rename, Manifest, egencache, si
 
 The program SHALL NOT use hypothetical runtime-lane ceilings or plan-delta for this decision. Other selected packages SHALL continue.
 
-Waiting for P SHALL happen **before** entering the overlay `egencache` / `git add` / `git commit` critical section. The program SHALL NOT wait while holding that critical section. Language materialize and assets publish for C MAY overlap P.
+Waiting for P SHALL happen **before** entering the overlay `egencache` / `git add` / `git commit` critical section. The program SHALL NOT wait while holding that critical section. Language materialize for C MAY overlap P. Assets publication for C SHALL follow C's overlay preparation and gate in the order specified by `update-smoke-gate`.
 
 If P hard-fails while C is waiting, C SHALL hard-fail naming P and SHALL NOT overlay-mutate. If waiting would require a cycle of overlay-internal atom waits (C needs P’s planned PV and P needs C’s), the program SHALL hard-fail the involved packages with an error that names the cycle.
 

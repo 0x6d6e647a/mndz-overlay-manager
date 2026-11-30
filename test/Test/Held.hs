@@ -103,6 +103,7 @@ meta paths runId =
       hmBaseHead = "0123abcd",
       hmRelease = Just "hk-2.13.0",
       hmAssets = [AssetRecord "hk-2.13.0-crates.tar.xz" False],
+      hmReleases = [],
       hmPaths = paths,
       hmRunId = runId,
       hmTime = UTCTime (fromGregorian 2026 11 17) 0
@@ -162,7 +163,7 @@ testMetadata = withUnit $ \_ _ input -> do
     Just (Object o) -> do
       forM_ ["version", "package", "pv", "technique", "path", "runs", "reason", "detail", "base_head", "release", "assets", "paths", "run_id", "time"] $ \k ->
         assertTrue ("field " <> show k) (KM.member k o)
-      assertEq "version" (Just (Number 1)) (KM.lookup "version" o)
+      assertEq "version" (Just (Number 2)) (KM.lookup "version" o)
       assertEq "reason" (Just (String "gate")) (KM.lookup "reason" o)
       assertEq "package" (Just (String "dev-util/hk")) (KM.lookup "package" o)
     other -> assertFailure ("held.json is not an object: " <> show other)

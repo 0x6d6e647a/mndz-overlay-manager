@@ -96,41 +96,6 @@ From the go.mod directory the program SHALL: (1) populate a `go-mod` directory v
 - **WHEN** the final `{pn}-{pv}-vendor.tar.xz` path is not an xz-compressed stream after pack
 - **THEN** materialize hard-fails before assets publish treats the file as successful
 
-### Requirement: Assets publish before overlay mutation
-
-For `DepsAndAssets` Go packages, the program SHALL complete assets-repo checksum commit, assets remote push, and GitHub release asset upload for the vendor tarball **before** renaming or rewriting the overlay ebuild or running `ebuild … manifest`. If assets publish fails, the package SHALL hard-fail and the overlay package tree SHALL NOT be mutated for that attempt.
-
-#### Scenario: Push failure leaves overlay untouched
-
-- **WHEN** assets `git push` fails after a local assets commit
-- **THEN** the package is a hard failure and the overlay ebuild is not renamed or rewritten
-
-#### Scenario: Successful publish then overlay apply
-
-- **WHEN** assets commit, push, and release upload succeed
-- **THEN** the program proceeds to overlay ebuild update and `ebuild … manifest` for that package
-
-### Requirement: Overlay apply after assets publish
-
-After successful assets publish for a Go package, the program SHALL: ensure the ebuild’s assets `SRC_URI` uses `${PV}` parameterization while preserving the full mndz-overlay-assets download path (see assets SRC_URI requirement); place the ebuild at the target version filename (new PV, or same PV with increased `-rN` when only content/revision bump is required); run `ebuild … manifest` from the package directory so Portage fetches distfiles including the new vendor URL; verify integrity; then include overlay paths in the phase-2 signed commit set using message `category/package: version` (version string without leading `v`, including `-rN` when the filename carries a revision).
-
-When a planned PV is already present as one or more local non-live ebuilds and the apply is a same-PV content or Manifest fix (not a new PV), the program SHALL choose the write revision by taking the **highest local revision** for that PV (unrevised/bare is lower than `-r1`, which is lower than `-r2`, and so on) and writing the next revision (`nextRevisionVersion`): bare only → `-r1`, highest local `-rN` → `-rN+1`. The program SHALL NOT always write `-r1` from a bare planned PV when a higher local revision already exists. Asset and release identity SHALL continue to use PV without revision.
-
-#### Scenario: Version bump filename
-
-- **WHEN** local newest is `crush-0.76.0.ebuild` and remote PV is `0.77.0`
-- **THEN** the overlay ebuild path becomes `crush-0.77.0.ebuild` with assets SRC_URI using `${PV}`
-
-#### Scenario: Same PV SRC_URI fix bumps revision
-
-- **WHEN** local newest is `dolt-2.1.6.ebuild` with a frozen non-`${PV}` assets URL and remote PV is still `2.1.6`
-- **THEN** the program produces `dolt-2.1.6-r1.ebuild` with parameterized assets SRC_URI
-
-#### Scenario: Same PV fix advances past existing revision
-
-- **WHEN** local has `dolt-2.1.6-r1.ebuild` (and planned remote PV is still `2.1.6`) and a content or Manifest fix is required
-- **THEN** the program produces `dolt-2.1.6-r2.ebuild` (not an overwrite-only write of `-r1` as if bare were the base)
-
 ### Requirement: Assets SRC_URI uses full path with ${PV}
 
 When rewriting or writing a Go package ebuild’s vendor assets `SRC_URI`, the program SHALL produce a URL of the form:
@@ -164,26 +129,22 @@ Rewriting frozen versions to `${PV}` SHALL preserve the `{repo}/releases/downloa
 
 ### Requirement: Manifest SHA512 matches generated vendor hash
 
-After a successful `ebuild … manifest` for a Go package PV unit, the program SHALL parse the package `Manifest` for the vendor distfile `{pn}-{pv}-vendor.tar.xz` and compare its SHA512 digest to the SHA512 computed for the tarball that was published or reused. On mismatch the PV unit SHALL hard-fail and the program SHALL warn that assets may already have been published. On match the unit SHALL proceed to the immediate signed overlay commit for that unit’s paths (commit-on-unit-success).
+After a successful `ebuild … manifest` for a Go package PV unit, the program SHALL parse the package `Manifest` for the vendor distfile `{pn}-{pv}-vendor.tar.xz` and compare its SHA512 digest to the SHA512 computed for the locally built or downloaded reuse tarball. On mismatch the unit SHALL hard-fail before the gate. On match the unit SHALL continue with the order in `update-smoke-gate`. Full-path published-download verification follows `assets-publish`.
 
 #### Scenario: Matching digests succeed
 
-- **WHEN** Manifest SHA512 for the vendor distfile equals the published or reused tarball’s SHA512
-- **THEN** the PV unit may proceed to signed overlay commit success
+- **WHEN** Manifest SHA512 for the vendor distfile equals the locally built or downloaded reuse tarball’s SHA512
+- **THEN** the unit can finish overlay preparation and enter the gate
 
 #### Scenario: Mismatch hard-fails with assets warning
 
-- **WHEN** Manifest SHA512 differs from the generated or downloaded tarball SHA512
-- **THEN** the PV unit is a hard failure and a warning indicates assets were published or reused while overlay update did not complete successfully
+- **WHEN** Manifest SHA512 differs from the vendor tarball downloaded for reuse
+- **THEN** the unit hard-fails and warns that the release already exists without a completed overlay update
 
-### Requirement: Orphan assets warning on late overlay failure
+#### Scenario: Local full-path mismatch stops the unit before publication
 
-When assets publish has succeeded and a later overlay step fails (dirty check, ebuild write, `ebuild manifest`, or hash verify), the program SHALL hard-fail the package and emit a warning that the assets repository release may exist without a corresponding completed overlay update.
-
-#### Scenario: Manifest command fails after release
-
-- **WHEN** release upload succeeded and `ebuild … manifest` fails
-- **THEN** the program logs an error for the manifest failure and a warning about published assets without completed overlay update
+- **WHEN** Manifest SHA512 differs from the locally built tarball SHA512
+- **THEN** the PV unit is a hard failure and the unit creates no new assets sidecars, commits, pushes, or releases and no overlay commit
 
 ### Requirement: Host Go meets go.mod language version
 
@@ -206,7 +167,7 @@ After the temporary clone for `DepsAndAssets` Go and after locating `go.mod` in 
 
 ### Requirement: Ebuild BDEPEND matches go.mod Go version
 
-When applying overlay ebuild changes for a `DepsAndAssets` Go package after a successful assets publish, on the reuse path, or as part of any overlay mutation that rewrites assets `SRC_URI` or KEYWORDS for a planned PV, the program SHALL ensure the ebuild declares a build dependency atom `>=dev-lang/go-<version>:=` where `<version>` is the `go` directive from that package’s `go.mod` for the tag corresponding to that PV (from the temporary vendor clone on the full path, or from the go.mod probe without a vendor clone on the reuse path and for content-fix planning). The program SHALL insert such a `BDEPEND` if no `dev-lang/go` atom is present, or replace an existing `dev-lang/go` atom so it matches the required version. The program SHALL NOT remove unrelated dependency atoms. The `toolchain` directive in `go.mod`, if present, SHALL NOT be used as the BDEPEND version source.
+When applying overlay ebuild changes for a `DepsAndAssets` Go package on the full or reuse path, the program SHALL ensure the ebuild declares a build dependency atom `>=dev-lang/go-<version>:=` where `<version>` is the `go` directive from that package’s `go.mod` for the tag corresponding to that PV (from the temporary vendor clone on the full path, or from the go.mod probe without a vendor clone on the reuse path and for content-fix planning). The program SHALL insert such a `BDEPEND` if no `dev-lang/go` atom is present, or replace an existing `dev-lang/go` atom so it matches the required version. The program SHALL NOT remove unrelated dependency atoms. The `toolchain` directive in `go.mod`, if present, SHALL NOT be used as the BDEPEND version source.
 
 For planning, content-fix detection, soft-skip “already matches plan,” and outdated adequacy, a local ebuild for a planned PV SHALL be treated as needing a Go BDEPEND content fix when the required `go.mod` version for that PV is known and the ebuild does **not** already contain the exact atom `>=dev-lang/go-<version>:=` (missing atom or different version). Mere presence of any `dev-lang/go` substring SHALL NOT satisfy adequacy when a required version is known. When content-fix or materialization requires BDEPEND alignment and the required `go.mod` version cannot be obtained, the program SHALL hard-fail that PV (or not soft-skip the package as fully matching) rather than silently leaving BDEPEND unchanged.
 
@@ -301,7 +262,7 @@ For a planned `DepsAndAssets` Go PV that already has a local non-live ebuild, th
 
 ### Requirement: Overlay commit after each successful Go PV unit
 
-After a `DepsAndAssets` Go planned PV successfully completes overlay ebuild mutation, `ebuild … manifest`, and vendor SHA512 verification (full or reuse path), the program SHALL create the signed overlay commit for that unit before materializing the next planned PV for the same package. The commit SHALL use message `category/package: version` with the written ebuild version string (without leading `v`). The program SHALL NOT leave that unit’s paths uncommitted solely to batch multiple PVs into a later barrier.
+After a `DepsAndAssets` Go planned PV completes every step required before signing by `update-smoke-gate`, the program SHALL create the signed overlay commit for that unit before materializing the next planned PV for the same package. The commit SHALL use message `category/package: version` with the written ebuild version string (without leading `v`). The program SHALL NOT leave that unit’s paths uncommitted solely to batch multiple PVs into a later barrier.
 
 #### Scenario: Sequential PVs each committed before next
 
@@ -331,4 +292,23 @@ Go apply SHALL preserve donor-owned compile, test, install, completion, and opti
 
 - **WHEN** a caddy-analyzer update fails Manifest or asset-digest verification
 - **THEN** the unit hard-fails without a successful signed overlay commit or success line
-- **AND** any already-published asset is reported according to the existing orphan-assets warning contract
+- **AND** a full-path local Manifest failure produces zero publication effects, while a failure verifying the published download follows the verification hold in `held-units`
+
+### Requirement: Go overlay preparation
+
+For full and reuse paths, the program SHALL use the `${PV}` assets URL and generate the Manifest from the package directory in the order specified by `update-smoke-gate`. It SHALL write the ebuild at the new PV, or for a same-PV content or Manifest fix increment the highest local non-live revision for that PV. An unrevised ebuild ranks below `-r1` and numbered revisions rank numerically. Asset and release identity SHALL use PV without revision.
+
+#### Scenario: Version bump filename
+
+- **WHEN** local newest is `crush-0.76.0.ebuild` and remote PV is `0.77.0`
+- **THEN** the overlay ebuild path becomes `crush-0.77.0.ebuild` with assets SRC_URI using `${PV}`
+
+#### Scenario: Same PV SRC_URI fix bumps revision
+
+- **WHEN** local newest is `dolt-2.1.6.ebuild` with a frozen non-`${PV}` assets URL and remote PV is still `2.1.6`
+- **THEN** the program produces `dolt-2.1.6-r1.ebuild` with parameterized assets SRC_URI
+
+#### Scenario: Same PV fix advances past existing revision
+
+- **WHEN** local has `dolt-2.1.6-r1.ebuild` (and planned remote PV is still `2.1.6`) and a content or Manifest fix is required
+- **THEN** the program produces `dolt-2.1.6-r2.ebuild` (not an overwrite-only write of `-r1` as if bare were the base)

@@ -34,6 +34,7 @@ import Update.Assets.Hash (digestSHA512, hashBytes)
 import Update.Assets.Layout (SidecarPaths (..), sidecarPaths, vendorTarballName)
 import Update.Assets.Release
   ( ReleaseAsset (..),
+    ReleaseFailure (..),
     ReleaseInfo (..),
     ReleaseMeta (..),
     ReleaseOps (..),
@@ -757,7 +758,7 @@ presentRelease probe =
             modifyIORef' (prDownload probe) (+ 1)
             BS.writeFile dest assetBytes
             pure (Right ()),
-          roCreateReleaseWithAssets = \_ _ -> pure (Left "must not create on reuse")
+          roCreateReleaseWithAssets = \_ _ -> pure (Left (ReleaseCreateFailed "must not create on reuse"))
         }
 
 assertPreserved :: FilePath -> FilePath -> IO ()

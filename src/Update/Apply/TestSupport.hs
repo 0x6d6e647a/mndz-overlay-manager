@@ -18,6 +18,7 @@ module Update.Apply.TestSupport
     overlayAfterAssets,
     UnitTail (..),
     reusedTail,
+    mkHold,
     fullPathMaterializeSteps,
     reusePathMaterializeSteps,
     materializeStepTotalUpper,
@@ -63,7 +64,7 @@ import Update.Apply.Materialize
     reviseMaterializeStepTotal,
   )
 import Update.Apply.OverlayWrite (overlayAfterAssets)
-import Update.Apply.Publish (UnitTail (..), noPublish)
+import Update.Apply.Publish (UnitTail (..), mkHold, noPublish)
 import Update.AtomClosure
   ( AtomClosureTerminal (..),
     DepNeed (..),

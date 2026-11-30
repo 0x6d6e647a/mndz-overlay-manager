@@ -329,8 +329,8 @@ If md5-cache is **missing**, hard-fail recovery is `gencache category/package`. 
 
 Every unit that needs work (GitMv, and DepsAndAssets full and reuse path) is **smoke-tested before anything about it is published or committed**. There is no option to skip this gate. Per unit the order is:
 
-1. build (materialize) or rename;
-2. ebuild write, `ebuild … manifest` (from the locally built distfile), and package `egencache`;
+1. build and seed all full-path distfiles, obtain existing release assets for reuse, or rename for GitMv;
+2. write the ebuild as needed, run `ebuild … manifest`, compare the managed distfile SHA512 records with the local inputs, and run package `egencache`;
 3. **smoke gate**: the runs [`smoke`](#smoke) would plan for the unit's new PV alone, one per distinct lane ceiling it serves, with the package's smoke checks;
 4. assets sidecars, assets commit, push, and GitHub release (full path only);
 5. download of each published asset at the exact URL in the ebuild, compared with the Manifest's size and hashes (full path only);
@@ -339,7 +339,7 @@ Every unit that needs work (GitMv, and DepsAndAssets full and reuse path) is **s
 
 Expect each `update` that does work to take noticeably longer: one smoke run per lane ceiling per unit. Independent gates can run concurrently up to the package slot count. A unit waiting for a slot or for another selected package its new ebuild depends on (`DEPEND`/`BDEPEND`/`RDEPEND`/`IDEPEND`/`PDEPEND`), holds no `--jobs` slot. That dependency wait ends when the dependency commits, fails, or is held, and the gate then tests against whatever `HEAD` holds. Dependency cycles fail every unit in the cycle. A gate that fails (including a full container disk, or a PV not keyworded for the host) is not retried in the same run.
 
-Each gated run sees the overlay's `HEAD` plus only its own unit's package directory and md5-cache entries, mounted read-only, never other units' unfinished work. Distfiles the unit built but has not yet published are served to the gate by a **fetch shim**: Portage still computes the exact `SRC_URI` an end user would, and its `FETCHCOMMAND`/`RESUMECOMMAND` call a small script that copies the staged file for a URL under a release tag the unit will publish and fails with the full URL if that file is missing. Portage’s stock fetch and resume commands handle published dependency assets and other URLs. Portage verifies every file against the Manifest as usual. Reuse-path units stage nothing and fetch their published release.
+Each gated run sees the overlay's `HEAD` plus only its own unit's package directory and md5-cache entries, mounted read-only, never other units' unfinished work. Distfiles the unit built but has not yet published are served to the gate by a **fetch shim**: Portage still computes the exact `SRC_URI` an end user would, and its `FETCHCOMMAND`/`RESUMECOMMAND` call a small script that copies the staged file for a URL under a release tag the unit will publish and fails with the full URL if that file is missing. Portage’s stock fetch and resume commands handle published dependency assets and other URLs. Portage verifies every file against the Manifest as usual. Reuse-path units stage nothing and fetch their published release. A local Manifest mismatch names the distfile and stops the unit before the gate and any assets publication.
 
 Whenever a package needs work, `update` needs **Docker Engine 28.0 or newer with the containerd image store**, builds or reuses the [smoke image](#smoke), takes one Gentoo tree snapshot, and runs the sandbox probe; this overlaps the first units' build work. If any of it fails, no further unit starts and units already in progress fail at their gate. Gated runs use the [smoke compile cache](#smoke-compile-cache); `update --no-compile-cache` runs them without it. Gate logs are under `smoke/logs/<run-id>/` like `smoke`'s.
 
@@ -356,14 +356,16 @@ If an overlay push fails (or GitHub Git Operations reports an outage right befor
 
 #### Held units
 
-A unit is **held** when it changed overlay files without committing and its gate fails, its published assets fail verification, the run is interrupted (Ctrl-C or SIGTERM), publishing halted, or it is in a dependency cycle. Holding saves the unit's work first and only then rolls its overlay paths back to `HEAD` (other packages' files are untouched). If saving fails, nothing is rolled back and the error names the unit's paths. A held unit does not get the "may be left dirty" warning. Failures before the gate (rename, `ebuild … manifest`, `egencache`) are not held and keep that warning.
+A unit is **held** when it changed overlay files without committing and its gate fails, post-gate assets publication fails, its published assets fail verification, the run is interrupted (Ctrl-C or SIGTERM), publishing halted, or it is in a dependency cycle. Holding saves the unit's work first and only then rolls its overlay paths back to `HEAD` (other packages' files are untouched). If saving fails, the changed overlay paths stay in place and the error names them and the capture failure. A held unit does not get the "may be left dirty" warning. Failures before the gate (rename, `ebuild … manifest`, `egencache`) are not held and keep that warning.
 
 Entries are written to `${XDG_CACHE_HOME:-$HOME/.cache}/mndz/overlay-manager/held/<run-id>/<category>/<pn>-<pv>/` and contain:
 
 - `overlay.patch`: the unit's overlay changes against `HEAD` (`git diff --binary -M`, including renames, deletions, and md5-cache entries);
 - `distfiles/`: every distfile the unit built for publishing;
 - `logs/`: copies of its gated runs' logs;
-- `held.json`: schema version, package, PV, technique, path (full or reuse), each gated run's lane and outcome, the reason (`gate`, `verify`, `interrupted`, `halted`, or `cycle`), the base `HEAD`, the planned release and whether each asset was published, run id, and time.
+- `held.json`: schema version, package, PV, technique, path (full or reuse), each gated run's lane and outcome, the reason (`gate`, `publish`, `verify`, `interrupted`, `halted`, or `cycle`), the base `HEAD`, run id, and time. Version 2 adds `releases` with each planned tag, asset basenames, cycle status, completed stages, failed stage, and any observed release cleanup or remote uncertainty.
+
+A `publish` hold restores the overlay paths after a successful capture. Sidecars, a local assets commit, a pushed assets commit, or an earlier completed release can remain. When an upload fails after release creation, the manager attempts to delete that release and records whether deletion was confirmed. An unconfirmed deletion can leave a partial release. Inspect the held release outcomes and reconcile any surviving assets effects before retrying.
 
 The logged error names the entry. To inspect or re-apply a held unit by hand:
 

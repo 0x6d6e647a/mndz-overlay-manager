@@ -68,6 +68,7 @@ import Update.Assets.Hash (digestSHA512, hashBytes)
 import Update.Assets.Layout (depsTarballName)
 import Update.Assets.Release
   ( ReleaseAsset (..),
+    ReleaseFailure (..),
     ReleaseInfo (..),
     ReleaseMeta (rmTag),
     ReleaseOps (..),
@@ -462,7 +463,7 @@ releaseRalphReuse =
           roDownloadAsset = \_url dest -> do
             BS.writeFile dest bunAssetBytes
             pure (Right ()),
-          roCreateReleaseWithAssets = \_ _ -> pure (Left "should not create")
+          roCreateReleaseWithAssets = \_ _ -> pure (Left (ReleaseCreateFailed "should not create"))
         }
 
 mkEntries :: FilePath -> FilePath -> ([PackageEntry], [Ebuild])

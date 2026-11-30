@@ -217,20 +217,21 @@ When a full-path `DepsAndAssets Cargo` unit’s clone or registry harvest floor 
 - **THEN** apply hard-fails that unit before overlay writes
 - **AND** the error names tag floor, harvest floor, `1.92`, and the PV
 
-### Requirement: Shared materialize spine
+### Requirement: Shared per-unit materialize and publication order
 
 For each planned PV that needs work under `DepsAndAssets`, update SHALL first classify a per-PV expected route. A PV that is not forced full and has an existing release containing every required primary and companion asset SHALL be `ExpectedReuse`. A PV whose release tag is absent SHALL be `ExpectedFull`. An existing partial release, or any existing release for a forced-full PV, SHALL hard-fail the package because the manager does not mutate a pre-existing release tag.
 
-For an admitted `ExpectedReuse` unit, the program SHALL reuse all required assets, rewrite overlay ebuild content (parameterized assets SRC_URI, planned KEYWORDS, and runtime field from the ecosystem requirement), run `ebuild ... manifest`, verify exact Manifest SHA512 records against downloaded bytes, and create the signed overlay commit for that unit. For an admitted `ExpectedFull` unit, the program SHALL run the ecosystem materializer, publish all required assets before overlay mutation, perform the same overlay/Manifest verification, and commit that unit before the next PV. Host language runtime gates SHALL apply only to full units and Cargo full path SHALL NOT require host rustc.
+For an admitted `ExpectedReuse` unit, the program SHALL reuse all required assets, rewrite overlay ebuild content (parameterized assets SRC_URI, planned KEYWORDS, and runtime field from the ecosystem requirement), run `ebuild ... manifest`, verify exact Manifest SHA512 records against downloaded bytes, and gate the unit using the published release. For an admitted `ExpectedFull` unit, the program SHALL run the ecosystem materializer, seed the local distfiles for Manifest generation, and complete overlay preparation and local Manifest verification before the gate. The program SHALL follow the publication, verification, signed commit, and push order in `update-smoke-gate`, and complete each successful unit before starting the next PV of the same package. Host language runtime gates SHALL apply only to full units and Cargo full path SHALL NOT require host rustc.
 
 The classified expected route SHALL survive disk/image admission and be passed into mutation, including plans reclassified after an overlay wait edge. Immediately before each PV unit, the program SHALL revalidate that `ExpectedReuse` still has the complete release and `ExpectedFull` still has no release tag. A mismatch or lookup error SHALL hard-fail instead of switching routes after admission.
 
 When multiple planned PVs need work in one package apply, the program SHALL sequence **missing** PVs before pure **content-fix** units, with stable ascending PV order in each group. Template paths SHALL come from the canonical initial non-live inventory and SHALL be validated before read; an earlier PV write SHALL NOT replace a later unit's planned cross-PV fallback.
 
-#### Scenario: Publish before overlay on full path
+#### Scenario: Overlay preparation and gate precede full-path publication
 
-- **WHEN** the release tag is absent, the unit was admitted `ExpectedFull`, and materialization succeeds
-- **THEN** assets commit, push, and release upload complete before the overlay ebuild for that PV is renamed or rewritten
+- **WHEN** the unit was admitted `ExpectedFull` and the overlay has yet to be prepared
+- **THEN** the unit performs no assets publication
+- **AND** publication proceeds only after overlay preparation and a passed gate covering all staged distfiles
 
 #### Scenario: Reuse skips rebuild
 

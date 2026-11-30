@@ -39,7 +39,7 @@ import Update.Gate (GateHandle)
 import Update.Git (GitOps)
 import Update.Go.Plan (PlanOps)
 import Update.Go.Vendor (VendorOps)
-import Update.Held (AssetRecord, GateRunRecord, HeldReason)
+import Update.Held (AssetRecord, GateRunRecord, HeldReason, ReleaseRecord)
 import Update.Http (HttpLbs)
 import Update.Md5Cache (EgencacheRunner)
 import Update.Npm.Cache (NpmCacheOps)
@@ -174,6 +174,7 @@ data HoldRequest = HoldRequest
     hrDetail :: Text,
     hrRelease :: Maybe Text,
     hrAssets :: [AssetRecord],
+    hrReleases :: [ReleaseRecord],
     -- | Overlay-relative paths the unit changed.
     hrPaths :: [FilePath],
     hrDistfiles :: [FilePath],

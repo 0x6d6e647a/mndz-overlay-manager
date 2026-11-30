@@ -10,9 +10,13 @@ import CLI.Jobs (newWorkBudget)
 import CLI.Progress (MultiHandle (..), noopMultiHandle)
 import Control.Concurrent.Async (wait, withAsync)
 import Control.Concurrent.MVar (newMVar)
+import Control.Monad (forM_, when)
+import Data.Aeson (Value (..), decode, toJSON)
+import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
+import Data.List (isInfixOf)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Set qualified as Set
@@ -25,6 +29,7 @@ import Overlay.Version (parseEbuildVersion)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getFileSize, listDirectory)
 import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
+import System.Process (callProcess, readProcess)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse)
@@ -50,12 +55,13 @@ import Update.Apply.TestSupport
     awaitAtomProvider,
     goPublishAndOverlay,
     mkAtomClosureSession,
+    mkHold,
     recordAtomClosureTerminal,
     wireAtomClosureDiskWait,
   )
 import Update.Assets.Hash (digestSHA512, hashBytes)
 import Update.Assets.Layout (vendorTarballName)
-import Update.Assets.Release (ReleaseAsset (..), ReleaseInfo (..), ReleaseOps (..))
+import Update.Assets.Release (ReleaseAsset (..), ReleaseFailure (..), ReleaseInfo (..), ReleaseOps (..))
 import Update.Assets.Verify
   ( ManifestDist (..),
     assetsDownloadPrefix,
@@ -70,7 +76,8 @@ import Update.Gate (GateFailure (..), GateHandle (..), GateRequest (..), GateRes
 import Update.Git (GitOps (..))
 import Update.Go.Plan (PlanOps (..))
 import Update.Go.Vendor (VendorOps (..))
-import Update.Held (AssetRecord (..), GateRunRecord (..), HeldReason (..), renderHeldReason)
+import Update.Held (AssetRecord (..), GateRunRecord (..), HeldReason (..), ReleaseRecord (..), renderHeldReason)
+import Update.Process (productionCommandRunner)
 import Update.Types (ApplyOutcome (..), SuccessLine (..), mkPackageKey, packageKeyText)
 
 tests :: TestTree
@@ -90,6 +97,11 @@ tests =
           testCase "full path: nothing published before the gate" testFullPathNothingBeforeGate,
           testCase "full path: a finished DISTDIR copy does not block the provider it waits for" testFullPathCopyHandoff,
           testCase "full path gate failure publishes nothing and holds" testFullPathGateFailure,
+          testCase "Manifest command failure stops before the gate" (testFullPathManifestFailure False),
+          testCase "local Manifest mismatch stops before the gate" (testFullPathManifestFailure True),
+          testCase "assets push failure captures and restores the unit" (testAssetsPushHold False),
+          testCase "failed publish capture leaves the overlay changes" (testAssetsPushHold True),
+          testCase "filesystem error writing sidecars holds the unit" testSidecarFailure,
           testCase "reuse gate failure is held with assets published" testReuseGateFailureHeld,
           testCase "verification failure is held as verify" testVerifyFailureHeld
         ],
@@ -444,7 +456,7 @@ reuseRelease bytes =
                 ]
             },
       roDownloadAsset = \_ dest -> BS.writeFile dest bytes >> pure (Right ()),
-      roCreateReleaseWithAssets = \_ _ -> pure (Left "should not create on reuse")
+      roCreateReleaseWithAssets = \_ _ -> pure (Left (ReleaseCreateFailed "should not create on reuse"))
     }
 
 testFullPathNothingBeforeGate :: IO ()
@@ -457,13 +469,38 @@ testFullPathNothingBeforeGate = withFullPath $ \overlayRoot assetsRoot entry mkE
         modifyIORef' sidecarsAtGate (const (Just listed))
         assertEq "staged tarball" ["crush-0.84.0-vendor.tar.xz"] (map (reverse . takeWhile (/= '/') . reverse) (grStaged req))
         passGate req
-  env <- mkEnv ev gateFn (recordingRelease ev)
+  env0 <- mkEnv ev gateFn (recordingRelease ev)
+  let git = aeGitOps env0
+      env =
+        env0
+          { aeEbuildRunner = \key dir name -> do
+              result <- aeEbuildRunner env0 key dir name
+              note ev "manifest"
+              pure result,
+            aeEgencacheRunner = \req -> do
+              result <- aeEgencacheRunner env0 req
+              note ev "cache"
+              pure result,
+            aeGitOps =
+              git
+                { goAddAndCommit = \root paths msg -> do
+                    when (root == assetsRoot) $ do
+                      assertEq "three sidecars" 3 (length paths)
+                      forM_ paths $ \path ->
+                        assertTrue "sidecar exists before commit" =<< doesFileExist (root </> path)
+                      note ev "sidecars"
+                    goAddAndCommit git root paths msg
+                }
+          }
   outcome <- runFullPath env overlayRoot entry
   assertTrue "success" (isSuccess outcome)
   events <- readIORef ev
   assertEq
     "gate, then assets commit/push/release, verify, overlay commit, push"
-    [ "gate app-misc/crush",
+    [ "manifest",
+      "cache",
+      "gate app-misc/crush",
+      "sidecars",
       "assets-commit app-misc/crush: 0.84.0",
       "assets-push",
       "release",
@@ -526,8 +563,26 @@ testFullPathCopyHandoff = withFullPath $ \overlayRoot _ entry mkEnv -> do
 testFullPathGateFailure :: IO ()
 testFullPathGateFailure = withFullPath $ \overlayRoot assetsRoot entry mkEnv -> do
   ev <- newIORef []
-  env <- mkEnv ev failGate (recordingRelease ev)
+  let logs = takeDirectory overlayRoot </> "logs"
+      gate req =
+        failGate req >>= \case
+          GateFailed failure -> pure (GateFailed failure {gfLogDirs = [logs]})
+          passed -> pure passed
+  createDirectoryIfMissing True logs
+  writeFile (logs </> "build.log") "failure"
+  env0 <- mkEnv ev gate (recordingRelease ev)
+  hold <- realFixtureHold overlayRoot env0
+  let capture req = do
+        assertEq
+          "gate failure records planned, unattempted release"
+          [ReleaseRecord "crush-0.84.0" ["crush-0.84.0-vendor.tar.xz"] "unattempted" [] Nothing Nothing False]
+          (hrReleases req)
+        aeHold env0 req >> hold req
+      env = env0 {aeHold = capture}
   outcome <- runFullPath env overlayRoot entry
+  assertEq "overlay restored" "" =<< overlayStatus overlayRoot
+  assertEq "held tarball captured" fullPathAssetBytes
+    =<< BS.readFile (fixtureHeldEntry overlayRoot </> "distfiles/crush-0.84.0-vendor.tar.xz")
   events <- readIORef ev
   assertEq "gate then hold only" ["gate app-misc/crush", "hold app-misc/crush gate"] events
   sidecars <- doesDirectoryExist (assetsRoot </> "app-misc")
@@ -537,6 +592,91 @@ testFullPathGateFailure = withFullPath $ \overlayRoot assetsRoot entry mkEnv -> 
       assertTrue "smoke gate failed" ("smoke gate failed" `T.isInfixOf` msg)
       assertTrue "nothing published" (not published)
     other -> assertFailure ("expected a hard fail, got " <> show other)
+
+testFullPathManifestFailure :: Bool -> IO ()
+testFullPathManifestFailure mismatch = withFullPath $ \overlayRoot assetsRoot entry mkEnv -> do
+  ev <- newIORef []
+  env0 <- mkEnv ev passGate (recordingRelease ev)
+  let manifest pkgDir _
+        | mismatch = do
+            TIO.writeFile (pkgDir </> "Manifest") "DIST crush-0.84.0-vendor.tar.xz 1 SHA512 bad\n"
+            pure (Right ())
+        | otherwise = pure (Left "injected Manifest command failure")
+  outcome <- runFullPath env0 {aeEbuildRunner = const manifest} overlayRoot entry
+  case outcome of
+    ApplyHardFail _ msg _ False
+      | mismatch -> do
+          assertTrue "local Manifest mismatch" ("Manifest SHA512 does not match local distfile" `T.isInfixOf` msg)
+          assertTrue "names the distfile" ("crush-0.84.0-vendor.tar.xz" `T.isInfixOf` msg)
+      | otherwise -> assertTrue "Manifest command failure" ("injected Manifest command failure" `T.isInfixOf` msg)
+    other -> assertFailure ("expected local integrity failure, got " <> show other)
+  assertEq "no gate, publication, or overlay commit" [] =<< readIORef ev
+  assertEq "no sidecars" [] =<< listDirectory assetsRoot
+
+fixtureHeldRoot :: FilePath -> FilePath
+fixtureHeldRoot overlayRoot = takeDirectory overlayRoot </> "held"
+
+fixtureHeldEntry :: FilePath -> FilePath
+fixtureHeldEntry overlayRoot = fixtureHeldRoot overlayRoot </> "fixture/app-misc/crush-0.84.0"
+
+realFixtureHold :: FilePath -> ApplyEnv -> IO (HoldRequest -> IO (Either Text FilePath))
+realFixtureHold overlayRoot env = do
+  let git args = callProcess "git" (["-C", overlayRoot, "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false"] <> args)
+  git ["init", "-q"]
+  git ["add", "."]
+  git ["commit", "-qm", "seed"]
+  pure (mkHold productionCommandRunner (aeTreeLock env) overlayRoot (fixtureHeldRoot overlayRoot) "fixture")
+
+overlayStatus :: FilePath -> IO String
+overlayStatus root = readProcess "git" ["-C", root, "status", "--porcelain"] ""
+
+testAssetsPushHold :: Bool -> IO ()
+testAssetsPushHold breakCapture = withFullPath $ \overlayRoot _ entry mkEnv -> do
+  ev <- newIORef []
+  env0 <- mkEnv ev passGate (recordingRelease ev)
+  hold <- realFixtureHold overlayRoot env0
+  let push _ = note ev "assets-push failed" >> pure (Left "rejected")
+      release = ReleaseRecord "crush-0.84.0" ["crush-0.84.0-vendor.tar.xz"] "failed" ["sidecars", "commit", "commit-head"] (Just "push") Nothing True
+      capture req = do
+        assertEq "publication hold" HeldPublish (hrReason req)
+        assertEq
+          "assets commit observed before push failed"
+          [release]
+          (hrReleases req)
+        aeHold env0 req >> hold req
+      env = env0 {aeGitOps = (aeGitOps env0) {goPush = push}, aeHold = capture}
+  when breakCapture $ writeFile (fixtureHeldRoot overlayRoot) "blocked"
+  outcome <- runFullPath env overlayRoot entry
+  assertEq "stops after assets push failure" ["gate app-misc/crush", "assets-commit app-misc/crush: 0.84.0", "assets-push failed", "hold app-misc/crush publish"] =<< readIORef ev
+  status <- overlayStatus overlayRoot
+  case outcome of
+    ApplyHardFail _ msg False False
+      | breakCapture -> do
+          assertTrue "capture error names changed path" ("app-misc/crush/Manifest" `T.isInfixOf` msg)
+          assertTrue "capture error says changes remain" ("not rolled back" `T.isInfixOf` msg)
+          assertTrue "overlay changes remain" ("app-misc/crush/Manifest" `isInfixOf` status)
+      | otherwise -> do
+          assertEq "overlay restored" "" status
+          assertTrue "names held entry" ("held in" `T.isInfixOf` msg)
+          metadata <- decode <$> LBS.readFile (fixtureHeldEntry overlayRoot </> "held.json")
+          case metadata of
+            Just (Object fields) -> do
+              assertEq "metadata version" (Just (Number 2)) (KM.lookup "version" fields)
+              assertEq "on-disk reason" (Just (String "publish")) (KM.lookup "reason" fields)
+              assertEq "release stages persisted" (Just (toJSON [release])) (KM.lookup "releases" fields)
+            other -> assertFailure ("expected held metadata, got " <> show other)
+    other -> assertFailure ("expected assets push failure, got " <> show other)
+
+testSidecarFailure :: IO ()
+testSidecarFailure = withFullPath $ \overlayRoot assetsRoot entry mkEnv -> do
+  ev <- newIORef []
+  writeFile (assetsRoot </> "app-misc") "blocks sidecar directory creation"
+  env <- mkEnv ev passGate (recordingRelease ev)
+  outcome <- runFullPath env overlayRoot entry
+  case outcome of
+    ApplyHardFail _ msg False False -> assertTrue "names sidecar stage" ("crush-0.84.0 (sidecars)" `T.isInfixOf` msg)
+    other -> assertFailure ("expected sidecar failure, got " <> show other)
+  assertEq "gate then hold only" ["gate app-misc/crush", "hold app-misc/crush publish"] =<< readIORef ev
 
 testReuseGateFailureHeld :: IO ()
 testReuseGateFailureHeld = withFullPath $ \overlayRoot _ entry mkEnv -> do
@@ -565,7 +705,7 @@ testVerifyFailureHeld = withFullPath $ \overlayRoot _ entry mkEnv -> do
   env0 <- mkEnv ev passGate (recordingRelease ev)
   let env =
         env0
-          { aePublish = (aePublish env0) {pcVerify = \_ _ _ _ _ -> pure (Left ("https://github.com/o/a/releases/download/crush-0.84.0/crush-0.84.0-vendor.tar.xz", "HTTP 404"))},
+          { aePublish = (aePublish env0) {pcVerify = \_ _ _ _ _ -> pure (Left ("https://github.com/o/a/releases/download/crush-0.84.0/crush-0.84.0-vendor.tar.xz", "SHA512 mismatch"))},
             aeHold = \req -> modifyIORef' held (++ [req]) >> pure (Right "/held/crush")
           }
   outcome <- runFullPath env overlayRoot entry
@@ -575,7 +715,7 @@ testVerifyFailureHeld = withFullPath $ \overlayRoot _ entry mkEnv -> do
   case (outcome, reqs) of
     (ApplyHardFail _ msg _ published, [req]) -> do
       assertTrue "names the URL" ("crush-0.84.0-vendor.tar.xz" `T.isInfixOf` msg)
-      assertTrue "names the mismatch" ("HTTP 404" `T.isInfixOf` msg)
+      assertTrue "names the mismatch" ("SHA512 mismatch" `T.isInfixOf` msg)
       assertTrue "assets were published" published
       assertEq "held as verify" HeldVerify (hrReason req)
       assertTrue "assets recorded as published" (not (null (hrAssets req)) && all arPublished (hrAssets req))
@@ -642,11 +782,13 @@ testVerifyUnitUrl =
 testReuseSkipsVerify :: IO ()
 testReuseSkipsVerify = withFullPath $ \overlayRoot _ entry mkEnv -> do
   ev <- newIORef []
-  env <- mkEnv ev passGate (reuseRelease fullPathAssetBytes)
+  let reuse = reuseRelease fullPathAssetBytes
+      ops = reuse {roDownloadAsset = \url dest -> note ev url >> roDownloadAsset reuse url dest}
+  env <- mkEnv ev passGate ops
   outcome <- runFullPath env overlayRoot entry
   assertTrue "reuse succeeds" (isSuccess outcome)
   events <- readIORef ev
-  assertEq "gate, overlay commit, push; no verification" ["gate app-misc/crush", "commit app-misc/crush: 0.84.0", "push"] events
+  assertEq "gate, overlay commit, push; no verification" ["https://example/vendor", "gate app-misc/crush", "commit app-misc/crush: 0.84.0", "push"] events
 
 ------------------------------------------------------------------------
 -- Messages

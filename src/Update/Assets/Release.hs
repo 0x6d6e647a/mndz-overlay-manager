@@ -4,6 +4,8 @@ module Update.Assets.Release
   ( createReleaseWithAssetHttpLbs,
     createReleaseWithAssetsHttpLbs,
     ReleaseMeta (..),
+    ReleaseFailure (..),
+    ReleaseCleanup (..),
     -- Lookup / download (reuse path)
     ReleaseAsset (..),
     ReleaseInfo (..),
@@ -18,6 +20,7 @@ module Update.Assets.Release
   )
 where
 
+import Control.Exception (IOException, evaluate, try)
 import Data.Aeson (Value, eitherDecode, encode, object, withObject, (.:), (.:?), (.=))
 import Data.Aeson.Types (Parser, parseMaybe)
 import Data.ByteString (ByteString)
@@ -28,7 +31,8 @@ import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Metrics.Core (Metrics)
 import Network.HTTP.Client
-  ( RequestBody (RequestBodyLBS),
+  ( HttpException,
+    RequestBody (RequestBodyLBS),
     method,
     parseRequest,
     requestBody,
@@ -50,6 +54,15 @@ data ReleaseMeta = ReleaseMeta
     rmBody :: Text,
     rmTargetCommitish :: Text
   }
+  deriving (Eq, Show)
+
+-- | The observed outcome of deleting a release after an upload failure.
+data ReleaseCleanup = ReleaseDeleted | ReleaseCleanupUnconfirmed Text
+  deriving (Eq, Show)
+
+data ReleaseFailure
+  = ReleaseCreateFailed Text
+  | ReleaseUploadFailed Text ReleaseCleanup
   deriving (Eq, Show)
 
 -- | One asset attached to a GitHub release.
@@ -76,7 +89,7 @@ data ReleaseOps = ReleaseOps
     -- | Download asset body from a browser_download_url to a local path.
     roDownloadAsset :: Text -> FilePath -> IO (Either Text ()),
     -- | Create a GitHub release and upload one or more assets (token closed over in production).
-    roCreateReleaseWithAssets :: ReleaseMeta -> [FilePath] -> IO (Either Text ())
+    roCreateReleaseWithAssets :: ReleaseMeta -> [FilePath] -> IO (Either ReleaseFailure ())
   }
 
 -- | Production ops using the same Bearer token headers as create-release.
@@ -99,7 +112,7 @@ createReleaseWithAssetHttpLbs ::
   Text ->
   ReleaseMeta ->
   FilePath ->
-  IO (Either Text ())
+  IO (Either ReleaseFailure ())
 createReleaseWithAssetHttpLbs http token meta path =
   createReleaseWithAssetsHttpLbs http token meta [path]
 
@@ -109,19 +122,19 @@ createReleaseWithAssetsHttpLbs ::
   Text ->
   ReleaseMeta ->
   [FilePath] ->
-  IO (Either Text ())
+  IO (Either ReleaseFailure ())
 createReleaseWithAssetsHttpLbs http token meta assetPaths = do
   let headers = authHeaders token
-  created <- createRelease http headers meta
+  created <- observeHttp (createRelease http headers meta)
   case created of
-    Left err -> pure (Left err)
+    Left err -> pure (Left (ReleaseCreateFailed err))
     Right (releaseId, uploadUrlTemplate) -> do
       uploaded <- uploadAllAssets http headers uploadUrlTemplate assetPaths
       case uploaded of
         Right () -> pure (Right ())
         Left err -> do
-          _ <- deleteReleaseBestEffortHttp http headers (rmOwner meta) (rmRepo meta) releaseId
-          pure (Left err)
+          cleanup <- deleteReleaseBestEffortHttp http headers (rmOwner meta) (rmRepo meta) releaseId
+          pure (Left (ReleaseUploadFailed err cleanup))
 
 uploadAllAssets ::
   HttpLbs ->
@@ -131,12 +144,25 @@ uploadAllAssets ::
   IO (Either Text ())
 uploadAllAssets _ _ _ [] = pure (Right ())
 uploadAllAssets http headers uploadUrlTemplate (assetPath : rest) = do
-  body <- LBS.readFile assetPath
   let assetName = takeFileName assetPath
-  uploaded <- uploadAsset http headers uploadUrlTemplate assetName body
+  body <- try $ do
+    bytes <- LBS.readFile assetPath
+    _ <- evaluate (LBS.length bytes)
+    pure bytes
+  uploaded <-
+    case body of
+      Left err -> pure (Left (T.pack (show (err :: IOException))))
+      Right bytes -> observeHttp (uploadAsset http headers uploadUrlTemplate assetName bytes)
   case uploaded of
-    Left err -> pure (Left err)
+    Left err -> pure (Left (T.pack assetName <> ": " <> err))
     Right () -> uploadAllAssets http headers uploadUrlTemplate rest
+
+observeHttp :: IO (Either Text a) -> IO (Either Text a)
+observeHttp action = do
+  result <- try action
+  pure $ case result of
+    Left (_ :: HttpException) -> Left "release HTTP request failed"
+    Right value -> value
 
 authHeaders :: Text -> RequestHeaders
 authHeaders token =
@@ -245,14 +271,14 @@ contentTypeForAsset name
   | ".tar.xz" `T.isSuffixOf` T.toLower (T.pack name) = "application/x-xz"
   | otherwise = "application/octet-stream"
 
--- | Best-effort DELETE of a release after a failed asset upload (errors ignored).
+-- | Best-effort DELETE of a release after a failed asset upload.
 deleteReleaseBestEffortHttp ::
   HttpLbs ->
   RequestHeaders ->
   Text ->
   Text ->
   Int ->
-  IO ()
+  IO ReleaseCleanup
 deleteReleaseBestEffortHttp http headers owner repo releaseId = do
   let url =
         "https://api.github.com/repos/"
@@ -261,14 +287,16 @@ deleteReleaseBestEffortHttp http headers owner repo releaseId = do
           <> T.unpack repo
           <> "/releases/"
           <> show releaseId
-  req0 <- parseRequest url
-  let req =
-        req0
-          { method = "DELETE",
-            requestHeaders = headers
-          }
-  _ <- http req
-  pure ()
+  result <- observeHttp $ do
+    req <- parseRequest url
+    http req {method = "DELETE", requestHeaders = headers}
+  pure $ case result of
+    Left err -> ReleaseCleanupUnconfirmed err
+    Right resp ->
+      let code = statusCode (responseStatus resp)
+       in if code >= 200 && code < 300
+            then ReleaseDeleted
+            else ReleaseCleanupUnconfirmed ("HTTP " <> T.pack (show code) <> " deleting release")
 
 ------------------------------------------------------------------------
 -- Lookup release by tag + download named asset

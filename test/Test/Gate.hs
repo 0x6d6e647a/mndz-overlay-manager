@@ -521,7 +521,7 @@ testHeldDiagnostic =
     case result of
       GateFailed failure | [logDir] <- gfLogDirs failure -> do
         now <- getCurrentTime
-        let meta = HeldMeta key "2.9.3" "GitMvAndManifest" Nothing (gfRuns failure) (gfReason failure) (gfMessage failure) "" Nothing [] [] "fixture" now
+        let meta = HeldMeta key "2.9.3" "GitMvAndManifest" Nothing (gfRuns failure) (gfReason failure) (gfMessage failure) "" Nothing [] [] [] "fixture" now
         assertRight "capture held entry" =<< captureHeld productionCommandRunner (HeldInput repo entry meta [] [logDir])
         json <- eitherDecodeFileStrict (entry </> "held.json")
         case json of

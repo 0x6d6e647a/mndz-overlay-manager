@@ -542,7 +542,7 @@ findTemplate tree pkgDir pn targetVer fallback = do
     Right (Just f) -> invPath f
     _ -> fallback
 
--- | Every published distfile's SHA512 must appear in Manifest.
+-- | Every managed distfile's SHA512 must appear in Manifest.
 verifyManifestDigests :: Text -> [(FilePath, FileDigests)] -> Either Text ()
 verifyManifestDigests _ [] =
   Left "no distfile digests provided for Manifest verification"
@@ -554,7 +554,7 @@ verifyManifestDigests manText distDigests =
         [] -> Right ()
         missing ->
           Left $
-            "Manifest SHA512 does not match published distfile(s): "
+            "Manifest SHA512 does not match local distfile(s): "
               <> T.intercalate ", " (map (T.pack . takeFileName) missing)
   where
     checkOne (name, digests) =

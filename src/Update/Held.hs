@@ -13,6 +13,7 @@ module Update.Held
     renderHeldReason,
     GateRunRecord (..),
     AssetRecord (..),
+    ReleaseRecord (..),
     HeldMeta (..),
     heldSchemaVersion,
 
@@ -53,6 +54,7 @@ import System.Directory
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeFileName, (</>))
+import Update.Assets.Release (ReleaseCleanup (..))
 import Update.Process
   ( CommandRunner,
     Measure (..),
@@ -66,11 +68,12 @@ import Update.Types (PackageKey, packageKeyText)
 -- Metadata
 
 heldSchemaVersion :: Int
-heldSchemaVersion = 1
+heldSchemaVersion = 2
 
 -- | Why a unit was held.
 data HeldReason
   = HeldGate
+  | HeldPublish
   | HeldVerify
   | HeldInterrupted
   | HeldHalted
@@ -80,6 +83,7 @@ data HeldReason
 renderHeldReason :: HeldReason -> Text
 renderHeldReason = \case
   HeldGate -> "gate"
+  HeldPublish -> "publish"
   HeldVerify -> "verify"
   HeldInterrupted -> "interrupted"
   HeldHalted -> "halted"
@@ -100,6 +104,34 @@ data AssetRecord = AssetRecord
   }
   deriving (Eq, Show)
 
+-- | Observations for a single planned release.
+data ReleaseRecord = ReleaseRecord
+  { rrTag :: Text,
+    rrAssets :: [Text],
+    rrStatus :: Text,
+    rrCompletedStages :: [Text],
+    rrFailedStage :: Maybe Text,
+    rrCleanup :: Maybe ReleaseCleanup,
+    rrRemoteUncertain :: Bool
+  }
+  deriving (Eq, Show)
+
+instance ToJSON ReleaseRecord where
+  toJSON r =
+    object
+      [ "tag" .= rrTag r,
+        "assets" .= rrAssets r,
+        "status" .= rrStatus r,
+        "completed_stages" .= rrCompletedStages r,
+        "failed_stage" .= rrFailedStage r,
+        "cleanup" .= fmap cleanupJSON (rrCleanup r),
+        "remote_uncertain" .= rrRemoteUncertain r
+      ]
+    where
+      cleanupJSON ReleaseDeleted = object ["status" .= ("deleted" :: Text)]
+      cleanupJSON (ReleaseCleanupUnconfirmed err) =
+        object ["status" .= ("unconfirmed" :: Text), "detail" .= err]
+
 data HeldMeta = HeldMeta
   { hmPackage :: PackageKey,
     hmPv :: Text,
@@ -116,6 +148,7 @@ data HeldMeta = HeldMeta
     -- | Planned release tag, when the unit publishes.
     hmRelease :: Maybe Text,
     hmAssets :: [AssetRecord],
+    hmReleases :: [ReleaseRecord],
     -- | Overlay-relative paths the unit changed.
     hmPaths :: [FilePath],
     hmRunId :: Text,
@@ -137,6 +170,7 @@ instance ToJSON HeldMeta where
         "base_head" .= hmBaseHead m,
         "release" .= hmRelease m,
         "assets" .= [object ["name" .= arName a, "published" .= arPublished a] | a <- hmAssets m],
+        "releases" .= hmReleases m,
         "paths" .= hmPaths m,
         "run_id" .= hmRunId m,
         "time" .= iso8601Show (hmTime m)

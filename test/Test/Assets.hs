@@ -97,7 +97,7 @@ import Test.Support
     writeMatchingCachesForPackage,
   )
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (testCase)
+import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
   ( ApplyEnv (..),
     EbuildRunner,
@@ -146,6 +146,8 @@ import Update.Assets.Layout
   )
 import Update.Assets.Release
   ( ReleaseAsset (..),
+    ReleaseCleanup (..),
+    ReleaseFailure (..),
     ReleaseInfo (..),
     ReleaseMeta (..),
     ReleaseOps (..),
@@ -632,7 +634,7 @@ testReleaseLookup = do
                   then Right (Just info)
                   else Right Nothing,
             roDownloadAsset = \_ _ -> pure (Right ()),
-            roCreateReleaseWithAssets = \_ _ -> pure (Left "unused create")
+            roCreateReleaseWithAssets = \_ _ -> pure (Left (ReleaseCreateFailed "unused create"))
           }
   found <- lookupNamedAsset opsFound "o" "r" "beads-1.0.5" "beads-1.0.5-vendor.tar.xz"
   assertEq "lookup found" (Right (Just "https://example/a")) found
@@ -645,7 +647,7 @@ testReleaseLookup = do
         ReleaseOps
           { roGetReleaseByTag = \_ _ _ -> pure (Left "auth failed"),
             roDownloadAsset = \_ _ -> pure (Left "unused"),
-            roCreateReleaseWithAssets = \_ _ -> pure (Left "unused")
+            roCreateReleaseWithAssets = \_ _ -> pure (Left (ReleaseCreateFailed "unused"))
           }
   hard <- lookupNamedAsset opsErr "o" "r" "t" "a"
   assertEq "lookup hard error" (Left "auth failed") hard
@@ -670,7 +672,7 @@ testMultiAssetLookup = do
         ReleaseOps
           { roGetReleaseByTag = \_ _ _ -> pure (Right (Just info)),
             roDownloadAsset = \_ _ -> pure (Right ()),
-            roCreateReleaseWithAssets = \_ _ -> pure (Left "unused")
+            roCreateReleaseWithAssets = \_ _ -> pure (Left (ReleaseCreateFailed "unused"))
           }
       opsPartial =
         opsFull {roGetReleaseByTag = \_ _ _ -> pure (Right (Just partial))}
@@ -790,7 +792,7 @@ testReleaseHttpCreateUploadDelete =
     errCreate <-
       assertLeft "create fail"
         =<< createReleaseWithAssetHttpLbs httpCreateFail "tok" meta assetPath
-    assertTrue "creating release" ("creating release" `T.isInfixOf` errCreate)
+    assertTrue "creating release" (case errCreate of ReleaseCreateFailed msg -> "creating release" `T.isInfixOf` msg; _ -> False)
 
     -- Create ok, upload fails → DELETE best-effort
     delRef <- newIORef (0 :: Int)
@@ -807,16 +809,29 @@ testReleaseHttpCreateUploadDelete =
     errUp <-
       assertLeft "upload fail"
         =<< createReleaseWithAssetHttpLbs httpUploadFail "tok" meta assetPath
-    assertTrue "upload msg" ("uploading release asset" `T.isInfixOf` errUp)
+    assertTrue "upload msg" (case errUp of ReleaseUploadFailed msg ReleaseDeleted -> "uploading release asset" `T.isInfixOf` msg; _ -> False)
     deletes <- readIORef delRef
     assertEq "best-effort delete" 1 deletes
+
+    let httpUnconfirmed req
+          | method req == "DELETE" = pure (Left "delete net")
+          | otherwise = httpUploadFail req
+    uncertain <- assertLeft "unconfirmed cleanup" =<< createReleaseWithAssetHttpLbs httpUnconfirmed "tok" meta assetPath
+    case uncertain of
+      ReleaseUploadFailed _ cleanup -> assertEq "cleanup uncertainty" (ReleaseCleanupUnconfirmed "delete net") cleanup
+      other -> assertFailure ("expected upload failure, got " <> show other)
+
+    missing <- assertLeft "missing upload file" =<< createReleaseWithAssetHttpLbs httpUploadFail "tok" meta (tmp </> "missing")
+    case missing of
+      ReleaseUploadFailed msg ReleaseDeleted -> assertTrue "names missing asset" ("missing" `T.isPrefixOf` msg)
+      other -> assertFailure ("expected upload failure with cleanup, got " <> show other)
 
     -- Create network error
     let httpNet _ = pure (Left "create net")
     errNet <-
       assertLeft "create net"
         =<< createReleaseWithAssetHttpLbs httpNet "tok" meta assetPath
-    assertEq "net" "create net" errNet
+    assertEq "net" (ReleaseCreateFailed "create net") errNet
 
 testReleaseMultiAssetPartialDelete :: IO ()
 testReleaseMultiAssetPartialDelete =
@@ -856,7 +871,7 @@ testReleaseMultiAssetPartialDelete =
     err <-
       assertLeft "second upload fails"
         =<< createReleaseWithAssetsHttpLbs http "tok" meta [depsPath, modelsPath]
-    assertTrue "upload err" ("uploading release asset" `T.isInfixOf` err)
+    assertTrue "upload err" (case err of ReleaseUploadFailed msg ReleaseDeleted -> "uploading release asset" `T.isInfixOf` msg; _ -> False)
     deletes <- readIORef delRef
     assertEq "delete after partial multi upload" 1 deletes
 

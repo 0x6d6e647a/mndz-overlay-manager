@@ -61,7 +61,7 @@ After the unit's smoke gate has passed, as specified by `update-smoke-gate`, and
 #### Scenario: Push required
 
 - **WHEN** the signed assets commit succeeds but `git push` fails
-- **THEN** the package update hard-fails and overlay mutation for that package does not proceed
+- **THEN** the unit hard-fails, the local assets commit may remain, and the prepared overlay unit is held as specified by `held-units`
 
 #### Scenario: Multi-distfile sidecars in one commit
 
@@ -88,7 +88,7 @@ After a successful assets push, the program SHALL create a GitHub release on the
 - `body` = `category/package: version` (same text as the assets commit message)
 - `target_commitish` = the git commit that added those sidecars (not a later `main` HEAD)
 
-The program SHALL upload one or more release assets for that tag (vendor, deps, crates, and/or companion distfiles such as models JSON). For packages that publish a single distfile, behavior SHALL match a one-element asset list. API or upload failure SHALL hard-fail the package. If the release is created and a subsequent asset upload fails, the program SHALL best-effort delete the release so a retry does not leave a partial release without all required assets.
+The program SHALL upload one or more release assets for that tag (vendor, deps, crates, and/or companion distfiles such as models JSON). For packages that publish a single distfile, behavior SHALL match a one-element asset list. API or upload failure SHALL hard-fail the unit and trigger the publication failure hold specified by `held-units`. If the release is created and a subsequent asset upload fails, the program SHALL best-effort delete the release so a retry does not leave a partial release without all required assets.
 
 #### Scenario: Release metadata for crush
 
@@ -323,3 +323,13 @@ When at least one unit that needs work will attempt `DepsAndAssets` apply, `upda
 
 - **WHEN** only `GitMvAndManifest` packages need work
 - **THEN** `update` does not fetch the assets repository
+
+### Requirement: Assets publication failure stops unit progression
+
+If sidecar preparation, assets commit, push, release creation, or upload fails after the gate, the unit SHALL hard-fail and be held as specified by `held-units`. It SHALL perform no later publish or verification step and create no overlay commit. Existing cleanup of a release created by the failed attempt still applies.
+
+#### Scenario: Secondary release upload fails
+
+- **WHEN** the crates release completes and the rusty_v8 upload fails for the same full-path unit
+- **THEN** the completed release remains available and the unit is held without verifying downloads or committing to the overlay
+- **AND** the failed release receives the existing best-effort cleanup

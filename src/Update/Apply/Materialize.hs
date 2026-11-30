@@ -20,7 +20,7 @@ where
 
 import CLI.Progress (MultiHandle (..))
 import Control.Applicative ((<|>))
-import Control.Monad (void, when)
+import Control.Monad (when)
 import Data.Containers.ListUtils (nubOrd)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (isSuffixOf, sortOn)
@@ -49,6 +49,7 @@ import System.Directory
     listDirectory,
   )
 import System.FilePath (takeDirectory, takeFileName, (</>))
+import System.IO.Error (tryIOError)
 import Update.Adequacy
   ( cargoReuseWriteFloor,
     lookupDirectTagFloor,
@@ -64,7 +65,7 @@ import Update.Apply.Errors
   )
 import Update.Apply.GitMv (requirePackageMd5Cache)
 import Update.Apply.OverlayWrite (CodexV8Overlay (..), findTemplate, overlayAfterAssets)
-import Update.Apply.Publish (AfterGateStop (..), UnitTail (..))
+import Update.Apply.Publish (AfterGateStop (..), UnitTail (..), publicationStages)
 import Update.Assets.Hash (FileDigests (..), hashFile, writeSidecars)
 import Update.Assets.Layout
   ( SidecarPaths (..),
@@ -81,6 +82,8 @@ import Update.Assets.Layout
   )
 import Update.Assets.Release
   ( ReleaseAsset (..),
+    ReleaseCleanup (..),
+    ReleaseFailure (..),
     ReleaseMeta (..),
     ReleaseOps (..),
     findAssetByName,
@@ -174,6 +177,7 @@ import Update.Go.Vendor
     versionTag,
   )
 import Update.Hardcoded (isStorytoldCraftApp, lookupLaneArches)
+import Update.Held (ReleaseRecord (..))
 import Update.Npm.Cache
   ( NpmCacheProgress (..),
     buildNpmDepsTarball,
@@ -1259,7 +1263,7 @@ fullDepsPublishAndOverlay
                         }
                     staged = paths <> maybe [] pure mHarvestPath
                     publishRusty = case (mHarvestPath, mCodexV8) of
-                      (Nothing, _) -> pure (Right ())
+                      (Nothing, _) -> pure (Right Nothing)
                       (Just harvestPath, Just ov) ->
                         let ver = cvoVer ov
                             base = takeFileName harvestPath
@@ -1277,7 +1281,7 @@ fullDepsPublishAndOverlay
                                   rmBody = msg,
                                   rmTargetCommitish = sha
                                 }
-                         in void
+                         in fmap Just
                               <$> publishAssetCycle
                                 env
                                 key
@@ -1290,7 +1294,7 @@ fullDepsPublishAndOverlay
                                 stepsDoneRef
                                 mh
                       (Just _, Nothing) ->
-                        pure (Left (StopPublishFailed "internal: harvested rusty_v8 without pin"))
+                        pure (Left (StopPublishFailed "internal: harvested rusty_v8 without pin" []))
                     -- Neither publish cycle starts before the gate passes.
                     afterGate = do
                       crates <-
@@ -1307,11 +1311,15 @@ fullDepsPublishAndOverlay
                           mh
                       case crates of
                         Left stop -> pure (Left stop)
-                        Right _ -> do
+                        Right primary -> do
                           rustyPub <- publishRusty
                           case rustyPub of
+                            Left (StopPublishFailed err records) ->
+                              pure (Left (StopPublishFailed err (primary : records)))
+                            Left (StopHalted cause records) ->
+                              pure (Left (StopHalted cause (primary : records)))
                             Left stop -> pure (Left stop)
-                            Right () ->
+                            Right _ ->
                               verifyPublishedAssets
                                 env
                                 overlayRoot
@@ -1328,13 +1336,16 @@ fullDepsPublishAndOverlay
                           utPublishTags = cratesTag : maybeToList rustyTag,
                           utRelease = Just cratesTag,
                           utAssetNames = map (T.pack . takeFileName) staged,
+                          utReleasePlans =
+                            (cratesTag, releaseAssetNames paths)
+                              : [(tag, releaseAssetNames [path]) | tag <- maybeToList rustyTag, path <- maybeToList mHarvestPath],
                           utPublishedBefore = False,
                           utAfterGate = afterGate,
                           utStepDone = markMaterializeStep stepsDoneRef mh key
                         }
                 -- The Manifest is made from the locally built distfiles,
                 -- seeded into DISTDIR since nothing is published yet.
-                distDigests <- mapM (\p -> (takeFileName p,) <$> hashFile p) paths
+                distDigests <- mapM (\p -> (takeFileName p,) <$> hashFile p) staged
                 mhStatus mh key "regenerating manifest"
                 seeded <- aeSeedDistfiles env key staged
                 outcome <- case seeded of
@@ -2099,6 +2110,7 @@ reuseDepsReleaseAsset
                                 utPublishTags = [],
                                 utRelease = Just (releaseTag pn pvNoRev),
                                 utAssetNames = map (T.pack . fst) namedUrls,
+                                utReleasePlans = [(releaseTag pn pvNoRev, map (T.pack . fst) namedUrls)],
                                 utPublishedBefore = True,
                                 utAfterGate = pure (Right ()),
                                 utStepDone = markMaterializeStep stepsDoneRef mh key
@@ -2468,6 +2480,9 @@ gcsFromSnapshotOrTree m tarball workDir = do
         Left err -> Left err
         Right body -> parseV8DepsGcsLinux body
 
+releaseAssetNames :: [FilePath] -> [Text]
+releaseAssetNames = map (T.pack . takeFileName)
+
 publishAssetCycle ::
   ApplyEnv ->
   PackageKey ->
@@ -2479,56 +2494,56 @@ publishAssetCycle ::
   (Text -> ReleaseMeta) ->
   IORef Int ->
   MultiHandle ->
-  IO (Either AfterGateStop [(FilePath, FileDigests)])
-publishAssetCycle env key assetsRoot paths sidecarFn relSidecars msg mkMeta stepsDoneRef mh = do
-  haltedBefore <- readIORef (pcHalted (aePublish env))
-  case haltedBefore of
-    Just cause -> pure (Left (StopHalted cause))
-    Nothing -> do
-      mhStatus mh key "committing assets"
-      distDigests <- mapM (\p -> (takeFileName p,) <$> hashFile p) paths
-      mapM_
-        ( \(p, digests) -> do
-            let sp = sidecarFn (takeFileName p)
-            createDirectoryIfMissing True (takeDirectory (spSha256 sp))
-            writeSidecars p digests (spSha256 sp) (spSha512 sp) (spB3 sp)
-        )
-        distDigests
-      pcWithRepoLock (aePublish env) (aeAssetsLock env) (commitPushRelease distDigests)
+  IO (Either AfterGateStop ReleaseRecord)
+publishAssetCycle env key assetsRoot paths sidecarFn relSidecars msg mkMeta stepsDoneRef mh =
+  pcWithRepoLock (aePublish env) (aeAssetsLock env) $
+    stage "sidecars" (Right <$> writeChecksums) $ \() ->
+      stage "commit" (goAddAndCommit git assetsRoot relSidecars msg) $ \() ->
+        stage "commit-head" (goRevParseHead git assetsRoot) $ \commitSha -> do
+          markMaterializeStep stepsDoneRef mh key "committing assets"
+          mhStatus mh key "pushing assets"
+          stage "push" pushAssets $ \() -> do
+            markMaterializeStep stepsDoneRef mh key "pushing assets"
+            mhStatus mh key "uploading release asset"
+            whilePublishing $ do
+              released <- roCreateReleaseWithAssets (aeReleaseOps env) (mkMeta commitSha) paths
+              case released of
+                Left (ReleaseCreateFailed err) ->
+                  pure (failed "create" Nothing True err)
+                Left (ReleaseUploadFailed err cleanup) ->
+                  pure (failed "upload" (Just cleanup) (cleanup /= ReleaseDeleted) err)
+                Right () -> do
+                  markMaterializeStep stepsDoneRef mh key "uploading release asset"
+                  pure (Right (ReleaseRecord tag names "completed" publicationStages Nothing Nothing False))
   where
+    git = aeGitOps env
+    tag = rmTag (mkMeta "")
+    names = releaseAssetNames paths
+    failed name cleanup uncertain err =
+      let record = ReleaseRecord tag names "failed" (takeWhile (/= name) publicationStages) (Just name) cleanup uncertain
+       in Left (StopPublishFailed (tag <> " (" <> name <> "): " <> err) [record])
     whilePublishing action =
       readIORef (pcHalted (aePublish env)) >>= \case
-        Just cause -> pure (Left (StopHalted cause))
-        Nothing -> either (Left . StopPublishFailed) Right <$> action
-    commitPushRelease distDigests = do
-      committed <- whilePublishing (goAddAndCommit (aeGitOps env) assetsRoot relSidecars msg)
-      case committed of
+        Just cause -> pure (Left (StopHalted cause []))
+        Nothing -> action
+    stage :: Text -> IO (Either Text a) -> (a -> IO (Either AfterGateStop ReleaseRecord)) -> IO (Either AfterGateStop ReleaseRecord)
+    stage name action next = whilePublishing $ do
+      result <- tryIOError action
+      case result of
+        Left err -> pure (failed name Nothing (name == "push") (T.pack (show err)))
+        Right (Left err) -> pure (failed name Nothing (name == "push") err)
+        Right (Right value) -> next value
+    pushAssets =
+      aeGitOperationsHealth env >>= \case
         Left err -> pure (Left err)
-        Right () -> do
-          sha <- goRevParseHead (aeGitOps env) assetsRoot
-          case sha of
-            Left err -> pure (Left (StopPublishFailed err))
-            Right commitSha -> do
-              markMaterializeStep stepsDoneRef mh key "committing assets"
-              mhStatus mh key "pushing assets"
-              gitOpsOk <- aeGitOperationsHealth env
-              pushed <-
-                case gitOpsOk of
-                  Left err -> pure (Left (StopPublishFailed err))
-                  Right () -> whilePublishing (goPush (aeGitOps env) assetsRoot)
-              case pushed of
-                Left err -> pure (Left err)
-                Right () -> do
-                  markMaterializeStep stepsDoneRef mh key "pushing assets"
-                  mhStatus mh key "uploading release asset"
-                  uploaded <-
-                    whilePublishing $
-                      roCreateReleaseWithAssets
-                        (aeReleaseOps env)
-                        (mkMeta commitSha)
-                        paths
-                  case uploaded of
-                    Left err -> pure (Left err)
-                    Right () -> do
-                      markMaterializeStep stepsDoneRef mh key "uploading release asset"
-                      pure (Right distDigests)
+        Right () -> goPush git assetsRoot
+    writeChecksums = do
+      mhStatus mh key "committing assets"
+      mapM_
+        ( \p -> do
+            digests <- hashFile p
+            let sp = sidecarFn (takeFileName p)
+            createDirectoryIfMissing True (takeDirectory (spSha256 sp))
+            writeSidecars (takeFileName p) digests (spSha256 sp) (spSha512 sp) (spB3 sp)
+        )
+        paths

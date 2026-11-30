@@ -127,6 +127,7 @@ import Update.Assets.Hash (FileDigests (..), digestSHA512, hashBytes, sidecarLin
 import Update.Assets.Layout (cratesTarballName, depsTarballName, vendorTarballName)
 import Update.Assets.Release
   ( ReleaseAsset (..),
+    ReleaseFailure (..),
     ReleaseInfo (..),
     ReleaseOps (..),
     findAssetByName,
@@ -620,7 +621,7 @@ testReuseVsFullPublish =
               roDownloadAsset = \_url dest -> do
                 BS.writeFile dest assetBytes
                 pure (Right ()),
-              roCreateReleaseWithAssets = \_ _ -> pure (Left "should not create on reuse")
+              roCreateReleaseWithAssets = \_ _ -> pure (Left (ReleaseCreateFailed "should not create on reuse"))
             }
         releaseMissing =
           ReleaseOps
@@ -1486,7 +1487,7 @@ testGoMultiPvSequentialCommits =
               roDownloadAsset = \_url dest -> do
                 BS.writeFile dest assetBytes
                 pure (Right ()),
-              roCreateReleaseWithAssets = \_ _ -> pure (Left "should not create on reuse")
+              roCreateReleaseWithAssets = \_ _ -> pure (Left (ReleaseCreateFailed "should not create on reuse"))
             }
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()
@@ -1642,7 +1643,7 @@ testGoMultiPvStopOnHardFail =
               roDownloadAsset = \_url dest -> do
                 BS.writeFile dest assetBytes
                 pure (Right ()),
-              roCreateReleaseWithAssets = \_ _ -> pure (Left "should not create on reuse")
+              roCreateReleaseWithAssets = \_ _ -> pure (Left (ReleaseCreateFailed "should not create on reuse"))
             }
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()
@@ -2036,7 +2037,7 @@ testReusePathApplyProgressSequence =
               roDownloadAsset = \_url dest -> do
                 BS.writeFile dest assetBytes
                 pure (Right ()),
-              roCreateReleaseWithAssets = \_ _ -> pure (Left "should not create on reuse")
+              roCreateReleaseWithAssets = \_ _ -> pure (Left (ReleaseCreateFailed "should not create on reuse"))
             }
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()
