@@ -238,6 +238,7 @@ library
     c-sources:
         cbits/rusage.c
         cbits/ioprio.c
+        cbits/terminal.c
 
     -- Base language which the package is written in.
     default-language: GHC2024

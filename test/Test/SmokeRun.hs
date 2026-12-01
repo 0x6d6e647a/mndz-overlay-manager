@@ -1,12 +1,15 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Integration coverage for the smoke pipeline over fakes: result lines,
 -- summary, exit decision, lock release, logs, and worktree state.
 module Test.SmokeRun (tests) where
 
+import CLI.Parser (ColorMode (ColorOff))
+import CLI.Progress (MultiHandle (..), MultiState (..), multiHandle, renderMulti)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
-import Control.Monad (forM_)
-import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
+import Control.Monad (forM_, when)
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (sort)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
@@ -25,9 +28,11 @@ import Smoke.Plan (HostCeilings (..), LaneRuntime (..), PackageInput (..), Plann
 import Smoke.Run
   ( ItemOutcome (..),
     SmokeOps (..),
+    SmokeProgress (..),
     SmokeSummary (..),
     keptRunLogs,
     missingDefinitions,
+    noopSmokeProgress,
     pruneRunLogs,
     runItem,
     runSmoke,
@@ -103,14 +108,13 @@ fakeOps t runOne =
       soReleaseTree = note t "release",
       soProbe = note t "probe" >> pure (Right ()),
       soPrepareCache = note t "compile cache" >> pure CacheOff,
-      soRun = \_ run _ _ -> do
+      soRun = \_ _ run _ _ -> do
         note t ("run " <> ebuildVersion (srEbuild run))
         (`RunOutcome` Nothing) <$> runOne run,
       soEmit = \l -> modifyIORef' (tLines t) (++ [l]),
       soLogFailure = \e -> modifyIORef' (tErrors t) (++ [e]),
       soLogWarning = \e -> modifyIORef' (tErrors t) (++ ["warning: " <> e]),
-      soLogInfo = \e -> modifyIORef' (tErrors t) (++ ["info: " <> e]),
-      soProgress = \_ _ _ -> pure ()
+      soLogInfo = \e -> modifyIORef' (tErrors t) (++ ["info: " <> e])
     }
 
 defFor :: PackageKey -> SmokeDef
@@ -125,7 +129,7 @@ testMixed = withSystemTempDirectory "om-smoke-mixed" $ \tmp -> do
         ("beads", Just _) | "1.3.4" == ebuildVersion (srEbuild run), isPlain run -> RunFail FailBuild "Fetch failed" "/logs/beads/build.log"
         _ -> RunPass
       isPlain run = fmap capTier (srCap run) == Just Plain
-  got <- runSmoke noopMetrics 1 (fakeOps t runOne) defFor (tmp </> "r1") items
+  got <- runSmoke noopMetrics 1 (fakeOps t runOne) noopSmokeProgress defFor (tmp </> "r1") items
   outLines <- readIORef (tLines t)
   assertEq
     "lines"
@@ -153,6 +157,19 @@ testParallelPackages = withSystemTempDirectory "om-smoke-parallel" $ \tmp -> do
   denoStarted <- newEmptyMVar
   beadsFinished <- newEmptyMVar
   beadsOrder <- newIORef []
+  progressState <- newIORef (MultiState "Smoke items" 6 0 Map.empty)
+  overlap <- newIORef ""
+  let handle = multiHandle progressState
+      frame = renderMulti ColorOff Nothing 0 fst <$> readIORef progressState
+      progress =
+        SmokeProgress
+          { smokeStarted = mhStart handle,
+            smokeStage = mhStatus handle,
+            smokeFinished = \key -> \case
+              Passed -> mhSuccess handle key
+              Skipped reason -> mhSkip handle key reason
+              Failed _ reason _ -> mhFail handle key reason
+          }
   let body = "BDEPEND=\">=dev-lang/go-1.26.5:=\"\nKEYWORDS=\"~amd64\"\n"
       beads =
         PackageInput
@@ -167,7 +184,7 @@ testParallelPackages = withSystemTempDirectory "om-smoke-parallel" $ \tmp -> do
       ceilings = Map.singleton RuntimeGo (HostCeilings (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion "1.27.4")))
       ops =
         (fakeOps t (const (pure RunPass)))
-          { soRun = \_ run _ logDir -> do
+          { soRun = \stage _ run _ logDir -> do
               createDirectoryIfMissing True logDir
               let logFile = logDir </> "build.log"
                   pv = ebuildVersion (srEbuild run)
@@ -175,19 +192,41 @@ testParallelPackages = withSystemTempDirectory "om-smoke-parallel" $ \tmp -> do
               TIO.writeFile logFile pv
               result <-
                 if ebuildPackage (srEbuild run) == "deno-bin"
-                  then putMVar denoStarted () >> readMVar beadsFinished >> pure RunPass
+                  then stage "installing dependencies" >> putMVar denoStarted () >> readMVar beadsFinished >> pure RunPass
                   else do
                     readMVar denoStarted
+                    stage "building"
+                    when ((pv, lane) == ("1.3.4", Just Plain)) (frame >>= writeIORef overlap)
                     atomicModifyIORef' beadsOrder (\order -> (order <> [(pv, lane)], ()))
                     if (pv, lane) == ("1.3.5", Just Tilde)
-                      then putMVar beadsFinished () >> pure (RunFail FailBuild "fixture failure" logFile)
+                      then pure (RunFail FailBuild "fixture failure" logFile)
                       else pure RunPass
               pure (RunOutcome result Nothing),
-            soEmit = \line -> atomicModifyIORef' (tLines t) (\lines_ -> (line : lines_, ()))
+            soEmit = \line -> do
+              atomicModifyIORef' (tLines t) (\lines_ -> (line : lines_, ()))
+              when ("beads-1.3.5" `T.isInfixOf` line && ": fail:" `T.isInfixOf` line) (putMVar beadsFinished ())
           }
-      planned = planSmokeRuns "amd64" ceilings [beads, deno]
-  result <- timeout 5000000 (runSmoke noopMetrics 2 ops defFor tmp planned)
-  assertEq "both packages ran concurrently" (Just (Right (SmokeSummary 3 1 0))) result
+      planned =
+        planSmokeRuns "amd64" ceilings [deno, beads]
+          <> [ PlannedSkip (eb "dev-util" "skip" "1") "full skip reason",
+               PlannedFail (eb "dev-util" "fail" "1") "full plan failure reason"
+             ]
+  result <- timeout 5000000 (runSmoke noopMetrics 2 ops progress defFor tmp planned)
+  assertEq "both packages ran concurrently" (Just (Right (SmokeSummary 3 2 1))) result
+  active <- T.pack <$> readIORef overlap
+  assertTrue "second item has its own stage and lane" ("beads-1.3.4 (dev-lang/go amd64) building" `T.isInfixOf` active)
+  assertTrue "first item still shows its stage" ("deno-bin-2.9.8 installing dependencies" `T.isInfixOf` active)
+  finished <- T.pack <$> frame
+  assertTrue "every terminal item counted once" ("Smoke items 6/6" `T.isInfixOf` finished)
+  assertTrue "planned skip retained" ("full skip reason" `T.isInfixOf` finished)
+  assertTrue "planned fail retained" ("full plan failure reason" `T.isInfixOf` finished)
+  emitted <- reverse <$> readIORef (tLines t)
+  assertTrue
+    "beads results precede the first item in the plan"
+    ( case filter (\line -> "beads-" `T.isInfixOf` line || "deno-bin-" `T.isInfixOf` line) emitted of
+        first : _ -> "beads-1.3.4" `T.isInfixOf` first
+        [] -> False
+    )
   assertEq
     "PV and lane order"
     [("1.3.4", Just Plain), ("1.3.5", Just Plain), ("1.3.5", Just Tilde)]
@@ -209,11 +248,11 @@ testCacheReportLogged = withSystemTempDirectory "om-smoke-report" $ \tmp -> do
       ops =
         (fakeOps t (\_ -> pure RunPass))
           { soPrepareCache = pure (CacheOn 1024),
-            soRun = \cache run _ _ -> do
+            soRun = \_ cache run _ _ -> do
               modifyIORef' used (++ [cache])
               pure (RunOutcome RunPass (Just (report run)))
           }
-  _ <- runSmoke noopMetrics 1 ops defFor (tmp </> "r1") items
+  _ <- runSmoke noopMetrics 1 ops noopSmokeProgress defFor (tmp </> "r1") items
   outLines <- readIORef (tLines t)
   assertEq
     "stdout result lines unchanged"
@@ -244,7 +283,7 @@ testLockRelease =
     let ops =
           (fakeOps t (\_ -> pure RunPass))
             { soReleaseTree = note t "release" >> releaseFileLock shared,
-              soRun = \_ run _ _ -> do
+              soRun = \_ _ run _ _ -> do
                 note t ("run " <> ebuildVersion (srEbuild run))
                 -- Blocking with a limit: a process forked by a parallel test
                 -- holds the released lock's description until it execs.
@@ -253,7 +292,7 @@ testLockRelease =
                 mapM_ releaseFileLock ex
                 pure (RunOutcome RunPass Nothing)
             }
-    _ <- runSmoke noopMetrics 1 ops defFor (tmp </> "logs") items
+    _ <- runSmoke noopMetrics 1 ops noopSmokeProgress defFor (tmp </> "logs") items
     events <- readIORef (tEvents t)
     assertEq
       "order"
@@ -266,7 +305,7 @@ testProbeFails :: IO ()
 testProbeFails = do
   t <- newTrace
   let ops = (fakeOps t (\_ -> pure RunPass)) {soProbe = pure (Left "sandboxes cannot be enforced")}
-  got <- runSmoke noopMetrics 1 ops defFor "/logs/r1" items
+  got <- runSmoke noopMetrics 1 ops noopSmokeProgress defFor "/logs/r1" items
   assertEq "hard failure" (Left "sandboxes cannot be enforced") got
   events <- readIORef (tEvents t)
   assertTrue "no run" (not (any ("run " `T.isPrefixOf`) events))

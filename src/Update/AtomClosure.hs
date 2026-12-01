@@ -1369,7 +1369,7 @@ observeNeeds session consumer waited needs pvs =
 -- | Wait outside the ebuild exclusion and outside the overlay git lock.
 awaitAtomProvider ::
   Maybe AtomClosureSession ->
-  MultiHandle ->
+  MultiHandle PackageKey ->
   PackageKey ->
   PackageKey ->
   IO (Either Text ())
@@ -1441,7 +1441,7 @@ currentPvs tree overlayRoot overlayKeys = do
 
 waitForProvider ::
   Maybe AtomClosureSession ->
-  MultiHandle ->
+  MultiHandle PackageKey ->
   PackageKey ->
   PackageKey ->
   IO (Either Text ())

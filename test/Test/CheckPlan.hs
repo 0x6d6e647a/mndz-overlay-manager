@@ -1722,7 +1722,7 @@ countingLiveBunOps overlay vers = do
       )
   pure (ops, lists, probes)
 
-recordingListStatuses :: IORef [T.Text] -> MultiHandle
+recordingListStatuses :: IORef [T.Text] -> MultiHandle PackageKey
 recordingListStatuses events =
   noopMultiHandle
     { mhStatus = \_ name ->

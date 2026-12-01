@@ -90,6 +90,7 @@ import Update.Runtime.Ceilings (RuntimeCeilings (..))
 import Update.Types
   ( ApplyOutcome (..),
     EcosystemSpec (..),
+    PackageKey,
     SuccessLine (..),
     UpdateSource (..),
     mkPackageKey,
@@ -398,7 +399,7 @@ releaseFound kindSuffix assetBytes =
       roCreateReleaseWithAssets = \_ _ -> pure (Left (ReleaseCreateFailed "should not create on reuse"))
     }
 
-recordingMulti :: IORef [T.Text] -> MultiHandle
+recordingMulti :: IORef [T.Text] -> MultiHandle PackageKey
 recordingMulti events =
   let logEv e = atomicModifyIORef' events (\es -> (e : es, ()))
    in MultiHandle
@@ -406,7 +407,7 @@ recordingMulti events =
           mhWait = \_ _ -> pure (),
           mhStatus = \_ name -> logEv ("status:" <> name),
           mhSteps = \_ n -> logEv ("steps:" <> T.pack (show n)),
-          mhStep = \_ name -> logEv ("step:" <> name),
+          mhComplete = \_ name -> logEv ("step:" <> name),
           mhSuccess = \_ -> pure (),
           mhSkip = \_ _ -> pure (),
           mhFail = \_ _ -> pure (),
@@ -425,7 +426,7 @@ mkMatEnv ::
   BunCacheOps ->
   CargoOps ->
   VendorOps ->
-  Maybe MultiHandle ->
+  Maybe (MultiHandle PackageKey) ->
   IO ApplyEnv
 mkMatEnv gitOps assetsRoot _overlayRoot ebuildRun releaseOps depsOps npmOps bunOps cargoOps vendorOps mMh = do
   assetsLock <- newMVar ()
@@ -962,7 +963,7 @@ testNpmFullPathProgressSequence =
     assertTrue
       "plan list status"
       (any ("listing versions" `T.isInfixOf`) statuses)
-    -- Probe is mark-only (mhStep); no mhStatus for engines.node.
+    assertTrue "plan probe status" ("status:probing engines.node" `elem` statuses)
     assertTrue
       "plan probe step"
       (any ("probing engines.node" `T.isInfixOf`) steps)

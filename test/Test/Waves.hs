@@ -1099,12 +1099,11 @@ failingProbeOps =
       soReleaseTree = pure (),
       soProbe = pure (Left "Portage's sandboxes cannot be enforced on this host"),
       soPrepareCache = pure CacheOff,
-      soRun = \_ _ _ _ -> error "no run after a failed probe",
+      soRun = \_ _ _ _ _ -> error "no run after a failed probe",
       soEmit = \_ -> pure (),
       soLogFailure = \_ -> pure (),
       soLogWarning = \_ -> pure (),
-      soLogInfo = \_ -> pure (),
-      soProgress = \_ _ _ -> pure ()
+      soLogInfo = \_ -> pure ()
     }
 
 testProbeFailsHeld :: IO ()

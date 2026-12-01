@@ -2021,6 +2021,7 @@ testGoPlanProgressCoarseSteps = do
             ppOnListDone = \n -> do
               writeIORef listCount n
               logEv "list-done",
+            ppOnProbeStart = logEv "probe-start",
             ppOnProbeDone = do
               atomicModifyIORef' probeCount (\c -> (c + 1, ()))
               logEv "probe-done"
@@ -2037,6 +2038,7 @@ testGoPlanProgressCoarseSteps = do
       "ceilings-done",
       "list-start",
       "list-done",
+      "probe-start",
       "probe-done"
     ]
     evs

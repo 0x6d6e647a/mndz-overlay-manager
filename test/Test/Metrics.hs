@@ -31,6 +31,8 @@ import CLI.Progress
     noopMultiHandle,
     pauseActivePanel,
     resumeActivePanel,
+    runProgressStep,
+    withStepProgress,
   )
 import Colog (LogAction (..), Message, Msg (..), logWarning, usingLoggerT)
 import Config.Types (CheckCacheTtl (..), CountSettings (..), noCountSettings)
@@ -300,6 +302,7 @@ unitTests =
       testGroup
         "ProgressSpans"
         [ testCase "start, step, step, skip gives three spans ending skip" testMultiHandleSpans,
+          testCase "disabled progress still records completed and failed steps" testDisabledStepSpans,
           testCase "pause then resume yields one prompt span" testPromptSpan,
           testCase "capacity-1 slot contention is a slot.wait span" testSlotWait
         ]
@@ -924,8 +927,9 @@ testMultiHandleSpans = do
   (_, evs) <- withRecorded $ \m ->
     instrumentMultiHandle m "Updating packages" noopMultiHandle $ \mh -> do
       mhStart mh key
-      mhStep mh key "fetching"
-      mhStep mh key "vendoring"
+      mhStatus mh key "fetching"
+      mhComplete mh key "fetching"
+      mhStatus mh key "vendoring"
       mhSkip mh key "already current"
   let starts = spanStarts evs
   assertEq "three spans" 3 (length starts)
@@ -938,6 +942,25 @@ testMultiHandleSpans = do
       assertEq "step 1 ok" (Just "ok") (spanEndOutcome evs s1)
       assertEq "last step skip" (Just "skip") (spanEndOutcome evs s2)
     other -> assertFailure ("unexpected spans: " <> show [(a, b, c) | (a, b, c, _) <- other])
+
+testDisabledStepSpans :: IO ()
+testDisabledStepSpans = do
+  hold <- mkLogHold
+  cfg <- mkProgressConfig False Cmd.ColorOff hold (LogAction (\_ -> pure ()))
+  (results, evs) <- withRecorded $ \m ->
+    withStepProgress cfg {pcMetrics = m} 2 $ \step -> do
+      first <- runProgressStep step "initial check" (pure (Right (42 :: Int) :: Either String Int))
+      second <- runProgressStep step "second check" (pure (Left "failed" :: Either String ()))
+      pure (first, second)
+  assertEq "work results" (Right 42, Left "failed") results
+  case spanStarts evs of
+    [(phase, _, "steps", _), (first, p1, "step", a1), (second, p2, "step", a2)] -> do
+      assertEq "step parents" (Just phase, Just phase) (p1, p2)
+      assertEq "first label" (Just (String "initial check")) (KM.lookup "step" a1)
+      assertEq "second label" (Just (String "second check")) (KM.lookup "step" a2)
+      assertEq "first outcome" (Just "ok") (spanEndOutcome evs first)
+      assertEq "second outcome" (Just "fail") (spanEndOutcome evs second)
+    other -> assertFailure ("unexpected spans: " <> show other)
 
 testPromptSpan :: IO ()
 testPromptSpan = do

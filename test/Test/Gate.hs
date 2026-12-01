@@ -553,12 +553,11 @@ noOps =
       soReleaseTree = pure (),
       soProbe = pure (Right ()),
       soPrepareCache = pure CacheOff,
-      soRun = \_ _ _ _ -> error "replaced by ugRun",
+      soRun = \_ _ _ _ _ -> error "replaced by ugRun",
       soEmit = \_ -> pure (),
       soLogFailure = \_ -> pure (),
       soLogWarning = \_ -> pure (),
-      soLogInfo = \_ -> pure (),
-      soProgress = \_ _ _ -> pure ()
+      soLogInfo = \_ -> pure ()
     }
 
 testUnitGateRuns :: IO ()

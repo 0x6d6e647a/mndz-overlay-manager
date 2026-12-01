@@ -13,13 +13,15 @@ import CLI.Parser
   )
 import CLI.Parser qualified as Cmd
 import CLI.Progress
-  ( ProgressConfig (..),
-    StepHandle (..),
+  ( MultiHandle (..),
+    ProgressConfig (..),
     mkProgressConfig,
     pauseActivePanel,
     progressEnabled,
     resumeActivePanel,
+    runProgressStep,
     withMultiProgress,
+    withSmokeProgress,
     withStepProgress,
   )
 import Colog (LogAction, Message, WithLog, logError, logInfo, logWarning, usingLoggerT)
@@ -39,6 +41,7 @@ import Data.Bifunctor (first)
 import Data.Containers.ListUtils (nubOrd)
 import Data.Foldable (for_)
 import Data.IORef (newIORef)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as T
@@ -99,7 +102,9 @@ import Smoke.Image
 import Smoke.Plan (PackageInput (..), PlannedItem (..), SmokeRun (..), laneRuntimeFor, planSmokeRuns, runAtom)
 import Smoke.Preflight (smokePreflight)
 import Smoke.Run
-  ( SmokeOps (..),
+  ( ItemOutcome (..),
+    SmokeOps (..),
+    SmokeProgress (..),
     SmokeSummary (..),
     missingDefinitions,
     pruneRunLogs,
@@ -455,7 +460,11 @@ runOutdated rt0 refresh pkgArgs excludeArgs = do
     (keep, mAbort) <- liftIO (finishOutdatedReports latch reports)
     mapM_ emitReport keep
     case mAbort of
-      Just err -> dieError (T.unpack err)
+      Just err -> do
+        let keptKeys = Set.fromList (map reportKey keep)
+        for_ reports $ \report ->
+          unless (Set.member (reportKey report) keptKeys) (emitReport report)
+        dieError (T.unpack err)
       Nothing -> pure ()
 
 runUpdate ::
@@ -768,9 +777,8 @@ resolveTreeOrDie rt cfg = do
 -- | Spine-tool preflight step (git/gpg/docker only).
 runSpineToolSteps :: ProgressConfig -> AssetsPreflight -> IO (Either T.Text ())
 runSpineToolSteps pcfg ap =
-  withStepProgress pcfg 1 $ \step -> do
-    shStep step "Checking required tools"
-    preflightUpdateTools ap
+  withStepProgress pcfg 1 $ \step ->
+    runProgressStep step "Checking required tools" (preflightUpdateTools ap)
 
 emitOutcome :: (WithLog env Message m, MonadIO m) => ApplyOutcome -> m ()
 emitOutcome = \case
@@ -870,20 +878,18 @@ runSmokeCommand rt0 pkgArgs excludeArgs noCompileCache resetCompileCache = do
         Nothing -> error "selected key without a definition"
   result <-
     liftIO $
-      withStepProgress (rtProgress rt) (length items) $ \step ->
+      withSmokeProgress (rtProgress rt) (length items) emitSmokeLine $ \mh emit ->
         runSmoke
           m
           (rtJobs rt)
-          ( smokeOpsFor
-              rt
-              senv
-              prepareCfg
-              (releaseGentooTree tree)
-              (WorktreeMount overlay)
-              (\atom stage -> shStep step (atom <> ": " <> stage))
-          )
-            { soProgress = \i total atom ->
-                shStep step ("[" <> T.pack (show i) <> "/" <> T.pack (show total) <> "] " <> atom)
+          (smokeOpsFor rt senv prepareCfg (releaseGentooTree tree) (WorktreeMount overlay)) {soEmit = emit}
+          SmokeProgress
+            { smokeStarted = \key -> mhStart mh key >> mhStatus mh key "starting",
+              smokeStage = mhStatus mh,
+              smokeFinished = \key -> \case
+                Passed -> mhSuccess mh key
+                Skipped reason -> mhSkip mh key reason
+                Failed _ reason _ -> mhFail mh key reason
             }
           defFor
           logsDir
@@ -991,9 +997,8 @@ smokeOpsFor ::
   PrepareCfg ->
   IO () ->
   OverlayMount ->
-  (T.Text -> T.Text -> IO ()) ->
   SmokeOps
-smokeOpsFor rt senv prepareCfg releaseTree mount progress =
+smokeOpsFor rt senv prepareCfg releaseTree mount =
   SmokeOps
     { soSweep = do
         sweepStaleMaterializeSessions run isLiveOverlayManagerPid
@@ -1008,17 +1013,19 @@ smokeOpsFor rt senv prepareCfg releaseTree mount progress =
         mapM_ (say logWarning) (prWarnings prepared)
         for_ (prPlan prepared) (recordCleanup m)
         pure (prUse prepared),
-      soRun = smokeRunIn rt senv mount progress,
-      soEmit = \line -> T.putStrLn line >> hFlush stdout,
+      soRun = smokeRunIn rt senv mount . const,
+      soEmit = emitSmokeLine,
       soLogFailure = say logError,
       soLogWarning = say logWarning,
-      soLogInfo = say logInfo,
-      soProgress = \_ _ _ -> pure ()
+      soLogInfo = say logInfo
     }
   where
     m = rtMetrics rt
     run = sicRun (seImage senv)
     say f = usingLoggerT (rtLogger rt) . f
+
+emitSmokeLine :: T.Text -> IO ()
+emitSmokeLine line = T.putStrLn line >> hFlush stdout
 
 -- | One run in a fresh container with @mount@ as its overlay.
 smokeRunIn ::
@@ -1070,7 +1077,7 @@ productionGateSession rt senv run overlay tree arch noCompileCache withImageSlot
   gateRoot <- rrPath <$> openRunRootWith (rtRunId rt <> "-gate")
   let workDir = gateRoot </> "gate"
   let prepareCfg = smokePrepareCfg senv (map packageKeyText keys) [] (not noCompileCache)
-      ops = smokeOpsFor rt senv prepareCfg (pure ()) (WorktreeMount overlay) (\_ _ -> pure ())
+      ops = smokeOpsFor rt senv prepareCfg (pure ()) (WorktreeMount overlay)
       unitCfg =
         UnitGateCfg
           { ugRunner = run,

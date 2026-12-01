@@ -677,9 +677,9 @@ planUv ops progress src mSub locals allowlist =
                             )
                         Nothing -> do
                           let ordered = sortNewestFirstPairs pairs wanted
+                          ppOnProbeStart progress
                           walked <- walk inv owner repo [] ordered
-                          ppOnProbeDone progress
-                          pure walked
+                          traverse (\plan -> plan <$ ppOnProbeDone progress) walked
     _ -> pure (Left (PlanFailed "DepsAndAssets Uv requires a GitHub update source"))
   where
     walk inv _owner _repo acc [] =
@@ -866,9 +866,9 @@ planPdm ops progress src mSub locals allowlist =
                             )
                         Nothing -> do
                           let ordered = sortNewestFirstPairs pairs wanted
+                          ppOnProbeStart progress
                           walked <- walk inv owner repo [] ordered
-                          ppOnProbeDone progress
-                          pure walked
+                          traverse (\plan -> plan <$ ppOnProbeDone progress) walked
     _ -> pure (Left (PlanFailed "DepsAndAssets Pdm requires a GitHub update source"))
   where
     walk inv _owner _repo acc [] =
@@ -1006,9 +1006,9 @@ buildCandidates ::
   (EbuildVersion -> IO (Either PlanError (Maybe Text))) ->
   IO (Either PlanError [VersionCandidate])
 buildCandidates ops progress ceilings versions fetchReq = do
+  ppOnProbeStart progress
   result <- walk [] versions
-  ppOnProbeDone progress
-  pure result
+  traverse (\candidates -> candidates <$ ppOnProbeDone progress) result
   where
     walk acc [] = pure (Right (reverse acc))
     walk acc (pv : rest)

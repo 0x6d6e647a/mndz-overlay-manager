@@ -161,11 +161,11 @@ applyOverlay pcfg env overlayRoot entries mFilter = do
 type WavePrepare =
   PackageKey ->
   [PackageKey] ->
-  MultiHandle ->
+  MultiHandle PackageKey ->
   IO [PackagePlanResult]
 
 -- | Ensure the shared image once its file prerequisites are ready.
-type ImageEnsure = MultiHandle -> IO (Either Text ())
+type ImageEnsure = MultiHandle PackageKey -> IO (Either Text ())
 
 -- | Mutate-phase ensure / GitMv sequencing for bun-bin-before-docker.
 data MutateEnsure = MutateEnsure
@@ -551,12 +551,12 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
                   | Just e <- Map.lookup c byEntry ->
                       writeChan chan (RunPackage e work)
                 Just (PlanSoftSkip _ reason) -> do
-                  mhSkip mh c (shortApplyReason reason)
+                  mhSkip mh c reason
                   recordOutcomes [ApplySoftSkip c reason]
                   markTerminal env c TerminalOverlayOk
                   finishOne
                 Just (PlanHardFail _ msg) -> do
-                  mhFail mh c (shortApplyReason msg)
+                  mhFail mh c msg
                   recordOutcomes [ApplyHardFail c msg False False]
                   markTerminal env c TerminalOverlayFail
                   finishOne
@@ -570,7 +570,7 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
             releaseImageWaiters
             for_ ensureWork $ \(e, _) -> do
               let k = peKey e
-              mhFail mh k (shortApplyReason err)
+              mhFail mh k err
               recordOutcomes [ApplyHardFail k err False False]
               markTerminal env k TerminalOverlayFail
               finishOne
@@ -731,7 +731,7 @@ runDelayedGitMvFiles env overlayRoot entry work = do
         Left $
           ApplyHardFail key "internal: delayed commit is GitMv-only" False False
 
-presentApplyChrome :: MultiHandle -> PackageKey -> [ApplyOutcome] -> IO ()
+presentApplyChrome :: MultiHandle PackageKey -> PackageKey -> [ApplyOutcome] -> IO ()
 presentApplyChrome mh key outcomes =
   case outcomes of
     [] -> mhSuccess mh key
@@ -741,14 +741,14 @@ presentApplyChrome mh key outcomes =
           let msg = case [m | ApplyHardFail _ m _ _ <- outcomes] of
                 (m : _) -> m
                 [] -> "hard fail"
-           in mhFail mh key (shortReason msg)
+           in mhFail mh key msg
         else
           if all isSoft outcomes
             then
               let reason = case [r | ApplySoftSkip _ r <- outcomes] of
                     (r : _) -> r
                     [] -> "skipped"
-               in mhSkip mh key (shortReason reason)
+               in mhSkip mh key reason
             else mhSuccess mh key
   where
     isSoft ApplySoftSkip {} = True
@@ -759,13 +759,6 @@ outcomeMessage = \case
   ApplyHardFail _ m _ _ -> m
   ApplySoftSkip _ r -> r
   ApplySuccess {} -> "ok"
-
-shortApplyReason :: Text -> Text
-shortApplyReason t =
-  let oneLine = T.unwords (T.words t)
-   in if T.length oneLine > 60
-        then T.take 57 oneLine <> "..."
-        else oneLine
 
 applyNeedsWorkTracked ::
   ApplyEnv ->
@@ -786,14 +779,14 @@ applyNeedsWorkTracked env overlayRoot entry work = do
           let msg = case [m | ApplyHardFail _ m _ _ <- outcomes] of
                 (m : _) -> m
                 [] -> "hard fail"
-           in mhFail mh key (shortReason msg)
+           in mhFail mh key msg
         else
           if all isSoft outcomes
             then
               let reason = case [r | ApplySoftSkip _ r <- outcomes] of
                     (r : _) -> r
                     [] -> "skipped"
-               in mhSkip mh key (shortReason reason)
+               in mhSkip mh key reason
             else mhSuccess mh key
   pure outcomes
   where
@@ -851,26 +844,19 @@ applyPackagePhase1Tracked env overlayRoot entry = do
           let msg = case [m | ApplyHardFail _ m _ _ <- outcomes] of
                 (m : _) -> m
                 [] -> "hard fail"
-           in mhFail mh key (shortReason msg)
+           in mhFail mh key msg
         else
           if all isSoft outcomes
             then
               let reason = case [r | ApplySoftSkip _ r <- outcomes] of
                     (r : _) -> r
                     [] -> "skipped"
-               in mhSkip mh key (shortReason reason)
+               in mhSkip mh key reason
             else mhSuccess mh key
   pure outcomes
   where
     isSoft ApplySoftSkip {} = True
     isSoft _ = False
-
-shortReason :: Text -> Text
-shortReason t =
-  let oneLine = T.unwords (T.words t)
-   in if T.length oneLine > 60
-        then T.take 57 oneLine <> "..."
-        else oneLine
 
 applyPackagePhase1 ::
   ApplyEnv ->

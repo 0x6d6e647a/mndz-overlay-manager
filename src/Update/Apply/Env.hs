@@ -128,7 +128,7 @@ data ApplyEnv = ApplyEnv
     aeXzThreads :: Int,
     -- | Capacity-1 lock shared by this update's DepsAndAssets tar/xz packs.
     aePackSlot :: PackSlot,
-    aeMulti :: MultiHandle,
+    aeMulti :: MultiHandle PackageKey,
     aePlanOps :: PlanOps,
     aeDepsPlanOps :: DepsPlanOps,
     -- | Product temp workspace run root for heavy materialize scratch.

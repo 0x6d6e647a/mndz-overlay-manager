@@ -61,6 +61,7 @@ data PlanProgress = PlanProgress
     -- | Called after version list succeeds. The @Int@ is the listed version
     -- count (for tests/diagnostics); step total is no longer @2 + n@.
     ppOnListDone :: Int -> IO (),
+    ppOnProbeStart :: IO (),
     -- | Called once when the go.mod probe walk finishes (early exit or end).
     ppOnProbeDone :: IO ()
   }
@@ -72,6 +73,7 @@ noopPlanProgress =
       ppOnCeilingsDone = pure (),
       ppOnListStart = pure (),
       ppOnListDone = \_ -> pure (),
+      ppOnProbeStart = pure (),
       ppOnProbeDone = pure ()
     }
 
@@ -224,6 +226,7 @@ buildVersionCandidatesWithProgress ::
   [EbuildVersion] ->
   IO [VersionCandidate]
 buildVersionCandidatesWithProgress ops progress ceilings owner repo prefix mSub versions = do
+  ppOnProbeStart progress
   candidates <- walk [] versions
   ppOnProbeDone progress
   pure candidates

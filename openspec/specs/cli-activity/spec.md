@@ -31,18 +31,7 @@ Activity indicators SHALL be enabled only when standard error is a terminal and 
 
 ### Requirement: Multi-progress for concurrent package work
 
-For concurrent per-package work under `outdated` and `update` package-apply, when indicators are enabled the program SHALL show a multi-progress panel consisting of:
-
-1. A top-level determinate progress bar whose done/total counter reflects **packages** that have reached a terminal state over the **total package jobs** for that phase, with a phase label
-2. A row per in-flight package with a spinner, package key (`category/package`), and current step or phase name
-3. When a package reports a step total greater than one, that row SHALL also show a determinate progress bar and a steps done/total counter for that package’s internal steps; when the step total is at most one or is unset, the row SHALL omit the step bar and step fraction and MAY show only the step or phase name
-4. Retention of rows that end in **soft-skip** with a non-spinner **skip or warning** presentation (glyph and/or styling distinct from hard-fail when color is enabled) and a short reason
-5. Retention of rows that end in **hard-fail** with a non-spinner **failure** presentation (glyph and/or styling distinct from soft-skip when color is enabled) and a short reason
-6. Removal of rows that complete successfully, with the top-level package done count incremented
-
-Soft-skip terminal presentation SHALL NOT use the hard-fail presentation path. Process exit codes and apply hard-fail folding policy are unaffected by this presentation rule.
-
-When every package job has reached a terminal state, the program SHALL clear the entire panel before emitting deferred logs and machine stdout lines.
+With indicators enabled, concurrent outdated and update apply work SHALL show a labeled determinate package bar counting terminal jobs over all jobs. Each active row SHALL identify its category/package and current action with a spinner. Success removes the row. Skips and failures SHALL retain distinct non-spinning rows and reasons until clear, subject to viewport folding. Presentation SHALL preserve exit codes and apply failure policy.
 
 #### Scenario: Success removes package row
 
@@ -52,14 +41,14 @@ When every package job has reached a terminal state, the program SHALL clear the
 #### Scenario: Soft-skip retains package row as skip not hard-fail
 
 - **WHEN** a package job soft-skips during multi-progress (for example already at latest, or no work under apply soft-skip rules)
-- **THEN** its row remains on the panel until the panel is cleared at the end of the phase
+- **THEN** its row is retained until phase clear and displayed whenever the viewport budget permits
 - **AND** the row uses skip or warning presentation that is distinct from hard-fail presentation when color is enabled
 - **AND** the row includes a short reason
 
 #### Scenario: Hard-fail retains package row as failure
 
 - **WHEN** a package job hard-fails during multi-progress
-- **THEN** its row remains on the panel in a failure state until the panel is cleared at the end of the phase
+- **THEN** its failure row is retained until phase clear and displayed whenever the viewport budget permits
 - **AND** the row includes a short reason
 
 #### Scenario: Panel clears before deferred output
@@ -84,7 +73,7 @@ When every package job has reached a terminal state, the program SHALL clear the
 
 ### Requirement: In-place multi-line panel redraw
 
-When activity indicators are enabled, multi-progress and sequential step-bar panels SHALL redraw in place on standard error. As the panel’s logical height grows or shrinks between frames (including when successful package rows are removed and failed rows remain), the program SHALL NOT leave prior indicator frames as permanent ghost lines above the live panel. After each redraw, the owned panel band SHALL match the current frame’s logical line count so that a subsequent redraw or full panel clear removes exactly that band and no residual indicator lines remain in the scrollback from intermediate frames of the same panel session.
+When activity indicators are enabled, multi-progress and sequential step-bar panels SHALL redraw in place on standard error. The owned band SHALL match the frame’s physical terminal rows. Redraw and clear SHALL remove obsolete rows from the visible band while preserving preceding output. At fixed terminal dimensions, changes in panel height SHALL NOT accumulate intermediate frames in scrollback.
 
 #### Scenario: Shrinking multi-progress does not stack top bars
 
@@ -332,3 +321,65 @@ When indicators are enabled, the sequential commit progress bar SHALL show the o
 
 - **WHEN** the overlay push for `dev-util/hk` is in progress
 - **THEN** the commit progress bar names `dev-util/hk`
+
+### Requirement: Completion-based progress fractions
+
+Every progress fraction SHALL count completed units of its stated kind. Starting work or reporting an action SHALL update the description independently. Animation and concurrent stage notifications SHALL preserve worker updates.
+
+#### Scenario: Single preflight step is underway
+
+- **WHEN** the sole preflight check is running
+- **THEN** its description is visible with zero of one steps completed
+
+#### Scenario: Redraw overlaps a completion
+
+- **WHEN** a worker reports completion during redraw
+- **THEN** subsequent frames reflect that completion exactly once
+
+### Requirement: Concurrent standalone smoke activity
+
+With indicators enabled, standalone smoke SHALL show a phase bar over planned items and a row for each active item subject to viewport limits. Rows SHALL identify the atom, lane when present, and current stage. Each pass, skip or failure SHALL advance the aggregate once.
+
+#### Scenario: Items finish out of plan order
+
+- **WHEN** two items run concurrently and the second finishes first after several stage changes
+- **THEN** each active item's stage is independently visible while it runs and the aggregate advances once when the second finishes
+
+### Requirement: Phase and outcome summary
+
+Aggregate headers SHALL show the phase and finished/total. From the first skip or failure until clear, a second line SHALL give the success, skip and failure counts. Before that outcome occurs the header SHALL occupy only one line when width permits.
+
+#### Scenario: Mixed results
+
+- **WHEN** two of seven packages have succeeded, one has skipped and one has failed
+- **THEN** the header shows 4/7 finished and the second line accounts for all four outcomes
+
+### Requirement: Readable state and action rows
+
+Rows SHALL be grouped in RUNNING, WAITING, FAILED, SKIPPED order and alphabetized by package within each group. Each visible row SHALL show its state word, package or smoke item, action or reason, then its compact step bar and fraction when applicable. Running rows SHALL retain the spinner.
+
+#### Scenario: Color disabled during a dependency wait
+
+- **WHEN** a consumer waits on a provider that is running with multiple steps
+- **THEN** the provider's RUNNING row shows its action before its step bar and the consumer's WAITING row names the provider
+
+### Requirement: Terminal viewport and diagnostic retention
+
+The panel SHALL shorten bars before wrapping text onto indented continuation lines. Redraw, resize, pause and clear SHALL account for physical terminal rows. The panel SHALL fit the available height, folding skipped rows first and indicating hidden counts by state. Every skip and failure reason SHALL be available in full after clear.
+
+#### Scenario: Long provider on a narrow terminal
+
+- **WHEN** the provider reason fits only on continuation lines and the panel subsequently shrinks
+- **THEN** the full provider can be read when height permits and the next redraw clears the obsolete lines
+
+#### Scenario: Retained skips exceed terminal height
+
+- **WHEN** retained skips would displace active rows in a short terminal
+- **THEN** active rows take priority and the footer gives the hidden skip count
+- **AND** after clear the operator can read each skipped item's full reason
+
+#### Scenario: Resize while failures are folded
+
+- **WHEN** a resize forces failure rows to fold as well as skips
+- **THEN** the new frame accounts for both hidden states and clears the old band
+- **AND** each failed item and full reason are available after clear

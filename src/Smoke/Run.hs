@@ -15,6 +15,8 @@ module Smoke.Run
     -- * Pipeline
     SmokeOps (..),
     SmokeSummary (..),
+    SmokeProgress (..),
+    noopSmokeProgress,
     withSmokeSession,
     ItemOutcome (..),
     runItem,
@@ -33,6 +35,7 @@ module Smoke.Run
 where
 
 import CLI.Jobs (mapConcurrentlyN)
+import CLI.Progress (StepHandle (..), instrumentStepTransitions, noopStepHandle)
 import Control.Exception (SomeException, try)
 import Control.Monad (filterM, forM, forM_, join)
 import Data.Function (on)
@@ -40,7 +43,7 @@ import Data.List (groupBy, sortOn)
 import Data.Ord (Down (..))
 import Data.Text (Text)
 import Data.Text qualified as T
-import Metrics.Core (Metrics)
+import Metrics.Core (Metrics, Outcome (..), withSpan)
 import Overlay.Types (Ebuild (..))
 import Smoke.Check (SmokeDef)
 import Smoke.CompileCache (CacheUse, reportLine, reportWarning)
@@ -81,16 +84,24 @@ data SmokeOps = SmokeOps
     -- runs use it (never fails the command).
     soPrepareCache :: IO CacheUse,
     -- | One run in a fresh container, logs under the given directory.
-    soRun :: CacheUse -> SmokeRun -> SmokeDef -> FilePath -> IO RunOutcome,
+    soRun :: (Text -> IO ()) -> CacheUse -> SmokeRun -> SmokeDef -> FilePath -> IO RunOutcome,
     -- | Write one result line to stdout.
     soEmit :: Text -> IO (),
     -- | Report a failed run with its log path.
     soLogFailure :: Text -> IO (),
     soLogWarning :: Text -> IO (),
-    soLogInfo :: Text -> IO (),
-    -- | Progress: item index (1-based), total, and the item's atom.
-    soProgress :: Int -> Int -> Text -> IO ()
+    soLogInfo :: Text -> IO ()
   }
+
+-- | Each callback carries the same plan index and display identity (atom and lane).
+data SmokeProgress = SmokeProgress
+  { smokeStarted :: (Text, Int) -> IO (),
+    smokeStage :: (Text, Int) -> Text -> IO (),
+    smokeFinished :: (Text, Int) -> ItemOutcome -> IO ()
+  }
+
+noopSmokeProgress :: SmokeProgress
+noopSmokeProgress = SmokeProgress (\_ -> pure ()) (\_ _ -> pure ()) (\_ _ -> pure ())
 
 data SmokeSummary = SmokeSummary
   { ssPassed :: Int,
@@ -121,11 +132,15 @@ withSmokeSession ops k = do
 -- | Perform one planned item in an open session, logging its compile cache
 -- report. A run's logs go under @logsDir@.
 runItem :: SmokeOps -> (PackageKey -> SmokeDef) -> FilePath -> CacheUse -> PlannedItem -> IO ItemOutcome
-runItem ops defFor logsDir cache item = case item of
+runItem = runItemWithStage (\_ -> pure ())
+
+runItemWithStage ::
+  (Text -> IO ()) -> SmokeOps -> (PackageKey -> SmokeDef) -> FilePath -> CacheUse -> PlannedItem -> IO ItemOutcome
+runItemWithStage progress ops defFor logsDir cache item = case item of
   PlannedSkip _ reason -> pure (Skipped reason)
   PlannedFail _ reason -> pure (Failed "plan" reason Nothing)
   PlannedRun run -> do
-    r <- soRun ops cache run (defFor (srKey run)) (runLogDir logsDir run)
+    r <- soRun ops progress cache run (defFor (srKey run)) (runLogDir logsDir run)
     forM_ (roCache r) $ \report -> do
       soLogInfo ops (itemAtom item <> ": " <> reportLine report)
       forM_ (reportWarning report) (soLogWarning ops)
@@ -139,12 +154,13 @@ runSmoke ::
   Metrics ->
   Int ->
   SmokeOps ->
+  SmokeProgress ->
   (PackageKey -> SmokeDef) ->
   FilePath ->
   [PlannedItem] ->
   IO (Either Text SmokeSummary)
-runSmoke metrics jobs ops defFor logsDir items =
-  withSmokeSession ops $ \cache -> do
+runSmoke metrics jobs ops progress defFor logsDir items =
+  withSpan metrics "steps" [] $ withSmokeSession ops $ \cache -> do
     createDirectoryIfMissing True logsDir
     let groups = groupBy ((==) `on` (key . snd)) (zip [1 ..] items)
         runGroup = mapM (execute cache)
@@ -159,8 +175,20 @@ runSmoke metrics jobs ops defFor logsDir items =
     key item = let eb = itemEbuild item in (ebuildCategory eb, ebuildPackage eb)
     total = length items
     execute cache (i, item) = do
-      soProgress ops i total (itemAtom item)
-      outcome <- runItem ops defFor logsDir cache item
+      let identity = (itemAtom item, i)
+      smokeStarted progress identity
+      outcome <- instrumentStepTransitions metrics noopStepHandle $ \steps -> do
+        shStatus steps ("[" <> tshow i <> "/" <> tshow total <> "] " <> itemAtom item)
+        let stage name = do
+              shStatus steps (itemAtom item <> ": " <> name)
+              smokeStage progress identity name
+        result <- runItemWithStage stage ops defFor logsDir cache item
+        shFinish steps $ case result of
+          Passed -> OutcomeOk
+          Skipped _ -> OutcomeSkip
+          Failed {} -> OutcomeFail
+        pure result
+      smokeFinished progress identity outcome
       soEmit ops (resultLine item outcome)
       case outcome of
         Failed _ why mFile ->

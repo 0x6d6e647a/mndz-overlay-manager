@@ -206,7 +206,7 @@ data PlanEnv = PlanEnv
     peDepsPlanOps :: DepsPlanOps,
     peCheckCache :: CheckCacheHandle,
     peNetJobs :: Int,
-    peMulti :: MultiHandle,
+    peMulti :: MultiHandle PackageKey,
     -- | Full @update@ selection (for unselected-provider plan-delta).
     peSelectedKeys :: [PackageKey],
     -- | Fresh lock per ebuild observation. Not the apply lock.
@@ -249,8 +249,8 @@ planPackageTracked env byPkg entry = do
   mhStart mh key
   result <- planPackage env byPkg entry
   case result of
-    PlanSoftSkip _ reason -> mhSkip mh key (shortReason reason)
-    PlanHardFail _ msg -> mhFail mh key (shortReason msg)
+    PlanSoftSkip _ reason -> mhSkip mh key reason
+    PlanHardFail _ msg -> mhFail mh key msg
     PlanNeedsWork _ _ -> mhSuccess mh key
   pure result
 
@@ -645,7 +645,7 @@ refuseUnselectedProvider env key eco src localPVs locals onDiskPlan onDiskNeed =
                                 then pure $ Just (overlayRefuseMessage provider)
                                 else pure Nothing
 
-planProgress :: MultiHandle -> PackageKey -> EcosystemSpec -> PlanProgress
+planProgress :: MultiHandle PackageKey -> PackageKey -> EcosystemSpec -> PlanProgress
 planProgress mh key eco =
   let ceilLabel = case eco of
         Go _ -> "discovering go ceilings"
@@ -667,18 +667,12 @@ planProgress mh key eco =
         { ppOnCeilingsStart = do
             mhSteps mh key 3
             mhStatus mh key ceilLabel,
-          ppOnCeilingsDone = mhStep mh key ceilLabel,
+          ppOnCeilingsDone = mhComplete mh key ceilLabel,
           ppOnListStart = mhStatus mh key "listing versions",
-          ppOnListDone = \_n -> mhStep mh key "listing versions",
-          ppOnProbeDone = mhStep mh key probeLabel
+          ppOnListDone = \_n -> mhComplete mh key "listing versions",
+          ppOnProbeStart = mhStatus mh key probeLabel,
+          ppOnProbeDone = mhComplete mh key probeLabel
         }
-
-shortReason :: Text -> Text
-shortReason t =
-  let oneLine = T.unwords (T.words t)
-   in if T.length oneLine > 60
-        then T.take 57 oneLine <> "..."
-        else oneLine
 
 ------------------------------------------------------------------------
 -- Classify reuse vs full

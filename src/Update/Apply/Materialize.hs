@@ -493,7 +493,7 @@ assertHypoProviderPv env overlayRoot key (Just (provider, plannedPv)) = do
 
 -- | Planning progress during update apply (same 3-step model as outdated).
 depsApplyPlanProgress ::
-  MultiHandle -> PackageKey -> EcosystemSpec -> IORef Int -> PlanProgress
+  MultiHandle PackageKey -> PackageKey -> EcosystemSpec -> IORef Int -> PlanProgress
 depsApplyPlanProgress mh key eco doneRef =
   let ceilLabel = case eco of
         Go _ -> "discovering go ceilings"
@@ -517,14 +517,15 @@ depsApplyPlanProgress mh key eco doneRef =
             mhStatus mh key ceilLabel,
           ppOnCeilingsDone = do
             atomicModifyIORef' doneRef (\n -> (n + 1, ()))
-            mhStep mh key ceilLabel,
+            mhComplete mh key ceilLabel,
           ppOnListStart = mhStatus mh key "listing versions",
           ppOnListDone = \_n -> do
             atomicModifyIORef' doneRef (\d -> (d + 1, ()))
-            mhStep mh key "listing versions",
+            mhComplete mh key "listing versions",
+          ppOnProbeStart = mhStatus mh key probeLabel,
           ppOnProbeDone = do
             atomicModifyIORef' doneRef (\n -> (n + 1, ()))
-            mhStep mh key probeLabel
+            mhComplete mh key probeLabel
         }
 
 listLocalNonLivePVs :: FilePath -> Text -> IO [EbuildVersion]
@@ -1009,12 +1010,12 @@ reviseMaterializeStepTotal :: Int -> Int -> Int -> Int
 reviseMaterializeStepTotal stepsDone thisPathSteps remainingUnstartedPVs =
   stepsDone + thisPathSteps + remainingUnstartedPVs * fullPathMaterializeSteps
 
-markMaterializeStep :: IORef Int -> MultiHandle -> PackageKey -> Text -> IO ()
+markMaterializeStep :: IORef Int -> MultiHandle PackageKey -> PackageKey -> Text -> IO ()
 markMaterializeStep stepsDoneRef mh key name = do
   atomicModifyIORef' stepsDoneRef (\n -> (n + 1, ()))
-  mhStep mh key name
+  mhComplete mh key name
 
-goVendorProgress :: IORef Int -> MultiHandle -> PackageKey -> VendorProgress
+goVendorProgress :: IORef Int -> MultiHandle PackageKey -> PackageKey -> VendorProgress
 goVendorProgress stepsDoneRef mh key =
   VendorProgress
     { vpOnCloneStart = mhStatus mh key "cloning upstream",
@@ -1193,7 +1194,7 @@ fullDepsPublishAndOverlay ::
   Text ->
   Text ->
   [FilePath] ->
-  MultiHandle ->
+  MultiHandle PackageKey ->
   PackageKey ->
   IORef Int ->
   IO ApplyOutcome
@@ -1410,7 +1411,7 @@ verifyPublishedAssets ::
   Text ->
   [FilePath] ->
   IORef Int ->
-  MultiHandle ->
+  MultiHandle PackageKey ->
   IO (Either AfterGateStop ())
 verifyPublishedAssets env overlayRoot key pv names stepsDoneRef mh = do
   mhStatus mh key "verifying published asset"
@@ -1444,7 +1445,7 @@ materializeDistfiles ::
   FilePath ->
   [FilePath] ->
   IORef Int ->
-  MultiHandle ->
+  MultiHandle PackageKey ->
   IO (Either Text ([FilePath], Maybe Text, Maybe Text))
 materializeDistfiles env eco src entry key plan pn pvNoRev workDir outDir assetNames stepsDoneRef mh =
   case assetNames of
@@ -1486,7 +1487,7 @@ materializePrimaryDistfile ::
   FilePath ->
   FilePath ->
   IORef Int ->
-  MultiHandle ->
+  MultiHandle PackageKey ->
   IO (Either Text (FilePath, Maybe Text, Maybe Text))
 materializePrimaryDistfile env eco src entry key plan pvNoRev workDir outDir tarballName stepsDoneRef mh =
   case (eco, src) of
@@ -1823,7 +1824,7 @@ guardOpencodeCompileLayout env (PackageKey "dev-util/opencode") entry pvNoRev wo
                 else pure (Right ())
 guardOpencodeCompileLayout _ _ _ _ _ = pure (Right ())
 
-npmCacheProgress :: IORef Int -> MultiHandle -> PackageKey -> NpmCacheProgress
+npmCacheProgress :: IORef Int -> MultiHandle PackageKey -> PackageKey -> NpmCacheProgress
 npmCacheProgress stepsDoneRef mh key =
   NpmCacheProgress
     { ncpOnPackStart = mhStatus mh key "npm pack",
@@ -1834,7 +1835,7 @@ npmCacheProgress stepsDoneRef mh key =
       ncpOnCompressDone = markMaterializeStep stepsDoneRef mh key "compressing tarball"
     }
 
-bunCacheProgress :: IORef Int -> MultiHandle -> PackageKey -> BunCacheProgress
+bunCacheProgress :: IORef Int -> MultiHandle PackageKey -> PackageKey -> BunCacheProgress
 bunCacheProgress stepsDoneRef mh key =
   BunCacheProgress
     { bcpOnCloneStart = mhStatus mh key "cloning upstream",
@@ -1845,7 +1846,7 @@ bunCacheProgress stepsDoneRef mh key =
       bcpOnCompressDone = markMaterializeStep stepsDoneRef mh key "compressing tarball"
     }
 
-cargoCratesProgress :: IORef Int -> MultiHandle -> PackageKey -> CargoSource -> CargoProgress
+cargoCratesProgress :: IORef Int -> MultiHandle PackageKey -> PackageKey -> CargoSource -> CargoProgress
 cargoCratesProgress stepsDoneRef mh key cargoSrc =
   let cloneLabel = case cargoSrc of
         CargoGitTag -> "cloning upstream"
@@ -1908,7 +1909,7 @@ withFullPathMaterializeSession env unit category pn pv action =
 -- | Full-path SBCL materialize has more host steps than the generic 7-slot
 -- budget (clone, qlot, fff, compress); only clone/compress mark the shared
 -- materialize counters so totals stay aligned with other ecosystems.
-sbclDepsProgress :: IORef Int -> MultiHandle -> PackageKey -> SbclDepsProgress
+sbclDepsProgress :: IORef Int -> MultiHandle PackageKey -> PackageKey -> SbclDepsProgress
 sbclDepsProgress stepsDoneRef mh key =
   SbclDepsProgress
     { sdpOnCloneStart = mhStatus mh key "cloning upstream",
@@ -1923,7 +1924,7 @@ sbclDepsProgress stepsDoneRef mh key =
 
 -- | Full-path Uv materialize syncs inside the pack phase. Only clone and
 -- pack mark the shared counter.
-uvDepsProgress :: IORef Int -> MultiHandle -> PackageKey -> UvDepsProgress
+uvDepsProgress :: IORef Int -> MultiHandle PackageKey -> PackageKey -> UvDepsProgress
 uvDepsProgress stepsDoneRef mh key =
   UvDepsProgress
     { udpOnCloneStart = mhStatus mh key "cloning upstream",
@@ -1934,7 +1935,7 @@ uvDepsProgress stepsDoneRef mh key =
 
 -- | Full-path Pdm materialize syncs inside the pack phase. Only clone and
 -- pack mark the shared counter.
-pdmDepsProgress :: IORef Int -> MultiHandle -> PackageKey -> PdmDepsProgress
+pdmDepsProgress :: IORef Int -> MultiHandle PackageKey -> PackageKey -> PdmDepsProgress
 pdmDepsProgress stepsDoneRef mh key =
   PdmDepsProgress
     { pdpOnCloneStart = mhStatus mh key "cloning upstream",
@@ -2510,7 +2511,7 @@ publishAssetCycle ::
   Text ->
   (Text -> ReleaseMeta) ->
   IORef Int ->
-  MultiHandle ->
+  MultiHandle PackageKey ->
   IO (Either AfterGateStop ReleaseRecord)
 publishAssetCycle env key assetsRoot paths sidecarFn relSidecars msg mkMeta stepsDoneRef mh =
   pcWithRepoLock (aePublish env) (aeAssetsLock env) $

@@ -195,6 +195,19 @@ Global options apply **before** the subcommand (for example `mndz-overlay-manage
 | `--ionice-class CLASS` | Run in I/O class `idle` or `best-effort`; best-effort without a level takes the level the kernel derives from the nice value |
 | `--ionice-level N` | Run at best-effort I/O level N (0–7); implies `--ionice-class best-effort`. Not allowed with `--ionice-class idle` |
 
+Interactive progress appears on stderr. The aggregate counts finished packages, including skips and failures. A running row shows the current action before its step counter. The step counter advances after a step succeeds. Waiting rows name the provider or prerequisite. Skips and failures stay visible until the panel clears, and the header adds an outcome summary.
+
+```text
+Updating packages 4/7 [#####-----]
+2 succeeded 1 skipped 1 failed
+⠋ RUNNING dev-lang/bun-bin regenerating Manifest [##--------] 1/4
+WAITING dev-util/ralph-tui waiting on dev-lang/bun-bin
+FAILED dev-util/crush build failed
+SKIPPED dev-util/hk already at latest upstream version
+```
+
+When space runs short, the panel wraps long descriptions and folds rows, starting with skips. The footer counts hidden items by state. A very small viewport abbreviates these counts as `r=` (running), `w=` (waiting), `f=` (failed), and `s=` (skipped). After the panel clears, package reasons appear in the diagnostic logs on stderr. Smoke skip reasons appear in the stdout result lines and smoke failure reasons in the stderr diagnostics.
+
 ### Process priority
 
 `--nice`, `--ionice-class` and `--ionice-level` (or the config keys `nice`, `ionice-class` and `ionice-level`) lower the CPU and I/O scheduling priority of a whole run. Values are **absolute targets**, not increments: `--nice 10` from a shell at nice 5 runs at nice 10, not 15. A command-line `--nice` replaces the config `nice`; any command-line I/O option replaces the whole config I/O setting (`--ionice-level 4` over `ionice-class = "idle"` runs best-effort at level 4). Out-of-range values, `realtime`, and idle with a level are usage errors.
@@ -442,6 +455,14 @@ just run smoke --no-compile-cache crush
 **Compile cache flags.** `--no-compile-cache` runs every run of the command without the [compile cache](#smoke-compile-cache): no cache volume is mounted, ccache and sccache are off, and Go, configure, and Zig results stay in Portage's per-build directories. `--reset-compile-cache` deletes the compile caches of the selected packages before the first run (also with `--no-compile-cache`); other packages' caches are kept. An unknown or ambiguous target fails the command before anything is deleted.
 
 **Runs.** Packages outside runtime lanes (GitMv, Unsupported, Uv, Pdm) get one run per ebuild. A lane-gated DepsAndAssets ebuild (Go, Npm, Bun, Cargo, SBCL) is installed with its runtime (for example `dev-lang/go`) capped at each lane ceiling it serves on the host architecture, read from the managed tree (or the overlay, for Bun) and the ebuild's own runtime floor; equal plain and tilde ceilings collapse to one run. An ebuild not keyworded for the host is skipped. Versions and lanes of one package run sequentially. Independent packages can overlap up to `--jobs N`. Use `--jobs 1 --make-jobs 4 smoke` for serial packages with four make workers and one emerge job per container.
+
+**Progress.** The smoke counter counts finished plan items, including every lane, planned skip, and planned failure. Each concurrent item has its own row with its atom, lane when present, and current stage.
+
+```text
+Smoke items 1/4 [##--------]
+⠋ RUNNING dev-lang/deno-bin-2.9.8 installing dependencies
+⠋ RUNNING dev-util/beads-1.3.4 (dev-lang/go amd64) building
+```
 
 **Output.** Each run prints one line to stdout, for example `dev-util/beads-1.3.4 (dev-lang/go ~amd64): pass`, `…: skip: <reason>`, or `…: fail: <stage>`, where the stage is `plan`, `dependencies`, `build`, or `check` followed by the failed check names. A failed run does not stop the command. The summary logs the counts, the log directory, and every package tested with uncommitted changes. The exit status is `1` when any run failed and `0` otherwise (skips do not fail).
 

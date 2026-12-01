@@ -12,10 +12,11 @@ import CLI.Jobs (StepPriority (..), mapConcurrentlyKind, newPackSlot, newReadyPo
 import CLI.Progress
   ( MultiHandle (..),
     ProgressConfig (..),
-    StepHandle (..),
     noopMultiHandle,
+    runProgressStep,
     withStepProgress,
   )
+import Colog (logError, logWarning, usingLoggerT)
 import Control.Concurrent (myThreadId, throwTo)
 import Control.Concurrent.MVar (newMVar)
 import Control.Exception (AsyncException (..), bracket)
@@ -147,6 +148,7 @@ import Update.Types
     PackageKey (..),
     PackagePolicy (..),
     UpdateSource (..),
+    packageKeyText,
     splitPackageKey,
     techniqueNeedsAssets,
   )
@@ -328,7 +330,7 @@ runUpdatePhases deps entries allEbuilds selected = do
     "packages.needs_work"
     (length [() | PlanNeedsWork {} <- planResults])
   mPlanAbort <- peekGitHubLatch (usdGitHubLatch deps)
-  case mPlanAbort of
+  result <- case mPlanAbort of
     Just err -> pure (Left (gitHubAbortLog err))
     Nothing -> do
       checked <-
@@ -337,6 +339,15 @@ runUpdatePhases deps entries allEbuilds selected = do
           pins = concat commits
           gitLocks = Set.fromList [k | (k, (_, True)) <- pins]
       runAfterPlan deps entries selected plans (Map.fromList [(k, c) | (k, (c, _)) <- pins]) gitLocks cache overlayRoot distDir jobs pcfg
+  case result of
+    Left _ ->
+      usingLoggerT (pcLogger pcfg) $
+        for_ planResults $ \case
+          PlanSoftSkip key reason -> logWarning (packageKeyText key <> ": " <> reason)
+          PlanHardFail key reason -> logError (packageKeyText key <> ": " <> reason)
+          PlanNeedsWork {} -> pure ()
+    Right _ -> pure ()
+  pure result
 
 -- | Validate all PVs that can write an ebuild before wave and asset admission.
 checkCargoPlan ::
@@ -472,20 +483,20 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks cache 
               t0FullKeys = fullPathKeysFromClassify classifyResults
           enterPhase "disk-gate"
           diskGate <-
-            withStepProgress pcfg 1 $ \step -> do
-              shStep step "Checking free disk space"
-              tempRoot <- resolveTempRoot
-              runDiskSpaceGate (usdDiskProbe deps) jobs tempRoot distDir units >>= \case
-                Left err -> pure (Left err)
-                Right (DiskGateOk warns) ->
-                  fmap (warns,)
-                    <$> newDiskAdmission
-                      (usdDiskProbe deps)
-                      (pcMetrics pcfg)
-                      tempRoot
-                      distDir
-                      (runRootPath tempRoot (usdRunId deps))
-                      units
+            withStepProgress pcfg 1 $ \step ->
+              runProgressStep step "Checking free disk space" $ do
+                tempRoot <- resolveTempRoot
+                runDiskSpaceGate (usdDiskProbe deps) jobs tempRoot distDir units >>= \case
+                  Left err -> pure (Left err)
+                  Right (DiskGateOk warns) ->
+                    fmap (warns,)
+                      <$> newDiskAdmission
+                        (usdDiskProbe deps)
+                        (pcMetrics pcfg)
+                        tempRoot
+                        distDir
+                        (runRootPath tempRoot (usdRunId deps))
+                        units
           case diskGate of
             Left err -> pure (Left err)
             Right (warns, admission) -> do
@@ -831,17 +842,17 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks cache 
                                 eEns <-
                                   if floorsIsEmpty t0Floors
                                     then recordEnsure (Right ()) >> pure (Right EnsureSkipped)
-                                    else withStepProgress pcfg 1 $ \step -> do
-                                      shStep step "Ensuring materialize image"
-                                      preLock <- newTreeLock
-                                      withReadyStep pool Nothing UnlocksWork (usdEnsureImage deps preLock t0Floors) >>= \case
-                                        Left err -> do
-                                          void (recordEnsure (Left err))
-                                          pure (Left err)
-                                        Right out -> do
-                                          recordImageCounter out
-                                          void (recordEnsure (Right ()))
-                                          pure (Right out)
+                                    else withStepProgress pcfg 1 $ \step ->
+                                      runProgressStep step "Ensuring materialize image" $ do
+                                        preLock <- newTreeLock
+                                        withReadyStep pool Nothing UnlocksWork (usdEnsureImage deps preLock t0Floors) >>= \case
+                                          Left err -> do
+                                            void (recordEnsure (Left err))
+                                            pure (Left err)
+                                          Right out -> do
+                                            recordImageCounter out
+                                            void (recordEnsure (Right ()))
+                                            pure (Right out)
                                 case eEns of
                                   Right _ ->
                                     applyOverlayFromPlan
@@ -1045,9 +1056,8 @@ runDirtyPreflight ::
   [PackageKey] ->
   IO (Either Text ())
 runDirtyPreflight pcfg gitOps overlayRoot keys =
-  withStepProgress pcfg 1 $ \step -> do
-    shStep step dirtyPreflightStepLabel
-    go keys
+  withStepProgress pcfg 1 $ \step ->
+    runProgressStep step dirtyPreflightStepLabel (go keys)
   where
     go [] = pure (Right ())
     go (k : ks) =

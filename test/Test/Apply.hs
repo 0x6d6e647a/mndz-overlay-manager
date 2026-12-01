@@ -1807,7 +1807,7 @@ testFullPathApplyProgressSequence =
               mhWait = \_ _ -> pure (),
               mhStatus = \_ name -> logEv ("status:" <> name),
               mhSteps = \_ n -> logEv ("steps:" <> T.pack (show n)),
-              mhStep = \_ name -> logEv ("step:" <> name),
+              mhComplete = \_ name -> logEv ("step:" <> name),
               mhSuccess = \_ -> pure (),
               mhSkip = \_ _ -> pure (),
               mhFail = \_ _ -> pure (),
@@ -1985,7 +1985,7 @@ testReusePathApplyProgressSequence =
               mhWait = \_ _ -> pure (),
               mhStatus = \_ name -> logEv ("status:" <> name),
               mhSteps = \_ n -> logEv ("steps:" <> T.pack (show n)),
-              mhStep = \_ name -> logEv ("step:" <> name),
+              mhComplete = \_ name -> logEv ("step:" <> name),
               mhSuccess = \_ -> pure (),
               mhSkip = \_ _ -> pure (),
               mhFail = \_ _ -> pure (),
@@ -2721,7 +2721,7 @@ planOpsUnused =
 
 mkClosureEnv ::
   GitOps ->
-  MultiHandle ->
+  MultiHandle PackageKey ->
   Int ->
   MVar () ->
   IO ApplyEnv

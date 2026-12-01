@@ -11,7 +11,9 @@ module CLI.Progress
     noopMultiHandle,
     noopStepHandle,
     withMultiProgress,
+    withSmokeProgress,
     withStepProgress,
+    runProgressStep,
     pauseActivePanel,
     resumeActivePanel,
     -- Test seam (production entry points wrap defaultPanelIO)
@@ -24,13 +26,14 @@ module CLI.Progress
     JobRow (..),
     MultiState (..),
     renderMulti,
+    TerminalSize (..),
     multiHandle,
     -- Pure frame draw plan (for tests)
     DrawPlan (..),
     planDraw,
     -- Metrics spans derived from progress handles
     instrumentMultiHandle,
-    instrumentStepHandle,
+    instrumentStepTransitions,
   )
 where
 
@@ -42,21 +45,23 @@ import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, tryPutMVar, tryTake
 import Control.Exception (finally, onException)
 import Control.Monad (unless, void, when)
 import Data.Aeson ((.=))
+import Data.Char (GeneralCategory (..), generalCategory, isControl, ord)
 import Data.Foldable (for_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (sortOn)
+import Data.List (intercalate, sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
+import Foreign.C.Types (CInt (..))
+import Foreign.Marshal.Alloc (alloca)
+import Foreign.Ptr (Ptr)
+import Foreign.Storable (peek)
 import Layoutz
   ( Color (..),
     Element (renderElement),
     L,
     SpinnerStyle (SpinnerDots),
-    inlineBar,
-    layout,
-    row,
     spinner,
     text,
     withColor,
@@ -94,37 +99,38 @@ data PanelController = PanelController
   }
 
 -- | Handle for multi-progress package rows.
-data MultiHandle = MultiHandle
-  { mhStart :: PackageKey -> IO (),
+data MultiHandle key = MultiHandle
+  { mhStart :: key -> IO (),
     -- | Waiting (not in-flight, not skip, not hard-fail). Reason names the provider.
-    mhWait :: PackageKey -> Text -> IO (),
+    mhWait :: key -> Text -> IO (),
     -- | Set current step/phase name without advancing the step counter.
-    mhStatus :: PackageKey -> Text -> IO (),
+    mhStatus :: key -> Text -> IO (),
     -- | Set or revise the per-package step total (keeps done, clamped to total).
-    mhSteps :: PackageKey -> Int -> IO (),
-    -- | Advance steps done by 1 and set the current step name.
-    mhStep :: PackageKey -> Text -> IO (),
-    mhSuccess :: PackageKey -> IO (),
+    mhSteps :: key -> Int -> IO (),
+    -- | Complete one step. The label identifies the completed work for observers.
+    mhComplete :: key -> Text -> IO (),
+    mhSuccess :: key -> IO (),
     -- | Soft-skip terminal: retain row with skip/warning chrome (not hard-fail).
-    mhSkip :: PackageKey -> Text -> IO (),
-    mhFail :: PackageKey -> Text -> IO (),
+    mhSkip :: key -> Text -> IO (),
+    mhFail :: key -> Text -> IO (),
     -- | Recorder for spans opened by work under this handle.
     mhMetrics :: Metrics
   }
 
 -- | Handle for sequential step bars.
-newtype StepHandle = StepHandle
-  { shStep :: Text -> IO ()
+data StepHandle = StepHandle
+  { shStatus :: Text -> IO (),
+    shFinish :: Outcome -> IO ()
   }
 
-noopMultiHandle :: MultiHandle
+noopMultiHandle :: MultiHandle key
 noopMultiHandle =
   MultiHandle
     { mhStart = \_ -> pure (),
       mhWait = \_ _ -> pure (),
       mhStatus = \_ _ -> pure (),
       mhSteps = \_ _ -> pure (),
-      mhStep = \_ _ -> pure (),
+      mhComplete = \_ _ -> pure (),
       mhSuccess = \_ -> pure (),
       mhSkip = \_ _ -> pure (),
       mhFail = \_ _ -> pure (),
@@ -132,7 +138,15 @@ noopMultiHandle =
     }
 
 noopStepHandle :: StepHandle
-noopStepHandle = StepHandle {shStep = \_ -> pure ()}
+noopStepHandle = StepHandle {shStatus = \_ -> pure (), shFinish = \_ -> pure ()}
+
+-- | Run a sequential step whose recoverable errors are returned as values.
+runProgressStep :: StepHandle -> Text -> IO (Either e a) -> IO (Either e a)
+runProgressStep handle desc action = do
+  shStatus handle desc
+  result <- action
+  shFinish handle (either (const OutcomeFail) (const OutcomeOk) result)
+  pure result
 
 -- | True when stderr is a TTY and @--no-progress@ is not set.
 progressEnabled :: Bool -> IO Bool
@@ -193,8 +207,15 @@ resumeActivePanel cfg = do
 --
 -- Production uses 'defaultPanelIO'. Tests inject draw/clear/delay failures
 -- to prove teardown cannot hang on progress-internal MVars.
+data TerminalSize = TerminalSize
+  { terminalRows :: Int,
+    terminalColumns :: Int
+  }
+  deriving (Eq, Show)
+
 data PanelIO = PanelIO
-  { pioDrawFrame :: Handle -> Int -> String -> IO Int,
+  { pioTerminalSize :: IO (Maybe TerminalSize),
+    pioDrawFrame :: Handle -> Int -> String -> IO Int,
     pioClearLines :: Handle -> Int -> IO (),
     pioDelay :: Int -> IO ()
   }
@@ -203,10 +224,26 @@ data PanelIO = PanelIO
 defaultPanelIO :: PanelIO
 defaultPanelIO =
   PanelIO
-    { pioDrawFrame = drawFrame,
+    { pioTerminalSize = stderrSize,
+      pioDrawFrame = drawFrame,
       pioClearLines = clearLines,
       pioDelay = threadDelay
     }
+
+foreign import ccall unsafe "mndz_stderr_size"
+  c_stderrSize :: Ptr CInt -> Ptr CInt -> IO CInt
+
+foreign import ccall unsafe "wcwidth"
+  c_wcwidth :: CInt -> CInt
+
+stderrSize :: IO (Maybe TerminalSize)
+stderrSize =
+  alloca $ \rows ->
+    alloca $ \cols -> do
+      ok <- c_stderrSize rows cols
+      if ok == 0
+        then pure Nothing
+        else Just <$> ((TerminalSize . fromIntegral <$> peek rows) <*> (fromIntegral <$> peek cols))
 
 -- | Grace period for cooperative panel stop before cancel (300ms).
 panelStopGraceMicros :: Int
@@ -248,12 +285,11 @@ data JobRow
   | JobFailed Text
   deriving (Eq, Show)
 
-data MultiState = MultiState
+data MultiState key = MultiState
   { msLabel :: Text,
     msTotal :: Int,
     msSucceeded :: Int,
-    msJobs :: Map PackageKey JobRow,
-    msTick :: Int
+    msJobs :: Map key JobRow
   }
   deriving (Eq, Show)
 
@@ -261,7 +297,7 @@ withMultiProgress ::
   ProgressConfig ->
   Text ->
   Int ->
-  (MultiHandle -> IO a) ->
+  (MultiHandle PackageKey -> IO a) ->
   IO a
 withMultiProgress = withMultiProgressIO defaultPanelIO
 
@@ -271,20 +307,39 @@ withMultiProgressIO ::
   ProgressConfig ->
   Text ->
   Int ->
-  (MultiHandle -> IO a) ->
+  (MultiHandle PackageKey -> IO a) ->
   IO a
 withMultiProgressIO pio cfg label total action0 =
-  withMultiProgressRaw pio cfg label total $ \mh ->
+  withMultiProgressRaw pio cfg packageKeyText label total (pure ()) $ \mh ->
     instrumentMultiHandle (pcMetrics cfg) label mh action0
 
+-- | Standalone smoke identifies rows by atom/lane and the item's plan index.
+withSmokeProgress ::
+  ProgressConfig ->
+  Int ->
+  (Text -> IO ()) ->
+  (MultiHandle (Text, Int) -> (Text -> IO ()) -> IO a) ->
+  IO a
+withSmokeProgress cfg total emit action
+  | not (pcEnabled cfg) || total <= 0 = action noopMultiHandle emit
+  | otherwise = do
+      pending <- newIORef []
+      let enqueue line = atomicModifyIORef' pending (\ls -> (line : ls, ()))
+          flush = readIORef pending >>= mapM_ emit . reverse
+      withMultiProgressRaw defaultPanelIO cfg fst "Smoke items" total flush $ \mh ->
+        action mh enqueue
+
 withMultiProgressRaw ::
+  (Ord key) =>
   PanelIO ->
   ProgressConfig ->
+  (key -> Text) ->
   Text ->
   Int ->
-  (MultiHandle -> IO a) ->
+  IO () ->
+  (MultiHandle key -> IO a) ->
   IO a
-withMultiProgressRaw pio cfg label total action
+withMultiProgressRaw pio cfg displayKey label total afterClear action
   | not (pcEnabled cfg) || total <= 0 = action noopMultiHandle
   | otherwise = do
       beginLogHold (pcLogHold cfg)
@@ -294,31 +349,30 @@ withMultiProgressRaw pio cfg label total action
             { msLabel = label,
               msTotal = total,
               msSucceeded = 0,
-              msJobs = Map.empty,
-              msTick = 0
+              msJobs = Map.empty
             }
       stopVar <- newEmptyMVar
       drawLock <- newMVar ()
       pausedRef <- newIORef False
-      lineCountRef <- newIORef 0
+      footprintRef <- newIORef emptyFootprint
       let h = pcHandle cfg
           color = pcColor cfg
           handle = multiHandle stateRef
           ctrl =
             PanelController
-              { panelPause = pausePanel pio drawLock pausedRef lineCountRef h,
+              { panelPause = pausePanel pio drawLock pausedRef footprintRef h,
                 panelResume = resumePanel drawLock pausedRef
               }
       writeIORef (pcPanelCtrl cfg) (Just ctrl)
       withAsync
-        (multiPanelLoop pio h color stateRef stopVar drawLock pausedRef lineCountRef)
+        (multiPanelLoop pio h color displayKey stateRef stopVar drawLock pausedRef footprintRef)
         $ \panel ->
           action handle `finally` do
             reapPanel panel stopVar
             writeIORef (pcPanelCtrl cfg) Nothing
-            flushLogHold (pcLogHold cfg) (pcLogger cfg)
+            afterClear `finally` flushLogHold (pcLogHold cfg) (pcLogger cfg)
 
-multiHandle :: IORef MultiState -> MultiHandle
+multiHandle :: (Ord key) => IORef (MultiState key) -> MultiHandle key
 multiHandle stateRef =
   MultiHandle
     { mhStart = \key ->
@@ -377,7 +431,7 @@ multiHandle stateRef =
               },
             ()
           ),
-      mhStep = \key name ->
+      mhComplete = \key _ ->
         atomicModifyIORef' stateRef $ \s ->
           ( s
               { msJobs =
@@ -391,8 +445,7 @@ multiHandle stateRef =
                                   else ajStepDone aj + 1
                            in JobActive
                                 aj
-                                  { ajStepDone = done',
-                                    ajName = name
+                                  { ajStepDone = done'
                                   }
                         other -> other
                     )
@@ -423,121 +476,192 @@ multiPanelLoop ::
   PanelIO ->
   Handle ->
   ColorMode ->
-  IORef MultiState ->
+  (key -> Text) ->
+  IORef (MultiState key) ->
   MVar () ->
   MVar () ->
   IORef Bool ->
-  IORef Int ->
+  IORef Footprint ->
   IO ()
-multiPanelLoop pio h color stateRef stopVar drawLock pausedRef lineCountRef = do
+multiPanelLoop pio h color displayKey stateRef stopVar drawLock pausedRef footprintRef = do
   let cleanup =
         withDrawLock drawLock $ do
-          pioClearLines pio h =<< readIORef lineCountRef
-          writeIORef lineCountRef 0
-      tickLoop = do
+          clearPanel pio h footprintRef
+      tickLoop tick = do
         stopped <- tryTakeMVar stopVar
         withDrawLock drawLock $ do
           paused <- readIORef pausedRef
           unless paused $ do
-            s0 <- readIORef stateRef
-            let s = s0 {msTick = msTick s0 + 1}
-            writeIORef stateRef s
-            let frame = renderMulti color s
-            prev <- readIORef lineCountRef
-            store <- pioDrawFrame pio h prev frame
-            writeIORef lineCountRef store
+            s <- readIORef stateRef
+            dimensions <- pioTerminalSize pio
+            let frame = renderMulti color dimensions tick displayKey s
+            drawPanel pio h footprintRef dimensions frame
         case stopped of
           Just () -> pure ()
           Nothing -> do
             pioDelay pio 80_000
-            tickLoop
-  tickLoop `finally` cleanup
+            tickLoop (tick + 1)
+  tickLoop 0 `finally` cleanup
 
-renderMulti :: ColorMode -> MultiState -> String
-renderMulti color MultiState {..} =
-  renderElement $
-    layout $
-      top : rows
+-- | Render one snapshot. Each job group occupies whole physical rows.
+renderMulti :: ColorMode -> Maybe TerminalSize -> Int -> (key -> Text) -> MultiState key -> String
+renderMulti color dimensions tick displayKey MultiState {..} =
+  unlines $ map renderLine $ fitRows height width phaseCount header jobs
   where
-    -- Retained terminals (skip + hard-fail) count as package-done alongside success.
-    retainedTerminal =
-      length
-        [ ()
-        | j <- Map.elems msJobs,
-          case j of
-            JobSkipped _ -> True
-            JobFailed _ -> True
-            JobActive _ -> False
-            JobWaiting _ -> False
-        ]
-    done = msSucceeded + retainedTerminal
-    progress =
-      if msTotal == 0
-        then 1.0
-        else fromIntegral (min done msTotal) / fromIntegral msTotal
-    label = T.unpack msLabel <> " " <> show done <> "/" <> show msTotal
-    bar = inlineBar label progress
-    top = maybeColor color ColorBrightCyan bar
-    rows =
-      [ renderJob color msTick k j
-      | (k, j) <- sortOn (packageKeyText . fst) (Map.toList msJobs)
-      ]
+    (height, width) = frameBounds dimensions
+    ordered = sortOn (\(key, job) -> (jobState job, displayKey key)) (Map.toList msJobs)
+    skipped = length [() | (_, JobSkipped _) <- ordered]
+    failed = length [() | (_, JobFailed _) <- ordered]
+    done = msSucceeded + skipped + failed
+    phaseCount = fraction done msTotal
+    title = cleanText (T.unpack msLabel) <> " " <> phaseCount
+    outcomes =
+      unwords [show msSucceeded <> " succeeded", show skipped <> " skipped", show failed <> " failed"]
+    header =
+      [(ColorBrightCyan, barLines width 0 title done msTotal)]
+        <> [(ColorBrightCyan, wrap width 0 outcomes) | skipped + failed > 0]
+    jobs = [(jobState job, renderJob width tick (displayKey key) job) | (key, job) <- ordered]
+    renderLine (shade, line) = renderElement (maybeColor color shade (text line))
 
-renderJob :: ColorMode -> Int -> PackageKey -> JobRow -> L
-renderJob color tick key = \case
-  JobActive ActiveJob {..} ->
-    let pkg = T.unpack (packageKeyText key)
-        name = T.unpack ajName
-     in if ajStepTotal > 1
-          then
-            let frac =
-                  if ajStepTotal == 0
-                    then 1.0
-                    else fromIntegral (min ajStepDone ajStepTotal) / fromIntegral ajStepTotal
-                barLabel = show ajStepDone <> "/" <> show ajStepTotal
-                bar = inlineBar barLabel frac
-                nameEl =
-                  if null name
-                    then text ""
-                    else text ("  " <> name)
-             in maybeColor color ColorBrightWhite $
-                  row
-                    [ spinner pkg tick SpinnerDots,
-                      text "  ",
-                      bar,
-                      nameEl
-                    ]
-          else
-            let label =
-                  if null name
-                    then pkg
-                    else pkg <> "  " <> name
-             in maybeColor color ColorBrightWhite $
-                  spinner label tick SpinnerDots
-  JobWaiting reason ->
-    let line =
-          "… "
-            <> T.unpack (packageKeyText key)
-            <> if T.null reason
-              then ""
-              else "  " <> T.unpack reason
-     in maybeColor color ColorBrightCyan (text line)
-  JobSkipped reason ->
-    let line =
-          "⚠ "
-            <> T.unpack (packageKeyText key)
-            <> if T.null reason
-              then ""
-              else "  " <> T.unpack reason
-     in maybeColor color ColorBrightYellow (text line)
-  JobFailed reason ->
-    let line =
-          "✗ "
-            <> T.unpack (packageKeyText key)
-            <> if T.null reason
-              then ""
-              else "  " <> T.unpack reason
-     in maybeColor color ColorBrightRed (text line)
+data JobState = Running | Waiting | FailedState | SkippedState
+  deriving (Eq, Ord)
+
+jobState :: JobRow -> JobState
+jobState = \case
+  JobActive _ -> Running
+  JobWaiting _ -> Waiting
+  JobFailed _ -> FailedState
+  JobSkipped _ -> SkippedState
+
+renderJob :: Int -> Int -> Text -> JobRow -> (Color, [String])
+renderJob width tick key job =
+  case job of
+    JobActive ActiveJob {..} ->
+      let marker = renderElement (spinner "RUNNING" tick SpinnerDots)
+          details = description marker ajName
+          step = fraction ajStepDone ajStepTotal
+       in ( ColorBrightWhite,
+            if ajStepTotal > 1
+              then actionLines width details step ajStepDone ajStepTotal
+              else wrap width 2 details
+          )
+    JobWaiting reason -> (ColorBrightCyan, wrap width 2 (description "WAITING" reason))
+    JobFailed reason -> (ColorBrightRed, wrap width 2 (description "FAILED" reason))
+    JobSkipped reason -> (ColorBrightYellow, wrap width 2 (description "SKIPPED" reason))
+  where
+    description marker reason =
+      cleanText (T.unpack (T.pack marker <> " " <> key <> " " <> reason))
+
+fraction :: Int -> Int -> String
+fraction done total = show done <> "/" <> show total
+
+frameBounds :: Maybe TerminalSize -> (Int, Int)
+frameBounds Nothing = (maxBound, 100)
+frameBounds (Just (TerminalSize height width)) = (max 1 height, max 1 width)
+
+barLines :: Int -> Int -> String -> Int -> Int -> [String]
+barLines width indent label = progressLines width indent label ""
+
+actionLines :: Int -> String -> String -> Int -> Int -> [String]
+actionLines width details step = progressLines width 2 details (" " <> step)
+
+progressLines :: Int -> Int -> String -> String -> Int -> Int -> [String]
+progressLines width indent label suffix done total
+  | remaining >= 2 = [label <> " " <> bar (min 10 remaining) done total <> suffix]
+  | width >= indent + 4 = wrap width indent (label <> " " <> bar 2 done total <> suffix)
+  | otherwise = wrap width indent (label <> suffix)
+  where
+    remaining = width - cells label - cells suffix - 3
+
+bar :: Int -> Int -> Int -> String
+bar width done total =
+  let filled = if total <= 0 then width else width * min done total `div` total
+   in "[" <> replicate filled '#' <> replicate (width - filled) '-' <> "]"
+
+cells :: String -> Int
+cells = foldl' (\n c -> n + cellWidth c) 0
+
+cellWidth :: Char -> Int
+cellWidth c
+  | generalCategory c `elem` [NonSpacingMark, EnclosingMark, Format] = 0
+  | otherwise = max 1 (fromIntegral (c_wcwidth (fromIntegral (ord c))))
+
+-- | Preserve long words such as atoms, breaking them only when necessary.
+wrap :: Int -> Int -> String -> [String]
+wrap width indent = start "" . cleanText
+  where
+    prefix = replicate (min indent (max 0 (width - 2))) ' '
+    start leader input =
+      let (part, rest) = takeCells (width - length leader) input
+       in case rest of
+            [] -> [leader <> part]
+            _ ->
+              case span (/= ' ') rest of
+                ("", _) -> (leader <> part) : start prefix (dropWhile (== ' ') rest)
+                _ ->
+                  case break (== ' ') (reverse part) of
+                    (_, []) -> (leader <> part) : start prefix rest
+                    (word, _ : before) ->
+                      (leader <> reverse before) : start prefix (reverse word <> rest)
+
+cleanText :: String -> String
+cleanText = unwords . words . map printable
+  where
+    printable c = if isControl c && c /= '\n' && c /= '\t' then '?' else c
+
+takeCells :: Int -> String -> (String, String)
+takeCells width = go width []
+  where
+    go _ acc [] = (reverse acc, [])
+    go remaining acc (c : cs)
+      | cellWidth c <= remaining = go (remaining - cellWidth c) (c : acc) cs
+      | null acc = ("?", cs)
+      | otherwise = (reverse acc, c : cs)
+
+fitRows ::
+  Int -> Int -> String -> [(Color, [String])] -> [(JobState, (Color, [String]))] -> [(Color, String)]
+fitRows height width phaseCount header jobs
+  | length renderedHeader + length allJobs <= height = renderedHeader <> allJobs
+  | height == 1 =
+      let compact = phaseCount <> " " <> compactHidden jobs
+       in [(ColorBrightCyan, fst (takeCells width compact))]
+  | otherwise = keptHeader <> keep room [] jobs
+  where
+    renderedHeader = concatMap paint header
+    keptHeader = take (height - 1) renderedHeader
+    room = height - length keptHeader
+    allJobs = concatMap (paint . snd) jobs
+
+    keep _ visible [] = concat (reverse visible)
+    keep available visible rest@((_, job) : remaining)
+      | length row + footerBudget <= available = keep (available - length row) (row : visible) remaining
+      | otherwise = concat (reverse visible) <> footer available rest
+      where
+        row = paint job
+        footerBudget = length (footer available remaining)
+
+    footer _ [] = []
+    footer available hidden =
+      let full = wrap width 0 (hiddenSummary hidden)
+          compact = wrap width 0 (compactHidden hidden)
+       in paint (ColorBrightCyan, if length full <= available then full else take available compact)
+
+    paint (shade, ls) = [(shade, line) | line <- ls]
+
+hiddenSummary :: [(JobState, a)] -> String
+hiddenSummary jobs =
+  "Hidden: " <> unwords [show n <> " " <> name | (name, n) <- hiddenCounts jobs]
+
+compactHidden :: [(JobState, a)] -> String
+compactHidden jobs =
+  unwords [take 1 name <> "=" <> show n | (name, n) <- hiddenCounts jobs]
+
+hiddenCounts :: [(JobState, a)] -> [(String, Int)]
+hiddenCounts jobs =
+  [(name, n) | (state, name) <- states, let n = count state, n > 0]
+  where
+    count state = length [() | (s, _) <- jobs, s == state]
+    states = [(Running, "running"), (Waiting, "waiting"), (FailedState, "failed"), (SkippedState, "skipped")]
 
 maybeColor :: ColorMode -> Color -> L -> L
 maybeColor ColorOff _ el = el
@@ -550,8 +674,7 @@ maybeColor ColorOn c el = withColor c el
 data StepState = StepState
   { ssTotal :: Int,
     ssDone :: Int,
-    ssDesc :: Text,
-    ssTick :: Int
+    ssDesc :: Text
   }
 
 withStepProgress ::
@@ -570,7 +693,7 @@ withStepProgressIO ::
   IO a
 withStepProgressIO pio cfg total action0 =
   withStepProgressRaw pio cfg total $ \sh ->
-    instrumentStepHandle (pcMetrics cfg) sh action0
+    withSpan (pcMetrics cfg) "steps" [] $ instrumentStepTransitions (pcMetrics cfg) sh action0
 
 withStepProgressRaw ::
   PanelIO ->
@@ -587,31 +710,32 @@ withStepProgressRaw pio cfg total action
           StepState
             { ssTotal = total,
               ssDone = 0,
-              ssDesc = "",
-              ssTick = 0
+              ssDesc = ""
             }
       stopVar <- newEmptyMVar
       drawLock <- newMVar ()
       pausedRef <- newIORef False
-      lineCountRef <- newIORef 0
+      footprintRef <- newIORef emptyFootprint
       let h = pcHandle cfg
           color = pcColor cfg
           handle =
             StepHandle
-              { shStep = \desc ->
-                  atomicModifyIORef' stateRef $ \s ->
-                    ( s {ssDone = min (ssTotal s) (ssDone s + 1), ssDesc = desc},
-                      ()
-                    )
+              { shStatus = \desc ->
+                  atomicModifyIORef' stateRef $ \s -> (s {ssDesc = desc}, ()),
+                shFinish = \case
+                  OutcomeOk ->
+                    atomicModifyIORef' stateRef $ \s ->
+                      (s {ssDone = min (ssTotal s) (ssDone s + 1)}, ())
+                  _ -> pure ()
               }
           ctrl =
             PanelController
-              { panelPause = pausePanel pio drawLock pausedRef lineCountRef h,
+              { panelPause = pausePanel pio drawLock pausedRef footprintRef h,
                 panelResume = resumePanel drawLock pausedRef
               }
       writeIORef (pcPanelCtrl cfg) (Just ctrl)
       withAsync
-        (stepPanelLoop pio h color stateRef stopVar drawLock pausedRef lineCountRef)
+        (stepPanelLoop pio h color stateRef stopVar drawLock pausedRef footprintRef)
         $ \panel ->
           action handle `finally` do
             reapPanel panel stopVar
@@ -626,25 +750,21 @@ stepPanelLoop ::
   MVar () ->
   MVar () ->
   IORef Bool ->
-  IORef Int ->
+  IORef Footprint ->
   IO ()
-stepPanelLoop pio h color stateRef stopVar drawLock pausedRef lineCountRef = do
+stepPanelLoop pio h color stateRef stopVar drawLock pausedRef footprintRef = do
   let cleanup =
         withDrawLock drawLock $ do
-          pioClearLines pio h =<< readIORef lineCountRef
-          writeIORef lineCountRef 0
+          clearPanel pio h footprintRef
       tickLoop = do
         stopped <- tryTakeMVar stopVar
         withDrawLock drawLock $ do
           paused <- readIORef pausedRef
           unless paused $ do
-            s0 <- readIORef stateRef
-            let s = s0 {ssTick = ssTick s0 + 1}
-            writeIORef stateRef s
-            let frame = renderStep color s
-            prev <- readIORef lineCountRef
-            store <- pioDrawFrame pio h prev frame
-            writeIORef lineCountRef store
+            s <- readIORef stateRef
+            dimensions <- pioTerminalSize pio
+            let frame = renderStep color dimensions s
+            drawPanel pio h footprintRef dimensions frame
         case stopped of
           Just () -> pure ()
           Nothing -> do
@@ -652,33 +772,66 @@ stepPanelLoop pio h color stateRef stopVar drawLock pausedRef lineCountRef = do
             tickLoop
   tickLoop `finally` cleanup
 
-renderStep :: ColorMode -> StepState -> String
-renderStep color StepState {..} =
-  renderElement $
-    maybeColor color ColorBrightCyan $
-      inlineBar label progress
+renderStep :: ColorMode -> Maybe TerminalSize -> StepState -> String
+renderStep color dimensions StepState {..} =
+  unlines $
+    map (renderElement . maybeColor color ColorBrightCyan . text) $
+      take height (barLines width 2 label ssDone ssTotal)
   where
-    progress =
-      if ssTotal == 0
-        then 1.0
-        else fromIntegral (min ssDone ssTotal) / fromIntegral ssTotal
-    label =
-      show ssDone
-        <> "/"
-        <> show ssTotal
-        <> if T.null ssDesc
-          then ""
-          else "  " <> T.unpack ssDesc
+    (height, width) = frameBounds dimensions
+    label = cleanText (fraction ssDone ssTotal <> " " <> T.unpack ssDesc)
 
 ------------------------------------------------------------------------
 -- Panel pause + stderr frame drawing
 ------------------------------------------------------------------------
 
-pausePanel :: PanelIO -> MVar () -> IORef Bool -> IORef Int -> Handle -> IO ()
-pausePanel pio drawLock pausedRef lineCountRef h =
+-- | Explicit line breaks keep logical rows distinct. On resize, a terminal
+-- may reflow a previously emitted line into several physical rows.
+data Footprint = Footprint (Maybe TerminalSize) Int [String]
+
+emptyFootprint :: Footprint
+emptyFootprint = Footprint Nothing 0 []
+
+footprintHeight :: Maybe TerminalSize -> Footprint -> Int
+footprintHeight (Just size) (Footprint (Just previous) count content)
+  | terminalColumns size /= terminalColumns previous =
+      min (terminalRows size) (sum (map (reflowLines (terminalColumns size)) content))
+  | otherwise = min (terminalRows size) count
+footprintHeight _ (Footprint _ count _) = count
+
+reflowLines :: Int -> String -> Int
+reflowLines width = go 1 width
+  where
+    go rows _ [] = rows
+    go rows remaining (c : cs)
+      | occupied <= remaining = go rows (remaining - occupied) cs
+      | otherwise = go (rows + 1) (max 0 (width - occupied)) cs
+      where
+        occupied = cellWidth c
+
+-- All styling introduced by the renderer is SGR. Diagnostics are sanitized
+-- before color is applied, so their text cannot introduce escape sequences.
+withoutColor :: String -> String
+withoutColor ('\ESC' : '[' : rest) = withoutColor (drop 1 (dropWhile (/= 'm') rest))
+withoutColor (c : rest) = c : withoutColor rest
+withoutColor [] = []
+
+drawPanel :: PanelIO -> Handle -> IORef Footprint -> Maybe TerminalSize -> String -> IO ()
+drawPanel pio h footprintRef dimensions frame = do
+  previous <- footprintHeight dimensions <$> readIORef footprintRef
+  stored <- pioDrawFrame pio h previous frame
+  writeIORef footprintRef (Footprint dimensions stored (map withoutColor (lines frame)))
+
+clearPanel :: PanelIO -> Handle -> IORef Footprint -> IO ()
+clearPanel pio h footprintRef = do
+  dimensions <- pioTerminalSize pio
+  pioClearLines pio h . footprintHeight dimensions =<< readIORef footprintRef
+  writeIORef footprintRef emptyFootprint
+
+pausePanel :: PanelIO -> MVar () -> IORef Bool -> IORef Footprint -> Handle -> IO ()
+pausePanel pio drawLock pausedRef footprintRef h =
   withDrawLock drawLock $ do
-    pioClearLines pio h =<< readIORef lineCountRef
-    writeIORef lineCountRef 0
+    clearPanel pio h footprintRef
     writeIORef pausedRef True
 
 resumePanel :: MVar () -> IORef Bool -> IO ()
@@ -688,7 +841,7 @@ resumePanel drawLock pausedRef =
 
 -- | Pure plan for one multi-line panel redraw.
 --
--- Invariant after emit: cursor sits just below the current content band, and
+-- Invariant after emit: cursor sits on the last physical row of the current content band, and
 -- 'dpStore' equals the logical content line count (tight dynamic height).
 data DrawPlan = DrawPlan
   { -- | Cursor-up distance to the panel origin before rewriting.
@@ -697,7 +850,7 @@ data DrawPlan = DrawPlan
     dpContentLines :: [String],
     -- | Blank clear-to-EOL lines needed when the previous band was taller.
     dpClearExtra :: Int,
-    -- | Cursor-up after clear-extra so the cursor ends just below content.
+    -- | Cursor-up after clear-extra so the cursor ends on the last content line.
     dpMoveBack :: Int,
     -- | Owned height to store for the next redraw or 'clearLines'.
     dpStore :: Int
@@ -718,31 +871,27 @@ planDraw prevLineCount frame =
           dpStore = n
         }
 
--- | Emit ANSI for one frame from 'planDraw'; returns the store count.
+-- | Leave the cursor on the last physical line. This lets a one-row terminal
+-- show the panel without scrolling it out of view.
 drawFrame :: Handle -> Int -> String -> IO Int
-drawFrame h prevLineCount frame = do
-  let DrawPlan {..} = planDraw prevLineCount frame
-      moveUp =
-        if dpMoveUp > 0
-          then "\ESC[" <> show dpMoveUp <> "A\r"
-          else ""
-      body =
-        concatMap (<> "\ESC[K\n") dpContentLines
-          <> concat (replicate dpClearExtra "\ESC[K\n")
-      moveBack =
-        if dpMoveBack > 0
-          then "\ESC[" <> show dpMoveBack <> "A\r"
-          else ""
-  hPutStr h (moveUp <> body <> moveBack)
-  hFlush h
-  pure dpStore
+drawFrame h previous frame = case planDraw previous frame of
+  DrawPlan {dpContentLines = []} -> clearLines h previous >> pure 0
+  DrawPlan {..} -> do
+    let body = intercalate "\r\n" (map (<> "\ESC[K") dpContentLines <> replicate dpClearExtra "\ESC[K")
+    hPutStr h ("\r" <> cursorUp (dpMoveUp - 1) <> body <> "\r" <> cursorUp dpMoveBack)
+    hFlush h
+    pure dpStore
+
+cursorUp :: Int -> String
+cursorUp n
+  | n > 0 = "\ESC[" <> show n <> "A"
+  | otherwise = ""
 
 clearLines :: Handle -> Int -> IO ()
 clearLines h n = when (n > 0) $ do
-  let moveUp = "\ESC[" <> show n <> "A\r"
-      clear = concat (replicate n "\ESC[K\n")
-  hPutStr h (moveUp <> clear)
-  hPutStr h ("\ESC[" <> show n <> "A\r")
+  let back = "\r" <> cursorUp (n - 1)
+      clear = intercalate "\r\n" (replicate n "\ESC[K")
+  hPutStr h (back <> clear <> back)
   hFlush h
 
 ------------------------------------------------------------------------
@@ -757,15 +906,16 @@ data PackageSpans = PackageSpans
 
 -- | Wrap a multi handle so every visible package transition is a span.
 --
--- @start@ opens a @package@ span; @step@, @status@, and @wait@ close the
--- previous @step@ span and open the next; @success@, @skip@, and @fail@
+-- @start@ opens a @package@ span; @status@ and @wait@ close the
+-- previous @step@ span and open the next, and @complete@ closes the current
+-- step. @success@, @skip@, and @fail@
 -- close the open step and the package span with that outcome. Spans still
 -- open when @action@ ends are closed (@fail@ when it threw).
 instrumentMultiHandle ::
   Metrics ->
   Text ->
-  MultiHandle ->
-  (MultiHandle -> IO a) ->
+  MultiHandle PackageKey ->
+  (MultiHandle PackageKey -> IO a) ->
   IO a
 instrumentMultiHandle m label inner action
   | not (mEnabled m) = action inner {mhMetrics = m}
@@ -806,9 +956,11 @@ instrumentMultiHandle m label inner action
                 mhStatus = \key name -> do
                   mhStatus inner key name
                   nextStep key name [],
-                mhStep = \key name -> do
-                  mhStep inner key name
-                  nextStep key name [],
+                mhComplete = \key name -> do
+                  mhComplete inner key name
+                  mStep <- atomicModifyIORef' spansRef $ \mp ->
+                    (Map.adjust (\p -> p {psStep = Nothing}) key mp, Map.lookup key mp)
+                  for_ mStep (closeStep OutcomeOk),
                 mhSuccess = \key -> do
                   mhSuccess inner key
                   finish key OutcomeOk [],
@@ -824,10 +976,9 @@ instrumentMultiHandle m label inner action
       closeAll OutcomeOk
       pure r
 
--- | Wrap a step bar: one @steps@ span for the bar and one @step@ child span
--- per 'shStep'.
-instrumentStepHandle :: Metrics -> StepHandle -> (StepHandle -> IO a) -> IO a
-instrumentStepHandle m inner action
+-- | Record one @step@ span per description, within the calling phase.
+instrumentStepTransitions :: Metrics -> StepHandle -> (StepHandle -> IO a) -> IO a
+instrumentStepTransitions m inner action
   | not (mEnabled m) = action inner
   | otherwise = do
       current <- newIORef Nothing
@@ -836,13 +987,15 @@ instrumentStepHandle m inner action
             for_ open $ \sid -> mSpanEnd m sid outcome []
           handle =
             StepHandle
-              { shStep = \desc -> do
-                  shStep inner desc
+              { shStatus = \desc -> do
+                  shStatus inner desc
                   closeCurrent OutcomeOk
                   sid <- mSpanStart m "step" ["step" .= desc]
-                  writeIORef current (Just sid)
+                  writeIORef current (Just sid),
+                shFinish = \outcome -> do
+                  shFinish inner outcome
+                  closeCurrent outcome
               }
-      withSpan m "steps" [] $ do
-        r <- action handle `onException` closeCurrent OutcomeFail
-        closeCurrent OutcomeOk
-        pure r
+      r <- action handle `onException` closeCurrent OutcomeFail
+      closeCurrent OutcomeOk
+      pure r

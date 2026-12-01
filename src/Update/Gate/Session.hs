@@ -254,7 +254,7 @@ runUnitGate cfg ops cache req = do
     runItems mount def (item : rest) done = do
       grStatus req ("smoke testing " <> itemAtom item)
       let progress atom stage = grStatus req ("smoke testing " <> atom <> ": " <> stage)
-          ops' = ops {soRun = ugRun cfg mount progress}
+          ops' = ops {soRun = const (ugRun cfg mount progress)}
           lane = case item of
             PlannedRun run -> runLabel run
             _ -> Nothing

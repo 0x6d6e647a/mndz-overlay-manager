@@ -192,7 +192,7 @@ compareForNewest a b =
 
 checkOverlayWithDepsPlan ::
   Int ->
-  MultiHandle ->
+  MultiHandle PackageKey ->
   Fetcher ->
   DepsPlanOps ->
   CheckCacheHandle ->
@@ -205,7 +205,7 @@ checkOverlayWithDepsPlan netJobs mh fetch depsOps cache ebuilds = do
   mapConcurrentlyKind "net" (mhMetrics mh) netJobs (checkOne mh fetch depsOps cache byPkg checkSet) entries
 
 checkOne ::
-  MultiHandle ->
+  MultiHandle PackageKey ->
   Fetcher ->
   DepsPlanOps ->
   CheckCacheHandle ->
@@ -228,15 +228,8 @@ checkOne mh fetch depsOps cache byPkg checkSet entry = do
     Ok _ -> mhSuccess mh key
     Ahead _ _ -> mhFail mh key "ahead of upstream"
     Unconfigured -> mhFail mh key "unconfigured"
-    FetchError err -> mhFail mh key (shortReason err)
+    FetchError err -> mhFail mh key err
   pure report
-
-shortReason :: Text -> Text
-shortReason t =
-  let oneLine = T.unwords (T.words t)
-   in if T.length oneLine > 60
-        then T.take 57 oneLine <> "..."
-        else oneLine
 
 -- | Resolve, fetch, and compare one package (latest-only path).
 checkPackage ::
@@ -283,7 +276,7 @@ checkPackage fetch cache entry locals = do
 -- @checkSet@ is this @outdated@ invocation's package keys. A ceiling
 -- provider omitted from the set is the left-out refuse case.
 checkPackageDeps ::
-  MultiHandle ->
+  MultiHandle PackageKey ->
   Fetcher ->
   DepsPlanOps ->
   CheckCacheHandle ->
@@ -353,7 +346,7 @@ npmDonorBody eco locals =
     Pdm _ -> pure (Right Nothing)
 
 reportFromDepsPlan ::
-  MultiHandle ->
+  MultiHandle PackageKey ->
   Fetcher ->
   DepsPlanOps ->
   CheckCacheHandle ->
@@ -437,7 +430,7 @@ displayForPlan eco entry locals localPVs plan = do
 
 -- | Overlay wait-edge consumers: hypothetical preview or refuse, else on-disk.
 applyOverlayBlockIndication ::
-  MultiHandle ->
+  MultiHandle PackageKey ->
   Fetcher ->
   DepsPlanOps ->
   CheckCacheHandle ->
@@ -518,7 +511,7 @@ hypotheticalPreviewCeilings provider checkSet remote metas =
           Just hypoCeil
 
 previewHypothetical ::
-  MultiHandle ->
+  MultiHandle PackageKey ->
   DepsPlanOps ->
   EcosystemSpec ->
   UpdateSource ->
@@ -685,7 +678,7 @@ mkReport key status =
       reportWarning = Nothing
     }
 
-depsPlanProgress :: MultiHandle -> PackageKey -> EcosystemSpec -> PlanProgress
+depsPlanProgress :: MultiHandle PackageKey -> PackageKey -> EcosystemSpec -> PlanProgress
 depsPlanProgress mh key eco =
   let ceilLabel = case eco of
         Go _ -> "discovering go ceilings"
@@ -707,10 +700,11 @@ depsPlanProgress mh key eco =
         { ppOnCeilingsStart = do
             mhSteps mh key 3
             mhStatus mh key ceilLabel,
-          ppOnCeilingsDone = mhStep mh key ceilLabel,
+          ppOnCeilingsDone = mhComplete mh key ceilLabel,
           ppOnListStart = mhStatus mh key "listing versions",
-          ppOnListDone = \_n -> mhStep mh key "listing versions",
-          ppOnProbeDone = mhStep mh key probeLabel
+          ppOnListDone = \_n -> mhComplete mh key "listing versions",
+          ppOnProbeStart = mhStatus mh key probeLabel,
+          ppOnProbeDone = mhComplete mh key probeLabel
         }
 
 -- | Present-PV content-fix list (legacy wrapper). Missing PVs are excluded.

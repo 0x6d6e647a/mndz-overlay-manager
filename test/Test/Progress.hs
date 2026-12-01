@@ -19,6 +19,8 @@ import CLI.Progress
     MultiState (..),
     PanelIO (..),
     ProgressConfig,
+    StepHandle (..),
+    TerminalSize (..),
     defaultPanelIO,
     mkProgressConfig,
     multiHandle,
@@ -27,6 +29,7 @@ import CLI.Progress
     planDraw,
     renderMulti,
     resumeActivePanel,
+    runProgressStep,
     withMultiProgressIO,
     withStepProgressIO,
   )
@@ -36,14 +39,14 @@ import Config.Loader (ConfigError (..), loadConfig)
 import Config.Types (OverlayConfig (..))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (mapConcurrently, race)
-import Control.Concurrent.MVar (MVar, newMVar)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, takeMVar)
 import Control.Exception (SomeException, throwIO, try)
 import Control.Monad (forever, unless, void)
 import Data.Aeson (eitherDecodeStrict')
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString qualified as BS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (nub, sort, sortBy)
+import Data.List (isInfixOf, nub, sort, sortBy)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
 import Data.Text qualified as T
@@ -56,7 +59,7 @@ import Logging.Bootstrap
     showSeverityColored,
     verbosityToSeverity,
   )
-import Metrics.Core (noopMetrics)
+import Metrics.Core (Outcome (..), noopMetrics)
 import Overlay.Discovery
   ( DiscoveryError (..),
     collectEbuilds,
@@ -284,6 +287,9 @@ unitTests =
     [ testCase "Multi Progress State" testMultiProgressState,
       testCase "Multi Progress Skip Vs Fail" testMultiProgressSkipVsFail,
       testCase "Plan Draw" testPlanDraw,
+      testCase "Completion while drawing preserves package updates" testDrawOverlap,
+      testCase "Sequential preflight counts successful work only" testSequentialCompletion,
+      testCase "Rows fit the viewport and restore on growth" testViewport,
       testCase "Multi Progress Draw Throw No Hang" testMultiProgressDrawThrowNoHang,
       testCase "Multi Progress Body Throw No Hang" testMultiProgressBodyThrowNoHang,
       testCase "Multi Progress Panel Fail Success" testMultiProgressPanelFailSuccess,
@@ -315,8 +321,7 @@ testMultiProgressState = do
         { msLabel = "Checking packages",
           msTotal = 2,
           msSucceeded = 0,
-          msJobs = Map.empty,
-          msTick = 0
+          msJobs = Map.empty
         }
   let mh = multiHandle stateRef
       k1 = mkPackageKey "app-misc" "foo"
@@ -326,8 +331,8 @@ testMultiProgressState = do
   mhStatus mh k1 "fetching"
   mhSteps mh k2 5
   mhStatus mh k2 "probing go.mod"
-  mhStep mh k2 "probing go.mod"
-  mhStep mh k2 "probing go.mod"
+  mhComplete mh k2 "probing go.mod"
+  mhComplete mh k2 "probing go.mod"
   s1 <- readIORef stateRef
   assertEq "top package done still 0" 0 (msSucceeded s1)
   case Map.lookup k1 (msJobs s1) of
@@ -347,15 +352,21 @@ testMultiProgressState = do
       hPutStrLn stderr "expected active job for k2"
       exitFailure
   -- Inner step advances must not bump package-level success counter.
-  mhStep mh k2 "probing go.mod"
+  mhSteps mh k2 4
+  mhComplete mh k2 "completed step name"
   s2 <- readIORef stateRef
   assertEq "top still 0 after inner steps" 0 (msSucceeded s2)
+  assertEq
+    "revised total retains count and description"
+    (Just (JobActive (ActiveJob 4 3 "probing go.mod")))
+    (Map.lookup k2 (msJobs s2))
   mhSuccess mh k2
   s3 <- readIORef stateRef
   assertEq "package success bumps top" 1 (msSucceeded s3)
   assertTrue "success removes row" (Map.notMember k2 (msJobs s3))
-  let frame = renderMulti ColorOff s1
+  let frame = renderMulti ColorOff Nothing 0 packageKeyText s1
   assertTrue "frame has package key" ("app-misc/foo" `T.isInfixOf` T.pack frame)
+  assertTrue "clean frame has no outcome summary" (not ("succeeded" `isInfixOf` frame))
   assertTrue "frame has step fraction for multi" ("2/5" `T.isInfixOf` T.pack frame)
   -- Single-step row should not include a 0/0-style fraction.
   assertTrue
@@ -373,8 +384,7 @@ testMultiProgressSkipVsFail = do
         { msLabel = "Updating packages",
           msTotal = 3,
           msSucceeded = 0,
-          msJobs = Map.empty,
-          msTick = 0
+          msJobs = Map.empty
         }
   let mh = multiHandle stateRef
       kSkip = mkPackageKey "app-misc" "skipped"
@@ -401,9 +411,9 @@ testMultiProgressSkipVsFail = do
     other -> do
       hPutStrLn stderr ("expected JobFailed, got: " <> show other)
       exitFailure
-  let frame = T.pack (renderMulti ColorOff s)
-  assertTrue "skip glyph" ("⚠" `T.isInfixOf` frame)
-  assertTrue "fail glyph" ("✗" `T.isInfixOf` frame)
+  let frame = T.pack (renderMulti ColorOff Nothing 0 packageKeyText s)
+  assertTrue "skip glyph" ("SKIPPED" `T.isInfixOf` frame)
+  assertTrue "fail glyph" ("FAILED" `T.isInfixOf` frame)
   assertTrue "skip reason in frame" ("already at latest" `T.isInfixOf` frame)
   assertTrue "fail reason in frame" ("dirty involved paths" `T.isInfixOf` frame)
   assertTrue "skip package key" ("app-misc/skipped" `T.isInfixOf` frame)
@@ -411,7 +421,7 @@ testMultiProgressSkipVsFail = do
   -- Top done = 1 success + 2 retained terminals
   assertTrue "top done counts skip+fail" ("3/3" `T.isInfixOf` frame)
   -- Color on: skip uses yellow path, fail uses red path (distinct styling).
-  let frameOn = T.pack (renderMulti ColorOn s)
+  let frameOn = T.pack (renderMulti ColorOn Nothing 0 packageKeyText s)
       yellow = "\ESC[93m"
       red = "\ESC[91m"
   assertTrue "skip styling yellow when color on" (yellow `T.isInfixOf` frameOn)
@@ -426,8 +436,7 @@ testWaitingNotHardFail = do
         { msLabel = "Updating packages",
           msTotal = 2,
           msSucceeded = 0,
-          msJobs = Map.empty,
-          msTick = 0
+          msJobs = Map.empty
         }
   let mh = multiHandle stateRef
       bun = mkPackageKey "dev-lang" "bun-bin"
@@ -441,10 +450,10 @@ testWaitingNotHardFail = do
     other -> do
       hPutStrLn stderr ("expected JobWaiting, got: " <> show other)
       exitFailure
-  let frame = T.pack (renderMulti ColorOff s0)
+  let frame = T.pack (renderMulti ColorOff Nothing 0 packageKeyText s0)
   assertTrue "waiting in frame" ("waiting on dev-lang/bun-bin" `T.isInfixOf` frame)
   assertTrue "ralph key in frame" ("dev-util/ralph-tui" `T.isInfixOf` frame)
-  assertTrue "not fail glyph for waiting" (not ("✗" `T.isInfixOf` frame))
+  assertTrue "not fail glyph for waiting" (not ("FAILED" `T.isInfixOf` frame))
   assertTrue "panel not complete while waiting" ("0/2" `T.isInfixOf` frame)
   mhStart mh ralph
   s1 <- readIORef stateRef
@@ -463,8 +472,7 @@ testWaitingOnEnsureNotHardFail = do
         { msLabel = "Updating packages",
           msTotal = 2,
           msSucceeded = 0,
-          msJobs = Map.empty,
-          msTick = 0
+          msJobs = Map.empty
         }
   let mh = multiHandle stateRef
       bun = mkPackageKey "dev-lang" "bun-bin"
@@ -482,11 +490,11 @@ testWaitingOnEnsureNotHardFail = do
     other -> do
       hPutStrLn stderr ("expected JobWaiting, got: " <> show other)
       exitFailure
-  let frame = T.pack (renderMulti ColorOff s0)
+  let frame = T.pack (renderMulti ColorOff Nothing 0 packageKeyText s0)
   assertTrue
     "ensuring in frame"
     (ensuringMaterializeImageStatus `T.isInfixOf` frame)
-  assertTrue "not fail glyph" (not ("✗" `T.isInfixOf` frame))
+  assertTrue "not fail glyph" (not ("FAILED" `T.isInfixOf` frame))
   assertTrue "panel not complete" ("0/2" `T.isInfixOf` frame)
 
 -- | Withheld ralph stays waiting on bun-bin through Manifest regen and commit.
@@ -498,8 +506,7 @@ testRalphWaitsThroughManifestAndCommit = do
         { msLabel = "Updating packages",
           msTotal = 2,
           msSucceeded = 0,
-          msJobs = Map.empty,
-          msTick = 0
+          msJobs = Map.empty
         }
   let mh = multiHandle stateRef
       bun = mkPackageKey "dev-lang" "bun-bin"
@@ -518,10 +525,10 @@ testRalphWaitsThroughManifestAndCommit = do
     other -> do
       hPutStrLn stderr ("expected JobWaiting, got: " <> show other)
       exitFailure
-  let frame = T.pack (renderMulti ColorOff s0)
+  let frame = T.pack (renderMulti ColorOff Nothing 0 packageKeyText s0)
   assertTrue "waiting in frame" ("waiting on dev-lang/bun-bin" `T.isInfixOf` frame)
   assertTrue "commit status on bun-bin" (committingOverlayStatus `T.isInfixOf` frame)
-  assertTrue "not fail glyph" (not ("✗" `T.isInfixOf` frame))
+  assertTrue "not fail glyph" (not ("FAILED" `T.isInfixOf` frame))
   assertTrue "one panel still 0/2" ("0/2" `T.isInfixOf` frame)
 
 -- | qlot Manifest regen is visible; Autolith waits on the image, not qlot.
@@ -533,8 +540,7 @@ testQlotManifestVisibleAutolithNotWaiting = do
         { msLabel = "Updating packages",
           msTotal = 2,
           msSucceeded = 0,
-          msJobs = Map.empty,
-          msTick = 0
+          msJobs = Map.empty
         }
   let mh = multiHandle stateRef
       qlot = mkPackageKey "dev-lisp" "qlot"
@@ -552,13 +558,13 @@ testQlotManifestVisibleAutolithNotWaiting = do
     other -> do
       hPutStrLn stderr ("expected JobWaiting, got: " <> show other)
       exitFailure
-  let frame = T.pack (renderMulti ColorOff s0)
+  let frame = T.pack (renderMulti ColorOff Nothing 0 packageKeyText s0)
   assertTrue "qlot Manifest status" (regeneratingManifestStatus `T.isInfixOf` frame)
   assertTrue
     "autolith not waiting on qlot"
     (not ("waiting on dev-lisp/qlot" `T.isInfixOf` frame))
   assertTrue "image wait in frame" (waitingOnMaterializeImage `T.isInfixOf` frame)
-  assertTrue "not fail glyph" (not ("✗" `T.isInfixOf` frame))
+  assertTrue "not fail glyph" (not ("FAILED" `T.isInfixOf` frame))
 
 -- | node-gyp Manifest regen is visible; opencode waits on the image, not node-gyp.
 testNodeGypManifestVisibleOpencodeNotWaiting :: IO ()
@@ -569,8 +575,7 @@ testNodeGypManifestVisibleOpencodeNotWaiting = do
         { msLabel = "Updating packages",
           msTotal = 2,
           msSucceeded = 0,
-          msJobs = Map.empty,
-          msTick = 0
+          msJobs = Map.empty
         }
   let mh = multiHandle stateRef
       nodeGyp = mkPackageKey "dev-build" "node-gyp"
@@ -588,13 +593,13 @@ testNodeGypManifestVisibleOpencodeNotWaiting = do
     other -> do
       hPutStrLn stderr ("expected JobWaiting, got: " <> show other)
       exitFailure
-  let frame = T.pack (renderMulti ColorOff s0)
+  let frame = T.pack (renderMulti ColorOff Nothing 0 packageKeyText s0)
   assertTrue "node-gyp Manifest status" (regeneratingManifestStatus `T.isInfixOf` frame)
   assertTrue
     "opencode not waiting on node-gyp"
     (not ("waiting on dev-build/node-gyp" `T.isInfixOf` frame))
   assertTrue "image wait in frame" (waitingOnMaterializeImage `T.isInfixOf` frame)
-  assertTrue "not fail glyph" (not ("✗" `T.isInfixOf` frame))
+  assertTrue "not fail glyph" (not ("FAILED" `T.isInfixOf` frame))
 
 -- | Atom-closure overlay-write wait names usage; already-closed mise is not
 -- waiting; Graph 1 ralph-on-bun-bin chrome is unchanged.
@@ -606,8 +611,7 @@ testHkWaitingOnUsageMiseNot = do
         { msLabel = "Updating packages",
           msTotal = 4,
           msSucceeded = 0,
-          msJobs = Map.empty,
-          msTick = 0
+          msJobs = Map.empty
         }
   let mh = multiHandle stateRef
       bun = mkPackageKey "dev-lang" "bun-bin"
@@ -638,11 +642,11 @@ testHkWaitingOnUsageMiseNot = do
     other -> do
       hPutStrLn stderr ("expected ralph JobWaiting, got: " <> show other)
       exitFailure
-  let frame = T.pack (renderMulti ColorOff s0)
+  let frame = T.pack (renderMulti ColorOff Nothing 0 packageKeyText s0)
   assertTrue "hk wait in frame" ("waiting on dev-util/usage" `T.isInfixOf` frame)
   assertTrue "ralph wait in frame" ("waiting on dev-lang/bun-bin" `T.isInfixOf` frame)
   assertTrue "single panel" ("Updating packages" `T.isInfixOf` frame)
-  assertTrue "not fail glyph for waiting" (not ("✗" `T.isInfixOf` frame))
+  assertTrue "not fail glyph for waiting" (not ("FAILED" `T.isInfixOf` frame))
 
 -- | Soft-skip-only package outcomes call mhSkip, not mhFail.
 testApplyProgressSoftSkipHandle :: IO ()
@@ -666,7 +670,7 @@ testApplyProgressSoftSkipHandle = do
               mhWait = \_ _ -> pure (),
               mhStatus = \_ _ -> pure (),
               mhSteps = \_ _ -> pure (),
-              mhStep = \_ _ -> pure (),
+              mhComplete = \_ _ -> pure (),
               mhSuccess = \_ -> logTerm "success",
               mhSkip = \_ reason -> logTerm ("skip:" <> reason),
               mhFail = \_ reason -> logTerm ("fail:" <> reason),
@@ -844,6 +848,106 @@ assertFinishesWithin label action = do
       hPutStrLn stderr $ label <> ": host did not finish within bound (hang)"
       exitFailure
     Right a -> pure a
+
+-- Block the first draw with a stale snapshot while the worker completes.
+testDrawOverlap :: IO ()
+testDrawOverlap = do
+  cfg <- mkEnabledProgressConfig
+  drawn <- newEmptyMVar
+  resume <- newEmptyMVar
+  first <- newIORef True
+  let io =
+        defaultPanelIO
+          { pioDrawFrame = \_ _ frame -> do
+              initial <- atomicModifyIORef' first (False,)
+              if initial then putMVar drawn frame >> takeMVar resume else putMVar drawn frame
+              pure 0,
+            pioClearLines = \_ _ -> pure ()
+          }
+      key = mkPackageKey "dev-util" "busy"
+  assertFinishesWithin "draw and complete" $
+    withMultiProgressIO io cfg "Checking" 1 $ \mh -> do
+      mhStart mh key
+      initial <- takeMVar drawn
+      assertTrue "old snapshot reports zero" ("0/1" `isInfixOf` initial)
+      mhSuccess mh key
+      putMVar resume ()
+      next <- takeMVar drawn
+      assertTrue "next snapshot reports completion once" ("1/1" `isInfixOf` next)
+
+testSequentialCompletion :: IO ()
+testSequentialCompletion = do
+  cfg <- mkEnabledProgressConfig
+  latest <- newIORef ""
+  let io =
+        defaultPanelIO
+          { pioTerminalSize = pure (Just (TerminalSize 5 12)),
+            pioDrawFrame = \_ _ frame -> writeIORef latest frame >> pure 0,
+            pioClearLines = \_ _ -> pure ()
+          }
+      awaitFrame fragment = do
+        frame <- readIORef latest
+        if fragment `isInfixOf` frame
+          then pure frame
+          else threadDelay 1000 >> awaitFrame fragment
+  assertFinishesWithin "sequential completion" $
+    withStepProgressIO io cfg 1 $ \step -> do
+      failure <- runProgressStep step "Checking tools" $ do
+        frame <- awaitFrame "tools"
+        assertTrue "blocked preflight shows 0/1" ("0/1" `isInfixOf` frame)
+        assertTrue "description wraps with indentation" ("  tools" `isInfixOf` frame)
+        pure (Left "missing tool" :: Either String ())
+      assertEq "failed result is preserved" (Left "missing tool") failure
+      shStatus step "Retrying"
+      frame <- awaitFrame "Retrying"
+      assertTrue "failed step did not advance" ("0/1" `isInfixOf` frame)
+      shFinish step OutcomeOk
+      void (awaitFrame "1/1")
+
+testViewport :: IO ()
+testViewport = do
+  let st =
+        MultiState
+          { msLabel = "Checking packages",
+            msTotal = 7,
+            msSucceeded = 2,
+            msJobs =
+              Map.fromList
+                [ ("dev-util/z-last", JobActive (ActiveJob 4 1 "building")),
+                  ("dev-util/a-first", JobActive (ActiveJob 1 0 "checking")),
+                  ("dev-util/界界é-provider", JobWaiting "waiting on dev-lang/a-very-long-provider"),
+                  ("dev-util/failure", JobFailed "full failure reason"),
+                  ("dev-util/skip", JobSkipped "full skip reason")
+                ]
+          }
+      at height width = lines (renderMulti ColorOff (Just (TerminalSize height width)) 0 id st)
+      wide = at 10 82
+      short = at 5 64
+      tiny = at 1 24
+      narrow = at 30 22
+      compact = at 12 43
+  case wide of
+    [header, summary, first, second, waiting, failed, skipped] -> do
+      assertTrue "aggregate count" ("Checking packages 4/7" `isInfixOf` header)
+      assertEq "outcome counts" "2 succeeded 1 skipped 1 failed" summary
+      assertTrue "running rows sort alphabetically" ("RUNNING dev-util/a-first checking" `isInfixOf` first)
+      assertTrue "running row includes spinner" (first /= "RUNNING dev-util/a-first checking")
+      assertTrue "single step omits its fraction" (not ("0/1" `isInfixOf` first))
+      assertTrue "action precedes step counter" ("building [##--------] 1/4" `isInfixOf` second)
+      assertTrue "waiting names the full provider" ("WAITING dev-util/界界é-provider waiting on dev-lang/a-very-long-provider" `isInfixOf` waiting)
+      assertTrue "failure state" ("FAILED dev-util/failure" `isInfixOf` failed)
+      assertTrue "skip state" ("SKIPPED dev-util/skip" `isInfixOf` skipped)
+    _ -> fail ("unexpected wide frame " <> show wide)
+  assertEq "height budget" 5 (length short)
+  assertTrue "hidden states counted by item" (any (isInfixOf "1 waiting 1 failed 1 skipped") short)
+  assertEq "single-row summary" ["4/7 r=2 w=1 f=1 s=1"] tiny
+  assertTrue "wide characters wrap at display width" (any (isInfixOf "  dev-util/界界é") narrow)
+  let measured line = length line + length (filter (== '界') line) - length (filter (== '\x0301') line)
+  assertTrue "wrapped lines fit in display cells" (all ((<= 22) . measured) narrow)
+  assertTrue "bar shrinks to keep a short action on one line" $
+    any (\line -> "building [" `isInfixOf` line && "] 1/4" `isInfixOf` line && not ("[##--------]" `isInfixOf` line)) compact
+  assertTrue "continuations indent the long provider" (any (isInfixOf "  dev-lang/") narrow)
+  assertTrue "larger frame retains the full reason" (any (isInfixOf "full skip reason") wide)
 
 testMultiProgressDrawThrowNoHang :: IO ()
 testMultiProgressDrawThrowNoHang = do
