@@ -2770,7 +2770,7 @@ testCodexHarvestGated failSecondary =
                 assertEq "both published distfiles verified" [T.pack cratesFile, T.pack rustyFile] names
                 note "verify"
                 pure (Right ()),
-              pcPushOverlay = \_ -> note "overlay push" >> pure (Right ())
+              pcPushOverlay = \_ _ _ -> note "overlay push" >> pure (Right ())
             }
         env =
           env0

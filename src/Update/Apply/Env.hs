@@ -36,7 +36,7 @@ import Update.Distfiles
     enrichEbuildManifestError,
   )
 import Update.Gate (GateHandle)
-import Update.Git (GitOps)
+import Update.Git (GitOps, OverlayTarget)
 import Update.Go.Plan (PlanOps)
 import Update.Go.Vendor (VendorOps)
 import Update.Held (AssetRecord, GateRunRecord, HeldReason, ReleaseRecord)
@@ -186,8 +186,9 @@ data HoldRequest = HoldRequest
 data PublishControl = PublishControl
   { -- | The push failure that halted publishing, once one has.
     pcHalted :: IORef (Maybe Text),
-    -- | Push the overlay's current branch to its upstream.
-    pcPushOverlay :: FilePath -> IO (Either Text ()),
+    pcOverlayTarget :: Maybe OverlayTarget,
+    -- | Push the captured signed commit to the checked target.
+    pcPushOverlay :: FilePath -> OverlayTarget -> Text -> IO (Either Text ()),
     -- | Acquire a repository lock without charging a slot for a queued writer.
     pcWithRepoLock :: forall a. MVar () -> IO a -> IO a,
     -- | Notify admission once a signed commit exists, before waiting for its push.
@@ -203,14 +204,16 @@ data PublishControl = PublishControl
 
 -- | Halt flag unset, the given push and verification, no other stop.
 newPublishControl ::
-  (FilePath -> IO (Either Text ())) ->
+  Maybe OverlayTarget ->
+  (FilePath -> OverlayTarget -> Text -> IO (Either Text ())) ->
   (Text -> FilePath -> PackageKey -> Text -> [Text] -> IO (Either (Text, Text) ())) ->
   IO PublishControl
-newPublishControl push verify = do
+newPublishControl target push verify = do
   halted <- newIORef Nothing
   pure
     PublishControl
       { pcHalted = halted,
+        pcOverlayTarget = target,
         pcPushOverlay = push,
         pcWithRepoLock = \lock action -> withMVar lock (const action),
         pcCommitted = const (pure ()),

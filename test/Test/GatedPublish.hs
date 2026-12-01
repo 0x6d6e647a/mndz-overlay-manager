@@ -35,6 +35,7 @@ import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse)
 import Test.Support
   ( mkTestApplyEnv,
+    testOverlayTarget,
     unusedReleaseOps,
     unusedVendorOps,
     writeMatchingCachesForPackage,
@@ -73,7 +74,7 @@ import Update.Check (PackageEntry (..))
 import Update.DiskSpace (DiskSpaceProbe (..), MaterializeClass (..), diskGateWait, newDiskAdmission, seedWithDiskAdmission, unitPlan, withDiskUnit)
 import Update.Distfiles (seedManagerDistfiles)
 import Update.Gate (GateFailure (..), GateHandle (..), GateRequest (..), GateResult (..), passThroughGate)
-import Update.Git (GitOps (..))
+import Update.Git (GitOps (..), overlayRecoveryCommand)
 import Update.Go.Plan (PlanOps (..))
 import Update.Go.Vendor (VendorOps (..))
 import Update.Held (AssetRecord (..), GateRunRecord (..), HeldReason (..), ReleaseRecord (..), renderHeldReason)
@@ -174,7 +175,7 @@ gatedEnv ::
   VendorOps ->
   (GateRequest -> IO GateResult) ->
   IO ApplyEnv
-gatedEnv ev _overlayRoot assetsRoot ebuildRun releaseOps vendorOps gateFn = do
+gatedEnv ev overlayRoot assetsRoot ebuildRun releaseOps vendorOps gateFn = do
   assetsLock <- newMVar ()
   overlayLock <- newMVar ()
   budget <- newWorkBudget 2
@@ -199,7 +200,13 @@ gatedEnv ev _overlayRoot assetsRoot ebuildRun releaseOps vendorOps gateFn = do
       overlayLock
   publish <-
     newPublishControl
-      (\_ -> note ev "push" >> pure (Right ()))
+      (Just testOverlayTarget)
+      ( \root target commit -> do
+          assertEq "overlay repository" overlayRoot root
+          assertEq "checked publication target" testOverlayTarget target
+          assertEq "captured commit ID" "test-head" commit
+          note ev "push" >> pure (Right ())
+      )
       (\_ _ key _ _ -> note ev ("verify " <> packageKeyText key) >> pure (Right ()))
   pure
     env0
@@ -267,11 +274,11 @@ testPushFailureNoSuccess :: IO ()
 testPushFailureNoSuccess = withGitMv [deno] $ \overlayRoot entries -> do
   ev <- newIORef []
   env0 <- gatedEnv ev overlayRoot (overlayRoot </> "assets") (manifestWriter overlayRoot) unusedReleaseOps unusedVendorOps passGate
-  let env = env0 {aePublish = (aePublish env0) {pcPushOverlay = \_ -> pure (Left "git push failed: network unreachable")}}
+  let env = env0 {aePublish = (aePublish env0) {pcPushOverlay = \_ _ _ -> pure (Left "git push failed: network unreachable")}}
   outs <- concat <$> mapM (applyPackagePhase1 env overlayRoot) entries
   case outs of
     [ApplyHardFail _ msg half _] -> do
-      assertTrue "names git push" (("git -C " <> T.pack overlayRoot <> " push") `T.isInfixOf` msg)
+      assertTrue "names git push" (overlayRecoveryCommand overlayRoot testOverlayTarget "test-head" `T.isInfixOf` msg)
       assertTrue "commit kept" ("commit is kept" `T.isInfixOf` msg)
       assertTrue "not half-applied" (not half)
     other -> assertFailure ("expected one hard fail, got " <> show other)
@@ -289,6 +296,8 @@ testGitOperationsBeforePush = withGitMv [deno] $ \overlayRoot entries -> do
   events <- readIORef ev
   assertTrue "push not attempted" ("push" `notElem` events)
   assertTrue "hard fail names the outage" (any (\case ApplyHardFail _ m _ _ -> "major_outage" `T.isInfixOf` m; _ -> False) outs)
+  let recovery = overlayRecoveryCommand overlayRoot testOverlayTarget "test-head"
+  assertTrue "outage includes the same recovery command" (any (\case ApplyHardFail _ m _ _ -> recovery `T.isInfixOf` m; _ -> False) outs)
   halted <- readIORef (pcHalted (aePublish env))
   assertTrue "publishing halted" (isJust halted)
 
@@ -297,7 +306,7 @@ testHaltAcrossThree = withGitMv [deno, kiroCli, grokBuild] $ \overlayRoot entrie
   ev <- newIORef []
   pushes <- newIORef (0 :: Int)
   env0 <- gatedEnv ev overlayRoot (overlayRoot </> "assets") (manifestWriter overlayRoot) unusedReleaseOps unusedVendorOps passGate
-  let push _ = do
+  let push _ _ _ = do
         modifyIORef' pushes (+ 1)
         n <- readIORef pushes
         if n == 2
@@ -797,11 +806,11 @@ testMessages :: IO ()
 testMessages = do
   let gate = applyUnitErrorMessage (ApplyGateFailed "dev-util/hk-2.13.0: fail: build (log: /l/build.log)")
       verify = applyUnitErrorMessage (ApplyVerifyFailed "https://x/hk.tar.xz" "HTTP 404")
-      push = applyUnitErrorMessage (ApplyOverlayPushFailed "/ov" "rejected")
+      push = applyUnitErrorMessage (ApplyOverlayPushFailed "rejected")
       halted = applyUnitErrorMessage (ApplyPublishingHalted "the overlay push of \"dev-util/hk: 2.13.0\" failed: rejected")
   assertTrue "gate" ("smoke gate failed" `T.isInfixOf` gate && "fail: build" `T.isInfixOf` gate && "/l/build.log" `T.isInfixOf` gate)
   assertTrue "verify" ("verification failed" `T.isInfixOf` verify && "https://x/hk.tar.xz" `T.isInfixOf` verify && "HTTP 404" `T.isInfixOf` verify)
-  assertTrue "push" ("git -C /ov push" `T.isInfixOf` push && "commit is kept" `T.isInfixOf` push)
+  assertTrue "push" ("rejected" `T.isInfixOf` push && "commit is kept" `T.isInfixOf` push)
   assertTrue "halted" ("publishing halted" `T.isInfixOf` halted && "dev-util/hk: 2.13.0" `T.isInfixOf` halted)
 
 testHeldNotHalfApplied :: IO ()

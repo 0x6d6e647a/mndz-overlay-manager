@@ -141,7 +141,7 @@ assets-path = "/path/to/mndz-overlay-assets"
 ssh-identity = "~/.ssh/keys/shanty_github_id"
 ```
 
-`ssh-identity` names the one private key used when `update` will `git push` the assets worktree. A leading `~` is expanded to your home directory. Any other relative path is rejected. `list`, `outdated`, `gencache`, and an `update` that will not push that worktree accept a config that omits the key. For an SSH assets push, when OpenSSH will offer only configured identity files, `ssh-identity` must be one of those files, and a mismatch fails before the passphrase prompt.
+`ssh-identity` names the one private key used for overlay and assets publication. A leading `~` is expanded to your home directory. Any other relative path is rejected. `list`, `outdated`, `gencache`, and an `update` with no work accept a config that omits the key. For an SSH assets push, when OpenSSH will offer only configured identity files, `ssh-identity` must be one of those files, and a mismatch fails before the passphrase prompt.
 
 A reachable agent that already has the key is reused and does not prompt. Otherwise the run prompts once for that key and does not leave it in the desktop agent.
 
@@ -350,9 +350,15 @@ just run update --no-compile-cache hk
 
 #### Overlay push and sync requirements
 
-`update` **pushes the overlay** after each unit's signed commit: only the current branch, to its configured upstream, without force, in commit order. Before any mutation in a run that has work, it fetches the overlay's upstream (and the assets worktree's, when a DepsAndAssets unit will run) and refuses to start, with exit `1`, when a branch is detached, has no upstream, or is ahead of, behind, or diverged from it. The error names the state and the commits involved. To recover, push or reconcile the branch (for example `git -C <overlay> push`, or `git pull --rebase` when behind), set an upstream with `git branch --set-upstream-to`, then run `update` again. The overlay's `origin` push URL must be a GitHub SSH or web URL; the overlay push and sync fetch use the same `ssh-identity` and session SSH agent as the assets push, so **`ssh-identity` is needed whenever there is work**, including GitMv-only runs.
+`update` resolves the current overlay branch's configured upstream before SSH setup. For example, local `main` tracking `upstream/stable` uses the `upstream` remote and `refs/heads/stable`. The remote must have mirror mode disabled and exactly one effective push URL, identical to its effective fetch URL after Git's URL rewrites. The endpoint must be a GitHub SSH or web URL. The overlay fetch and push share the assets push's `ssh-identity` and session SSH agent, so **`ssh-identity` is needed whenever there is work**, including GitMv-only runs.
 
-If an overlay push fails (or GitHub Git Operations reports an outage right before it), that unit's commit is **kept** locally and **all further publishing in the run stops**: no assets commits, pushes, or releases, no overlay commits or pushes, and no new units. Units already in progress run their gate and are then held. The error names the `git push` to run once the cause is fixed. The run exits `1`.
+If preflight refuses the target, check out a branch if HEAD is detached. Set or repair tracking with `git branch --set-upstream-to=<remote>/<branch>`. Inspect the effective URLs with `git remote get-url <remote>` and `git remote get-url --push --all <remote>`. Fix split or duplicate entries in the remote's `url` and `pushurl` settings or the applicable `url.*.insteadOf` and `url.*.pushInsteadOf` rules. Use the canonical GitHub repository URL if the endpoint is unsupported or cannot be bound. Disable `remote.<remote>.mirror` or choose a non-mirror upstream.
+
+Before any mutation, `update` fetches the resolved destination branch and compares its fresh commit with the local branch. A missing or unfetchable destination fails even if a cached tracking ref matches. Restore the destination branch or configure a reachable upstream. Ahead, behind, or diverged branches also fail with exit `1` and a diagnostic naming the commits involved. Reconcile the branches or publish outstanding local commits to the intended upstream before rerunning `update`. When assets publication requires the assets worktree, its upstream sync check also runs.
+
+After each unit's signed commit, `update` pushes that commit ID to the checked endpoint and fully qualified branch ref. Pushes run in commit order, with one destination ref per push and no force, tag following, or recursive submodule pushes.
+
+If the push is rejected or GitHub Git Operations refuses it, the signed commit stays local and the run exits `1`. All further publishing stops. Units already in progress run their gate and are then held. Once the cause is resolved, use the exact shell-escaped recovery command in the error. Its command-line Git URL settings bind it to the checked endpoint, and its refspec names the kept commit and the destination branch. If the upstream advanced, inspect and reconcile the histories before choosing how to publish the local work.
 
 #### Held units
 

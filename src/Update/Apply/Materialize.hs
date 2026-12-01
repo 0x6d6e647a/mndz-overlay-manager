@@ -728,7 +728,7 @@ materializeDepsPlan env overlayRoot entry src eco plan localPVs contentFix force
                       pure (Left (applyUnitHardFail key (ApplyPublishingHalted cause) True False))
                     CommitFailed err -> pure (Left (ApplyHardFail key err True False))
                     PushFailed err ->
-                      pure (Left (applyUnitHardFail key (ApplyOverlayPushFailed overlayRoot err) False False))
+                      pure (Left (applyUnitHardFail key (ApplyOverlayPushFailed err) False False))
               pure $ case committed of
                 Left failed -> successes <> [failed]
                 Right paths

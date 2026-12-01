@@ -1167,3 +1167,14 @@ testOfferOverlayLabel = do
     Right () -> assertFailure "a non-GitHub overlay push URL must fail"
   web <- guardSshIdentityOfferedFor "overlay" run baseSshOps "/work/overlay" "/home/mndz/.ssh/id" "https://github.com/o/mndz-overlay.git"
   assertEq "web URL passes" (Right ()) web
+
+  queried <- newIORef []
+  let sshRun req = case execCmd req of
+        Just ("git", _) -> pure (osGit defaultOfferScript)
+        Just ("ssh", args) -> do
+          atomicModifyIORef' queried (\xs -> (xs <> [args], ()))
+          pure (sshGOut "identitiesonly no\n")
+        _ -> pure (failResult 1 "unexpected command")
+  ssh <- guardSshIdentityOfferedFor "overlay" sshRun baseSshOps "/work/overlay" "/home/mndz/.ssh/id" "git@github.com:org/overlay.git"
+  assertEq "SSH upstream passes" (Right ()) ssh
+  assertEq "SSH upstream queries its host and user" [["-G", "-l", "git", "github.com"]] =<< readIORef queried

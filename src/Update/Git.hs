@@ -5,7 +5,11 @@ module Update.Git
     pathsDirty,
     gitAddAndSignedCommit,
     gitPush,
-    gitPushCurrentBranch,
+    OverlayTarget (..),
+    resolveOverlayTarget,
+    checkOverlaySync,
+    pushOverlayCommit,
+    overlayRecoveryCommand,
     gitRevParseHead,
     UpstreamSync (..),
     checkUpstreamSync,
@@ -16,13 +20,18 @@ module Update.Git
   )
 where
 
+import Control.Exception (bracket_)
+import Control.Monad (void)
+import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Metrics.Core (Metrics)
 import Metrics.Process (timedRunner)
+import Smoke.Tree (shellQuote)
 import System.Directory (makeAbsolute)
 import System.Exit (ExitCode (..))
-import System.FilePath (makeRelative, normalise)
+import System.FilePath (makeRelative, normalise, takeFileName)
+import System.IO.Temp (withSystemTempDirectory)
 import Update.GpgAgent
   ( GpgHandle,
     ensureGpgReady,
@@ -155,18 +164,125 @@ gitPush run root = do
       then Right ()
       else Left ("git push failed: " <> T.pack err)
 
--- | Push only the current branch to its configured upstream, without
--- force, whatever @push.default@ the repository sets.
-gitPushCurrentBranch :: CommandRunner -> FilePath -> IO (Either Text ())
-gitPushCurrentBranch run root = do
-  rootAbs <- makeAbsolute root
-  -- SSH may prompt (agent confirm or key passphrase).
-  (code, _, err) <-
-    gitReadWith run TimedInteractive Nothing ["-C", rootAbs, "-c", "push.default=upstream", "push"]
-  pure $
-    if code == ExitSuccess
-      then Right ()
-      else Left ("git push failed: " <> T.strip (T.pack err))
+-- | The branch and endpoint checked before the run makes any commits.
+data OverlayTarget = OverlayTarget
+  { otLocalBranch :: Text,
+    otRemote :: Text,
+    otDestination :: Text,
+    otEndpoint :: Text
+  }
+  deriving (Eq, Show)
+
+resolveOverlayTarget :: CommandRunner -> FilePath -> IO (Either Text OverlayTarget)
+resolveOverlayTarget run dir = runExceptT $ do
+  (code, out, _) <- local ["symbolic-ref", "--quiet", "HEAD"]
+  let branch = T.strip (T.pack out)
+      short = T.drop (T.length "refs/heads/") branch
+      missing = "overlay branch " <> short <> " has no upstream configured as a single remote branch; set one with git branch --set-upstream-to"
+  if code /= ExitSuccess || not ("refs/heads/" `T.isPrefixOf` branch)
+    then throwE "overlay is on a detached HEAD; check out a branch that tracks its upstream"
+    else do
+      remote <- setting "--get" missing ("branch." <> short <> ".remote")
+      destination <- setting "--get-all" missing ("branch." <> short <> ".merge")
+      (refCode, _, _) <- local ["check-ref-format", T.unpack destination]
+      if remote == "." || refCode /= ExitSuccess || not ("refs/heads/" `T.isPrefixOf` destination)
+        then throwE missing
+        else do
+          let label = "overlay upstream remote " <> remote
+              mirrorKey = "remote." <> remote <> ".mirror"
+          (mirrorCode, mirror, _) <- local ["config", "--bool", "--get", T.unpack mirrorKey]
+          case (mirrorCode, lines mirror) of
+            (ExitFailure 1, []) -> pure ()
+            (ExitSuccess, ["false"]) -> pure ()
+            _ -> throwE (label <> " must have mirror mode disabled; fix " <> mirrorKey)
+          fetch <- oneLine (label <> " needs an effective fetch URL") =<< local ["remote", "get-url", "--", T.unpack remote]
+          push <- oneLine (label <> " needs exactly one effective push URL") =<< local ["remote", "get-url", "--push", "--all", "--", T.unpack remote]
+          if fetch /= push
+            then throwE (label <> " must have matching effective fetch and push URLs; fix its url, pushurl, or URL rewriting settings")
+            else do
+              let target = OverlayTarget branch remote destination push
+              ExceptT (checkOverlayAlias run dir target)
+              pure target
+  where
+    local args = ExceptT (Right <$> gitRead run (["-C", dir] <> args))
+    setting query message key = oneLine message =<< local ["config", query, T.unpack key]
+    oneLine message = \case
+      (ExitSuccess, out, _) | [value] <- lines out, not (null value) -> pure (T.pack value)
+      _ -> throwE message
+
+-- Git expands a URL rewrite once. An exact match for a synthetic URL binds
+-- both transports to the already expanded endpoint without re-expanding it.
+overlayAlias :: OverlayTarget -> String
+overlayAlias target = "mndz-overlay-manager::" <> T.unpack (otEndpoint target)
+
+checkOverlayAlias :: CommandRunner -> FilePath -> OverlayTarget -> IO (Either Text ())
+checkOverlayAlias run dir target
+  | "=" `T.isInfixOf` otEndpoint target = pure (Left "overlay endpoint cannot be bound because it contains =; use the canonical GitHub repository URL")
+  | otherwise = do
+      (code, out, err) <-
+        gitRead run ["-C", dir, "config", "--null", "--get-regexp", "^(remote\\.|url\\..*\\.(insteadof|pushinsteadof)$)"]
+      let alias = T.pack (overlayAlias target)
+          entries = map (T.breakOn "\n") (T.splitOn "\0" (T.pack out))
+          collides (key, value) =
+            ("remote." <> alias <> ".") `T.isPrefixOf` key
+              || ("url." `T.isPrefixOf` key && T.drop 1 value == alias)
+          collision = "overlay endpoint conflicts with a Git setting for the reserved mndz-overlay-manager transport alias; remove that setting"
+      case code of
+        ExitSuccess | any collides entries -> pure (Left collision)
+        _ | code == ExitSuccess || code == ExitFailure 1 -> do
+          -- Also exclude legacy named remotes kept outside Git config.
+          (remoteCode, _, remoteErr) <- gitRead run ["-C", dir, "remote", "get-url", "--", overlayAlias target]
+          pure $ case remoteCode of
+            ExitSuccess -> Left collision
+            ExitFailure 2 -> Right ()
+            _ -> Left ("could not check overlay transport alias: " <> T.strip (T.pack remoteErr))
+        _ -> pure (Left ("could not check overlay URL rewriting: " <> T.strip (T.pack err)))
+
+overlayTransportArgs :: FilePath -> OverlayTarget -> [String]
+overlayTransportArgs dir target =
+  ["-C", dir, "-c", rewrite "insteadOf", "-c", rewrite "pushInsteadOf"]
+  where
+    rewrite kind = "url." <> T.unpack (otEndpoint target) <> "." <> kind <> "=" <> overlayAlias target
+
+overlayPushArgs :: FilePath -> OverlayTarget -> Text -> [String]
+overlayPushArgs dir target commit =
+  overlayTransportArgs dir target
+    <> ["push", "--no-force", "--no-follow-tags", "--no-recurse-submodules", "--", overlayAlias target, T.unpack (commit <> "^{commit}:" <> otDestination target)]
+
+pushOverlayCommit :: CommandRunner -> FilePath -> OverlayTarget -> Text -> IO (Either Text ())
+pushOverlayCommit run dir target commit = runExceptT $ do
+  ExceptT (checkOverlayAlias run dir target)
+  ExceptT $ do
+    (code, _, err) <- gitReadWith run TimedInteractive Nothing (overlayPushArgs dir target commit)
+    pure $
+      if code == ExitSuccess
+        then Right ()
+        else Left ("git push failed: " <> T.strip (T.pack err))
+
+overlayRecoveryCommand :: FilePath -> OverlayTarget -> Text -> Text
+overlayRecoveryCommand dir target commit =
+  T.pack (unwords ("git" : "-C" : map shellQuote (drop 1 (overlayPushArgs dir target commit))))
+
+-- | Fetch a single ref into a per-invocation ref so concurrent fetches cannot
+-- substitute their FETCH_HEAD, and remove that ref on either exit path.
+checkOverlaySync :: CommandRunner -> IO (Either Text ()) -> FilePath -> OverlayTarget -> IO (Either Text UpstreamSync)
+checkOverlaySync run beforeFetch dir target =
+  withSystemTempDirectory "overlay-sync-" $ \tmp -> do
+    let fetched = "refs/mndz-overlay-manager/" <> takeFileName tmp
+        refspec = T.unpack (otDestination target) <> ":" <> fetched
+        destination = otRemote target <> "/" <> T.drop (T.length "refs/heads/") (otDestination target)
+        cleanup = void (gitRead run ["-C", dir, "update-ref", "-d", fetched])
+    runExceptT $ do
+      ExceptT (checkOverlayAlias run dir target)
+      ExceptT beforeFetch
+      ExceptT $ bracket_ (pure ()) cleanup $ do
+        (code, _, err) <-
+          gitReadWith run TimedInteractive Nothing $
+            overlayTransportArgs dir target
+              <> ["fetch", "--quiet", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules", "--refmap=", "--", overlayAlias target, refspec]
+        if code /= ExitSuccess
+          then pure (Left ("git fetch of " <> destination <> " failed: " <> T.strip (T.pack err)))
+          else compareUpstream run dir (T.drop (T.length "refs/heads/") (otLocalBranch target)) destination (T.unpack (otLocalBranch target)) fetched
 
 -- | Path of @file@ relative to @overlayRoot@ (both absolute preferred).
 relativeOverlayPath :: FilePath -> FilePath -> IO FilePath
@@ -218,20 +334,22 @@ checkUpstreamSync run beforeFetch dir = do
                   (codeF, _, errF) <- gitReadWith run TimedInteractive Nothing ["-C", dir, "fetch", "--quiet", T.unpack remote]
                   if codeF /= ExitSuccess
                     then pure (Left ("git fetch " <> remote <> " failed: " <> T.strip (T.pack errF)))
-                    else compareUpstream branch upstream
+                    else compareUpstream run dir branch upstream "HEAD" "@{u}"
+
+compareUpstream :: CommandRunner -> FilePath -> Text -> Text -> String -> String -> IO (Either Text UpstreamSync)
+compareUpstream run dir branch upstream localRef upstreamRef = do
+  (codeC, outC, errC) <- gitRead run ["-C", dir, "rev-list", "--left-right", "--count", upstreamRef <> "..." <> localRef]
+  case map (reads @Int) (words outC) of
+    [[(behind, "")], [(ahead, "")]] | codeC == ExitSuccess -> do
+      local <- if ahead > 0 then commits (upstreamRef <> ".." <> localRef) else pure []
+      remoteOnly <- if behind > 0 then commits (localRef <> ".." <> upstreamRef) else pure []
+      pure . Right $ case (ahead > 0, behind > 0) of
+        (False, False) -> SyncInSync
+        (True, False) -> SyncAhead branch upstream (ahead, local)
+        (False, True) -> SyncBehind branch upstream (behind, remoteOnly)
+        (True, True) -> SyncDiverged branch upstream (ahead, local) (behind, remoteOnly)
+    _ -> pure (Left ("could not compare " <> branch <> " with " <> upstream <> ": " <> T.strip (T.pack errC)))
   where
-    compareUpstream branch upstream = do
-      (codeC, outC, errC) <- gitRead run ["-C", dir, "rev-list", "--left-right", "--count", "@{u}...HEAD"]
-      case map (reads @Int) (words outC) of
-        [[(behind, "")], [(ahead, "")]] | codeC == ExitSuccess -> do
-          local <- if ahead > 0 then commits "@{u}..HEAD" else pure []
-          remoteOnly <- if behind > 0 then commits "HEAD..@{u}" else pure []
-          pure . Right $ case (ahead > 0, behind > 0) of
-            (False, False) -> SyncInSync
-            (True, False) -> SyncAhead branch upstream (ahead, local)
-            (False, True) -> SyncBehind branch upstream (behind, remoteOnly)
-            (True, True) -> SyncDiverged branch upstream (ahead, local) (behind, remoteOnly)
-        _ -> pure (Left ("could not compare " <> branch <> " with " <> upstream <> ": " <> T.strip (T.pack errC)))
     commits range = do
       (code, out, _) <- gitRead run ["-C", dir, "log", "--format=%h %s", "--max-count=" <> show maxNamed, range]
       pure (if code == ExitSuccess then filter (not . T.null) (map T.strip (T.lines (T.pack out))) else [])

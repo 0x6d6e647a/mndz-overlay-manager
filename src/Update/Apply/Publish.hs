@@ -208,7 +208,7 @@ publishAndCommit env overlayRoot ctx gated = do
               hold HeldHalted published (applyUnitErrorMessage (ApplyPublishingHalted cause))
             CommitFailed err -> pure (ApplyHardFail key err True published)
             PushFailed err ->
-              pure (ApplyHardFail key (applyUnitErrorMessage (ApplyOverlayPushFailed overlayRoot err)) False False)
+              pure (ApplyHardFail key (applyUnitErrorMessage (ApplyOverlayPushFailed err)) False False)
 
 gateFailureText :: GateFailure -> Text
 gateFailureText failure = case gfReason failure of

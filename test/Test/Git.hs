@@ -91,6 +91,12 @@ tests =
           testCase "signing environment is not recorded" testSigningEnvNotRecorded
         ],
       testGroup
+        "Overlay upstream"
+        [ testCase "resolve and refuse invalid targets" testOverlayTargetResolution,
+          testCase "fetch fresh destination and classify divergence" testFreshOverlaySync,
+          testCase "bounded push, conflict, and escaped recovery" testBoundOverlayPush
+        ],
+      testGroup
         "Upstream sync"
         [ testCase "detached HEAD fails before health and fetch" testSyncDetached,
           testCase "no upstream fails before health and fetch" testSyncNoUpstream,
@@ -671,3 +677,147 @@ testSyncHealthFails = do
   assertTrue "health error" ("major_outage" `T.isInfixOf` err)
   reqs <- seen
   assertTrue "no fetch" ("fetch" `notElem` subcommands reqs)
+
+withOverlayUpstream :: (FilePath -> FilePath -> FilePath -> IO ()) -> IO ()
+withOverlayUpstream action =
+  withSystemTempDirectory "git-overlay" $ \tmp -> do
+    let root = tmp </> "overlay's checkout"
+        origin = tmp </> "origin.git"
+        upstream = tmp </> "upstream's repo.git"
+    createDirectoryIfMissing True root
+    initRepo root
+    gitAt root ["branch", "-M", "main"]
+    forM_ [origin, upstream] $ \remote -> gitAt root ["init", "--bare", remote]
+    gitAt root ["remote", "add", "origin", origin]
+    gitAt root ["remote", "add", "upstream", upstream]
+    gitAt root ["push", "origin", "HEAD:refs/heads/fork"]
+    gitAt root ["push", "-u", "upstream", "HEAD:refs/heads/stable"]
+    gitAt root ["push", "upstream", "HEAD:refs/heads/other"]
+    action root origin upstream
+
+gitAt :: FilePath -> [String] -> IO ()
+gitAt root args = callProcess "git" (["-C", root] <> args)
+
+gitOutput :: FilePath -> [String] -> IO T.Text
+gitOutput root args = do
+  (code, out, err) <- readProcessWithExitCode "git" (["-C", root] <> args) ""
+  assertEq ("git " <> unwords args <> ": " <> err) ExitSuccess code
+  pure (T.strip (T.pack out))
+
+testOverlayTargetResolution :: IO ()
+testOverlayTargetResolution = withOverlayUpstream $ \root origin upstream -> do
+  let resolve = Git.resolveOverlayTarget productionCommandRunner root
+      refuses reason = do
+        err <- assertLeft "overlay target refused" =<< resolve
+        assertTrue (T.unpack err) (reason `T.isInfixOf` err)
+  assertEq
+    "differently named branch on its upstream"
+    (Right (Git.OverlayTarget "refs/heads/main" "upstream" "refs/heads/stable" (T.pack upstream)))
+    =<< resolve
+  gitAt root ["config", "remote.upstream.pushurl", origin]
+  refuses "matching effective fetch and push URLs"
+  gitAt root ["config", "--add", "remote.upstream.pushurl", upstream]
+  refuses "exactly one effective push URL"
+  gitAt root ["config", "--unset-all", "remote.upstream.pushurl"]
+  gitAt root ["config", "remote.upstream.mirror", "true"]
+  refuses "remote.upstream.mirror"
+  gitAt root ["config", "--unset", "remote.upstream.mirror"]
+  gitAt root ["switch", "--detach"]
+  refuses "detached HEAD"
+  gitAt root ["switch", "main"]
+  gitAt root ["branch", "--unset-upstream"]
+  refuses "has no upstream"
+
+testFreshOverlaySync :: IO ()
+testFreshOverlaySync = withOverlayUpstream $ \root _ upstream -> do
+  let run = productionCommandRunner
+      tracking = "refs/remotes/upstream/stable"
+      dest = "refs/heads/stable"
+  target <- assertRight "resolved target" =<< Git.resolveOverlayTarget run root
+  let sync = Git.checkOverlaySync run (pure (Right ())) root target
+      state = assertRight "fresh overlay comparison" =<< sync
+  base <- gitOutput root ["rev-parse", "HEAD"]
+  assertEq "initial sync" SyncInSync =<< state
+  gitAt root ["commit", "--allow-empty", "-m", "local change"]
+  state >>= \case
+    SyncAhead "main" "upstream/stable" (1, [msg]) -> assertTrue "names local commit" ("local change" `T.isSuffixOf` msg)
+    other -> assertTrue (show other) False
+  gitAt root ["switch", "--detach", T.unpack base]
+  gitAt root ["commit", "--allow-empty", "-m", "upstream change"]
+  gitAt root ["push", upstream, "HEAD:" <> dest]
+  gitAt root ["config", "remote.upstream.fetch", "+refs/heads/other:refs/remotes/upstream/other"]
+  gitAt root ["update-ref", tracking, T.unpack base]
+  gitAt root ["switch", "main"]
+  state >>= \case
+    SyncDiverged "main" "upstream/stable" (1, [_]) (1, [msg]) -> assertTrue "names upstream commit" ("upstream change" `T.isSuffixOf` msg)
+    other -> assertTrue (show other) False
+  gitAt root ["reset", "--hard", T.unpack base]
+  state >>= \case
+    SyncBehind "main" "upstream/stable" (1, [_]) -> pure ()
+    other -> assertTrue (show other) False
+  gitAt upstream ["update-ref", "-d", dest]
+  assertEq "cached tracking ref still matches local branch" base =<< gitOutput root ["rev-parse", tracking]
+  err <- assertLeft "missing fresh destination" =<< sync
+  assertTrue "names the failed fetch" ("git fetch of upstream/stable failed" `T.isInfixOf` err)
+  assertEq "temporary fetch refs cleaned up" "" =<< gitOutput root ["for-each-ref", "refs/mndz-overlay-manager/"]
+
+testBoundOverlayPush :: IO ()
+testBoundOverlayPush = withOverlayUpstream $ \root origin upstream -> do
+  let run = productionCommandRunner
+      push = Git.pushOverlayCommit run root
+      refs dir = gitOutput dir ["for-each-ref", "--format=%(refname) %(objectname)"]
+      dest = "refs/heads/stable"
+  base <- gitOutput root ["rev-parse", "HEAD"]
+  originBefore <- refs origin
+  gitAt root ["remote", "set-url", "upstream", "overlay:stable"]
+  gitAt root ["config", "url." <> upstream <> ".insteadOf", "overlay:stable"]
+  gitAt root ["config", "url." <> origin <> ".insteadOf", upstream]
+  gitAt root ["config", "url." <> origin <> ".pushInsteadOf", upstream]
+  gitAt root ["config", "remote.pushDefault", "origin"]
+  gitAt root ["config", "branch.main.pushRemote", "origin"]
+  gitAt root ["config", "--add", "remote.upstream.push", "+refs/heads/main:refs/heads/stable"]
+  gitAt root ["config", "--add", "remote.upstream.push", "refs/heads/main:refs/heads/extra"]
+  gitAt root ["config", "push.followTags", "true"]
+  gitAt root ["config", "push.recurseSubmodules", "only"]
+  target <- assertRight "resolved rewritten target" =<< Git.resolveOverlayTarget run root
+  assertEq "one rewrite gives the checked endpoint" (T.pack upstream) (Git.otEndpoint target)
+  assertEq
+    "fetch uses the checked endpoint despite the second rewrite"
+    (Right SyncInSync)
+    =<< Git.checkOverlaySync run (pure (Right ())) root target
+  gitAt root ["commit", "--allow-empty", "-m", "unit"]
+  unit <- gitOutput root ["rev-parse", "HEAD"]
+  gitAt root ["tag", "-a", "reachable", "-m", "reachable"]
+  let signingKey = root </> "test-signing-key"
+  callProcess "ssh-keygen" ["-q", "-t", "ed25519", "-N", "", "-f", signingKey]
+  gitAt root ["-c", "gpg.format=ssh", "-c", "user.signingkey=" <> signingKey, "commit", "-S", "--allow-empty", "-m", "later signed local commit"]
+  gitAt root ["branch", T.unpack unit]
+  assertEq "only the captured commit is published" (Right ()) =<< push target unit
+  assertEq "origin is untouched" originBefore =<< refs origin
+  assertEq
+    "upstream only has its original refs"
+    ("refs/heads/other " <> base <> "\nrefs/heads/stable " <> unit)
+    =<< refs upstream
+  gitAt root ["switch", "--detach", T.unpack unit]
+  gitAt root ["commit", "--allow-empty", "-m", "upstream advance"]
+  advance <- gitOutput root ["rev-parse", "HEAD"]
+  gitAt upstream ["fetch", "--quiet", "--no-tags", root, T.unpack advance <> ":" <> dest]
+  gitAt root ["switch", "main"]
+  kept <- gitOutput root ["rev-parse", "HEAD"]
+  beforeReject <- refs upstream
+  err <- assertLeft "non-fast-forward must fail despite forced config" =<< push target kept
+  assertTrue "Git rejected the update" ("rejected" `T.isInfixOf` err)
+  assertEq "all upstream refs preserved" beforeReject =<< refs upstream
+  assertEq "all origin refs preserved" originBefore =<< refs origin
+  assertEq "unit commit kept locally" kept =<< gitOutput root ["rev-parse", "HEAD"]
+  keptObject <- gitOutput root ["cat-file", "commit", T.unpack kept]
+  assertTrue "kept commit is signed" ("gpgsig -----BEGIN SSH SIGNATURE-----" `T.isInfixOf` keptObject)
+  gitAt root ["commit", "--allow-empty", "-m", "local HEAD moves again"]
+  gitAt upstream ["update-ref", dest, T.unpack unit]
+  let recovery = Git.overlayRecoveryCommand root target kept
+  callProcess "sh" ["-c", T.unpack recovery]
+  assertEq
+    "escaped recovery publishes the kept commit alone"
+    ("refs/heads/other " <> base <> "\nrefs/heads/stable " <> kept)
+    =<< refs upstream
+  assertEq "recovery leaves origin untouched" originBefore =<< refs origin

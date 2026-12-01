@@ -151,7 +151,7 @@ import Update.Distfiles
 import Update.Gate (GateHandle, GateRequest (..), md5CacheDependencies, md5CacheEntryPath)
 import Update.Gate.Session (GateSessionCfg (..), UnitGateCfg (..), gateWaitSpan, runUnitGate, withGateSession)
 import Update.GentooTree (GentooTree, gentooTreeCommit, gentooTreePath, productionTreeEnv, releaseGentooTree, resolveGentooTree)
-import Update.Git (checkUpstreamSync, gitPushCurrentBranch, isGitWorkTree, productionGitOps)
+import Update.Git (checkOverlaySync, checkUpstreamSync, isGitWorkTree, productionGitOps, pushOverlayCommit, resolveOverlayTarget)
 import Update.GitHub
   ( GitHubLatch,
     fetchCommittedCargoLock,
@@ -615,7 +615,7 @@ runUpdate rt0 refresh pkgArgs excludeArgs noCompileCache = do
                           usdCommandRunner = run,
                           usdAssetsPathCfg = assetsPath cfg,
                           usdDistDir = distDir,
-                          usdOverlayRoot = overlayPath,
+                          usdOverlayRoot = overlayAbs,
                           usdSshOps = productionSshAgentOps (rtMetrics rt),
                           usdSshIdentity = sshIdentity cfg,
                           usdEbuildRunner = productionEbuildRunner tools distDir,
@@ -634,7 +634,9 @@ runUpdate rt0 refresh pkgArgs excludeArgs noCompileCache = do
                           usdGitHubLatch = latch,
                           usdGitOperationsHealth = productionGitOperationsHealth (rtMetrics rt),
                           usdUpstreamSync = checkUpstreamSync run (productionGitOperationsHealth (rtMetrics rt)),
-                          usdPushOverlay = gitPushCurrentBranch run,
+                          usdResolveOverlay = resolveOverlayTarget run,
+                          usdOverlaySync = checkOverlaySync run (productionGitOperationsHealth (rtMetrics rt)),
+                          usdPushOverlay = pushOverlayCommit run,
                           usdVerifyAsset = \prefix root key pv names -> do
                             mgr <- newMetricsManager (rtMetrics rt)
                             verifyUnitAssets

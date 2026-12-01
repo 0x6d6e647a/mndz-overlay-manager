@@ -60,6 +60,7 @@ import Test.Assert (assertEq, assertTrue)
 import Test.Support
   ( dualArchGoCeilings,
     mockEgencacheWriteMatching,
+    testOverlayTarget,
     writeMatchingCachesForPackage,
   )
 import Test.Tasty (TestTree, testGroup)
@@ -84,7 +85,7 @@ import Update.Deps.Plan (BunProbe, DepsPlanOps (..), minimumBunProbe)
 import Update.DiskSpace (DiskSpaceProbe (..), MaterializeClass (FullNpmBun), directoryTreeBytes, estimateNeedBytes, resolveTempRoot)
 import Update.Gate (GateConfig (..), GateFailure (..), GateHandle (..), GateRequest (..), GateResult (..), GateWait (..), md5CacheDependencies, md5CacheEntryPath, newGateScheduler, passThroughGate)
 import Update.Gate.Session (GateSessionCfg (..), withGateSession)
-import Update.Git (GitOps (..), UpstreamSync (..))
+import Update.Git (GitOps (..), OverlayTarget (..), UpstreamSync (..), overlayRecoveryCommand)
 import Update.GitHub (newGitHubLatch)
 import Update.GpgAgent
   ( GpgAgentOps (..),
@@ -142,7 +143,8 @@ integrationTests =
       testCase
         "jobs=1 bun-bin runs while ralph waits"
         testJobs1BunBinWhileRalphWaits,
-      testCase "one slot charges a failed push and stops consumer admission" testSingleSlotPushHalt,
+      testCase "one slot charges a failed push and stops consumer admission" (testSingleSlotPushHalt False),
+      testCase "Git Operations refusal holds the slot and stops publication" (testSingleSlotPushHalt True),
       testCase
         "t0 skip then re-plan; docker fail keeps bun-bin commit"
         testReplanDockerFailKeepsCommit,
@@ -179,12 +181,15 @@ integrationTests =
       testCase
         "GitMv-only work prepares SSH and syncs only the overlay"
         testGitMvOnlyPreparesSsh,
+      testCase "overlay target refusals precede SSH and signing" testOverlayTargetRefusesEarly,
+      testCase "overlay offer check uses the upstream endpoint" testOverlayUpstreamOffer,
+      testCase "overlay fetch failure precedes signing" testOverlayFetchRefusesEarly,
       testCase
         "nothing to do: no SSH, no sync fetch"
         testNothingToDoNoSshNoFetch,
       testCase
-        "overlay ahead of upstream fails before any mutation"
-        testOverlayAheadFailsBeforeMutation,
+        "overlay divergence fails before any mutation"
+        testOverlayDivergenceFailsBeforeMutation,
       testCase
         "assets work syncs the overlay and the assets worktree"
         testAssetsWorkSyncsBoth,
@@ -542,7 +547,9 @@ baseSpine overlay assets dist gitOps releaseOps jobs preflight = do
         usdGitHubLatch = latch,
         usdGitOperationsHealth = pure (Right ()),
         usdUpstreamSync = \_ -> pure (Right SyncInSync),
-        usdPushOverlay = \_ -> pure (Right ()),
+        usdResolveOverlay = \_ -> pure (Right testOverlayTarget),
+        usdOverlaySync = \_ _ -> pure (Right SyncInSync),
+        usdPushOverlay = \_ _ _ -> pure (Right ()),
         usdVerifyAsset = \_ _ _ _ _ -> pure (Right ()),
         usdWithGate = \_ _ k -> k passThroughGate (pure Nothing),
         usdGatePrereqs = pure (Right ()),
@@ -674,8 +681,8 @@ testJobs1BunBinWhileRalphWaits =
         exists <- doesFileExist (overlay </> "dev-lang" </> "bun-bin" </> "bun-bin-1.2.0.ebuild")
         assertTrue "bun-bin renamed while ralph waited" exists
 
-testSingleSlotPushHalt :: IO ()
-testSingleSlotPushHalt = withSystemTempDirectory "om-wave-push-halt" $ \tmp -> do
+testSingleSlotPushHalt :: Bool -> IO ()
+testSingleSlotPushHalt outage = withSystemTempDirectory "om-wave-push-halt" $ \tmp -> do
   let overlay = tmp </> "ov"
       assets = tmp </> "assets"
       dist = tmp </> "dist"
@@ -697,16 +704,25 @@ testSingleSlotPushHalt = withSystemTempDirectory "om-wave-push-halt" $ \tmp -> d
         signed <- readIORef committed
         when signed (void (tryPutMVar prepared ()))
         preflightOk cfg
-      push _ = do
+      message = if outage then "Git Operations major_outage" else "test upstream rejected push"
+      failPublication = do
         overlapping <- timeout 100000 (takeMVar prepared)
-        assertEq "the active push owns the only slot" Nothing overlapping
-        pure (Left "test upstream rejected push")
+        assertEq "the publication failure path owns the only slot" Nothing overlapping
+        pure (Left message)
+      health = if outage then failPublication else pure (Right ())
+      push _ target commit = do
+        assertTrue "health refusal blocks the push callback" (not outage)
+        assertEq "published target" testOverlayTarget target
+        assertEq "captured commit" "test-head" commit
+        failPublication
   deps <- baseSpine overlay assets dist git releaseRalphReuse 1 preflight
-  result <- timeout 5000000 (runUpdatePhases deps {usdPushOverlay = push} entries ebuilds entries)
+  result <- timeout 5000000 (runUpdatePhases deps {usdPushOverlay = push, usdGitOperationsHealth = health} entries ebuilds entries)
   case result of
     Just (Right res) -> do
       let failures = [(packageKeyText key, msg) | ApplyHardFail key msg _ _ <- usrOutcomes res]
-      assertTrue "provider reports its push failure" (any (\(key, msg) -> key == "dev-lang/bun-bin" && "test upstream rejected push" `T.isInfixOf` msg) failures)
+      assertTrue "provider reports its push failure" (any (\(key, msg) -> key == "dev-lang/bun-bin" && message `T.isInfixOf` msg) failures)
+      let recovery = overlayRecoveryCommand overlay testOverlayTarget "test-head"
+      assertTrue "push error includes bounded recovery" (any (T.isInfixOf recovery . snd) failures)
       assertTrue "consumer cannot publish" (any ((== "dev-util/ralph-tui") . fst) failures)
       assertTrue "consumer files preserved" =<< doesFileExist ralphPath
     _ -> assertFailure "single-slot run did not drain the failed push"
@@ -783,7 +799,9 @@ testSameRunBunThenRalph =
           committed <- readIORef providerCommitted
           when committed (void (tryPutMVar consumerPrepared ()))
           preflightOk cfg
-        push _ = do
+        push _ target commit = do
+          assertEq "published target" testOverlayTarget target
+          assertEq "captured commit" "test-head" commit
           n <- atomicModifyIORef' pushes (\v -> (v + 1, v))
           if n == 0
             then do
@@ -1208,7 +1226,8 @@ testGatePrereqsFail =
 
 -- | Records SSH push-URL checks and sync calls.
 data PublishTrace = PublishTrace
-  { ptPushUrls :: IORef [FilePath],
+  { ptTargets :: IORef [FilePath],
+    ptPushUrls :: IORef [FilePath],
     ptSyncs :: IORef [FilePath],
     ptFingerprints :: IORef Int
   }
@@ -1216,12 +1235,16 @@ data PublishTrace = PublishTrace
 tracedPublish :: PublishTrace -> (FilePath -> UpstreamSync) -> UpdateSpineDeps -> UpdateSpineDeps
 tracedPublish t state deps =
   deps
-    { usdGitPushUrl = \root -> do
+    { usdResolveOverlay = \root -> do
+        modifyIORef' (ptTargets t) (++ [root])
+        usdResolveOverlay deps root,
+      usdGitPushUrl = \root -> do
         modifyIORef' (ptPushUrls t) (++ [root])
         usdGitPushUrl deps root,
-      usdUpstreamSync = \dir -> do
-        modifyIORef' (ptSyncs t) (++ [dir])
-        pure (Right (state dir)),
+      usdUpstreamSync = sync,
+      usdOverlaySync = \dir target -> do
+        assertEq "synced target" testOverlayTarget target
+        sync dir,
       usdSshOps =
         (usdSshOps deps)
           { saoFingerprint = \p -> do
@@ -1229,9 +1252,13 @@ tracedPublish t state deps =
               saoFingerprint (usdSshOps deps) p
           }
     }
+  where
+    sync dir = do
+      modifyIORef' (ptSyncs t) (++ [dir])
+      pure (Right (state dir))
 
 newPublishTrace :: IO PublishTrace
-newPublishTrace = PublishTrace <$> newIORef [] <*> newIORef [] <*> newIORef 0
+newPublishTrace = PublishTrace <$> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef 0
 
 testGitMvOnlyPreparesSsh :: IO ()
 testGitMvOnlyPreparesSsh =
@@ -1252,11 +1279,88 @@ testGitMvOnlyPreparesSsh =
       Right res -> do
         assertTrue "bun-bin succeeded" (any (\case ApplySuccess k _ _ -> k == mkPackageKey "dev-lang" "bun-bin"; _ -> False) (usrOutcomes res))
         urls <- readIORef (ptPushUrls t)
-        assertEq "only the overlay push URL checked" [overlay] urls
+        assertEq "no assets URL lookup" [] urls
+        assertEq "resolved only the overlay target" [overlay] =<< readIORef (ptTargets t)
         fps <- readIORef (ptFingerprints t)
         assertTrue "SSH key prepared" (fps > 0)
         syncs <- readIORef (ptSyncs t)
         assertEq "only the overlay synced" [overlay] syncs
+
+-- Exercise preflight through the GitMv-only path, which cannot look up an
+-- assets push URL to explain an overlay offer check.
+testOverlayTargetRefusesEarly :: IO ()
+testOverlayTargetRefusesEarly =
+  withSystemTempDirectory "om-wave-invalid-upstream" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        dist = tmp </> "dist"
+    bunPath <- seedBunBin overlay "1.1.0"
+    createDirectoryIfMissing True dist
+    let ebuilds = [Ebuild "dev-lang" "bun-bin" "1.1.0" bunPath]
+        entries = groupNewest ebuilds
+    deps0 <- baseSpine overlay (tmp </> "assets") dist cleanGit releaseMissing 2 preflightOk
+    let deps =
+          deps0
+            { usdSshOps = sshOk {saoFileExists = \_ -> assertFailure "SSH setup after target refusal"},
+              usdPrepareSigning = \_ _ _ _ -> assertFailure "signing after target refusal"
+            }
+    forM_ ["detached HEAD", "no upstream", "split URLs", "multiple URLs", "mirror mode"] $ \reason -> do
+      result <- runUpdatePhases deps {usdResolveOverlay = \_ -> pure (Left reason)} entries ebuilds entries
+      assertEq "target error returned" (Left reason) result
+    assertTrue "original ebuild stays in place" =<< doesFileExist bunPath
+
+testOverlayUpstreamOffer :: IO ()
+testOverlayUpstreamOffer =
+  withSystemTempDirectory "om-wave-upstream-offer" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        dist = tmp </> "dist"
+    bunPath <- seedBunBin overlay "1.1.0"
+    createDirectoryIfMissing True dist
+    let ebuilds = [Ebuild "dev-lang" "bun-bin" "1.1.0" bunPath]
+        entries = groupNewest ebuilds
+    deps0 <- baseSpine overlay (tmp </> "assets") dist cleanGit releaseMissing 2 preflightOk
+    events <- newIORef ([] :: [String])
+    let deps =
+          deps0
+            { usdGitPushUrl = \_ -> assertFailure "GitMv-only work must not look up origin",
+              usdCommandRunner = \req -> do
+                case prMode req of
+                  ExecCmd "ssh" args -> modifyIORef' events (++ [unwords args])
+                  _ -> pure ()
+                offerMismatchRunner req,
+              usdSshOps = sshOk {saoListTokens = modifyIORef' events (++ ["agent"]) >> saoListTokens sshOk},
+              usdOverlaySync = \_ _ -> modifyIORef' events (++ ["sync"]) >> pure (Left "stop after preflight")
+            }
+        exercise url = runUpdatePhases deps {usdResolveOverlay = \_ -> pure (Right testOverlayTarget {otEndpoint = url})} entries ebuilds entries
+    assertEq "SSH reaches sync" (Left "overlay sync check failed: stop after preflight") =<< exercise "git@github.com:org/overlay.git"
+    assertEq "upstream SSH offer before readiness and fetch" ["-G -l git github.com", "agent", "sync"] =<< readIORef events
+    writeIORef events []
+    assertEq "web reaches sync" (Left "overlay sync check failed: stop after preflight") =<< exercise "https://github.com/org/overlay.git"
+    assertEq "web upstream skips the offer query" ["agent", "sync"] =<< readIORef events
+    writeIORef events []
+    exercise "git@git.example:org/overlay.git" >>= \case
+      Right res -> assertTrue "unsupported endpoint is named" (any (\case ApplyHardFail _ msg _ _ -> "git@git.example:org/overlay.git" `T.isInfixOf` msg; _ -> False) (usrOutcomes res))
+      Left err -> assertFailure (T.unpack err)
+    assertEq "unsupported endpoint stops before agent readiness or fetch" [] =<< readIORef events
+
+testOverlayFetchRefusesEarly :: IO ()
+testOverlayFetchRefusesEarly =
+  withSystemTempDirectory "om-wave-upstream-fetch" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        dist = tmp </> "dist"
+    bunPath <- seedBunBin overlay "1.1.0"
+    createDirectoryIfMissing True dist
+    let ebuilds = [Ebuild "dev-lang" "bun-bin" "1.1.0" bunPath]
+        entries = groupNewest ebuilds
+    deps0 <- baseSpine overlay (tmp </> "assets") dist cleanGit releaseMissing 2 preflightOk
+    let deps =
+          deps0
+            { usdOverlaySync = \_ _ -> pure (Left "couldn't find remote ref refs/heads/stable"),
+              usdPrepareSigning = \_ _ _ _ -> assertFailure "signing after failed fetch"
+            }
+    assertEq
+      "missing destination stops preflight"
+      (Left "overlay sync check failed: couldn't find remote ref refs/heads/stable")
+      =<< runUpdatePhases deps entries ebuilds entries
 
 testNothingToDoNoSshNoFetch :: IO ()
 testNothingToDoNoSshNoFetch =
@@ -1276,12 +1380,13 @@ testNothingToDoNoSshNoFetch =
     case result of
       Left err -> assertFailure $ "spine failed: " <> T.unpack err
       Right res -> assertTrue "no hard fail" (null [() | ApplyHardFail {} <- usrOutcomes res])
+    assertEq "no target lookup" [] =<< readIORef (ptTargets t)
     assertEq "no push URL check" [] =<< readIORef (ptPushUrls t)
     assertEq "no sync fetch" [] =<< readIORef (ptSyncs t)
     assertEq "no SSH key work" 0 =<< readIORef (ptFingerprints t)
 
-testOverlayAheadFailsBeforeMutation :: IO ()
-testOverlayAheadFailsBeforeMutation =
+testOverlayDivergenceFailsBeforeMutation :: IO ()
+testOverlayDivergenceFailsBeforeMutation =
   withSystemTempDirectory "om-wave-ahead" $ \tmp -> do
     let overlay = tmp </> "ov"
         assets = tmp </> "assets"
@@ -1295,13 +1400,20 @@ testOverlayAheadFailsBeforeMutation =
     commits <- newIORef (0 :: Int)
     deps0 <-
       baseSpine overlay assets dist cleanGit {goAddAndCommit = \_ _ _ -> modifyIORef' commits (+ 1) >> pure (Right ())} releaseMissing 2 preflightOk
-    let ahead = SyncAhead "main" "origin/main" (1, ["abc1234 hand-made change"])
-    result <- runUpdatePhases (tracedPublish t (const ahead) deps0) entries ebuilds entries
-    case result of
-      Left err -> do
-        assertTrue "says ahead" ("ahead of origin/main" `T.isInfixOf` err)
-        assertTrue "names the commit" ("abc1234 hand-made change" `T.isInfixOf` err)
-      Right res -> assertFailure ("expected a refusal, got " <> show (usrOutcomes res))
+    let local = (1, ["abc1234 hand-made change"])
+        remote = (1, ["def5678 upstream change"])
+        cases =
+          [ (SyncAhead "main" "upstream/stable" local, "ahead of upstream/stable", ["abc1234"]),
+            (SyncBehind "main" "upstream/stable" remote, "behind upstream/stable", ["def5678"]),
+            (SyncDiverged "main" "upstream/stable" local remote, "diverged from upstream/stable", ["abc1234", "def5678"])
+          ]
+    forM_ cases $ \(state, diagnostic, ids) -> do
+      result <- runUpdatePhases (tracedPublish t (const state) deps0) entries ebuilds entries
+      case result of
+        Left err -> do
+          assertTrue "names sync state" (diagnostic `T.isInfixOf` err)
+          forM_ ids $ \oid -> assertTrue "names the commit" (oid `T.isInfixOf` err)
+        Right res -> assertFailure ("expected a refusal, got " <> show (usrOutcomes res))
     stillOld <- doesFileExist bunPath
     assertTrue "ebuild not renamed" stillOld
     assertEq "no commit" 0 =<< readIORef commits
@@ -1328,7 +1440,8 @@ testAssetsWorkSyncsBoth =
     syncs <- readIORef (ptSyncs t)
     assertEq "overlay then assets" [overlay, assets] syncs
     urls <- readIORef (ptPushUrls t)
-    assertEq "both push URLs checked" [overlay, assets] urls
+    assertEq "assets URL looked up via origin" [assets] urls
+    assertEq "resolved only the overlay target" [overlay] =<< readIORef (ptTargets t)
     case result of
       Left err -> assertTrue "names the assets worktree" ("assets worktree branch main is behind" `T.isInfixOf` err)
       Right res -> assertFailure ("expected a refusal, got " <> show (usrOutcomes res))
@@ -2790,7 +2903,7 @@ testCargoLockPreflight =
               usdMaterializeDockerRunner = Just (const (noCall "materialize")),
               usdEbuildRunner = \_ _ _ -> noCall "Manifest",
               usdWithGate = \_ _ _ -> noCall "smoke",
-              usdPushOverlay = const (noCall "push"),
+              usdPushOverlay = \_ _ _ -> noCall "push",
               usdHeldRoot = held
             }
         classified = release {roGetReleaseByTag = \_ _ _ -> pure (Left "classified after provisional lock")}

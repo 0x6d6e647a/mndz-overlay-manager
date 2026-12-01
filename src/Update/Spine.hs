@@ -81,7 +81,7 @@ import Update.Distfiles (seedManagerDistfiles)
 import Update.EbuildEdit (isStorytoldCraftApp)
 import Update.Gate (GateHandle, passThroughGate)
 import Update.Gate.Staging (copyStagingFile)
-import Update.Git (GitOps (..), UpstreamSync, upstreamSyncError)
+import Update.Git (GitOps (..), OverlayTarget (..), UpstreamSync, upstreamSyncError)
 import Update.GitHub (GitHubLatch, gitHubAbortLog, parseGitHubOrigin, peekGitHubLatch)
 import Update.Go.Lanes (missingTargets)
 import Update.Go.Vendor (mkVendorOps, versionTag)
@@ -210,8 +210,9 @@ data UpdateSpineDeps = UpdateSpineDeps
     -- | Fetch a worktree's upstream (after the Git Operations check) and
     -- compare its current branch with it.
     usdUpstreamSync :: FilePath -> IO (Either Text UpstreamSync),
-    -- | Push the overlay's current branch to its upstream.
-    usdPushOverlay :: FilePath -> IO (Either Text ()),
+    usdResolveOverlay :: FilePath -> IO (Either Text OverlayTarget),
+    usdOverlaySync :: FilePath -> OverlayTarget -> IO (Either Text UpstreamSync),
+    usdPushOverlay :: FilePath -> OverlayTarget -> Text -> IO (Either Text ()),
     -- | Verify a unit's published assets at the URLs its ebuild names.
     usdVerifyAsset :: Text -> FilePath -> PackageKey -> Text -> [Text] -> IO (Either (Text, Text) ()),
     -- | Run mutate with the smoke gate for these packages with work, and a
@@ -665,7 +666,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks cache 
                               _ -> False
                           )
                           planResults'
-                      runMutate = termAsInterrupt $ do
+                      runMutate target = termAsInterrupt $ do
                         assetsLock <- newMVar ()
                         overlayLock <- newMVar ()
                         tempRun <- openRunRootWith (usdRunId deps)
@@ -689,10 +690,10 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks cache 
                                   False
                               ]
                           Right () ->
-                            mutateSigned assetsLock overlayLock tempRun
-                      mutateSigned assetsLock overlayLock tempRun = do
+                            mutateSigned target assetsLock overlayLock tempRun
+                      mutateSigned target assetsLock overlayLock tempRun = do
                         pool <- newReadyPool (pcMetrics pcfg) jobs
-                        let mutate = mutateGated pool assetsLock overlayLock tempRun
+                        let mutate = mutateGated target pool assetsLock overlayLock tempRun
                         if maySign
                           then
                             usdWithGate
@@ -701,7 +702,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks cache 
                               [k | PlanNeedsWork k _ <- planResults']
                               mutate
                           else mutate passThroughGate (pure Nothing)
-                      mutateGated pool assetsLock overlayLock tempRun gate gateStop = do
+                      mutateGated target pool assetsLock overlayLock tempRun gate gateStop = do
                         unless (null t0FullKeys) $
                           usdSweepMaterialize deps
                         mMatDocker <-
@@ -714,7 +715,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks cache 
                                   pure (Just (cfg, inner))
                         httpMgr <- newMetricsManager (pcMetrics pcfg)
                         inFlight <- newIORef Map.empty
-                        publishControl0 <- newPublishControl (usdPushOverlay deps) (usdVerifyAsset deps)
+                        publishControl0 <- newPublishControl target (usdPushOverlay deps) (usdVerifyAsset deps)
                         let publishControl =
                               publishControl0
                                 { pcStopStarting =
@@ -900,30 +901,33 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks cache 
                           eOutcomes <-
                             if maySign
                               then
-                                bracket
-                                  (openPublishSsh deps overlayRoot mAssetsRoot)
-                                  ( \case
-                                      Left _ -> pure ()
-                                      Right sess -> teardownSshSession (usdSshOps deps) sess
-                                  )
-                                  ( \case
-                                      Left err ->
-                                        pure . Right $
-                                          [ ApplyHardFail
-                                              (PackageKey "")
-                                              ("SSH agent setup failed: " <> err)
-                                              False
-                                              False
-                                          ]
-                                      Right _sess ->
-                                        syncPreflight deps overlayRoot mAssetsRoot >>= \case
-                                          Left err -> pure (Left err)
-                                          Right () ->
-                                            usdGatePrereqs deps >>= \case
+                                usdResolveOverlay deps overlayRoot >>= \case
+                                  Left err -> pure (Left err)
+                                  Right target ->
+                                    bracket
+                                      (openPublishSsh deps overlayRoot target mAssetsRoot)
+                                      ( \case
+                                          Left _ -> pure ()
+                                          Right sess -> teardownSshSession (usdSshOps deps) sess
+                                      )
+                                      ( \case
+                                          Left err ->
+                                            pure . Right $
+                                              [ ApplyHardFail
+                                                  (PackageKey "")
+                                                  ("SSH agent setup failed: " <> err)
+                                                  False
+                                                  False
+                                              ]
+                                          Right _sess ->
+                                            syncPreflight deps overlayRoot target mAssetsRoot >>= \case
                                               Left err -> pure (Left err)
-                                              Right () -> Right <$> runMutate
-                                  )
-                              else Right <$> runMutate
+                                              Right () ->
+                                                usdGatePrereqs deps >>= \case
+                                                  Left err -> pure (Left err)
+                                                  Right () -> Right <$> runMutate (Just target)
+                                      )
+                              else Right <$> runMutate Nothing
                           case eOutcomes of
                             Left err -> pure (Left err)
                             Right outcomes -> do
@@ -947,46 +951,43 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks cache 
 openPublishSsh ::
   UpdateSpineDeps ->
   FilePath ->
+  OverlayTarget ->
   Maybe FilePath ->
   IO (Either Text SshSession)
-openPublishSsh deps overlayRoot mAssetsRoot = do
+openPublishSsh deps overlayRoot target mAssetsRoot = do
   prepared <- prepareSshIdentity (usdSshOps deps) (usdSshIdentity deps)
   case prepared of
     Left err -> pure (Left err)
     Right path -> do
-      checked <- checkAll path (("overlay", overlayRoot) : [("assets", root) | Just root <- [mAssetsRoot]])
+      checked <- offer "overlay" overlayRoot path (otEndpoint target)
       case checked of
         Left err -> pure (Left err)
-        Right () -> ensureSshAgent (usdSshOps deps) path
+        Right () -> do
+          assets <- case mAssetsRoot of
+            Nothing -> pure (Right ())
+            Just root ->
+              usdGitPushUrl deps root >>= \case
+                Left err -> pure (Left err)
+                Right url -> offer "assets" root path url
+          case assets of
+            Left err -> pure (Left err)
+            Right () -> ensureSshAgent (usdSshOps deps) path
   where
-    checkAll _ [] = pure (Right ())
-    checkAll path ((label, root) : rest) = do
-      eUrl <- usdGitPushUrl deps root
-      offered <- case eUrl of
-        Left err -> pure (Left err)
-        Right url ->
-          guardSshIdentityOfferedFor
-            label
-            (usdCommandRunner deps)
-            (usdSshOps deps)
-            root
-            path
-            url
-      either (pure . Left) (const (checkAll path rest)) offered
+    offer label = guardSshIdentityOfferedFor label (usdCommandRunner deps) (usdSshOps deps)
 
 -- | The overlay, and the assets worktree when this run publishes assets,
 -- must each be in sync with its upstream.
-syncPreflight :: UpdateSpineDeps -> FilePath -> Maybe FilePath -> IO (Either Text ())
-syncPreflight deps overlayRoot mAssetsRoot =
-  go (("overlay", overlayRoot) : [("assets worktree", root) | Just root <- [mAssetsRoot]])
+syncPreflight :: UpdateSpineDeps -> FilePath -> OverlayTarget -> Maybe FilePath -> IO (Either Text ())
+syncPreflight deps overlayRoot target mAssetsRoot = do
+  overlay <- check "overlay" overlayRoot (usdOverlaySync deps overlayRoot target)
+  case (overlay, mAssetsRoot) of
+    (Right (), Just dir) -> check "assets worktree" dir (usdUpstreamSync deps dir)
+    _ -> pure overlay
   where
-    go [] = pure (Right ())
-    go ((label, dir) : rest) =
-      usdUpstreamSync deps dir >>= \case
+    check label dir sync =
+      sync >>= \case
         Left err -> pure (Left (label <> " sync check failed: " <> err))
-        Right state -> case upstreamSyncError label dir state of
-          Just err -> pure (Left err)
-          Nothing -> go rest
+        Right state -> pure (maybe (Right ()) Left (upstreamSyncError label dir state))
 
 -- | While mutating, SIGTERM interrupts this thread like Ctrl-C, so units in
 -- flight are held before the program exits.

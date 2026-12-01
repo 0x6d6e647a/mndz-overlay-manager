@@ -176,8 +176,8 @@ When `update` will `git push` assets over SSH to host `github.com`, and git's SS
 
 #### Scenario: Update without an assets push does not query
 
-- **WHEN** the operator runs `update` only for packages that will not `git push` the assets repository
-- **THEN** the program does not run `ssh -G`
+- **WHEN** the operator runs `update` without publishing assets
+- **THEN** the program does not run `ssh -G` for the assets worktree
 
 ### Requirement: IdentitiesOnly mismatch fails before a prompt
 
@@ -277,3 +277,17 @@ When `ssh -G` fails, the program SHALL hard-fail before a passphrase prompt and 
 - **AND** the only offered identity path cannot be fingerprinted
 - **THEN** the program hard-fails before a passphrase prompt
 - **AND** the error includes that path
+
+### Requirement: Overlay offer checks use the resolved push URL
+
+For overlay publication, the GitHub SSH offer query and its pre-prompt checks SHALL apply to the resolved upstream push URL. A resolved GitHub web URL SHALL skip the SSH offer query for that endpoint.
+
+#### Scenario: Overlay tracks a non-origin SSH remote
+
+- **WHEN** the resolved overlay push URL is `git@github.com:org/overlay.git` and `origin` points elsewhere
+- **THEN** the overlay offer check uses the resolved URL and queries host `github.com` as user `git` before any passphrase prompt
+
+#### Scenario: Resolved overlay endpoint uses HTTPS
+
+- **WHEN** the resolved overlay push URL uses HTTPS and the overlay's `origin` uses SSH
+- **THEN** the overlay does not run an SSH offer query

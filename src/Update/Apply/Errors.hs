@@ -53,7 +53,7 @@ data ApplyUnitError
   | -- | Published asset verification: the URL and the mismatch.
     ApplyVerifyFailed Text Text
   | -- | Overlay push failed after the commit: overlay root and git's error.
-    ApplyOverlayPushFailed FilePath Text
+    ApplyOverlayPushFailed Text
   | -- | Publishing halted before this unit; names the failed push.
     ApplyPublishingHalted Text
   deriving (Eq, Show)
@@ -84,12 +84,9 @@ applyUnitErrorMessage = \case
   ApplyGateFailed detail -> "smoke gate failed: " <> detail
   ApplyVerifyFailed url why ->
     "published asset verification failed for " <> url <> ": " <> why
-  ApplyOverlayPushFailed overlay err ->
+  ApplyOverlayPushFailed err ->
     "overlay push failed (the commit is kept; publishing halted for this run): "
       <> err
-      <> "; push it with: git -C "
-      <> T.pack overlay
-      <> " push"
   ApplyPublishingHalted cause ->
     "publishing halted because " <> cause <> "; this unit was not published or committed"
 

@@ -4,6 +4,7 @@
 module Test.Support
   ( dualArchGoCeilings,
     mkTestApplyEnv,
+    testOverlayTarget,
     writeMatchingCacheFile,
     writeMatchingCachesForPackage,
     mockEgencacheWriteMatching,
@@ -150,7 +151,7 @@ import Update.EbuildEdit
 import Update.Engines (parseEnginesMinimum)
 import Update.Gate (passThroughGate)
 import Update.Gate.Staging (copyStagingFile)
-import Update.Git (GitOps (..))
+import Update.Git (GitOps (..), OverlayTarget (..))
 import Update.GitHub (stripAndParse)
 import Update.Go.Lanes
   ( GapLine (..),
@@ -316,7 +317,7 @@ mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLo
   (cache, _) <- openCheckCache CacheDisabled False "/tmp"
   compressSlot <- newPackSlot
   inFlight <- newIORef Map.empty
-  publish <- newPublishControl (\_ -> pure (Right ())) (\_ _ _ _ _ -> pure (Right ()))
+  publish <- newPublishControl (Just testOverlayTarget) (\_ _ _ -> pure (Right ())) (\_ _ _ _ _ -> pure (Right ()))
   pure
     ApplyEnv
       { aeFetcher = \_ -> pure (Left "unused"),
@@ -423,3 +424,6 @@ unusedReleaseOps =
       roDownloadAsset = \_ _ -> pure (Left "unused"),
       roCreateReleaseWithAssets = \_ _ -> pure (Left (ReleaseCreateFailed "unused"))
     }
+
+testOverlayTarget :: OverlayTarget
+testOverlayTarget = OverlayTarget "refs/heads/main" "upstream" "refs/heads/stable" "https://github.com/org/overlay.git"

@@ -22,7 +22,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Metrics.Core (captureSpanContext, trySync)
 import Update.Apply.Env (ApplyEnv (..), PublishControl (..))
-import Update.Git (GitOps (..))
+import Update.Git (GitOps (..), overlayRecoveryCommand)
 import Update.Md5Cache (runPackageEgencache)
 import Update.Types (PackageKey (..), packageKeyText)
 
@@ -53,8 +53,8 @@ data CommitOutcome
   deriving (Eq, Show)
 
 -- | Under the overlay lock: refuse when publishing halted, create the
--- signed commit, apply the Git Operations check, and push the overlay's
--- current branch. A failed push sets the halt flag. Commit order and push
+-- signed commit, apply the Git Operations check, and push that commit to the
+-- checked target. A failed push sets the halt flag. Commit order and push
 -- order are therefore the same.
 commitAndPushOverlay ::
   ApplyEnv ->
@@ -67,31 +67,38 @@ commitAndPushOverlay env overlayRoot key paths msg =
   pcWithRepoLock (aePublish env) (aeOverlayLock env) $ do
     let publish = aePublish env
     halted <- readIORef (pcHalted publish)
-    case halted of
-      Just cause -> pure (CommitHalted cause)
-      Nothing -> mask $ \restore -> do
+    case (halted, pcOverlayTarget publish) of
+      (Just cause, _) -> pure (CommitHalted cause)
+      (Nothing, Nothing) -> pure (CommitFailed "overlay publication target is missing")
+      (Nothing, Just target) -> mask $ \restore -> do
         committed <- restore (goAddAndCommit (aeGitOps env) overlayRoot paths msg)
         case committed of
           Left err -> pure (CommitFailed err)
           Right () -> do
             atomicModifyIORef' (aeInFlight env) (\units -> (Map.delete key units, ()))
-            inherit <- captureSpanContext (mhMetrics (aeMulti env))
-            -- The push inherits the commit's execution slot and overlay lock.
-            -- The submitting thread only signals readiness and joins its worker.
-            withAsync (restore (inherit push)) $ \worker -> do
-              pcCommitted publish key
-              restore (wait worker)
+            captured <- trySync (goRevParseHead (aeGitOps env) overlayRoot)
+            case either (Left . T.pack . show) id captured of
+              Left err -> halt ("could not capture the signed commit: " <> err)
+              Right commit -> do
+                inherit <- captureSpanContext (mhMetrics (aeMulti env))
+                -- The push inherits the commit's execution slot and overlay lock.
+                -- The submitting thread only signals readiness and joins its worker.
+                withAsync (restore (inherit (push target commit))) $ \worker -> do
+                  pcCommitted publish key
+                  restore (wait worker)
   where
-    push = do
+    halt err = do
+      writeIORef (pcHalted (aePublish env)) (Just ("the overlay push of \"" <> msg <> "\" failed: " <> err))
+      pure (PushFailed err)
+
+    push target commit = do
       mhStatus (aeMulti env) key pushingOverlayStatus
       result <- trySync $ do
         health <- aeGitOperationsHealth env
-        either (pure . Left) (const (pcPushOverlay (aePublish env) overlayRoot)) health
+        either (pure . Left) (const (pcPushOverlay (aePublish env) overlayRoot target commit)) health
       case either (Left . T.pack . show) id result of
         Right () -> pure Committed
-        Left err -> do
-          writeIORef (pcHalted (aePublish env)) (Just ("the overlay push of \"" <> msg <> "\" failed: " <> err))
-          pure (PushFailed err)
+        Left err -> halt (err <> "; push it with: " <> overlayRecoveryCommand overlayRoot target commit)
 
 -- | Package-scoped @egencache@ under the overlay lock (no commit).
 -- Returns unit paths plus md5-cache pathspecs.
