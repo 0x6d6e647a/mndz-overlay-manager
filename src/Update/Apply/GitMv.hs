@@ -56,6 +56,7 @@ import Update.CheckCache
     storeLatest,
   )
 import Update.EbuildEdit (replaceQuotedAssignment, setSlotField)
+import Update.Gate (GateIdentity (..))
 import Update.Git (GitOps (..), relativeOverlayPath)
 import Update.Http (resolveGrokBotCommit)
 import Update.Md5Cache (inspectPackageCache)
@@ -91,7 +92,8 @@ pendingCtx :: PendingGitMvCommit -> UnitCtx
 pendingCtx pending =
   UnitCtx
     { ucKey = pgcKey pending,
-      ucPv = pgcPv pending,
+      ucIdentity = GatePV (pgcPv pending),
+      ucBaseHead = Nothing,
       ucPaths = pgcPaths pending,
       ucMessage = pgcMessage pending,
       ucLines = pgcLines pending,

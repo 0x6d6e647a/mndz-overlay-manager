@@ -197,3 +197,12 @@ Standalone gencache and package-scoped update cache regeneration SHALL forward r
 
 - **WHEN** `--jobs 4 gencache` selects several packages
 - **THEN** each generator invocation gets `--jobs 4`
+
+### Requirement: Prune cache is part of the gated candidate
+
+A prune unit SHALL regenerate package md5-cache after deletion and Manifest preparation and before its smoke gate. Its candidate SHALL include the affected cache additions, updates, and deletions together with the prune paths.
+
+#### Scenario: Obsolete cache entry
+
+- **WHEN** prune deletes an obsolete ebuild and its cache entry
+- **THEN** the smoke candidate and any resulting signed commit both omit that entry

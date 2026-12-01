@@ -20,7 +20,7 @@ where
 
 import CLI.Progress (MultiHandle (..))
 import Control.Applicative ((<|>))
-import Control.Monad (when)
+import Control.Monad (unless, when)
 import Data.Containers.ListUtils (nubOrd)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (isSuffixOf, sortOn)
@@ -56,7 +56,7 @@ import Update.Adequacy
     plannedRuntimeReq,
     requiredAssetBasenames,
   )
-import Update.Apply.Commit (CommitOutcome (..), commitAndPushOverlay, egencacheUnitPaths, pruneCommitMessage)
+import Update.Apply.Commit (egencacheUnitPaths, pruneCommitMessage)
 import Update.Apply.Env (ApplyEnv (..), PublishControl (..))
 import Update.Apply.Errors
   ( ApplyUnitError (..),
@@ -65,7 +65,7 @@ import Update.Apply.Errors
   )
 import Update.Apply.GitMv (requirePackageMd5Cache)
 import Update.Apply.OverlayWrite (CodexV8Overlay (..), findTemplate, overlayAfterAssets)
-import Update.Apply.Publish (AfterGateStop (..), UnitTail (..), publicationStages)
+import Update.Apply.Publish (AfterGateStop (..), UnitCtx (..), UnitTail (..), finishUnit, holdForStop, noPublish, publicationStages)
 import Update.Assets.Hash (FileDigests (..), hashFile, writeSidecars)
 import Update.Assets.Layout
   ( SidecarPaths (..),
@@ -148,6 +148,7 @@ import Update.EbuildEdit
     writeVersionForPlannedPV,
   )
 import Update.Gastown.Gates (isGastownKey)
+import Update.Gate (GateIdentity (..))
 import Update.Git (GitOps (..), relativeOverlayPath)
 import Update.Go.Lanes
   ( GapLine (..),
@@ -177,7 +178,8 @@ import Update.Go.Vendor
     versionTag,
   )
 import Update.Hardcoded (isStorytoldCraftApp, lookupLaneArches)
-import Update.Held (ReleaseRecord (..))
+import Update.Held (HeldReason (..), ReleaseRecord (..))
+import Update.Md5Cache (listPackageMd5CacheRelPaths)
 import Update.Npm.Cache
   ( NpmCacheProgress (..),
     buildNpmDepsTarball,
@@ -704,13 +706,24 @@ materializeDepsPlan env overlayRoot entry src eco plan localPVs contentFix force
   if not (null failures)
     then pure (successes <> failures)
     else do
-      pruneResult <- pruneExtras env overlayRoot entry plan
+      baseResult <- goRevParseHead (aeGitOps env) overlayRoot
+      let pruneCtx paths = UnitCtx key GatePrune (either (const Nothing) Just baseResult) paths (pruneCommitMessage key) (gapSuccessLines localPVs needPVs plan) (noPublish (depsTechniqueText eco) Nothing)
+          clearPrune = atomicModifyIORef' (aeInFlight env) (\units -> (Map.delete key units, ()))
+          registerPrune paths initialCache =
+            atomicModifyIORef' (aeInFlight env) $ \units ->
+              let hold = do
+                    currentCache <- case splitPackageKey key of
+                      Nothing -> pure []
+                      Just (cat, pn) -> listPackageMd5CacheRelPaths overlayRoot cat pn
+                    holdForStop env (pruneCtx (nubOrd (paths <> initialCache <> currentCache))) HeldInterrupted "update was interrupted"
+               in (Map.insert key hold units, ())
+      pruneResult <- case baseResult of
+        Left err -> pure (Left err)
+        Right _ -> pruneExtras env overlayRoot entry plan registerPrune
       case pruneResult of
-        Left err ->
-          pure
-            ( successes
-                <> [ApplyHardFail key err True False]
-            )
+        Left err -> do
+          clearPrune
+          pure (successes <> [ApplyHardFail key err True False])
         Right extraPaths
           | null extraPaths ->
               pure $
@@ -719,25 +732,15 @@ materializeDepsPlan env overlayRoot entry src eco plan localPVs contentFix force
                   else successes
           | otherwise -> do
               ePaths <- egencacheUnitPaths env overlayRoot key extraPaths
-              committed <- case ePaths of
-                Left err -> pure (Left (ApplyHardFail key err True False))
-                Right paths ->
-                  commitAndPushOverlay env overlayRoot key paths Nothing (pruneCommitMessage key) >>= \case
-                    Committed -> pure (Right paths)
-                    CommitHalted cause ->
-                      pure (Left (applyUnitHardFail key (ApplyPublishingHalted cause) True False))
-                    CommitRejected err dirty -> pure (Left (ApplyHardFail key err dirty False))
-                    CommitFailed err -> pure (Left (ApplyHardFail key err True False))
-                    CommitIndexFailed err -> pure (Left (ApplyHardFail key ("overlay commit was pushed but index reconciliation failed: " <> err) False False))
-                    PushFailed err ->
-                      pure (Left (applyUnitHardFail key (ApplyOverlayPushFailed err) False False))
-              pure $ case committed of
-                Left failed -> successes <> [failed]
-                Right paths
-                  | null successes ->
-                      let lines_ = gapSuccessLines localPVs needPVs plan
-                       in [ApplySuccess key lines_ paths]
-                  | otherwise -> successes
+              case ePaths of
+                Left err -> do
+                  clearPrune
+                  pure (successes <> [ApplyHardFail key err True False])
+                Right paths -> do
+                  outcome <- finishUnit env overlayRoot (pruneCtx paths)
+                  pure $ case outcome of
+                    ApplySuccess {} | not (null successes) -> successes
+                    _ -> successes <> [outcome]
   where
     materializeUntilFail _ [] = pure []
     materializeUntilFail stepsDoneRef remaining@(pe : rest) = do
@@ -863,8 +866,9 @@ pruneExtras ::
   FilePath ->
   PackageEntry ->
   RuntimeLanePlan ->
+  ([FilePath] -> [FilePath] -> IO ()) ->
   IO (Either Text [FilePath])
-pruneExtras env overlayRoot entry plan = do
+pruneExtras env overlayRoot entry plan registerPrune = do
   let pkgDir = takeDirectory (pePath entry)
       pn = pePN entry
       key = peKey entry
@@ -886,15 +890,21 @@ pruneExtras env overlayRoot entry plan = do
                   not (isLivePackageVersion v),
                   v `notElem` keep
                 ]
+          cachePaths <- case splitPackageKey key of
+            Nothing -> pure []
+            Just (cat, pkg) -> listPackageMd5CacheRelPaths overlayRoot cat pkg
           dirty <- case (aeGitOps env, extras) of
             (CandidateGitOps {goPathsDirty = check}, _ : _) -> do
               paths <- mapM (relativeOverlayPath overlayRoot) ((pkgDir </> "Manifest") : extras)
-              check overlayRoot paths
+              check overlayRoot (paths <> cachePaths)
             _ -> pure (Right False)
           case dirty of
             Left err -> pure (Left err)
             Right True -> pure (Left "prune paths contain pre-existing overlay changes")
             Right False -> do
+              unless (null extras) $ do
+                paths <- mapM (relativeOverlayPath overlayRoot) ((pkgDir </> "Manifest") : extras)
+                registerPrune paths cachePaths
               mapM_ (removeEbuild tree) extras
               let keptNames =
                     [ n

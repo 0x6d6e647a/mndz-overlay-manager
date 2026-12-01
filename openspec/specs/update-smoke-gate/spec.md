@@ -27,16 +27,7 @@ Each `update` unit that needs work, whether `GitMvAndManifest` or `DepsAndAssets
 
 ### Requirement: Gate order within a unit
 
-For each unit the order SHALL be:
-
-1. Build all full-path distfiles and seed them into the manager distfile directory, obtain the required published assets for reuse, or rename the ebuild for GitMv.
-2. Write the ebuild as applicable, run `ebuild … manifest`, check the Manifest digests against the local inputs for the managed assets, and run package `egencache`.
-3. Run the smoke gate with the per-unit overlay snapshot. Stage all distfiles the unit will publish. Reuse gates use the existing release.
-4. For the full path, publish assets and then verify the published downloads as specified by `assets-publish`.
-5. Create the signed overlay commit.
-6. Push the overlay as specified by `overlay-push`.
-
-A unit SHALL NOT reach a later step after an earlier one failed.
+A PV unit SHALL run in this order: prepare inputs (build and seed distfiles, obtain published assets for reuse, or rename for GitMv); write the ebuild, run `ebuild … manifest`, check Manifest digests against local inputs, and run package `egencache`; run the smoke gate on the per-unit snapshot, staging distfiles to publish; publish and verify assets (full path, per `assets-publish`); create the signed commit; push (per `overlay-push`). A PV unit SHALL NOT reach a later step after an earlier one failed.
 
 #### Scenario: Manifest precedes publish
 
@@ -50,7 +41,7 @@ A unit SHALL NOT reach a later step after an earlier one failed.
 
 ### Requirement: Gate runs are the new PV per lane ceiling
 
-A gate SHALL consist of the smoke runs that the `smoke` command would plan for the unit's PV alone. That is one run per distinct lane ceiling the PV serves, or one run when it serves no lane, with the checks of the package's smoke definition. Other on-disk versions SHALL NOT be run. The gate passes only when every one of its runs passes.
+A PV unit's gate SHALL consist of the smoke runs that the `smoke` command would plan for the unit's PV alone. That is one run per distinct lane ceiling the PV serves, or one run when it serves no lane, with the checks of the package's smoke definition. Other on-disk versions SHALL NOT be run for a PV unit. The gate passes only when every one of its runs passes.
 
 #### Scenario: Two lane ceilings
 
@@ -59,7 +50,7 @@ A gate SHALL consist of the smoke runs that the `smoke` command would plan for t
 
 #### Scenario: Older versions are not run
 
-- **WHEN** `dev-util/beads-1.0.4` is also on disk
+- **WHEN** a PV unit is gated and `dev-util/beads-1.0.4` is also on disk
 - **THEN** the gate does not run `1.0.4`
 
 ### Requirement: Gate runs see HEAD plus the unit's own changes
@@ -142,7 +133,7 @@ For a URL under the configured assets repository's release download prefix, if i
 
 ### Requirement: Gates wait for overlay dependencies updated in the same run
 
-A unit's gate SHALL wait while any other package that is selected in this run, still has work in progress, and is named by an atom in the `DEPEND`, `BDEPEND`, `RDEPEND`, `IDEPEND`, or `PDEPEND` of the unit's rewritten ebuild. Work in progress means not yet committed, failed, held, or soft-skipped. Only the gate waits; earlier steps SHALL NOT. A waiting unit SHALL NOT hold a package job slot.
+A PV unit's gate SHALL wait while any other package that is selected in this run, still has work in progress, and is named by an atom in the `DEPEND`, `BDEPEND`, `RDEPEND`, `IDEPEND`, or `PDEPEND` of the unit's rewritten ebuild. A prune unit's dependencies are specified by its own requirement. Work in progress means not yet committed, failed, held, or soft-skipped. Only the gate waits; earlier steps SHALL NOT. A waiting unit SHALL NOT hold a package job slot.
 
 #### Scenario: Dependent waits at its gate
 
@@ -187,7 +178,7 @@ When gate waits between units form a cycle, every unit in the cycle SHALL hard-f
 
 ### Requirement: Ebuild not keyworded for the host fails the gate
 
-When the unit's PV would be skipped by `smoke` because its `KEYWORDS` lack the host architecture, the gate SHALL fail. The message SHALL name the missing keyword.
+When a PV unit's PV would be skipped by `smoke` because its `KEYWORDS` lack the host architecture, the gate SHALL fail. The message SHALL name the missing keyword.
 
 #### Scenario: amd64-only package on arm64
 
@@ -211,7 +202,7 @@ A failed gated run SHALL NOT be retried in the same `update` command, including 
 
 ### Requirement: Gate prerequisites are set up only when work exists
 
-When at least one unit needs work, `update` SHALL verify the smoke prerequisites before any overlay mutation or materialize `docker build`. These are Docker 28.0 or newer and the containerd image store. Failure SHALL exit with status `1` naming what is missing. When no unit needs work, `update` SHALL NOT check them, build the smoke image, or take a tree snapshot.
+When at least one unit needs work, including a prune-only unit, `update` SHALL verify the smoke prerequisites before any overlay mutation or materialize `docker build`. These are Docker 28.0 or newer and the containerd image store. Failure SHALL exit with status `1` naming what is missing. When no unit needs work, `update` SHALL NOT check them, build the smoke image, or take a tree snapshot.
 
 #### Scenario: Old engine with work
 
@@ -225,7 +216,7 @@ When at least one unit needs work, `update` SHALL verify the smoke prerequisites
 
 ### Requirement: Smoke image, snapshot, and probe are ready before the first gate
 
-When at least one unit needs work, `update` SHALL ensure the smoke image, take one tree snapshot for the command, and run the sandbox probe, as specified by `smoke-image` and `smoke-environment`. This MAY overlap materialize image ensure and phase-1 work, and SHALL complete before the first gated run. On failure, units not yet started SHALL NOT start. Units already in progress SHALL hard-fail.
+When at least one unit needs work, including a prune-only unit, `update` SHALL ensure the smoke image, take one tree snapshot for the command, and run the sandbox probe, as specified by `smoke-image` and `smoke-environment`. This MAY overlap materialize image ensure and phase-1 work, and SHALL complete before the first gated run. On failure, units not yet started SHALL NOT start. Units already in progress SHALL hard-fail.
 
 #### Scenario: Probe fails mid-run
 
@@ -294,3 +285,46 @@ Independent gates SHALL be eligible concurrently within the command’s slots. A
 
 - **WHEN** two slots are free and unrelated packages reach their gates
 - **THEN** both can test concurrently, each against its own snapshot; at one slot only one can run
+
+### Requirement: Prune gates test the retained candidate package
+
+A prune unit SHALL gate its candidate after Manifest and package cache regeneration, before signing. It SHALL plan every retained non-live PV of the pruned package from that candidate using standalone smoke host and lane rules. Each host-runnable planned run SHALL pass; planning failures SHALL fail the gate. Host-keyword skips SHALL be recorded, and zero host-runnable PVs SHALL fail the gate naming the host keyword.
+
+#### Scenario: Exact pin and two ceilings
+
+- **WHEN** a candidate retains an older PV for an exact pin and a newer PV serving two distinct host ceilings
+- **THEN** the older PV receives its standalone smoke fallback run and the newer PV runs once per distinct ceiling
+- **AND** every runnable run must pass before the prune commit
+
+#### Scenario: No runnable retained PV
+
+- **WHEN** every retained non-live PV lacks the host keyword
+- **THEN** the prune gate fails naming the host keyword and the prune unit is held
+
+#### Scenario: Runtime floor exceeds host ceilings
+
+- **WHEN** a retained host-keyworded PV cannot be planned because its floor exceeds every host ceiling
+- **THEN** the prune gate fails without treating that PV as a keyword skip
+
+### Requirement: Prune gates wait for retained dependencies
+
+A prune gate SHALL wait on the union of selected in-progress overlay dependencies of its retained PVs being gated, under the existing gate wait, cycle, and execution-slot rules. The gate SHALL refresh and validate the candidate after waiting and use that candidate for all runs.
+
+#### Scenario: Different retained dependencies
+
+- **WHEN** two retained PVs depend respectively on selected packages A and B that are still in progress
+- **THEN** the prune gate waits for both outcomes without holding a package execution slot
+
+### Requirement: Prune gate uses the exact deletion candidate
+
+Every prune run SHALL use the same read-only candidate tree of committed parent plus the prune unit's exact ebuild, Manifest, and cache changes, including deletions. Unrelated worktree and index changes SHALL be excluded. Existing closure and stale-gate rules SHALL apply before signing. Prune SHALL stage and publish no assets.
+
+#### Scenario: Concurrent work is excluded
+
+- **WHEN** another package has uncommitted edits during a prune gate
+- **THEN** the gate sees that package at the committed parent and sees the prune deletions
+
+#### Scenario: HEAD changes after the gate
+
+- **WHEN** the latest closure-valid candidate differs from the gated tree before signing
+- **THEN** the prune is deferred without signing or automatically rerunning smoke

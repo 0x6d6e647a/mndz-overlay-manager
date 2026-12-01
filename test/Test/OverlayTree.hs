@@ -191,6 +191,8 @@ nonEbuildAllowlist =
     "src/Update/DiskSpace.hs",
     "src/Update/Distfiles.hs",
     "src/Update/Gastown/Gates.hs",
+    -- Reads md5-cache entries from a gate's private candidate snapshot.
+    "src/Update/Gate/Session.hs",
     -- Private snapshot and staging directories.
     "src/Update/Gate/Snapshot.hs",
     "src/Update/Gate/Staging.hs",

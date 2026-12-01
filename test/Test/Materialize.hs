@@ -7,10 +7,11 @@ module Test.Materialize (unitTests, integrationTests) where
 import CLI.Jobs (newWorkBudget)
 import CLI.Progress (MultiHandle (..))
 import Control.Concurrent.MVar (modifyMVar_, newMVar)
-import Control.Monad (when)
+import Control.Monad (void, when)
 import Data.ByteString qualified as BS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isPrefixOf)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Set qualified as Set
 import Data.Text qualified as T
@@ -75,13 +76,13 @@ import Update.Cargo.Crates (CargoOps (..))
 import Update.Cargo.Msrv (CargoTomlFetch (..))
 import Update.Check (PackageEntry (..))
 import Update.Deps.Plan (BunProbe (..), DepsPlanOps (..), minimumBunProbe)
-import Update.Gate (GateFailure (..), GateHandle (..), GateRequest (..), GateResult (..), passThroughGate)
+import Update.Gate (GateFailure (..), GateHandle (..), GateIdentity (..), GateRequest (..), GateResult (..), passThroughGate)
 import Update.Git (GitOps (..), OverlayCandidate (..))
 import Update.Go.Lanes (PlannedEbuild (..))
 import Update.Go.ModFetch (GoModKey (..))
 import Update.Go.Plan (PlanOps (..))
 import Update.Go.Vendor (VendorOps (..))
-import Update.Held (HeldReason (..), ReleaseRecord (..))
+import Update.Held (GateRunRecord (..), HeldReason (..), ReleaseRecord (..))
 import Update.Npm.Cache (NpmCacheOps (..))
 import Update.Process (productionCommandRunner)
 import Update.Runtime.Ceilings (RuntimeCeilings (..))
@@ -145,6 +146,11 @@ integrationTests =
       testCase "consumer-first prune can remove the last unpinned provider version" (testMaterializePruneKeepsExactPin ConsumerFirst),
       testCase "failed consumer leaves the committed pin in force" (testMaterializePruneKeepsExactPin ConsumerFailed),
       testCase "held consumer leaves the committed pin in force" (testMaterializePruneKeepsExactPin ConsumerHeld),
+      testCase "interrupt during prune preparation holds the deletion" testMaterializePruneInterrupt,
+      testCase "prune gates a separate deletion candidate after the PV commit" (testMaterializePruneGate PruneGatePasses),
+      testCase "failed prune gate is held and leaves the PV commit intact" (testMaterializePruneGate PruneGateFails),
+      testCase "prune commit accepts an identical tree after HEAD advances empty" (testMaterializePruneGate PruneHeadEmpty),
+      testCase "prune commit is deferred when HEAD advances to a different tree" (testMaterializePruneGate PruneHeadMoved),
       testCase "sidecar SHA512 mismatch hard-fails reuse" testMaterializeSidecarMismatch
     ]
 
@@ -2082,7 +2088,14 @@ testMaterializePruneExtras =
         fakeCargoSuccessOps
         unusedVendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    gates <- newIORef []
+    let gate request = do
+          modifyIORef' gates (++ [(grIdentity request, grStaged request, grPublishTags request)])
+          pure (GatePassed [] [])
+    outcomes <- applyPackagePhase1 env {aeGate = passThroughGate {ghGate = gate}} overlayRoot entry
+    seen <- readIORef gates
+    assertTrue "PV gate precedes separate prune gate" (case map (\(identity, _, _) -> identity) seen of [GatePV _, GatePrune] -> True; _ -> False)
+    assertTrue "prune stages no assets" (case reverse seen of (_, [], []) : _ -> True; _ -> False)
     -- Success may be a single ApplySuccess (gap) or success + prune-only success.
     let oks = [o | o@ApplySuccess {} <- outcomes]
         fails = [o | o@ApplyHardFail {} <- outcomes]
@@ -2208,6 +2221,234 @@ testMaterializePruneKeepsExactPin scenario =
         assertTrue "consumer commit did not retry provider prune" =<< doesFileExist (pkgDir </> extraName)
         apply
         assertEq "later prune-only update removes obsolete version" False =<< doesFileExist (pkgDir </> extraName)
+
+-- | An interrupt after the first deletion, during Manifest or cache work, finds the
+-- prune registered and holds it with its deletions; completion unregisters it.
+testMaterializePruneInterrupt :: IO ()
+testMaterializePruneInterrupt =
+  withSystemTempDirectory "mndz-mat-prune-int-" $ \tmp -> do
+    let overlayRoot = tmp </> "overlay"
+        assetsRoot = tmp </> "assets"
+        pkgDir = overlayRoot </> "dev-util" </> "openspec"
+        pn = "openspec" :: T.Text
+        key = mkPackageKey "dev-util" "openspec"
+        entry = PackageEntry key pn (parseEbuildVersion "1.0.0") (pkgDir </> "openspec-1.0.0.ebuild")
+        extraName = "openspec-0.5.0.ebuild"
+    createDirectoryIfMissing True assetsRoot
+    seedNpmLocalOk overlayRoot pkgDir pn
+    TIO.writeFile (pkgDir </> extraName) (npmEbuildBody kwTilde ">=net-libs/nodejs-18.0.0[npm]")
+    writeMatchingCachesForPackage overlayRoot "dev-util" pn pkgDir
+    depsOps <-
+      mkDepsPlanOps (listFixed ["2.0.0", "1.0.0"]) unusedGoMod npmEngines unusedBun unusedCargo (Just overlayRoot)
+    seen <- newIORef []
+    held <- newIORef []
+    envRef <- newIORef Nothing
+    let snapshot stage = do
+          Just e <- readIORef envRef
+          units <- readIORef (aeInFlight e)
+          extraGone <- not <$> doesFileExist (pkgDir </> extraName)
+          modifyIORef' seen (++ [(stage, extraGone, key `elem` Map.keys units)])
+        manifest _ _ = do
+          gone <- not <$> doesFileExist (pkgDir </> extraName)
+          when gone (snapshot ("manifest" :: String))
+          names <- listDirectory pkgDir
+          let d = digestSHA512 (hashBytes npmAssetBytes)
+          TIO.writeFile (pkgDir </> "Manifest") (T.unlines ["DIST " <> T.pack (takeBaseName name) <> depsKind <> " 1 SHA512 " <> d | name <- names, takeExtension name == ".ebuild"])
+          pure (Right ())
+    env0 <-
+      mkMatEnv cleanGitOps assetsRoot overlayRoot manifest releaseMissing depsOps fakeNpmSuccessOps fakeBunSuccessOps fakeCargoSuccessOps unusedVendorOps Nothing
+    let env =
+          env0
+            { aeEgencacheRunner = \req -> do
+                gone <- not <$> doesFileExist (pkgDir </> extraName)
+                when gone (snapshot "cache")
+                aeEgencacheRunner env0 req,
+              aeHold = \req -> modifyIORef' held (++ [req]) >> pure (Right "/held/openspec/prune")
+            }
+    writeIORef envRef (Just env)
+    outcomes <- applyPackagePhase1 env overlayRoot entry
+    assertEq "no hard fail" 0 (length [o | o@ApplyHardFail {} <- outcomes])
+    stages <- readIORef seen
+    assertTrue "registered during Manifest" (("manifest", True, True) `elem` stages)
+    assertTrue "registered during cache" (("cache", True, True) `elem` stages)
+    assertEq "unregistered after the commit" False . Map.member key =<< readIORef (aeInFlight env)
+    -- Re-run the registered interrupt action from a fresh prune stopped at Manifest.
+    TIO.writeFile (pkgDir </> extraName) (npmEbuildBody kwTilde ">=net-libs/nodejs-18.0.0[npm]")
+    writeMatchingCachesForPackage overlayRoot "dev-util" pn pkgDir
+    interrupted <- newIORef Nothing
+    let stopAtManifest _ _ = do
+          gone <- not <$> doesFileExist (pkgDir </> extraName)
+          if gone
+            then do
+              Just e <- readIORef envRef
+              units <- readIORef (aeInFlight e)
+              mapM_ (\act -> void act >> writeIORef interrupted (Just ())) (Map.lookup key units)
+              pure (Left "stopped after the first deletion")
+            else manifest "" ""
+    writeIORef held []
+    let envStop = env {aeEbuildRunner = const stopAtManifest}
+    writeIORef envRef (Just envStop)
+    _ <- applyPackagePhase1 envStop overlayRoot entry
+    readIORef interrupted >>= assertEq "interrupt action ran" (Just ())
+    requests <- readIORef held
+    case [r | r <- requests, hrIdentity r == GatePrune] of
+      (req : _) -> do
+        assertEq "interrupted reason" HeldInterrupted (hrReason req)
+        assertTrue "names the deleted ebuild" (("dev-util/openspec" </> extraName) `elem` hrPaths req)
+        assertTrue "names the Manifest" ("dev-util/openspec/Manifest" `elem` hrPaths req)
+        assertEq "no assets" [] (hrAssets req)
+      [] -> assertFailure "expected the interrupted prune to be held"
+
+-- | A PV unit commits, then the separate prune unit is gated against a candidate
+-- tree that holds its deletions and none of the unrelated worktree or index work.
+data PruneGateMode = PruneGatePasses | PruneGateFails | PruneHeadEmpty | PruneHeadMoved
+  deriving (Eq)
+
+testMaterializePruneGate :: PruneGateMode -> IO ()
+testMaterializePruneGate mode =
+  withSystemTempDirectory "mndz-mat-prune-gate-" $ \tmp -> do
+    let overlayRoot = tmp </> "overlay"
+        assetsRoot = tmp </> "assets"
+        pkgDir = overlayRoot </> "dev-util" </> "openspec"
+        pn = "openspec" :: T.Text
+        entry =
+          PackageEntry
+            { peKey = mkPackageKey "dev-util" "openspec",
+              pePN = pn,
+              peLocal = parseEbuildVersion "1.0.0",
+              pePath = pkgDir </> "openspec-1.0.0.ebuild"
+            }
+        extraName = "openspec-0.5.0.ebuild"
+        extraRel = "dev-util/openspec" </> extraName
+        otherRel = "dev-lang/other/metadata.xml"
+        stagedRel = "dev-lang/staged/new.txt"
+    createDirectoryIfMissing True assetsRoot
+    createDirectoryIfMissing True (takeDirectory (overlayRoot </> otherRel))
+    TIO.writeFile (overlayRoot </> otherRel) "clean\n"
+    seedNpmLocalOk overlayRoot pkgDir pn
+    TIO.writeFile (pkgDir </> extraName) (npmEbuildBody kwTilde ">=net-libs/nodejs-18.0.0[npm]")
+    writeMatchingCachesForPackage overlayRoot "dev-util" pn pkgDir
+    depsOps <-
+      mkDepsPlanOps
+        (listFixed ["2.0.0", "1.0.0"])
+        unusedGoMod
+        npmEngines
+        unusedBun
+        unusedCargo
+        (Just overlayRoot)
+    let writeManifest _ _ = do
+          names <- listDirectory pkgDir
+          let d = digestSHA512 (hashBytes npmAssetBytes)
+          TIO.writeFile (pkgDir </> "Manifest") (T.unlines ["DIST " <> T.pack (takeBaseName name) <> depsKind <> " 1 SHA512 " <> d | name <- names, takeExtension name == ".ebuild"])
+          pure (Right ())
+    env <-
+      mkMatEnv cleanGitOps assetsRoot overlayRoot writeManifest releaseMissing depsOps fakeNpmSuccessOps fakeBunSuccessOps fakeCargoSuccessOps unusedVendorOps Nothing
+    withSigningRepo overlayRoot cleanGitOps $ \gitOps -> do
+      let treeFiles tree = lines <$> readProcess "git" ["-C", overlayRoot, "ls-tree", "-r", "--name-only", T.unpack tree] ""
+      -- Unrelated unstaged and staged work stays out of every candidate.
+      TIO.writeFile (overlayRoot </> otherRel) "dirty\n"
+      createDirectoryIfMissing True (takeDirectory (overlayRoot </> stagedRel))
+      TIO.writeFile (overlayRoot </> stagedRel) "staged\n"
+      callProcess "git" ["-C", overlayRoot, "add", stagedRel]
+      gates <- newIORef []
+      pushed <- newIORef []
+      held <- newIORef []
+      let readGit args = T.strip . T.pack <$> readProcess "git" (["-C", overlayRoot] <> args) ""
+          gatePasses = mode /= PruneGateFails
+          advance = case mode of
+            PruneHeadEmpty -> do
+              -- A commit with HEAD's own tree, so the staged unrelated file stays in the index.
+              tree <- readGit ["rev-parse", "HEAD^{tree}"]
+              parent <- readGit ["rev-parse", "HEAD"]
+              new <- readGit ["-c", "user.name=t", "-c", "user.email=t@example.test", "commit-tree", T.unpack tree, "-p", T.unpack parent, "-m", "empty advance"]
+              callProcess "git" ["-C", overlayRoot, "update-ref", "HEAD", T.unpack new]
+            PruneHeadMoved -> do
+              let movedRel = "dev-lang/moved/x"
+              createDirectoryIfMissing True (takeDirectory (overlayRoot </> movedRel))
+              TIO.writeFile (overlayRoot </> movedRel) "moved\n"
+              callProcess "git" ["-C", overlayRoot, "add", movedRel]
+              callProcess "git" ["-C", overlayRoot, "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "unrelated advance", "--", movedRel]
+            _ -> pure ()
+      let publish =
+            (aePublish env)
+              { pcPushOverlay = \_ _ commit -> modifyIORef' pushed (++ [commit]) >> pure (Right ())
+              }
+          gate request = case grIdentity request of
+            GatePV _ -> do
+              modifyIORef' gates (++ [(GatePV "", [], [])])
+              pure (GatePassed [] [])
+            GatePrune -> do
+              tree <- maybe (assertFailure "prune gate has a candidate tree") pure (grCandidateTree request)
+              files <- treeFiles tree
+              modifyIORef' gates (++ [(GatePrune, files, grPublishTags request)])
+              advance
+              pure $
+                if gatePasses
+                  then GatePassed [PruneGateRunRecord "2.0.0" Nothing "pass"] []
+                  else GateFailed (GateFailure HeldGate "openspec-2.0.0: fail: check" [PruneGateRunRecord "2.0.0" Nothing "fail: check"] ["/logs/prune"])
+          appliedEnv =
+            env
+              { aeGitOps = gitOps,
+                aePublish = publish,
+                aeFetcher = const (pure (Right (parseEbuildVersion "1.1"))),
+                aeGate = passThroughGate {ghGate = gate},
+                aeHold = \req -> modifyIORef' held (++ [req]) >> pure (Right "/held/openspec/prune")
+              }
+      parentBefore <- readGit ["rev-parse", "HEAD"]
+      outcomes <- applyPackagePhase1 appliedEnv overlayRoot entry
+      recorded <- readIORef gates
+      case [(files, tags) | (GatePrune, files, tags) <- recorded] of
+        [(files, tags)] -> do
+          assertTrue "candidate deletes the extra ebuild" (extraRel `notElem` files)
+          assertTrue "candidate keeps the committed PV" ("dev-util/openspec/openspec-2.0.0.ebuild" `elem` files)
+          assertEq "candidate sees unrelated file at the parent" True (otherRel `elem` files)
+          assertEq "candidate omits staged unrelated work" True (stagedRel `notElem` files)
+          assertEq "prune publishes no assets" [] tags
+        other -> assertFailure ("expected one prune gate, got " <> show (length other))
+      assertEq "PV gate precedes prune gate" True (case map (\(i, _, _) -> i) recorded of [GatePV _, GatePrune] -> True; _ -> False)
+      pushedCommits <- readIORef pushed
+      headNow <- readGit ["rev-parse", "HEAD"]
+      pvCommit <- case mode of
+        PruneGatePasses -> readGit ["rev-parse", "HEAD~1"]
+        PruneHeadEmpty -> readGit ["rev-parse", "HEAD~2"]
+        PruneHeadMoved -> readGit ["rev-parse", "HEAD~1"]
+        PruneGateFails -> readGit ["rev-parse", "HEAD"]
+      assertEq "PV commit sits on the seed" parentBefore =<< readGit ["rev-parse", T.unpack pvCommit <> "~1"]
+      pvTreeFiles <- treeFiles =<< readGit ["rev-parse", T.unpack pvCommit <> "^{tree}"]
+      assertTrue "PV commit still holds the extra ebuild" (extraRel `elem` pvTreeFiles)
+      assertEq "unrelated unstaged edit survives" "dirty\n" =<< TIO.readFile (overlayRoot </> otherRel)
+      assertTrue "unrelated staged file still staged" . (T.pack stagedRel `T.isInfixOf`) =<< readGit ["diff", "--cached", "--name-only"]
+      readIORef held >>= \requests -> case mode of
+        PruneGateFails ->
+          case requests of
+            [req] -> do
+              assertEq "held as a prune" GatePrune (hrIdentity req)
+              assertEq "prune holds no assets" [] (hrAssets req)
+              assertEq "prune holds no releases" [] (hrReleases req)
+              assertEq "gate logs are kept" ["/logs/prune"] (hrLogDirs req)
+              assertTrue "hold names the deleted ebuild" (extraRel `elem` hrPaths req)
+            other -> assertFailure ("expected one held prune, got " <> show (length other))
+        _ -> assertEq "nothing held" 0 (length requests)
+      let fails = [o | o@ApplyHardFail {} <- outcomes]
+      case mode of
+        PruneGateFails -> do
+          assertEq "only the PV commit was pushed" 1 (length pushedCommits)
+          assertEq "HEAD is the PV commit" pvCommit headNow
+          assertEq "one hard fail for the prune" 1 (length fails)
+        PruneHeadMoved -> do
+          assertEq "prune was not pushed" 1 (length pushedCommits)
+          case fails of
+            [ApplyHardFail _ msg _ _] -> assertTrue "deferred without signing" ("changed after smoke passed" `T.isInfixOf` msg)
+            other -> assertFailure ("expected one deferral, got " <> show other)
+          headFiles <- treeFiles =<< readGit ["rev-parse", "HEAD^{tree}"]
+          assertTrue "HEAD keeps the extra ebuild" (extraRel `elem` headFiles)
+          assertTrue "deletion restored in the worktree" =<< doesFileExist (overlayRoot </> extraRel)
+        _ -> do
+          assertEq "PV and prune commits pushed in order" 2 (length pushedCommits)
+          headTree <- treeFiles =<< readGit ["rev-parse", "HEAD^{tree}"]
+          assertTrue "prune commit removed the extra ebuild" (extraRel `notElem` headTree)
+          assertTrue "prune commit is signed" . T.isInfixOf "gpgsig" =<< readGit ["cat-file", "-p", T.unpack headNow]
+          assertEq "no hard fail" 0 (length fails)
 
 -- | Reuse path: assets-repo sidecar disagrees with downloaded release asset.
 testMaterializeSidecarMismatch :: IO ()
@@ -2586,8 +2827,11 @@ testCodexPinChangeHarvestsRustyV8 =
     let gate =
           passThroughGate
             { ghGate = \request -> do
-                assertEq "crates and newly harvested V8 tags" ["codex-0.153.4", "rusty-v8-150.5.0"] (grPublishTags request)
-                assertEq "neither release published before the gate" [] =<< readIORef metas
+                case grIdentity request of
+                  GatePV _ -> do
+                    assertEq "crates and newly harvested V8 tags" ["codex-0.153.4", "rusty-v8-150.5.0"] (grPublishTags request)
+                    assertEq "neither release published before the gate" [] =<< readIORef metas
+                  GatePrune -> assertEq "prune has no release tags" [] (grPublishTags request)
                 pure (GatePassed [] [])
             }
     outcomes <- applyPackagePhase1 env {aeGate = gate} overlayRoot entry
@@ -2827,11 +3071,17 @@ testCodexHarvestGated failSecondary =
     let gate =
           passThroughGate
             { ghGate = \req -> do
-                assertEq "both distfiles reach one gate" [cratesFile, rustyFile] (map takeFileName (grStaged req))
-                assertEq "both release tags reach one gate" [cratesTag, rustyTag] (grPublishTags req)
-                assertEq "nothing published at the gate" [] =<< readIORef metas
-                assertEq "no sidecar directory at the gate" [] =<< listDirectory assetsRoot
-                note "gate"
+                case grIdentity req of
+                  GatePV _ -> do
+                    assertEq "both distfiles reach one gate" [cratesFile, rustyFile] (map takeFileName (grStaged req))
+                    assertEq "both release tags reach one gate" [cratesTag, rustyTag] (grPublishTags req)
+                    assertEq "nothing published at the gate" [] =<< readIORef metas
+                    assertEq "no sidecar directory at the gate" [] =<< listDirectory assetsRoot
+                    note "gate"
+                  GatePrune -> do
+                    assertEq "prune has no distfiles" [] (grStaged req)
+                    assertEq "prune has no release tags" [] (grPublishTags req)
+                    note "prune gate"
                 pure (GatePassed [] [])
             }
         publish =

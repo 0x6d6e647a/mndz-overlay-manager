@@ -74,7 +74,9 @@ refreshOverlayCandidate env root original =
       pcWithRepoLock (aePublish env) (aeOverlayLock env) $
         runExceptT $ do
           parent <- ExceptT (headAt root)
-          Just <$> ExceptT (rebaseOverlayCandidate run root parent candidate)
+          refreshed <- ExceptT (rebaseOverlayCandidate run root parent candidate)
+          ExceptT (validateCandidateClosure run root refreshed)
+          pure (Just refreshed)
     _ -> pure (Right original)
 
 rejectOverlayCandidate :: ApplyEnv -> FilePath -> Maybe OverlayCandidate -> Text -> IO (Text, Bool)

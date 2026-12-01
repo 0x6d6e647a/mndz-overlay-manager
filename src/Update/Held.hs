@@ -11,6 +11,7 @@ module Update.Held
   ( -- * Metadata
     HeldReason (..),
     renderHeldReason,
+    GateIdentity (..),
     GateRunRecord (..),
     AssetRecord (..),
     ReleaseRecord (..),
@@ -21,6 +22,7 @@ module Update.Held
     heldRootFromEnv,
     defaultHeldRoot,
     heldEntryPath,
+    heldPruneEntryPath,
 
     -- * Capture and rollback
     HeldInput (..),
@@ -89,12 +91,15 @@ renderHeldReason = \case
   HeldHalted -> "halted"
   HeldCycle -> "cycle"
 
+-- | A PV or package-level prune unit.
+data GateIdentity = GatePV Text | GatePrune
+  deriving (Eq, Show)
+
 -- | One gated run: its lane label when it has one, and its outcome
 -- (@pass@, @fail: \<stage\>@, or @skip: \<reason\>@).
-data GateRunRecord = GateRunRecord
-  { grLane :: Maybe Text,
-    grOutcome :: Text
-  }
+data GateRunRecord
+  = GateRunRecord {grLane :: Maybe Text, grOutcome :: Text}
+  | PruneGateRunRecord {grPv :: Text, grLane :: Maybe Text, grOutcome :: Text}
   deriving (Eq, Show)
 
 -- | One planned assets distfile and whether it was published.
@@ -134,7 +139,9 @@ instance ToJSON ReleaseRecord where
 
 data HeldMeta = HeldMeta
   { hmPackage :: PackageKey,
-    hmPv :: Text,
+    hmIdentity :: GateIdentity,
+    hmDeletedPaths :: [FilePath],
+    hmRetainedPvs :: [Text],
     -- | Policy technique, as @update@ names it.
     hmTechnique :: Text,
     -- | @full@ or @reuse@ for a DepsAndAssets unit.
@@ -159,22 +166,32 @@ data HeldMeta = HeldMeta
 instance ToJSON HeldMeta where
   toJSON m =
     object
-      [ "version" .= heldSchemaVersion,
-        "package" .= packageKeyText (hmPackage m),
-        "pv" .= hmPv m,
-        "technique" .= hmTechnique m,
-        "path" .= hmPath m,
-        "runs" .= [object ["lane" .= grLane r, "outcome" .= grOutcome r] | r <- hmRuns m],
-        "reason" .= renderHeldReason (hmReason m),
-        "detail" .= hmDetail m,
-        "base_head" .= hmBaseHead m,
-        "release" .= hmRelease m,
-        "assets" .= [object ["name" .= arName a, "published" .= arPublished a] | a <- hmAssets m],
-        "releases" .= hmReleases m,
-        "paths" .= hmPaths m,
-        "run_id" .= hmRunId m,
-        "time" .= iso8601Show (hmTime m)
-      ]
+      ( [ "version" .= case hmIdentity m of GatePV _ -> heldSchemaVersion; GatePrune -> (3 :: Int),
+          "package" .= packageKeyText (hmPackage m)
+        ]
+          <> ( case hmIdentity m of
+                 GatePV pv -> ["pv" .= pv, "technique" .= hmTechnique m, "path" .= hmPath m]
+                 GatePrune -> ["unit" .= ("prune" :: Text), "deleted_paths" .= hmDeletedPaths m, "retained_pvs" .= hmRetainedPvs m]
+             )
+          <> [ "runs" .= map runJSON (hmRuns m),
+               "reason" .= renderHeldReason (hmReason m),
+               "detail" .= hmDetail m,
+               "base_head" .= hmBaseHead m,
+               "release" .= hmRelease m,
+               "assets" .= [object ["name" .= arName a, "published" .= arPublished a] | a <- hmAssets m],
+               "releases" .= hmReleases m,
+               "paths" .= hmPaths m,
+               "run_id" .= hmRunId m,
+               "time" .= iso8601Show (hmTime m)
+             ]
+      )
+    where
+      runJSON r =
+        object $
+          ["lane" .= grLane r, "outcome" .= grOutcome r]
+            <> case r of
+              GateRunRecord {} -> []
+              PruneGateRunRecord pv _ _ -> ["pv" .= pv]
 
 ------------------------------------------------------------------------
 -- Location
@@ -195,6 +212,12 @@ heldEntryPath :: FilePath -> Text -> PackageKey -> Text -> FilePath
 heldEntryPath root runId key pv =
   let (cat, pn) = T.breakOn "/" (packageKeyText key)
    in root </> T.unpack runId </> T.unpack cat </> T.unpack (T.drop 1 pn <> "-" <> pv)
+
+-- | Package-level path for a prune unit.
+heldPruneEntryPath :: FilePath -> Text -> PackageKey -> FilePath
+heldPruneEntryPath root runId key =
+  let (cat, pn) = T.breakOn "/" (packageKeyText key)
+   in root </> T.unpack runId </> T.unpack cat </> T.unpack (T.drop 1 pn) </> "prune"
 
 ------------------------------------------------------------------------
 -- Capture and rollback

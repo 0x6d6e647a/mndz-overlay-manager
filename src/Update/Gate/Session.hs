@@ -12,6 +12,7 @@ module Update.Gate.Session
     -- * One unit
     UnitGateCfg (..),
     runUnitGate,
+    candidateDependencies,
   )
 where
 
@@ -25,7 +26,9 @@ import Data.Maybe (maybeToList)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.IO qualified as TIO
 import Metrics.Core (Metrics, Outcome (..), withSpan, withSpanResult)
+import Overlay.Types (Ebuild (..))
 import Smoke.Check (SmokeDef)
 import Smoke.CompileCache (CacheUse)
 import Smoke.Container (OverlayMount (..), RunOutcome, StagedFetch (..), runLogDir)
@@ -36,8 +39,10 @@ import Smoke.Plan
     PlannedItem (..),
     SmokeRun,
     itemAtom,
+    itemEbuild,
     laneRuntimeFor,
     planPvRuns,
+    planSmokeRuns,
     readPackageInput,
     runLabel,
   )
@@ -48,9 +53,12 @@ import Update.Gate
   ( GateConfig (..),
     GateFailure (..),
     GateHandle,
+    GateIdentity (..),
     GateRequest (..),
     GateResult (..),
     GateWait (..),
+    md5CacheDependencies,
+    md5CacheEntryPath,
     newGateScheduler,
   )
 import Update.Gate.Snapshot (buildCandidateSnapshot, buildUnitSnapshot)
@@ -67,7 +75,7 @@ data GateSessionCfg = GateSessionCfg
     gscSmokeOps :: SmokeOps,
     -- | One unit's gated runs in the open session.
     gscRunUnit :: CacheUse -> GateRequest -> IO GateResult,
-    gscDependencies :: GateRequest -> IO [PackageKey],
+    gscDependencies :: GateRequest -> IO (Either Text [PackageKey]),
     gscAroundWait :: forall a. PackageKey -> GateWait -> IO a -> IO a
   }
 
@@ -145,13 +153,54 @@ data UnitGateCfg = UnitGateCfg
     ugRun :: OverlayMount -> (Text -> Text -> IO ()) -> CacheUse -> SmokeRun -> SmokeDef -> FilePath -> IO RunOutcome
   }
 
+-- | Derive prune dependencies from the same candidate and host plan used by smoke.
+candidateDependencies :: UnitGateCfg -> GateRequest -> IO (Either Text [PackageKey])
+candidateDependencies cfg req = case (grCandidateTree req, ugTechnique cfg (grKey req)) of
+  (Nothing, _) -> pure (Left "prune gate requires a candidate tree")
+  (_, Nothing) -> pure (Left ("no update policy for " <> packageKeyText (grKey req)))
+  (Just tree, Just technique) -> do
+    let dir = ugWorkDir cfg </> T.unpack (T.replace "/" "_" (packageKeyText (grKey req)) <> "-dependencies")
+        overlay = dir </> "overlay"
+    stale <- doesDirectoryExist dir
+    when stale (removeDirectoryRecursive dir)
+    createDirectoryIfMissing True dir
+    ( do
+        snap <- buildCandidateSnapshot (ugRunner cfg) (ugOverlay cfg) tree overlay
+        case snap of
+          Left err -> pure (Left err)
+          Right () -> do
+            input <- readPackageInput overlay (grKey req) technique
+            case input of
+              Left err -> pure (Left err)
+              Right pkg -> do
+                ceilings <- ugCeilings cfg overlay (maybeToList (laneRuntimeFor technique))
+                case ceilings of
+                  Left err -> pure (Left err)
+                  Right cs -> do
+                    let pvs = Set.toList . Set.fromList $ [ebuildVersion (itemEbuild item) | item@PlannedRun {} <- planSmokeRuns (ugArch cfg) cs [pkg]]
+                    rows <- traverse (readDependencies overlay) pvs
+                    pure (concat <$> sequence rows)
+      )
+      `finally` void (try @IOException (removeDirectoryRecursive dir))
+  where
+    readDependencies overlay pv = case md5CacheEntryPath overlay (grKey req) pv of
+      Nothing -> pure (Left "invalid package key for prune dependencies")
+      Just path -> do
+        body <- try @IOException (TIO.readFile path)
+        pure $ case body of
+          Left err -> Left ("cannot read prune dependency cache " <> T.pack path <> ": " <> T.pack (show err))
+          Right content -> Right (md5CacheDependencies content)
+
 -- | The unit's PV, run once per lane ceiling as @smoke@ would plan it,
 -- against @HEAD@ plus the unit's own changes. The first failed or skipped
 -- run fails the gate; nothing is retried.
 runUnitGate :: UnitGateCfg -> SmokeOps -> CacheUse -> GateRequest -> IO GateResult
 runUnitGate cfg ops cache req = do
   let key = grKey req
-      dir = ugWorkDir cfg </> T.unpack (T.replace "/" "_" (packageKeyText key) <> "-" <> grPv req)
+      identity = case grIdentity req of
+        GatePV pv -> pv
+        GatePrune -> "prune"
+      dir = ugWorkDir cfg </> T.unpack (T.replace "/" "_" (packageKeyText key) <> "-" <> identity)
       overlayDir = dir </> "overlay"
       stagingDir = dir </> "staged"
       failWith msg = pure (GateFailed (GateFailure HeldGate msg [] []))
@@ -165,7 +214,7 @@ runUnitGate cfg ops cache req = do
         snap <- case grCandidateTree req of
           Just tree -> buildCandidateSnapshot (ugRunner cfg) (ugOverlay cfg) tree overlayDir
           Nothing -> buildUnitSnapshot (ugRunner cfg) (ugOverlay cfg) key overlayDir
-        staged <- case grPublishTags req of
+        staged <- case if grIdentity req == GatePrune then [] else grPublishTags req of
           [] -> pure (Right Nothing)
           tags -> fmap (const (Just (StagedFetch stagingDir (grAssetsPrefix req) tags))) <$> buildStagingDirWith (grStageCopy req) stagingDir (grStaged req)
         case (snap, staged) of
@@ -179,13 +228,18 @@ runUnitGate cfg ops cache req = do
                 ceilings <- ugCeilings cfg overlayDir (maybeToList (laneRuntimeFor (piTechnique pkg)))
                 case ceilings of
                   Left err -> failWith err
-                  Right cs -> case planPvRuns (ugArch cfg) cs pkg (grPv req) of
-                    [] -> failWith ("no ebuild for " <> packageKeyText key <> "-" <> grPv req <> " in the gate snapshot")
-                    items -> runItems (SnapshotMount overlayDir mStaged) def items []
+                  Right cs -> case grIdentity req of
+                    GatePV pv -> case planPvRuns (ugArch cfg) cs pkg pv of
+                      [] -> failWith ("no ebuild for " <> packageKeyText key <> "-" <> pv <> " in the gate snapshot")
+                      items -> runItems (SnapshotMount overlayDir mStaged) def items []
+                    GatePrune -> runItems (SnapshotMount overlayDir mStaged) def (planSmokeRuns (ugArch cfg) cs [pkg]) []
     )
     `finally` void (try @IOException (removeDirectoryRecursive dir))
   where
-    runItems _ _ [] done = pure (GatePassed (map fst done) [d | (_, Just d) <- done])
+    runItems _ _ [] done
+      | grIdentity req == GatePrune && not (any ((== "pass") . grOutcome . fst) done) =
+          failed done ("no runnable retained PV for host keyword " <> ugArch cfg)
+      | otherwise = pure (GatePassed (map fst done) [d | (_, Just d) <- done])
     runItems mount def (item : rest) done = do
       grStatus req ("smoke testing " <> itemAtom item)
       let progress atom stage = grStatus req ("smoke testing " <> atom <> ": " <> stage)
@@ -193,14 +247,19 @@ runUnitGate cfg ops cache req = do
           lane = case item of
             PlannedRun run -> runLabel run
             _ -> Nothing
+          record outcome = case grIdentity req of
+            GatePV _ -> GateRunRecord lane outcome
+            GatePrune -> PruneGateRunRecord (ebuildVersion (itemEbuild item)) lane outcome
           logDir = case item of
             PlannedRun run -> Just (runLogDir (ugLogsDir cfg) run)
             _ -> Nothing
+      grRecordProgress req (map fst done) ([d | (_, Just d) <- done] <> maybeToList logDir)
       outcome <-
         withSpanResult
           (ugMetrics cfg)
           "gate.run"
-          ( ["package" .= packageKeyText (grKey req), "pv" .= grPv req]
+          ( ["package" .= packageKeyText (grKey req)]
+              <> (case grIdentity req of GatePV pv -> ["pv" .= pv]; GatePrune -> ["unit" .= ("prune" :: Text)])
               <> ["lane" .= l | Just l <- [lane]]
           )
           ( \case
@@ -210,12 +269,15 @@ runUnitGate cfg ops cache req = do
           )
           (runItem ops' (const def) (ugLogsDir cfg) cache item)
       case outcome of
-        Passed -> runItems mount def rest (done <> [(GateRunRecord lane "pass", logDir)])
+        Passed -> runItems mount def rest (done <> [(record "pass", logDir)])
+        Skipped reason
+          | grIdentity req == GatePrune ->
+              runItems mount def rest (done <> [(record ("skip: " <> reason), logDir)])
         Skipped reason ->
-          failed (done <> [(GateRunRecord lane ("skip: " <> reason), logDir)]) (itemAtom item <> ": skip: " <> reason)
+          failed (done <> [(record ("skip: " <> reason), logDir)]) (itemAtom item <> ": skip: " <> reason)
         Failed stage why mFile ->
           failed
-            (done <> [(GateRunRecord lane ("fail: " <> stage), logDir)])
+            (done <> [(record ("fail: " <> stage), logDir)])
             ( itemAtom item
                 <> ": fail: "
                 <> stage

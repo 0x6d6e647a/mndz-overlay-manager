@@ -278,6 +278,15 @@ When applying a runtime-lane plan, after all planned target PVs for that apply a
 - **AND** the consumer commit does not schedule another prune in the same run
 - **AND** a later eligible update can remove the extra once it is no longer needed
 
+### Requirement: Pruned lane state passes a smoke gate
+
+After planned PV units succeed, a DepsAndAssets prune that removes ebuilds SHALL gate the retained non-live package state, including versions retained for overlay atom closure, as specified by `update-smoke-gate` before its separate commit.
+
+#### Scenario: Exact-pin keep is gated
+
+- **WHEN** a committed consumer's exact pin retains an older provider PV outside the planned lane set
+- **THEN** that retained PV is included in the prune gate plan alongside the planned retained PVs
+
 ### Requirement: Overlay ceilings rediscovered after provider commit
 
 When `update` re-plans a `DepsAndAssets` consumer after its overlay ceiling-provider package has a successful signed overlay commit in the same run, as specified by `overlay-apply-waves`, ceiling discovery for that ecosystem SHALL read the committed overlay provider package directory (non-live ebuilds) at re-plan time. The program SHALL NOT reuse a start-of-run overlay ceiling snapshot for that re-plan. Gentoo-sourced ceilings (Go, Npm, Cargo, Sbcl) are unchanged by overlay GitMv and SHALL NOT require mid-run rediscovery solely because an overlay Bun provider committed.

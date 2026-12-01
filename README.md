@@ -329,7 +329,7 @@ If md5-cache is **missing**, hard-fail recovery is `gencache category/package`. 
 
 #### Gated publishing
 
-Every unit that needs work (GitMv, and DepsAndAssets full and reuse path) is **smoke-tested before anything about it is published or committed**. There is no option to skip this gate. Per unit the order is:
+Every unit that needs work is **smoke-tested before anything about it is published or committed**. This includes prune-only work. There is no option to skip this gate. For a GitMv or DepsAndAssets PV unit the order is:
 
 1. build and seed all full-path distfiles, obtain existing release assets for reuse, or rename for GitMv;
 2. write the ebuild as needed, run `ebuild … manifest`, compare the managed distfile SHA512 records with the local inputs, and run package `egencache`;
@@ -339,13 +339,15 @@ Every unit that needs work (GitMv, and DepsAndAssets full and reuse path) is **s
 6. signed overlay commit;
 7. overlay `git push`.
 
-Expect each `update` that does work to take noticeably longer: one smoke run per lane ceiling per unit. Independent gates can run concurrently up to the package slot count. A unit waiting for a slot or for another selected package its new ebuild depends on (`DEPEND`/`BDEPEND`/`RDEPEND`/`IDEPEND`/`PDEPEND`), holds no `--jobs` slot. That dependency wait ends when the dependency commits, fails, or is held, and the gate then tests against whatever `HEAD` holds. Dependency cycles fail every unit in the cycle. A gate that fails (including a full container disk, or a PV not keyworded for the host) is not retried in the same run.
+After the PV units succeed, a prune that removes ebuilds regenerates Manifest and package cache, then gates the exact deletion candidate before a separate signed commit and push. It publishes no assets. The prune gate tests every retained non-live version, including versions kept for another package's exact dependency, using the same host keywords and lane rules as `smoke`. Keyword skips are reported; a prune fails if no retained version can run or a planned run fails. Multiple retained versions and distinct lane ceilings can require several sequential smoke runs and substantially increase the time for a prune, including a prune-only update.
+
+Expect each `update` that does work to take noticeably longer: one smoke run per lane ceiling per PV unit. Independent gates can run concurrently up to the package slot count. A unit waiting for a slot or for another selected package its new ebuild depends on (`DEPEND`/`BDEPEND`/`RDEPEND`/`IDEPEND`/`PDEPEND`), holds no `--jobs` slot. That dependency wait ends when the dependency commits, fails, or is held, and the gate then tests against whatever `HEAD` holds. Dependency cycles fail every unit in the cycle. A gate that fails (including a full container disk, or a PV not keyworded for the host) is not retried in the same run.
 
 Each gated run mounts a read-only candidate tree built from the committed overlay and the unit's exact ebuild, Manifest, and cache changes, including deletions. Distfiles the unit built but has not yet published are served to the gate by a **fetch shim**: Portage still computes the exact `SRC_URI` an end user would, and its `FETCHCOMMAND`/`RESUMECOMMAND` call a small script that copies the staged file for a URL under a release tag the unit will publish and fails with the full URL if that file is missing. Portage’s stock fetch and resume commands handle published dependency assets and other URLs. Portage verifies every file against the Manifest as usual. Reuse-path units stage nothing and fetch their published release. A local Manifest mismatch names the distfile and stops the unit before the gate and any assets publication.
 
 If another commit changes a candidate after it passes smoke, `update` rechecks closure and defers signing when the tree differs. Retry the update to test the new tree. On rejection, the manager restores owned paths whose prepared contents are still intact and reports any conflicting paths it leaves in place. The failure also lists any assets the unit already published.
 
-Whenever a package needs work, `update` needs **Docker Engine 28.0 or newer with the containerd image store**, builds or reuses the [smoke image](#smoke), takes one Gentoo tree snapshot, and runs the sandbox probe; this overlaps the first units' build work. If any of it fails, no further unit starts and units already in progress fail at their gate. Gated runs use the [smoke compile cache](#smoke-compile-cache); `update --no-compile-cache` runs them without it. Gate logs are under `smoke/logs/<run-id>/` like `smoke`'s.
+Whenever a package needs work, including prune-only work, `update` needs **Docker Engine 28.0 or newer with the containerd image store**, builds or reuses the [smoke image](#smoke), takes one Gentoo tree snapshot, and runs the sandbox probe; this overlaps the first units' build work. If any of it fails, no further unit starts and units already in progress fail at their gate. Gated runs use the [smoke compile cache](#smoke-compile-cache); `update --no-compile-cache` runs them without it. Gate logs are under `smoke/logs/<run-id>/` like `smoke`'s.
 
 ```bash
 # Gate without the per-package compile cache

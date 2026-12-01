@@ -858,6 +858,7 @@ When an unexpected error is raised during apply and the program does not report 
 - **WHEN** a unit hard-fails with a message, or ensure fails with a message
 - **THEN** the update continues for independent packages as already specified
 - **AND** this requirement does not end the update
+
 ### Requirement: Signed overlay commits contain only the validated unit changes
 
 Each signed overlay commit SHALL use the validated candidate tree formed by applying only the unit's exact path changes to its committed parent. The program SHALL verify that the parent is current when advancing the branch. Unrelated staged and unstaged changes SHALL remain intact.
@@ -887,3 +888,26 @@ If closure validation or a stale smoke gate rejects a prepared unit, the program
 
 - **WHEN** assets were published for a gated unit whose overlay candidate subsequently changes before signing
 - **THEN** the program defers the overlay commit and reports the already-published assets
+
+### Requirement: Prune is a separately gated apply unit
+
+When pruning removes ebuilds, `update` SHALL prepare Manifest and package cache, gate the prune candidate, then create and push a separate signed commit. The gate SHALL NOT hold the overlay critical section. Earlier successful PV commits SHALL remain intact if prune fails, is held, or is deferred. Prune SHALL NOT publish assets.
+
+#### Scenario: Prune-only success
+
+- **WHEN** prune is the only work and its gate passes
+- **THEN** one signed prune commit containing the verified deletions and metadata is created and pushed
+
+#### Scenario: Prune failure follows a PV commit
+
+- **WHEN** a PV unit commits and the subsequent prune gate fails
+- **THEN** the prune is held without creating its commit and the earlier PV commit remains intact
+
+### Requirement: Prune preparation interruption is recoverable
+
+The prune unit SHALL register recovery before deletion. Interruptions and publishing halts after mutation SHALL follow `held-units`; ordinary Manifest or cache preparation failures SHALL follow the existing half-applied failure policy. Candidate rejection SHALL follow the existing safe-restoration policy.
+
+#### Scenario: Publishing halts during prune
+
+- **WHEN** publishing halts after prune has changed paths but before its commit
+- **THEN** prune is held and safely restored after capture, leaving earlier commits intact

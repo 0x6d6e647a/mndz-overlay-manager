@@ -3,6 +3,7 @@
 -- | Dependency waits and cycle detection for gates sharing package job slots.
 module Update.Gate
   ( -- * Requests and results
+    GateIdentity (..),
     GateRequest (..),
     GateResult (..),
     GateFailure (..),
@@ -48,14 +49,13 @@ import Data.Text qualified as T
 import Overlay.Discovery (parseEbuildFileName)
 import System.FilePath ((</>))
 import Update.Git (OverlayCandidate (..))
-import Update.Held (GateRunRecord (..), HeldReason (..))
+import Update.Held (GateIdentity (..), GateRunRecord (..), HeldReason (..))
 import Update.Types (PackageKey, mkPackageKey, packageKeyText, splitPackageKey)
 
 -- | One unit at its gate.
 data GateRequest = GateRequest
   { grKey :: PackageKey,
-    -- | Version of the new ebuild (@PVR@, as in its file name).
-    grPv :: Text,
+    grIdentity :: GateIdentity,
     grCandidateTree :: Maybe Text,
     grRefreshCandidate :: IO (Either Text (Maybe OverlayCandidate)),
     -- | Built, unpublished distfiles to stage (absolute). Empty for GitMv
@@ -66,7 +66,9 @@ data GateRequest = GateRequest
     -- | Assets repository release download prefix (the shim's prefix).
     grAssetsPrefix :: Text,
     -- | Show a status on the unit's package row.
-    grStatus :: Text -> IO ()
+    grStatus :: Text -> IO (),
+    -- | Publish completed outcomes and available logs to interruption recovery.
+    grRecordProgress :: [GateRunRecord] -> [FilePath] -> IO ()
   }
 
 data GateFailure = GateFailure
@@ -120,7 +122,7 @@ data GateConfig = GateConfig
     -- terminal from the start.
     gcSelected :: Set PackageKey,
     -- | Overlay packages the unit's new ebuild depends on.
-    gcDependencies :: GateRequest -> IO [PackageKey],
+    gcDependencies :: GateRequest -> IO (Either Text [PackageKey]),
     -- | Wait until the smoke session is ready; 'Left' names what is missing.
     gcReady :: IO (Either Text ()),
     -- | The unit's gated runs, holding a package slot.
@@ -144,29 +146,42 @@ newGateScheduler cfg = do
   acquire <- newIORef (pure ())
   diskWait <- newIORef (\_ _ -> pure ())
   let gate req = do
-        deps <- gcDependencies cfg req
         readiness <- bracket_ (join' release) (gcAroundWait cfg (grKey req) WaitExecution (join' acquire)) $ do
           notify <- readIORef diskWait
-          failure <- awaitDependencies cfg st notify req deps
-          case failure of
-            Just reason -> pure (Left reason)
-            Nothing -> do
+          let waitAndRefresh current = do
+                gcDependencies cfg current >>= \case
+                  Left err -> pure (Left (GateFailed (GateFailure HeldGate err [] [])))
+                  Right deps -> waitFor current deps
+              waitFor current deps = do
+                failure <- awaitDependencies cfg st notify req deps
+                case failure of
+                  Just reason -> pure (Left (GateFailed reason))
+                  Nothing ->
+                    grRefreshCandidate current >>= \case
+                      Left err -> pure (Left (GateCandidateRejected err))
+                      Right candidate -> do
+                        let refreshed = current {grCandidateTree = maybe (grCandidateTree current) (Just . ocTree) candidate}
+                        gcDependencies cfg refreshed >>= \case
+                          Left err -> pure (Left (GateFailed (GateFailure HeldGate err [] [])))
+                          Right refreshedDeps ->
+                            if Set.fromList deps /= Set.fromList refreshedDeps
+                              then waitAndRefresh refreshed
+                              else pure (Right (refreshed, candidate))
+          waitAndRefresh req >>= \case
+            Left failure -> pure (Left failure)
+            Right prepared -> do
               ready <- gcReady cfg
               grStatus req "waiting for an execution slot"
               pure $ case ready of
-                Left err -> Left (GateFailure HeldGate ("smoke gate prerequisites are not ready: " <> err) [] [])
-                Right () -> Right ()
+                Left err -> Left (GateFailed (GateFailure HeldGate ("smoke gate prerequisites are not ready: " <> err) [] []))
+                Right () -> Right prepared
         case readiness of
-          Left failure -> pure (GateFailed failure)
-          Right () ->
-            grRefreshCandidate req >>= \case
-              Left err -> pure (GateCandidateRejected err)
-              Right Nothing -> gcRun cfg req
-              Right (Just candidate) -> do
-                result <- gcRun cfg req {grCandidateTree = Just (ocTree candidate)}
-                pure $ case result of
-                  GatePassed runs logs -> GatePassedCandidate runs logs candidate
-                  _ -> result
+          Left failure -> pure failure
+          Right (prepared, candidate) -> do
+            result <- gcRun cfg prepared
+            pure $ case (result, candidate) of
+              (GatePassed runs logs, Just refreshed) -> GatePassedCandidate runs logs refreshed
+              _ -> result
   pure
     GateHandle
       { ghGate = gate,

@@ -10,9 +10,10 @@ import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar)
 import Control.Monad (forM_, void, when)
 import Data.Aeson (Value (..), eitherDecodeFileStrict, (.=))
 import Data.Aeson.KeyMap qualified as KM
-import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf, sort)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -26,7 +27,7 @@ import Smoke.Check (argv, check, exitsWith, smokeDef, step)
 import Smoke.CompileCache (CacheUse (..), newGoChecks)
 import Smoke.Container (ExecUser (..), FetchShimPaths (..), OverlayMount (..), RunOutcome (..), RunResult (..), SmokeContainerCfg (..), SmokeSession (..), StagedFetch (..), fetchShimScript, performRun, smokeCreateArgs)
 import Smoke.Definitions (lookupSmokeDef)
-import Smoke.Plan (SmokeRun (..))
+import Smoke.Plan (HostCeilings (..), LaneRuntime (..), SmokeRun (..))
 import Smoke.Run (SmokeOps (..))
 import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory, renameFile)
 import System.Exit (ExitCode (..))
@@ -42,19 +43,20 @@ import Update.Gate
   ( GateConfig (..),
     GateFailure (..),
     GateHandle (..),
+    GateIdentity (..),
     GateRequest (..),
     GateResult (..),
     GateWait (..),
     md5CacheDependencies,
     newGateScheduler,
   )
-import Update.Gate.Session (GateSessionCfg (..), UnitGateCfg (..), runUnitGate, withGateSession)
+import Update.Gate.Session (GateSessionCfg (..), UnitGateCfg (..), candidateDependencies, runUnitGate, withGateSession)
 import Update.Gate.Snapshot (buildCandidateSnapshot, isCacheEntryOf)
 import Update.Gate.Staging (buildStagingDir, copyStagingFile)
 import Update.Git (OverlayCandidate (..), captureOverlayCandidate, gitRevParseHead, rebaseOverlayCandidate)
-import Update.Held (HeldInput (..), HeldMeta (..), HeldReason (..), captureHeld)
+import Update.Held (GateRunRecord (..), HeldInput (..), HeldMeta (..), HeldReason (..), captureHeld)
 import Update.Process (ProcessMode (..), ProcessRequest (..), ProcessResult (..), productionCommandRunner)
-import Update.Types (PackageKey, UpdateTechnique (..), mkPackageKey, packageKeyText)
+import Update.Types (EcosystemSpec (..), PackageKey, UpdateTechnique (..), mkPackageKey, packageKeyText)
 
 tests :: TestTree
 tests =
@@ -75,6 +77,8 @@ tests =
           testCase "independent gates overlap" testIndependentGates,
           testCase "dependent gates after its selected dependency is terminal" testDependencyWait,
           testCase "unselected dependency adds no wait" testUnselectedNoWait,
+          testCase "refreshed candidate waits for newly discovered dependency" testRefreshedDependencies,
+          testCase "prune dependencies come from all runnable candidate versions" testPruneDependencies,
           testCase "dependent snapshot sees provider commit and excludes failed work" testDependencySnapshot,
           testCase "a gate and pack cannot overlap at one slot" testGatePackExclusion,
           testCase "failed dependency still lets the dependent gate" testFailedDependency,
@@ -86,6 +90,12 @@ tests =
       testGroup
         "unit gate"
         [ testCase "runs the PV on its snapshot with the session's cache use" testUnitGateRuns,
+          testCase "prune gates retained versions without staging assets" testPruneGate,
+          testCase "prune with no host runnable versions fails" testPruneGateNoRunnable,
+          testCase "prune plans retained versions per distinct lane ceiling" (testPruneLanes True),
+          testCase "prune collapses equal lane ceilings" (testPruneLanes False),
+          testCase "prune records a keyword skip beside runnable versions" testPruneKeywordSkip,
+          testCase "prune fails a runtime floor above every ceiling without a skip" testPruneFloorFails,
           testCase "held detail preserves terminal fetch and check causes" testHeldDiagnostic,
           testCase "host keyword skip fails the gate" testUnitGateArchSkip,
           testCase "gated run span nests under the package span" testGateRunSpan
@@ -223,13 +233,13 @@ acpKey = mkPackageKey "dev-util" "codex-acp"
 hkKey = mkPackageKey "dev-util" "hk"
 
 req :: PackageKey -> GateRequest
-req k = GateRequest {grKey = k, grPv = "1.0", grCandidateTree = Nothing, grRefreshCandidate = pure (Right Nothing), grStaged = [], grPublishTags = [], grStageCopy = copyStagingFile, grAssetsPrefix = "https://github.com/o/a/releases/download/", grStatus = \_ -> pure ()}
+req k = GateRequest {grKey = k, grIdentity = GatePV "1.0", grCandidateTree = Nothing, grRefreshCandidate = pure (Right Nothing), grStaged = [], grPublishTags = [], grStageCopy = copyStagingFile, grAssetsPrefix = "https://github.com/o/a/releases/download/", grStatus = \_ -> pure (), grRecordProgress = \_ _ -> pure ()}
 
 baseCfg :: [PackageKey] -> (PackageKey -> [PackageKey]) -> (GateRequest -> IO GateResult) -> GateConfig
 baseCfg selected deps run =
   GateConfig
     { gcSelected = Set.fromList selected,
-      gcDependencies = pure . deps . grKey,
+      gcDependencies = pure . Right . deps . grKey,
       gcReady = pure (Right ()),
       gcRun = run,
       gcAroundWait = \_ _ act -> act
@@ -280,6 +290,52 @@ testDependencyWait = do
   r <- timeout 5000000 (takeMVar done)
   assertEq "acp gated after codex is terminal" (Just passed) r
   assertEq "order" [codexKey, acpKey] =<< readIORef order
+
+testRefreshedDependencies :: IO ()
+testRefreshedDependencies = do
+  waiting <- newEmptyMVar
+  ran <- newIORef False
+  let candidate = OverlayCandidate "parent" "refreshed" []
+      config =
+        (baseCfg [codexKey, acpKey] (const []) (\_ -> writeIORef ran True >> pure passed))
+          { gcDependencies = \request -> pure (Right [codexKey | grCandidateTree request == Just "refreshed"]),
+            gcAroundWait = \_ reason action -> case reason of
+              WaitDependency _ -> putMVar waiting () >> action
+              WaitExecution -> action
+          }
+  h <- newGateScheduler config
+  let request = (req acpKey) {grIdentity = GatePrune, grCandidateTree = Just "initial", grRefreshCandidate = pure (Right (Just candidate))}
+  result <- timeout 5000000 $ withAsync (ghGate h request) $ \worker -> do
+    takeMVar waiting
+    assertEq "gate has not run before new dependency finishes" False =<< readIORef ran
+    ghTerminal h codexKey
+    wait worker
+  assertEq "uses refreshed candidate" (Just (GatePassedCandidate [] [] candidate)) result
+
+testPruneDependencies :: IO ()
+testPruneDependencies = withSystemTempDirectory "om-prune-deps" $ \tmp -> do
+  let repo = tmp </> "overlay"
+      key = mkPackageKey "dev-lang" "deno-bin"
+      write path body = do
+        createDirectoryIfMissing True (takeDirectory (repo </> path))
+        TIO.writeFile (repo </> path) body
+      git args = callProcess "git" (["-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false"] <> args)
+  createDirectoryIfMissing True repo
+  git ["init", "-q"]
+  write "dev-lang/deno-bin/deno-bin-1.ebuild" "KEYWORDS=\"~amd64\"\n"
+  write "dev-lang/deno-bin/deno-bin-2.ebuild" "KEYWORDS=\"~amd64\"\n"
+  write "dev-lang/deno-bin/deno-bin-3.ebuild" "KEYWORDS=\"~arm64\"\n"
+  write "metadata/md5-cache/dev-lang/deno-bin-1" "RDEPEND=dev-util/codex\n"
+  write "metadata/md5-cache/dev-lang/deno-bin-2" "RDEPEND=dev-util/hk\n"
+  git ["add", "."]
+  git ["commit", "-q", "-m", "seed"]
+  parent <- assertRight "parent" =<< gitRevParseHead productionCommandRunner repo
+  candidate <- assertRight "candidate" =<< captureOverlayCandidate productionCommandRunner repo parent []
+  write "metadata/md5-cache/dev-lang/deno-bin-1" "RDEPEND=dev-util/unrelated\n"
+  seen <- newIORef []
+  let request = (req key) {grIdentity = GatePrune, grCandidateTree = Just (ocTree candidate)}
+  deps <- assertRight "dependencies" =<< candidateDependencies (unitCfg tmp repo "amd64" seen) request
+  assertEq "candidate dependencies and no keyword skip" (Set.fromList [codexKey, hkKey]) (Set.fromList deps)
 
 testDependencySnapshot :: IO ()
 testDependencySnapshot =
@@ -487,13 +543,13 @@ testUnitGateRuns = withDenoOverlay $ \tmp repo -> do
   seen <- newIORef []
   let dist = tmp </> "deno-x.tar.xz"
   TIO.writeFile dist "bytes"
-  let request = (req (mkPackageKey "dev-lang" "deno-bin")) {grPv = "2.9.3", grStaged = [dist], grPublishTags = ["deno-bin-2.9.3"]}
+  let request = (req (mkPackageKey "dev-lang" "deno-bin")) {grIdentity = GatePV "2.9.3", grStaged = [dist], grPublishTags = ["deno-bin-2.9.3"]}
   got <-
     withGateSession
       GateSessionCfg
         { gscSmokeOps = noOps,
           gscRunUnit = runUnitGate (unitCfg tmp repo "amd64" seen) noOps,
-          gscDependencies = \_ -> pure [],
+          gscDependencies = \_ -> pure (Right []),
           gscAroundWait = \_ _ act -> act
         }
       [mkPackageKey "dev-lang" "deno-bin"]
@@ -509,6 +565,98 @@ testUnitGateRuns = withDenoOverlay $ \tmp repo -> do
       assertEq "publish tag reaches the mount" ["deno-bin-2.9.3"] (sfPublishTags staged)
       assertEq "staged prefix" "https://github.com/o/a/releases/download/" (sfPrefix staged)
     other -> assertTrue ("expected one snapshot run, got " <> show other) False
+
+testPruneGate :: IO ()
+testPruneGate = withDenoOverlay $ \tmp repo -> do
+  seen <- newIORef []
+  let request = (req (mkPackageKey "dev-lang" "deno-bin")) {grIdentity = GatePrune, grStaged = [tmp </> "missing"], grPublishTags = ["ignored"]}
+  got <- runUnitGate (unitCfg tmp repo "amd64" seen) noOps CacheOff request
+  case got of
+    GatePassed runs _ -> assertEq "retained version ran" 1 (length runs)
+    other -> assertFailure ("expected a pass, got " <> show other)
+  calls <- readIORef seen
+  case calls of
+    [(SnapshotMount _ Nothing, _)] -> pure ()
+    other -> assertFailure ("expected a snapshot without assets, got " <> show other)
+
+-- | A committed Go package with the given ebuild bodies (PV, KEYWORDS, extra lines).
+withGoPackage :: [(Text, Text, Text)] -> (FilePath -> FilePath -> IO a) -> IO a
+withGoPackage versions k =
+  withSystemTempDirectory "om-prune-lanes" $ \tmp -> do
+    let repo = tmp </> "overlay"
+        pkg = repo </> "dev-util" </> "beads"
+        git args = callProcess "git" (["-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false"] <> args)
+    createDirectoryIfMissing True pkg
+    forM_ versions $ \(pv, kw, extra) ->
+      TIO.writeFile (pkg </> ("beads-" <> T.unpack pv <> ".ebuild")) ("EAPI=8\nKEYWORDS=\"" <> kw <> "\"\n" <> extra <> "\n")
+    git ["init", "-q"]
+    git ["add", "."]
+    git ["commit", "-q", "-m", "seed"]
+    k tmp repo
+
+goPruneCfg :: FilePath -> FilePath -> HostCeilings -> IORef [(OverlayMount, CacheUse)] -> UnitGateCfg
+goPruneCfg tmp repo ceilings seen =
+  (unitCfg tmp repo "amd64" seen)
+    { ugTechnique = const (Just (DepsAndAssets (Go Nothing))),
+      ugCeilings = \_ _ -> pure (Right (Map.singleton RuntimeGo ceilings))
+    }
+
+pruneRuns :: GateResult -> [(Text, Bool, Text)]
+pruneRuns = \case
+  GatePassed runs _ -> [(pv, isJust lane, outcome) | PruneGateRunRecord pv lane outcome <- runs]
+  GateFailed failure -> [(pv, isJust lane, outcome) | PruneGateRunRecord pv lane outcome <- gfRuns failure]
+  _ -> []
+
+beadsReq :: GateRequest
+beadsReq = (req (mkPackageKey "dev-util" "beads")) {grIdentity = GatePrune}
+
+testPruneLanes :: Bool -> IO ()
+testPruneLanes distinct =
+  withGoPackage [("1", "~amd64", ""), ("2", "~amd64", "")] $ \tmp repo -> do
+    seen <- newIORef []
+    let ceilings = HostCeilings (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion (if distinct then "1.27.4" else "1.26.11")))
+    got <- runUnitGate (goPruneCfg tmp repo ceilings seen) noOps CacheOff beadsReq
+    -- The older retained PV serves no lane, so it gets one fallback run; the
+    -- newer serves each distinct ceiling.
+    assertEq
+      "runs per retained PV"
+      (if distinct then [("1", True, "pass"), ("2", True, "pass"), ("2", True, "pass")] else [("1", True, "pass"), ("2", True, "pass")])
+      (pruneRuns got)
+
+testPruneKeywordSkip :: IO ()
+testPruneKeywordSkip =
+  withGoPackage [("1", "~amd64", ""), ("2", "~arm64", "")] $ \tmp repo -> do
+    seen <- newIORef []
+    let ceilings = HostCeilings (Just (parseEbuildVersion "1.26.11")) Nothing
+    got <- runUnitGate (goPruneCfg tmp repo ceilings seen) noOps CacheOff beadsReq
+    case got of
+      GatePassed {} -> pure ()
+      other -> assertFailure ("expected a pass, got " <> show other)
+    assertEq "one run, one recorded skip" [("1", True, "pass"), ("2", False, "skip: KEYWORDS has neither amd64 nor ~amd64")] (pruneRuns got)
+
+testPruneFloorFails :: IO ()
+testPruneFloorFails =
+  withGoPackage [("1", "~amd64", ">=dev-lang/go-1.99")] $ \tmp repo -> do
+    seen <- newIORef []
+    let ceilings = HostCeilings (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion "1.27.4"))
+    got <- runUnitGate (goPruneCfg tmp repo ceilings seen) noOps CacheOff beadsReq
+    case got of
+      GateFailed failure -> do
+        assertTrue "names the floor" ("floor" `T.isInfixOf` gfMessage failure)
+        assertTrue "not a keyword skip" (not ("KEYWORDS" `T.isInfixOf` gfMessage failure))
+      other -> assertFailure ("expected a failure, got " <> show other)
+    assertEq "no container run" [] . map snd =<< readIORef seen
+
+testPruneGateNoRunnable :: IO ()
+testPruneGateNoRunnable = withDenoOverlay $ \tmp repo -> do
+  seen <- newIORef []
+  let request = (req (mkPackageKey "dev-lang" "deno-bin")) {grIdentity = GatePrune}
+  got <- runUnitGate (unitCfg tmp repo "arm64" seen) noOps CacheOff request
+  case got of
+    GateFailed failure -> do
+      assertTrue "names keyword" ("arm64" `T.isInfixOf` gfMessage failure)
+      assertEq "records skipped version" 1 (length (gfRuns failure))
+    other -> assertFailure ("expected failure, got " <> show other)
 
 testHeldDiagnostic :: IO ()
 testHeldDiagnostic =
@@ -545,11 +693,11 @@ testHeldDiagnostic =
                 let container = SmokeContainerCfg "fixture" "1" "image" "snapshot" mount Nothing 1000 1 [] cache defaultEffectivePriority
                  in performRun session container goChecks key def run dir (progress "deno")
             }
-    result <- runUnitGate config noOps CacheOff (req key) {grPv = "2.9.3"}
+    result <- runUnitGate config noOps CacheOff (req key) {grIdentity = GatePV "2.9.3"}
     case result of
       GateFailed failure | [logDir] <- gfLogDirs failure -> do
         now <- getCurrentTime
-        let meta = HeldMeta key "2.9.3" "GitMvAndManifest" Nothing (gfRuns failure) (gfReason failure) (gfMessage failure) "" Nothing [] [] [] "fixture" now
+        let meta = HeldMeta key (GatePV "2.9.3") [] [] "GitMvAndManifest" Nothing (gfRuns failure) (gfReason failure) (gfMessage failure) "" Nothing [] [] [] "fixture" now
         assertRight "capture held entry" =<< captureHeld productionCommandRunner (HeldInput repo entry meta [] [logDir])
         json <- eitherDecodeFileStrict (entry </> "held.json")
         case json of
@@ -566,7 +714,7 @@ testHeldDiagnostic =
 testUnitGateArchSkip :: IO ()
 testUnitGateArchSkip = withDenoOverlay $ \tmp repo -> do
   seen <- newIORef []
-  got <- runUnitGate (unitCfg tmp repo "arm64" seen) noOps CacheOff ((req (mkPackageKey "dev-lang" "deno-bin")) {grPv = "2.9.3"})
+  got <- runUnitGate (unitCfg tmp repo "arm64" seen) noOps CacheOff ((req (mkPackageKey "dev-lang" "deno-bin")) {grIdentity = GatePV "2.9.3"})
   case got of
     GateFailed f -> assertTrue "names arm64" ("arm64" `T.isInfixOf` gfMessage f)
     other -> assertTrue ("expected a failure, got " <> show other) False
@@ -599,7 +747,7 @@ testGateRunSpan = withDenoOverlay $ \tmp repo -> do
   seen <- newIORef []
   (got, evs) <- withRecorded $ \m ->
     withSpan m "package" ["package" .= ("dev-lang/deno-bin" :: T.Text)] $
-      runUnitGate (unitCfg tmp repo "amd64" seen) {ugMetrics = m} noOps CacheOff ((req (mkPackageKey "dev-lang" "deno-bin")) {grPv = "2.9.3"})
+      runUnitGate (unitCfg tmp repo "amd64" seen) {ugMetrics = m} noOps CacheOff ((req (mkPackageKey "dev-lang" "deno-bin")) {grIdentity = GatePV "2.9.3"})
   assertTrue "passed" (case got of GatePassed {} -> True; _ -> False)
   pkg <- firstId "package" evs
   case [a | (_, Just p, "gate.run", a) <- spanStarts evs, p == pkg] of

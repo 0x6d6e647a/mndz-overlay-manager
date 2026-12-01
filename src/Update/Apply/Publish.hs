@@ -23,6 +23,7 @@ where
 
 import CLI.Progress (MultiHandle (..))
 import Control.Concurrent.MVar (withMVar)
+import Control.Monad (filterM)
 import Data.Either (fromRight)
 import Data.Foldable (for_)
 import Data.IORef (atomicModifyIORef', readIORef)
@@ -32,13 +33,18 @@ import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (getCurrentTime)
+import Overlay.Discovery (parseEbuildFileName)
+import Overlay.Version (parseEbuildVersion)
+import System.Directory (doesFileExist, listDirectory)
+import System.FilePath ((</>))
 import Update.Apply.Commit (CommitOutcome (..), checkGatedCandidate, commitAndPushOverlay, prepareOverlayCandidate, refreshOverlayCandidate, rejectOverlayCandidate)
 import Update.Apply.Env (ApplyEnv (..), HoldRequest (..), PublishControl (..))
 import Update.Apply.Errors (ApplyUnitError (..), applyUnitErrorMessage)
 import Update.Assets.Verify (assetsDownloadPrefix)
 import Update.DiskSpace (diskUnitStaged)
-import Update.Gate (GateFailure (..), GateHandle (..), GateRequest (..), GateResult (..))
-import Update.Git (OverlayCandidate (..), gitRevParseHead)
+import Update.Gate (GateFailure (..), GateHandle (..), GateIdentity (..), GateRequest (..), GateResult (..))
+import Update.Git (OverlayCandidate (..), captureOverlayCandidate, gitRevParseHead, restoreOverlayCandidate)
+import Update.Go.Plan (isLivePackageVersion)
 import Update.Held
   ( AssetRecord (..),
     GateRunRecord,
@@ -46,13 +52,15 @@ import Update.Held
     HeldMeta (..),
     HeldReason (..),
     ReleaseRecord (..),
+    captureHeld,
     heldEntryPath,
+    heldPruneEntryPath,
     holdUnit,
   )
 import Update.OverlayTree (TreeLock, withOverlayTree)
 import Update.OverlayWaves (committingOverlayStatus)
 import Update.Process (CommandRunner)
-import Update.Types (ApplyOutcome (..), PackageKey, SuccessLine)
+import Update.Types (ApplyOutcome (..), PackageKey, SuccessLine, splitPackageKey)
 
 -- | What a unit does around its gate beyond committing.
 data UnitTail = UnitTail
@@ -107,7 +115,8 @@ smokeTestingStatus = "smoke testing"
 -- | One unit at the end of its pipeline.
 data UnitCtx = UnitCtx
   { ucKey :: PackageKey,
-    ucPv :: Text,
+    ucIdentity :: GateIdentity,
+    ucBaseHead :: Maybe Text,
     -- | Overlay-relative paths the commit stages and a held entry captures.
     ucPaths :: [FilePath],
     ucMessage :: Text,
@@ -142,7 +151,9 @@ gateUnitStep :: ApplyEnv -> FilePath -> UnitCtx -> IO (Either ApplyOutcome Gated
 gateUnitStep env root ctx = do
   prepared <- prepareOverlayCandidate env root (ucPaths ctx)
   case prepared of
-    Left err -> pure (Left (ApplyHardFail (ucKey ctx) err True (utPublishedBefore (ucTail ctx))))
+    Left err -> do
+      finishedInFlight env ctx
+      pure (Left (ApplyHardFail (ucKey ctx) err True (utPublishedBefore (ucTail ctx))))
     Right candidate -> runPreparedGate env root ctx candidate
 
 runPreparedGate :: ApplyEnv -> FilePath -> UnitCtx -> Maybe OverlayCandidate -> IO (Either ApplyOutcome GatedUnit)
@@ -157,14 +168,15 @@ runPreparedGate env root ctx candidate = do
       (aeGate env)
       GateRequest
         { grKey = key,
-          grPv = ucPv ctx,
+          grIdentity = ucIdentity ctx,
           grCandidateTree = ocTree <$> candidate,
           grRefreshCandidate = refreshOverlayCandidate env root candidate,
           grStaged = utStaged unitTail,
           grPublishTags = utPublishTags unitTail,
           grStageCopy = aeStageCopy env key,
           grAssetsPrefix = assetsDownloadPrefix (aeAssetsOwner env) (aeAssetsRepo env),
-          grStatus = mhStatus (aeMulti env) key
+          grStatus = mhStatus (aeMulti env) key,
+          grRecordProgress = registerGated
         }
   case gate of
     GateFailed failure ->
@@ -183,11 +195,16 @@ runPreparedGate env root ctx candidate = do
       finishedInFlight env ctx
       pure (Left (candidateRejection ctx (utPublishedBefore unitTail) message dirty))
     GatePassedCandidate runs logs refreshed -> do
+      registerGated runs logs
       utStepDone unitTail smokeTestingStatus
       pure (Right (GatedUnit runs logs (Just refreshed)))
     GatePassed runs logs -> do
+      registerGated runs logs
       utStepDone unitTail smokeTestingStatus
       pure (Right (GatedUnit runs logs candidate))
+  where
+    registerGated runs logs = atomicModifyIORef' (aeInFlight env) $ \units ->
+      (Map.insert (ucKey ctx) (holdUnitAs env ctx HeldInterrupted runs logs (utPublishedBefore (ucTail ctx)) [] "update was interrupted") units, ())
 
 -- | After a passed gate: stop when publishing halted, publish and verify,
 -- then commit and push.
@@ -287,7 +304,8 @@ holdUnitAs env ctx reason runs logs published records detail = do
         env
         HoldRequest
           { hrKey = key,
-            hrPv = ucPv ctx,
+            hrIdentity = ucIdentity ctx,
+            hrBaseHead = ucBaseHead ctx,
             hrTechnique = utTechnique unitTail,
             hrPath = utPath unitTail,
             hrRuns = runs,
@@ -319,13 +337,23 @@ mkHold ::
   HoldRequest ->
   IO (Either Text FilePath)
 mkHold run treeLock overlayRoot heldRoot runId req =
-  withOverlayTree treeLock $ \_ -> do
-    base <- gitRevParseHead run overlayRoot
+  withOverlayTree treeLock $ \tree -> do
+    base <- case hrBaseHead req of
+      Just parent -> pure (Right parent)
+      Nothing -> gitRevParseHead run overlayRoot
     now <- getCurrentTime
+    deleted <- filterM (fmap not . doesFileExist . (overlayRoot </>)) (hrPaths req)
+    retained <- case (hrIdentity req, splitPackageKey (hrKey req)) of
+      (GatePrune, Just (category, pn)) -> do
+        names <- listDirectory (overlayRoot </> T.unpack category </> T.unpack pn)
+        pure [T.pack version | name <- names, Just (pkg, version) <- [parseEbuildFileName name], T.pack pkg == pn, not (isLivePackageVersion (parseEbuildVersion (T.pack version)))]
+      _ -> pure []
     let meta =
           HeldMeta
             { hmPackage = hrKey req,
-              hmPv = hrPv req,
+              hmIdentity = hrIdentity req,
+              hmDeletedPaths = deleted,
+              hmRetainedPvs = retained,
               hmTechnique = hrTechnique req,
               hmPath = hrPath req,
               hmRuns = hrRuns req,
@@ -339,12 +367,29 @@ mkHold run treeLock overlayRoot heldRoot runId req =
               hmRunId = runId,
               hmTime = now
             }
-    holdUnit
-      run
-      HeldInput
-        { hiOverlay = overlayRoot,
-          hiEntry = heldEntryPath heldRoot runId (hrKey req) (hrPv req),
-          hiMeta = meta,
-          hiDistfiles = hrDistfiles req,
-          hiLogDirs = hrLogDirs req
-        }
+    let input =
+          HeldInput
+            { hiOverlay = overlayRoot,
+              hiEntry = case hrIdentity req of
+                GatePV pv -> heldEntryPath heldRoot runId (hrKey req) pv
+                GatePrune -> heldPruneEntryPath heldRoot runId (hrKey req),
+              hiMeta = meta,
+              hiDistfiles = hrDistfiles req,
+              hiLogDirs = hrLogDirs req
+            }
+    case hrIdentity req of
+      GatePV _ -> holdUnit run input
+      GatePrune -> case base of
+        Left err -> pure (Left ("could not determine prune base; changes remain in " <> T.intercalate ", " (map T.pack (hrPaths req)) <> ": " <> err))
+        Right parent ->
+          captureOverlayCandidate run overlayRoot parent (hrPaths req) >>= \case
+            Left err -> pure (Left ("could not capture prune state; changes remain in " <> T.intercalate ", " (map T.pack (hrPaths req)) <> ": " <> err))
+            Right candidate ->
+              captureHeld run input >>= \case
+                Left err -> pure (Left ("could not save held entry; changes remain in " <> T.intercalate ", " (map T.pack (hrPaths req)) <> ": " <> err))
+                Right () -> do
+                  conflicts <- restoreOverlayCandidate tree run overlayRoot candidate
+                  pure $
+                    if null conflicts
+                      then Right (hiEntry input)
+                      else Left ("saved held entry " <> T.pack (hiEntry input) <> "; paths left in place: " <> T.intercalate ", " conflicts)

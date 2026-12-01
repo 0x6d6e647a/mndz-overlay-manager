@@ -83,7 +83,7 @@ import Update.CheckCache
   )
 import Update.Deps.Plan (BunProbe, DepsPlanOps (..), minimumBunProbe)
 import Update.DiskSpace (DiskSpaceProbe (..), MaterializeClass (FullNpmBun), directoryTreeBytes, estimateNeedBytes, resolveTempRoot)
-import Update.Gate (GateConfig (..), GateFailure (..), GateHandle (..), GateRequest (..), GateResult (..), GateWait (..), md5CacheDependencies, md5CacheEntryPath, newGateScheduler, passThroughGate)
+import Update.Gate (GateConfig (..), GateFailure (..), GateHandle (..), GateIdentity (..), GateRequest (..), GateResult (..), GateWait (..), md5CacheDependencies, md5CacheEntryPath, newGateScheduler, passThroughGate)
 import Update.Gate.Session (GateSessionCfg (..), withGateSession)
 import Update.Git (GitOps (..), OverlayTarget (..), UpstreamSync (..), overlayRecoveryCommand)
 import Update.GitHub (newGitHubLatch)
@@ -175,6 +175,9 @@ integrationTests =
       testCase
         "smoke prerequisites fail before any mutation"
         testGatePrereqsFail,
+      testCase
+        "smoke prerequisites fail before a prune-only deletion"
+        testGatePrereqsFailPruneOnly,
       testCase
         "interrupt cleans both gate containers and holds both units"
         testInterruptHolds,
@@ -1096,7 +1099,7 @@ testProbeFailsHeld =
                       soProbe failingProbeOps
                   },
               gscRunUnit = \_ _ -> pure (GatePassed [] []),
-              gscDependencies = \_ -> pure [],
+              gscDependencies = \_ -> pure (Right []),
               gscAroundWait = \_ _ act -> act
             }
     deps0 <- baseSpine overlay assets dist (commitRecorder ev) releaseMissing 2 preflightOk
@@ -1179,7 +1182,7 @@ testInterruptHolds =
                       if key == mkPackageKey "dev-lang" "bun-bin"
                         then Ebuild "dev-lang" "bun-bin" "1.1.0" bunPath
                         else Ebuild "dev-util" "grok-build-bin" "0.2.99" grokPath
-                    run = SmokeRun key eb (parseEbuildVersion (grPv request)) "amd64" Nothing Nothing
+                    run = SmokeRun key eb (parseEbuildVersion (case grIdentity request of GatePV pv -> pv; GatePrune -> ebuildVersion eb)) "amd64" Nothing Nothing
                 result <- withSmokeContainer noopMetrics productionCgroupRoots docker smokeCfg run $ \_ -> do
                   writeChan started (smokeContainerName smokeCfg run)
                   takeMVar blocked
@@ -1204,6 +1207,11 @@ testInterruptHolds =
       assertTrue "original ebuild restored" =<< doesFileExist original
       assertEq "proposed ebuild removed" False =<< doesFileExist (takeDirectory original </> atom <> ".ebuild")
 
+isPVGate :: GateIdentity -> Bool
+isPVGate = \case
+  GatePV _ -> True
+  GatePrune -> False
+
 testGatePrereqsFail :: IO ()
 testGatePrereqsFail =
   withSystemTempDirectory "om-wave-prereqs" $ \tmp -> do
@@ -1223,6 +1231,38 @@ testGatePrereqsFail =
       Right res -> assertFailure ("expected a refusal, got " <> show (usrOutcomes res))
     stillOld <- doesFileExist bunPath
     assertTrue "not mutated" stillOld
+
+-- | Prune-only work counts as work: the smoke prerequisites are checked, and
+-- fail, before the prune deletes anything.
+testGatePrereqsFailPruneOnly :: IO ()
+testGatePrereqsFailPruneOnly =
+  withSystemTempDirectory "om-wave-prune-prereqs" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        assets = tmp </> "assets"
+        dist = tmp </> "dist"
+    bunPath <- seedBunBin overlay "1.1.0"
+    ralphPath <- seedRalph overlay
+    let extra = takeDirectory ralphPath </> "ralph-tui-0.9.0.ebuild"
+    TIO.writeFile extra ralphEbuildBody
+    writeMatchingCachesForPackage overlay "dev-util" "ralph-tui" (takeDirectory ralphPath)
+    initGitDir assets
+    createDirectoryIfMissing True dist
+    let ralphEbuilds = [Ebuild "dev-util" "ralph-tui" "1.0.0" ralphPath, Ebuild "dev-util" "ralph-tui" "0.9.0" extra]
+        ebuilds = Ebuild "dev-lang" "bun-bin" "1.1.0" bunPath : ralphEbuilds
+        entries = filter ((== mkPackageKey "dev-util" "ralph-tui") . peKey) (groupNewest ebuilds)
+    deps0 <- baseSpine overlay assets dist cleanGit releaseRalphReuse 2 preflightOk
+    let deps =
+          deps0
+            { usdFetcher = \case
+                GitHub "oven-sh" "bun" _ -> pure (Right (parseEbuildVersion "1.1.0"))
+                _ -> pure (Right (parseEbuildVersion "1.0.0")),
+              usdGatePrereqs = pure (Left "smoke needs Docker Engine 28.0 or newer (image mounts); this engine is 27.5.1")
+            }
+    result <- runUpdatePhases deps entries ebuilds entries
+    case result of
+      Left err -> assertTrue "names 28.0" ("28.0" `T.isInfixOf` err)
+      Right res -> assertFailure ("expected a refusal, got " <> show (usrOutcomes res))
+    assertTrue "extra ebuild not deleted" =<< doesFileExist extra
 
 -- | Records SSH push-URL checks and sync calls.
 data PublishTrace = PublishTrace
@@ -2520,10 +2560,12 @@ testBootstrapDiskAdmission scenario = withSystemTempDirectory "om-bootstrap-disk
           newGateScheduler
             GateConfig
               { gcSelected = Set.fromList keys,
-                gcDependencies = \req -> md5CacheDependencies <$> (cachePath (grKey req) (grPv req) >>= TIO.readFile),
+                gcDependencies = \req -> case grIdentity req of
+                  GatePV pv -> Right . md5CacheDependencies <$> (cachePath (grKey req) pv >>= TIO.readFile)
+                  GatePrune -> pure (Right []),
                 gcReady = pure (Right ()),
                 gcRun = \req -> do
-                  when (recovery && grKey req == independent) $ do
+                  when (recovery && grKey req == independent && isPVGate (grIdentity req)) $ do
                     assertEq "independent staging can cover the shortage" (Right archiveSize)
                       =<< directoryTreeBytes (packageDir workspace independent)
                     putMVar independentReady ()

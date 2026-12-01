@@ -39,7 +39,7 @@ import Update.Gate (GateHandle)
 import Update.Git (GitOps, OverlayTarget)
 import Update.Go.Plan (PlanOps)
 import Update.Go.Vendor (VendorOps)
-import Update.Held (AssetRecord, GateRunRecord, HeldReason, ReleaseRecord)
+import Update.Held (AssetRecord, GateIdentity, GateRunRecord, HeldReason, ReleaseRecord)
 import Update.Http (HttpLbs)
 import Update.Md5Cache (EgencacheRunner)
 import Update.Npm.Cache (NpmCacheOps)
@@ -165,7 +165,8 @@ data ApplyEnv = ApplyEnv
 -- | A unit to hold: what @held.json@ records beyond the run's own context.
 data HoldRequest = HoldRequest
   { hrKey :: PackageKey,
-    hrPv :: Text,
+    hrIdentity :: GateIdentity,
+    hrBaseHead :: Maybe Text,
     hrTechnique :: Text,
     -- | @full@ or @reuse@ for a DepsAndAssets unit.
     hrPath :: Maybe Text,

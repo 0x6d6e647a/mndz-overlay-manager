@@ -64,6 +64,7 @@ import Update.EbuildSelection
     selectCanonicalSamePV,
   )
 import Update.Gastown.Gates (isGastownKey, prepareGastownEbuild)
+import Update.Gate (GateIdentity (..))
 import Update.Git (GitOps (..), relativeOverlayPath)
 import Update.Manifest.Dist (exactDistSHA512)
 import Update.OverlayTree
@@ -502,7 +503,8 @@ publishOverlayBody
                         overlayRoot
                         UnitCtx
                           { ucKey = key,
-                            ucPv = pv,
+                            ucIdentity = GatePV pv,
+                            ucBaseHead = Nothing,
                             ucPaths = paths,
                             ucMessage = msg,
                             ucLines = lines_,
