@@ -31,6 +31,8 @@ module CLI.Progress
     -- Pure frame draw plan (for tests)
     DrawPlan (..),
     planDraw,
+    frameBytes,
+    clearBytes,
     -- Metrics spans derived from progress handles
     instrumentMultiHandle,
     instrumentStepTransitions,
@@ -42,9 +44,10 @@ import Colog (LogAction, Message)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, cancel, race, waitCatch, withAsync)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, tryPutMVar, tryTakeMVar, withMVar)
-import Control.Exception (finally, onException)
+import Control.Exception (SomeException, finally, onException, try)
 import Control.Monad (unless, void, when)
 import Data.Aeson ((.=))
+import Data.ByteString qualified as BS
 import Data.Char (GeneralCategory (..), generalCategory, isControl, ord)
 import Data.Foldable (for_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
@@ -53,6 +56,7 @@ import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.Encoding (encodeUtf8)
 import Foreign.C.Types (CInt (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr)
@@ -74,7 +78,7 @@ import Metrics.Core
     noopMetrics,
     withSpan,
   )
-import System.IO (Handle, hFlush, hIsTerminalDevice, hPutStr, stderr)
+import System.IO (Handle, hFlush, hIsTerminalDevice, stderr)
 import Update.Types (PackageKey, packageKeyText)
 
 -- | Runtime configuration for activity indicators.
@@ -369,6 +373,7 @@ withMultiProgressRaw pio cfg displayKey label total afterClear action
         $ \panel ->
           action handle `finally` do
             reapPanel panel stopVar
+            restoreCursor pio drawLock h
             writeIORef (pcPanelCtrl cfg) Nothing
             afterClear `finally` flushLogHold (pcLogHold cfg) (pcLogger cfg)
 
@@ -739,6 +744,7 @@ withStepProgressRaw pio cfg total action
         $ \panel ->
           action handle `finally` do
             reapPanel panel stopVar
+            restoreCursor pio drawLock h
             writeIORef (pcPanelCtrl cfg) Nothing
             flushLogHold (pcLogHold cfg) (pcLogger cfg)
 
@@ -871,28 +877,75 @@ planDraw prevLineCount frame =
           dpStore = n
         }
 
+-- | Synchronized-update begin (DEC private mode 2026). Terminals without
+-- support ignore it.
+syncBegin :: String
+syncBegin = "\ESC[?2026h"
+
+-- | Synchronized-update end.
+syncEnd :: String
+syncEnd = "\ESC[?2026l"
+
+hideCursor :: String
+hideCursor = "\ESC[?25l"
+
+showCursor :: String
+showCursor = "\ESC[?25h"
+
+-- | Full bytes (as characters) for one redraw: a synchronized block that hides
+-- the cursor, rewrites the band, and leaves the cursor on the last content row.
+frameBytes :: DrawPlan -> String
+frameBytes DrawPlan {..} =
+  syncBegin
+    <> hideCursor
+    <> "\r"
+    <> cursorUp (dpMoveUp - 1)
+    <> intercalate "\r\n" (map (<> "\ESC[K") dpContentLines <> replicate dpClearExtra "\ESC[K")
+    <> "\r"
+    <> cursorUp dpMoveBack
+    <> syncEnd
+
+-- | Full bytes for clearing an owned band of @n@ rows. The cursor is shown
+-- last and unconditionally, even when @n@ is 0, because an earlier frame may
+-- have hidden it.
+clearBytes :: Int -> String
+clearBytes n = band <> showCursor
+  where
+    back = "\r" <> cursorUp (n - 1)
+    band
+      | n > 0 = syncBegin <> back <> intercalate "\r\n" (replicate n "\ESC[K") <> back <> syncEnd
+      | otherwise = ""
+
+-- | Emit one string as one write. Encoding to UTF-8 bytes and using 'BS.hPut'
+-- avoids the per-character writes 'System.IO.hPutStr' makes on an unbuffered
+-- handle such as stderr.
+putOneWrite :: Handle -> String -> IO ()
+putOneWrite h s = BS.hPut h (encodeUtf8 (T.pack s)) >> hFlush h
+
 -- | Leave the cursor on the last physical line. This lets a one-row terminal
 -- show the panel without scrolling it out of view.
 drawFrame :: Handle -> Int -> String -> IO Int
 drawFrame h previous frame = case planDraw previous frame of
   DrawPlan {dpContentLines = []} -> clearLines h previous >> pure 0
-  DrawPlan {..} -> do
-    let body = intercalate "\r\n" (map (<> "\ESC[K") dpContentLines <> replicate dpClearExtra "\ESC[K")
-    hPutStr h ("\r" <> cursorUp (dpMoveUp - 1) <> body <> "\r" <> cursorUp dpMoveBack)
-    hFlush h
-    pure dpStore
+  plan -> do
+    putOneWrite h (frameBytes plan)
+    pure (dpStore plan)
 
 cursorUp :: Int -> String
 cursorUp n
   | n > 0 = "\ESC[" <> show n <> "A"
   | otherwise = ""
 
+-- | Clear the owned band and show the cursor, in one write.
 clearLines :: Handle -> Int -> IO ()
-clearLines h n = when (n > 0) $ do
-  let back = "\r" <> cursorUp (n - 1)
-      clear = intercalate "\r\n" (replicate n "\ESC[K")
-  hPutStr h (back <> clear <> back)
-  hFlush h
+clearLines h = putOneWrite h . clearBytes
+
+-- | Show the cursor under the draw lock after the panel worker is reaped.
+-- Covers a worker cancelled before its own cleanup ran. Chrome is best-effort,
+-- so a write failure is ignored.
+restoreCursor :: PanelIO -> MVar () -> Handle -> IO ()
+restoreCursor pio drawLock h =
+  void . try @SomeException . withDrawLock drawLock $ pioClearLines pio h 0
 
 ------------------------------------------------------------------------
 -- Metrics spans derived from progress (design D3)

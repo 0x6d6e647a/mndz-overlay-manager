@@ -18,10 +18,12 @@ import CLI.Progress
     MultiHandle (..),
     MultiState (..),
     PanelIO (..),
-    ProgressConfig,
+    ProgressConfig (..),
     StepHandle (..),
     TerminalSize (..),
+    clearBytes,
     defaultPanelIO,
+    frameBytes,
     mkProgressConfig,
     multiHandle,
     noopMultiHandle,
@@ -38,9 +40,9 @@ import Colog qualified as C
 import Config.Loader (ConfigError (..), loadConfig)
 import Config.Types (OverlayConfig (..))
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (mapConcurrently, race)
-import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, takeMVar)
-import Control.Exception (SomeException, throwIO, try)
+import Control.Concurrent.Async (mapConcurrently, race, wait, withAsync)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, takeMVar, tryPutMVar)
+import Control.Exception (SomeException, finally, throwIO, try)
 import Control.Monad (forever, unless, void)
 import Data.Aeson (eitherDecodeStrict')
 import Data.Aeson.Types (parseMaybe)
@@ -76,8 +78,9 @@ import Overlay.Version
 import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute)
 import System.Exit (exitFailure)
 import System.FilePath (takeDirectory, (</>))
-import System.IO (hPutStrLn, stderr)
+import System.IO (BufferMode (..), Handle, IOMode (..), hClose, hPutStrLn, hSetBuffering, stderr, withFile)
 import System.IO.Temp (withSystemTempDirectory)
+import System.Process (createPipe)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.Support (mkTestApplyEnv, unusedVendorOps)
 import Test.Tasty (TestTree, testGroup)
@@ -287,6 +290,13 @@ unitTests =
     [ testCase "Multi Progress State" testMultiProgressState,
       testCase "Multi Progress Skip Vs Fail" testMultiProgressSkipVsFail,
       testCase "Plan Draw" testPlanDraw,
+      testCase "Frame bytes are synchronized, hide the cursor, and keep the layout" testFrameBytes,
+      testCase "Clear bytes show the cursor even for an empty band" testClearBytes,
+      testCase "Frame and clear reach an unbuffered handle as UTF-8 builder bytes" testEmitBytes,
+      testCase "Host shows the cursor when worker cleanup fails (multi)" (testHostRestoresCursor runMulti),
+      testCase "Host shows the cursor when worker cleanup fails (step)" (testHostRestoresCursor runStep),
+      testCase "Host shows the cursor after a draw failure" testCursorAfterDrawFailure,
+      testCase "Pause shows the cursor and resume hides it again" testPauseShowsCursor,
       testCase "Completion while drawing preserves package updates" testDrawOverlap,
       testCase "Sequential preflight counts successful work only" testSequentialCompletion,
       testCase "Rows fit the viewport and restore on growth" testViewport,
@@ -796,6 +806,154 @@ assertPlanInvariants label prev plan = do
     (dpMoveBack plan)
     (dpClearExtra plan)
   assertEq (label <> " move-up is prev") prev (dpMoveUp plan)
+
+------------------------------------------------------------------------
+-- Frame bytes, single-write emission and cursor lifecycle
+------------------------------------------------------------------------
+
+syncBeginSeq, syncEndSeq, hideSeq, showSeq :: String
+syncBeginSeq = "\ESC[?2026h"
+syncEndSeq = "\ESC[?2026l"
+hideSeq = "\ESC[?25l"
+showSeq = "\ESC[?25h"
+
+testFrameBytes :: IO ()
+testFrameBytes = do
+  let check label prev frame body = do
+        let bytes = frameBytes (planDraw prev frame)
+        assertEq (label <> " frame is sync-wrapped with hide first and the prior layout inside") (syncBeginSeq <> hideSeq <> body <> syncEndSeq) bytes
+        assertTrue (label <> " frame never shows the cursor") (not (showSeq `isInfixOf` bytes))
+  check "first" 0 "top\nrow1\nrow2" "\rtop\ESC[K\r\nrow1\ESC[K\r\nrow2\ESC[K\r"
+  check "grow" 2 "a\nb\nc\nd" "\r\ESC[1Aa\ESC[K\r\nb\ESC[K\r\nc\ESC[K\r\nd\ESC[K\r"
+  check "same" 3 "x\ny\nz" "\r\ESC[2Ax\ESC[K\r\ny\ESC[K\r\nz\ESC[K\r"
+  check "shrink" 5 "top\nrow" "\r\ESC[4Atop\ESC[K\r\nrow\ESC[K\r\n\ESC[K\r\n\ESC[K\r\n\ESC[K\r\ESC[3A"
+
+testClearBytes :: IO ()
+testClearBytes = do
+  assertEq
+    "clear wraps the band in sync markers and ends with show"
+    (syncBeginSeq <> "\r\ESC[2A\ESC[K\r\n\ESC[K\r\n\ESC[K\r\ESC[2A" <> syncEndSeq <> showSeq)
+    (clearBytes 3)
+  assertEq "clear of one row" (syncBeginSeq <> "\r\ESC[K\r" <> syncEndSeq <> showSeq) (clearBytes 1)
+  assertEq "clear of an empty band still shows the cursor" showSeq (clearBytes 0)
+
+-- | Write through a handle opened unbuffered and return the file's bytes.
+captureUnbuffered :: (Handle -> IO a) -> IO (a, BS.ByteString)
+captureUnbuffered use =
+  withSystemTempDirectory "progress-bytes" $ \dir -> do
+    let path = dir </> "stderr.bin"
+    r <- withFile path WriteMode $ \h -> do
+      hSetBuffering h NoBuffering
+      use h
+    bytes <- BS.readFile path
+    pure (r, bytes)
+
+encodeBytes :: String -> BS.ByteString
+encodeBytes = encodeUtf8 . T.pack
+
+testEmitBytes :: IO ()
+testEmitBytes = do
+  let frame = "界 top ⠋\nrow é\nrow3"
+      expectedFrame = encodeBytes (frameBytes (planDraw 2 frame))
+  (stored, framed) <- captureUnbuffered $ \h -> pioDrawFrame defaultPanelIO h 2 frame
+  assertEq "stored height is the content line count" 3 stored
+  assertEq "frame bytes are exactly the UTF-8 builder bytes" expectedFrame framed
+  ((), cleared) <- captureUnbuffered $ \h -> pioClearLines defaultPanelIO h 4
+  assertEq "clear bytes are exactly the UTF-8 builder bytes" (encodeBytes (clearBytes 4)) cleared
+  (emptyStored, emptied) <- captureUnbuffered $ \h -> pioDrawFrame defaultPanelIO h 4 ""
+  assertEq "empty frame stores zero" 0 emptyStored
+  assertEq "empty frame is a clear that shows the cursor" (encodeBytes (clearBytes 4)) emptied
+
+runMulti :: PanelIO -> ProgressConfig -> IO a -> IO a
+runMulti io cfg body = withMultiProgressIO io cfg "Checking" 1 (const body)
+
+runStep :: PanelIO -> ProgressConfig -> IO a -> IO a
+runStep io cfg body = withStepProgressIO io cfg 1 (const body)
+
+-- | The worker's own cleanup fails (non-empty band), so only the host's
+-- restore can show the cursor; it records a zero-height clear.
+testHostRestoresCursor :: (PanelIO -> ProgressConfig -> IO Int -> IO Int) -> IO ()
+testHostRestoresCursor run = do
+  cfg <- mkEnabledProgressConfig
+  drawn <- newEmptyMVar
+  calls <- newIORef ([] :: [Int])
+  let io =
+        defaultPanelIO
+          { pioTerminalSize = pure Nothing,
+            pioDrawFrame = \_ _ _ -> void (tryPutMVar drawn ()) >> pure 1,
+            pioClearLines = \_ n ->
+              if n > 0 then throwIO (userError "worker cleanup fails") else modifyIORef' calls (n :),
+            pioDelay = \_ -> threadDelay 1000
+          }
+  r <- assertFinishesWithin "host restore" $ run io cfg (takeMVar drawn >> pure 42)
+  assertEq "host returns the body result" 42 r
+  assertEq "host showed the cursor once with an empty band" [0] =<< readIORef calls
+  er <- assertFinishesWithin "host restore on throw" $ try @SomeException $ run io cfg (takeMVar drawn >> throwIO (userError "body boom"))
+  assertTrue "body exception still propagates" (either (const True) (const False) er)
+  assertEq "host showed the cursor again after the throw" [0, 0] =<< readIORef calls
+
+testCursorAfterDrawFailure :: IO ()
+testCursorAfterDrawFailure = do
+  cfg <- mkEnabledProgressConfig
+  calls <- newIORef ([] :: [Int])
+  let io =
+        drawBombIO
+          { pioClearLines = \_ n -> modifyIORef' calls (n :)
+          }
+  r <- assertFinishesWithin "draw failure restore" $ withMultiProgressIO io cfg "Checking" 1 (\_ -> pure (42 :: Int))
+  assertEq "body result survives a draw failure" 42 r
+  recorded <- readIORef calls
+  assertTrue "cursor show was requested at least once" (not (null recorded))
+  assertTrue "only empty bands were cleared" (all (== 0) recorded)
+  -- A failing show is ignored and the body result still comes back.
+  r2 <- assertFinishesWithin "show failure ignored" $ withMultiProgressIO clearBombIO cfg "Checking" 1 (\_ -> pure (7 :: Int))
+  assertEq "body result survives a failing show" 7 r2
+
+testPauseShowsCursor :: IO ()
+testPauseShowsCursor = do
+  cfg0 <- mkEnabledProgressConfig
+  let io =
+        defaultPanelIO
+          { pioTerminalSize = pure Nothing,
+            pioDelay = \_ -> threadDelay 2000
+          }
+      key = mkPackageKey "dev-util" "busy"
+      hideB = encodeBytes hideSeq
+      showB = encodeBytes showSeq
+  (r, final) <- capturePipe $ \h snapshot -> do
+    let cfg = cfg0 {pcHandle = h}
+        await ready = do
+          bytes <- snapshot
+          if ready bytes then pure bytes else threadDelay 1000 >> await ready
+    assertFinishesWithin "pause shows cursor" $
+      withMultiProgressIO io cfg "Checking" 1 $ \mh -> do
+        mhStart mh key
+        before <- await (BS.isInfixOf hideB)
+        assertTrue "no cursor show while the panel draws" (not (BS.isInfixOf showB before))
+        pauseActivePanel cfg
+        paused <- await (BS.isSuffixOf showB)
+        resumeActivePanel cfg
+        resumed <- await (BS.isInfixOf hideB . snd . BS.breakSubstring showB)
+        pure (paused, resumed)
+  assertTrue "pause ended with the cursor shown" (showB `BS.isSuffixOf` fst r)
+  assertTrue "resume drew with the cursor hidden again" (hideB `BS.isInfixOf` snd (BS.breakSubstring showB (snd r)))
+  assertTrue "teardown leaves the cursor shown" (showB `BS.isSuffixOf` final)
+
+-- | Run against the write end of a pipe (so the output can be read while the
+-- handle is open) and return everything written once it closes.
+capturePipe :: (Handle -> IO BS.ByteString -> IO a) -> IO (a, BS.ByteString)
+capturePipe use = do
+  (rd, wr) <- createPipe
+  hSetBuffering wr NoBuffering
+  seen <- newIORef BS.empty
+  let drain = do
+        chunk <- BS.hGetSome rd 4096
+        unless (BS.null chunk) $ modifyIORef' seen (<> chunk) >> drain
+  withAsync drain $ \reader -> do
+    r <- use wr (readIORef seen) `finally` hClose wr
+    wait reader
+    hClose rd
+    (,) r <$> readIORef seen
 
 ------------------------------------------------------------------------
 -- Progress host no-hang (injectable PanelIO; no TTY required)
