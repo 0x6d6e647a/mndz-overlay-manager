@@ -60,6 +60,7 @@ import Test.Assert (assertEq, assertTrue)
 import Test.Support
   ( dualArchGoCeilings,
     mockEgencacheWriteMatching,
+    peakFetcher,
     testOverlayTarget,
     writeMatchingCachesForPackage,
   )
@@ -143,6 +144,9 @@ integrationTests =
       testCase
         "jobs=1 bun-bin runs while ralph waits"
         testJobs1BunBinWhileRalphWaits,
+      testCase
+        "update planning concurrency follows net jobs not jobs"
+        testPlanConcurrencyFollowsNetJobs,
       testCase "one slot charges a failed push and stops consumer admission" (testSingleSlotPushHalt False),
       testCase "Git Operations refusal holds the slot and stops publication" (testSingleSlotPushHalt True),
       testCase
@@ -645,6 +649,39 @@ testProviderHardFailCascade =
           _ -> assertFailure "expected one hk lock rejection"
         still <- doesFileExist ralphPath
         assertTrue "ralph not mutated" still
+
+-- | Plan concurrency at the update entry point follows net jobs; jobs only
+-- bounds the apply phase. Two GitMv packages make 1 versus 2 observable.
+testPlanConcurrencyFollowsNetJobs :: IO ()
+testPlanConcurrencyFollowsNetJobs =
+  withSystemTempDirectory "om-wave-net-jobs" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        assets = tmp </> "assets"
+        dist = tmp </> "dist"
+        ebuilds =
+          [ Ebuild "dev-lang" "deno-bin" "0.1.0" (overlay </> "dev-lang" </> "deno-bin" </> "deno-bin-0.1.0.ebuild"),
+            Ebuild "dev-lisp" "qlot" "0.1.0" (overlay </> "dev-lisp" </> "qlot" </> "qlot-0.1.0.ebuild")
+          ]
+        entries = groupNewest ebuilds
+    forM_ ebuilds $ \e -> do
+      createDirectoryIfMissing True (takeDirectory (ebuildPath e))
+      TIO.writeFile (ebuildPath e) "EAPI=8\nKEYWORDS=\"~amd64 ~arm64\"\n"
+    initGitDir assets
+    createDirectoryIfMissing True dist
+    deps0 <- baseSpine overlay assets dist cleanGit releaseMissing 1 preflightOk
+    let peakFor jobs netJobs = do
+          ref <- newIORef (0, 0)
+          result <-
+            runUpdatePhases
+              deps0 {usdJobs = jobs, usdNetJobs = netJobs, usdFetcher = peakFetcher ref}
+              entries
+              ebuilds
+              entries
+          case result of
+            Left err -> assertFailure $ "spine failed: " <> T.unpack err
+            Right _ -> snd <$> readIORef ref
+    assertEq "jobs 1 net jobs 2 plans two at once" 2 =<< peakFor 1 2
+    assertEq "jobs 2 net jobs 1 plans one at a time" 1 =<< peakFor 2 1
 
 testJobs1BunBinWhileRalphWaits :: IO ()
 testJobs1BunBinWhileRalphWaits =

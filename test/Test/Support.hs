@@ -8,6 +8,7 @@ module Test.Support
     writeMatchingCacheFile,
     writeMatchingCachesForPackage,
     mockEgencacheWriteMatching,
+    peakFetcher,
     unusedVendorOps,
     unusedReleaseOps,
   )
@@ -427,3 +428,11 @@ unusedReleaseOps =
 
 testOverlayTarget :: OverlayTarget
 testOverlayTarget = OverlayTarget "refs/heads/main" "upstream" "refs/heads/stable" "https://github.com/org/overlay.git"
+
+-- | Fetcher that records its peak number of simultaneous callers.
+peakFetcher :: IORef (Int, Int) -> UpdateSource -> IO (Either T.Text EbuildVersion)
+peakFetcher ref _ = do
+  atomicModifyIORef' ref (\(cur, peak) -> ((cur + 1, max peak (cur + 1)), ()))
+  threadDelay 100_000
+  atomicModifyIORef' ref (\(cur, peak) -> ((cur - 1, peak), ()))
+  pure (Right (parseEbuildVersion "0.1.0"))

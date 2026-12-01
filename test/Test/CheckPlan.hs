@@ -9,7 +9,6 @@ import CLI.Parser (ColorMode (..))
 import CLI.Progress (MultiHandle (..), ProgressConfig (pcMetrics), mkProgressConfig, noopMultiHandle)
 import Colog (LogAction (..))
 import Config.Types (CheckCacheTtl (..))
-import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (modifyMVar_, newMVar)
 import Control.Monad (void)
 import Data.Aeson (Value (..))
@@ -29,7 +28,7 @@ import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.Metrics (spanStarts, withRecorded)
-import Test.Support (dualArchGoCeilings)
+import Test.Support (dualArchGoCeilings, peakFetcher)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
@@ -977,14 +976,6 @@ netJobsEbuilds =
     Ebuild "dev-lang" "bun-bin" "0.1.0" "/tmp/bun-bin-0.1.0.ebuild",
     Ebuild "dev-lisp" "qlot" "0.1.0" "/tmp/qlot-0.1.0.ebuild"
   ]
-
--- | Fetcher that records its peak number of simultaneous callers.
-peakFetcher :: IORef (Int, Int) -> UpdateSource -> IO (Either T.Text EbuildVersion)
-peakFetcher ref _ = do
-  atomicModifyIORef' ref (\(cur, peak) -> ((cur + 1, max peak (cur + 1)), ()))
-  threadDelay 100_000
-  atomicModifyIORef' ref (\(cur, peak) -> ((cur - 1, peak), ()))
-  pure (Right (parseEbuildVersion "0.1.0"))
 
 trivialDepsOps :: IO DepsPlanOps
 trivialDepsOps =
