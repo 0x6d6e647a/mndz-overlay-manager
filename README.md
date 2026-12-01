@@ -26,7 +26,7 @@ The documented build and run commands use [just](https://just.systems/) **1.55 o
 
 `list` only needs a readable overlay and a valid config; it does not require Portage, GPG, or Docker. `outdated` also needs `git` and `gpg` for the managed Gentoo tree (plus GNU `/usr/bin/time` unless `--no-metrics`), and does not require Portage or Docker. No command runs `portageq` or reads the host's Gentoo tree or `repos.conf`. Help (`--help`) does not load configuration and needs no overlay.
 
-GPG-signed overlay/assets commits, SSH `git push`, the GitHub token, the managed Gentoo tree sync, and overlay/assets worktrees stay on the **host**. `ebuild … manifest` and `egencache` run in a container from the materialize image family. No container receives `GITHUB_TOKEN`, `GNUPGHOME`, or `SSH_AUTH_SOCK`.
+Git operations (GPG-signed overlay/assets commits, SSH `git push`), the GitHub token, the managed Gentoo tree sync, and the assets worktree stay on the **host**. `ebuild … manifest` and `egencache` run in the [Portage tools container](#portage-tools-container) (from the materialize image family) against the bind-mounted overlay, which that container can write. No container receives `GITHUB_TOKEN`, `GNUPGHOME`, `SSH_AUTH_SOCK`, or any other `SSH_` variable.
 
 ### Portage tools container
 
@@ -247,7 +247,7 @@ just run outdated --exclude 'dev-util/codex dev-util/crush'
 
 ### `update`
 
-Apply updates for packages that need work: rename or rewrite ebuilds, regenerate Manifests with Portage `ebuild`, regenerate package-scoped Portage `egencache` md5-cache, and create GPG-signed git commits in the overlay (ebuild/Manifest and `metadata/md5-cache/` paths together). Each unit is [smoke-tested before it is published or committed](#gated-publishing), and each commit is [pushed](#overlay-push-and-sync-requirements). For packages under the **DepsAndAssets** technique (Go vendor, npm/Bun deps, Cargo crates, Sbcl/Autolith deps, Uv deps, or Pdm deps), it may also materialize cache/vendor/crates/deps tarballs and publish checksums/releases under `assets-path` (requires a resolvable GitHub token). **Full-path** materialize runs in the Gentoo Docker image; reuse of an existing assets release stays on the host and needs no toolchains in the image and no host `go`/`npm`/`bun`/`sbcl`/`pycargoebuild`. Manifests and md5-cache are generated in the [Portage tools container](#portage-tools-container). During a full-path unit a named `mndz-mat-…` container is visible to `docker ps` / `docker stats` and is removed when that unit finishes.
+Apply updates for packages that need work: rename or rewrite ebuilds, regenerate Manifests with Portage `ebuild`, regenerate package-scoped Portage `egencache` md5-cache, and create GPG-signed git commits in the overlay (ebuild/Manifest and `metadata/md5-cache/` paths together). Each unit is [smoke-tested before it is published or committed](#gated-publishing), and each commit is [pushed](#overlay-push-and-sync-requirements). For packages under the **DepsAndAssets** technique (Go vendor, npm/Bun deps, Cargo crates, Sbcl/Autolith deps, Uv deps, or Pdm deps), it may also materialize cache/vendor/crates/deps tarballs and publish checksums/releases under `assets-path` (requires a resolvable GitHub token). **Full-path** materialize runs in the Gentoo Docker image; reuse downloads and verifies an existing assets release on the host and needs no toolchains in the image and no host `go`/`npm`/`bun`/`sbcl`/`pycargoebuild`. Every Manifest and md5-cache, on the full-path, reuse, GitMv and prune paths alike, is generated in the [Portage tools container](#portage-tools-container), not on the host. During a full-path unit a named `mndz-mat-…` container is visible to `docker ps` / `docker stats` and is removed when that unit finishes.
 
 **Targets:** zero or more package arguments as `category/package` or an unambiguous package name. With no arguments, every inventory package is planned; packages that need work are mutated and others soft-skipped. Explicit targets that do not need work are soft-skipped.
 
@@ -332,7 +332,7 @@ If md5-cache is **missing**, hard-fail recovery is `gencache category/package`. 
 Every unit that needs work is **smoke-tested before anything about it is published or committed**. This includes prune-only work. There is no option to skip this gate. For a GitMv or DepsAndAssets PV unit the order is:
 
 1. build and seed all full-path distfiles, obtain existing release assets for reuse, or rename for GitMv;
-2. write the ebuild as needed, run `ebuild … manifest`, compare the managed distfile SHA512 records with the local inputs, and run package `egencache`;
+2. write the ebuild as needed, run `ebuild … manifest` in the Portage tools container, compare the managed distfile SHA512 records with the local inputs, and run package `egencache` there;
 3. **smoke gate**: the runs [`smoke`](#smoke) would plan for the unit's new PV alone, one per distinct lane ceiling it serves, with the package's smoke checks;
 4. assets sidecars, assets commit, push, and GitHub release (full path only);
 5. download of each published asset at the exact URL in the ebuild, compared with the Manifest's size and hashes (full path only);

@@ -27,6 +27,7 @@ import Update.Process.Docker
     closeToolsSession,
     materializeProductLabel,
     newToolsSession,
+    secretMaterializeEnvKeys,
     toolsContainerName,
     toolsCreateArgs,
     toolsExecArgs,
@@ -40,8 +41,18 @@ tests :: TestTree
 tests =
   testGroup
     "ToolsContainer"
-    [ testCase "Create argv mounts and identity" testCreateArgs,
+    [ -- Spec scenarios of @portage-tools-container@ "Host orchestrates and the
+      -- tools container executes":
+      --   GitMv Manifest and cache, reuse, full-path and prune all reach Portage
+      --   tools only through the ebuild and egencache runners, covered by
+      --   'testEbuildInContainer' and 'testEgencacheInContainer';
+      --   standalone gencache: 'testGencachePreflight' and
+      --   'testEgencacheInContainer';
+      --   container receives no credentials: 'testExecArgsDropsCredentials'.
+      testCase "Create argv mounts and identity" testCreateArgs,
+      testCase "Create argv without distfiles keeps tree and overlay mounts" testCreateArgsNoDistDir,
       testCase "Exec argv keeps cwd and env, drops secrets" testExecArgs,
+      testCase "Exec argv drops every credential and SSH_ variable" testExecArgsDropsCredentials,
       testCase "Created lazily, shared, removed at exit" testLazySharedRemoved,
       testCase "No container when no tool runs" testNoUseNoContainer,
       testCase "Container cannot start" testStartFailure,
@@ -155,6 +166,36 @@ testExecArgs = do
       "ebuild ./foo-1.ebuild manifest"
     ]
     args
+
+testCreateArgsNoDistDir :: IO ()
+testCreateArgsNoDistDir = do
+  let args = toolsCreateArgs cfg {tccDistDir = Nothing} "sha256:abc"
+      mounts = [v | ("--mount", v) <- argPairs args]
+  assertEq
+    "only the tree and overlay mounts"
+    [ "type=bind,src=" <> tccGentooTree cfg <> ",dst=/var/db/repos/gentoo,readonly",
+      "type=bind,src=/home/op/overlay,dst=/home/op/overlay"
+    ]
+    mounts
+  assertTrue "no distfiles mount" (not (any ("distfiles" `isInfixOf`) mounts))
+
+testExecArgsDropsCredentials :: IO ()
+testExecArgsDropsCredentials = do
+  let credentialKeys = secretMaterializeEnvKeys <> ["SSH_ASKPASS"]
+      req =
+        ProcessRequest
+          { prMode = ExecCmd "egencache" ["--update"],
+            prCwd = Nothing,
+            prEnv = Just ([(k, "secret-" <> k) | k <- credentialKeys] <> [("DISTDIR", "/d")]),
+            prStdin = "",
+            prMeasure = Timed
+          }
+      args = toolsExecArgs cfg req
+  assertTrue "credential list is not empty" (not (null credentialKeys))
+  assertEq "only the non-credential env passes" [("--env", "DISTDIR=/d")] [p | p@("--env", _) <- argPairs args]
+  assertTrue
+    "no credential key or value in argv"
+    (not (any (\a -> any (`isInfixOf` a) credentialKeys) args))
 
 dummyReq :: String -> ProcessRequest
 dummyReq cmd =

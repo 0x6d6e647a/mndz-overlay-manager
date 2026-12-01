@@ -91,7 +91,7 @@ The CLI SHALL provide an `eclean` work subcommand that deletes the contents of t
 
 ### Requirement: eclean refuses system Portage DISTDIR
 
-The `eclean` command SHALL refuse to delete when the effective distfiles path is the system Portage DISTDIR. System DISTDIR SHALL include at least `/var/cache/distfiles` after path canonicalization and, when discoverable, the live Portage `DISTDIR` setting. On refuse, the program SHALL log an error, SHALL NOT delete, and SHALL exit with status `1`.
+The `eclean` command SHALL refuse to delete when the effective distfiles path is the system Portage DISTDIR. System DISTDIR SHALL include at least `/var/cache/distfiles` after path canonicalization and, when discoverable, the live Portage `DISTDIR` setting. The live setting comes from an optional host `portageq` probe; when it is unavailable, the guard SHALL use the canonical path alone, without error. On refuse, the program SHALL log an error, SHALL NOT delete, and SHALL exit with status `1`.
 
 #### Scenario: eclean refuses /var/cache/distfiles
 
@@ -102,6 +102,11 @@ The `eclean` command SHALL refuse to delete when the effective distfiles path is
 
 - **WHEN** the user sets `distfiles-path` to `/var/cache/distfiles` and runs `update`
 - **THEN** the program does not refuse solely because the path is the system DISTDIR (preflight usability still applies)
+
+#### Scenario: Host without portageq
+
+- **WHEN** the user runs `eclean` on a host without `portageq`
+- **THEN** the guard compares the path to the canonical system DISTDIR only and `eclean` does not fail because `portageq` is missing
 
 ### Requirement: Manager distfiles free space is a hard feasibility surface for update
 
