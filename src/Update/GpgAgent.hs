@@ -11,6 +11,7 @@ module Update.GpgAgent
     mkGpgAgentOps,
     newGpgHandle,
     ensureGpgReady,
+    readySigningKey,
     teardownGpgHandle,
     prepareSigningSession,
     armGpgSession,
@@ -271,14 +272,19 @@ lookupGpgSessionHome handle = fmap gsHome <$> readMVar (ghSession handle)
 -- session cache: no prompt. A warm desktop agent is not a session-cache hit.
 -- Missing @user.signingkey@ \/ no TTY when unlock is required: hard failure.
 ensureGpgReady :: GpgHandle -> FilePath -> IO (Either Text ())
-ensureGpgReady handle repoRoot =
+ensureGpgReady handle repoRoot = fmap void (readySigningKey handle repoRoot)
+
+-- | Resolve and unlock the key from the original worktree even when Git
+-- will perform the signed commit in a detached worktree.
+readySigningKey :: GpgHandle -> FilePath -> IO (Either Text Text)
+readySigningKey handle repoRoot =
   withMVar (ghLock handle) $ \() -> do
     rootAbs <- makeAbsolute repoRoot
     let ops = ghOps handle
     resolved <- resolveWorktree ops handle rootAbs
     case resolved of
       Left err -> pure (Left err)
-      Right st -> unlockCold handle st
+      Right st -> fmap (wsSigningKey st <$) (unlockCold handle st)
 
 -- | Build the session home, start the supervisor, and unlock each distinct key.
 --

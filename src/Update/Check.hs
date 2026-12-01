@@ -49,7 +49,7 @@ import Update.Adequacy
     plannedRuntimeReq,
     requiredAssetBasenames,
   )
-import Update.AtomClosure (keepPVsForProvider)
+import Update.AtomClosure (committedKeepPVs, keepPVsForProvider)
 import Update.Cargo.Msrv (parseRustMinVerFromEbuild)
 import Update.CheckCache
   ( CheckCacheHandle,
@@ -76,6 +76,7 @@ import Update.EbuildSelection
     selectCanonicalSamePV,
     selectHighestNonLive,
   )
+import Update.Git (isGitWorkTree)
 import Update.GitHub
   ( GitHubLatch,
     fetchGitHubWithLatch,
@@ -114,6 +115,7 @@ import Update.OverlayWaves
     overlayRefuseMessage,
     planDeltaHolds,
   )
+import Update.Process (productionCommandRunner)
 import Update.Resolve (resolveSource)
 import Update.Runtime.Ceilings
   ( RuntimeCeilings,
@@ -608,9 +610,12 @@ removalOutcome depsOps key localPVs plan =
                 ( Left
                     "could not read ebuild keep-set: overlay root is not configured"
                 )
-            Just overlayRoot ->
-              withNewTreeLock $ \tree ->
-                keepPVsForProvider Nothing tree overlayRoot key (glpUniquePVs plan)
+            Just overlayRoot -> do
+              let run = productionCommandRunner
+              committed <- isGitWorkTree run overlayRoot
+              if committed
+                then committedKeepPVs run overlayRoot key (glpUniquePVs plan)
+                else withNewTreeLock $ \tree -> keepPVsForProvider Nothing tree overlayRoot key (glpUniquePVs plan)
           pure $ case eKeep of
             Left err -> Left err
             Right keep ->
@@ -618,7 +623,7 @@ removalOutcome depsOps key localPVs plan =
 
 removalPVs :: [EbuildVersion] -> [EbuildVersion] -> [EbuildVersion]
 removalPVs extras keep =
-  collapseAscending [v | v <- extras, not (any (samePV v) keep)]
+  collapseAscending [v | v <- extras, v `notElem` keep]
 
 collapseAscending :: [EbuildVersion] -> [EbuildVersion]
 collapseAscending vs = go (sortBy pvOrd vs)

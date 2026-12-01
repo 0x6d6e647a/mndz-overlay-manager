@@ -5,6 +5,7 @@
 -- taken from the worktree. Other units' uncommitted work is never visible.
 module Update.Gate.Snapshot
   ( buildUnitSnapshot,
+    buildCandidateSnapshot,
     isCacheEntryOf,
   )
 where
@@ -51,27 +52,7 @@ buildUnitSnapshot :: CommandRunner -> FilePath -> PackageKey -> FilePath -> IO (
 buildUnitSnapshot run overlay key dest = case splitPackageKey key of
   Nothing -> pure (Left ("invalid package key " <> packageKeyText key))
   Just (cat, pn) -> do
-    createDirectoryIfMissing True dest
-    base <- getEnvironment
-    let index = dest <> ".index"
-        env = Just (("GIT_INDEX_FILE", index) : filter ((/= "GIT_INDEX_FILE") . fst) base)
-        git args = do
-          res <-
-            run
-              ProcessRequest
-                { prMode = ExecCmd "git" (["-C", overlay] <> args),
-                  prCwd = Nothing,
-                  prEnv = env,
-                  prStdin = "",
-                  prMeasure = Timed
-                }
-          pure $
-            if prExitCode res == ExitSuccess
-              then Right ()
-              else Left (T.strip (T.pack (prStderr res)))
-    readTree <- git ["read-tree", "HEAD"]
-    checkout <- either (pure . Left) (const (git ["checkout-index", "--all", "--force", "--prefix=" <> addTrailingPathSeparator dest])) readTree
-    _ <- try @IOException (removeFile index)
+    checkout <- buildCandidateSnapshot run overlay "HEAD" dest
     case checkout of
       Left err -> pure (Left ("could not write the overlay at HEAD into " <> T.pack dest <> ": " <> err))
       Right () -> do
@@ -89,6 +70,32 @@ buildUnitSnapshot run overlay key dest = case splitPackageKey key of
         pure $ case copied of
           Left err -> Left ("could not copy " <> packageKeyText key <> " into the gate snapshot: " <> T.pack (show err))
           Right () -> Right ()
+
+-- | Export an immutable tree into the smoke runner's read-only overlay mount.
+buildCandidateSnapshot :: CommandRunner -> FilePath -> Text -> FilePath -> IO (Either Text ())
+buildCandidateSnapshot run overlay tree dest = do
+  createDirectoryIfMissing True dest
+  base <- getEnvironment
+  let index = dest <> ".index"
+      env = Just (("GIT_INDEX_FILE", index) : filter ((/= "GIT_INDEX_FILE") . fst) base)
+      git args = do
+        res <-
+          run
+            ProcessRequest
+              { prMode = ExecCmd "git" (["-C", overlay] <> args),
+                prCwd = Nothing,
+                prEnv = env,
+                prStdin = "",
+                prMeasure = Timed
+              }
+        pure $
+          if prExitCode res == ExitSuccess
+            then Right ()
+            else Left (T.strip (T.pack (prStderr res)))
+  readTree <- git ["read-tree", T.unpack tree]
+  checkout <- either (pure . Left) (const (git ["checkout-index", "--all", "--force", "--prefix=" <> addTrailingPathSeparator dest])) readTree
+  _ <- try @IOException (removeFile index)
+  pure checkout
 
 -- | Make @dst@ a copy of @src@ (removed when @src@ does not exist).
 replaceDir :: FilePath -> FilePath -> IO ()

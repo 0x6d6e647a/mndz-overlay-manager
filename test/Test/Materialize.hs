@@ -22,11 +22,12 @@ import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Overlay.Version (EbuildVersion, parseEbuildVersion, renderPV)
 import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory)
 import System.Exit (exitFailure)
-import System.FilePath (takeBaseName, takeDirectory, takeFileName, (</>))
+import System.FilePath (takeBaseName, takeDirectory, takeExtension, takeFileName, (</>))
 import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
-import System.Process (callProcess)
-import Test.Assert (assertEq, assertTrue)
+import System.Process (callProcess, readProcess)
+import Test.Assert (assertEq, assertRight, assertTrue)
+import Test.Git (withSigningRepo)
 import Test.Support
   ( dualArchGoCeilings,
     mkTestApplyEnv,
@@ -51,6 +52,7 @@ import Update.Apply.TestSupport
     orderNeedPlannedUnits,
     overlayAfterAssets,
     reusedTail,
+    validateCandidateClosure,
   )
 import Update.Assets.Hash (digestSHA512, hashBytes, writeSidecars)
 import Update.Assets.Layout
@@ -73,14 +75,15 @@ import Update.Cargo.Crates (CargoOps (..))
 import Update.Cargo.Msrv (CargoTomlFetch (..))
 import Update.Check (PackageEntry (..))
 import Update.Deps.Plan (BunProbe (..), DepsPlanOps (..), minimumBunProbe)
-import Update.Gate (GateHandle (..), GateRequest (..), GateResult (..), passThroughGate)
-import Update.Git (GitOps (..))
+import Update.Gate (GateFailure (..), GateHandle (..), GateRequest (..), GateResult (..), passThroughGate)
+import Update.Git (GitOps (..), OverlayCandidate (..))
 import Update.Go.Lanes (PlannedEbuild (..))
 import Update.Go.ModFetch (GoModKey (..))
 import Update.Go.Plan (PlanOps (..))
 import Update.Go.Vendor (VendorOps (..))
 import Update.Held (HeldReason (..), ReleaseRecord (..))
 import Update.Npm.Cache (NpmCacheOps (..))
+import Update.Process (productionCommandRunner)
 import Update.Runtime.Ceilings (RuntimeCeilings (..))
 import Update.Types
   ( ApplyOutcome (..),
@@ -138,7 +141,10 @@ integrationTests =
       testCase "missing assets-path hard-fails" testMaterializeMissingAssetsPath,
       testCase "missing github token hard-fails" testMaterializeMissingToken,
       testCase "prune extras on full success" testMaterializePruneExtras,
-      testCase "prune keeps exact-pin reverse-dep PV" testMaterializePruneKeepsExactPin,
+      testCase "provider-first prune keeps committed pin and converges on a later update" (testMaterializePruneKeepsExactPin ProviderFirst),
+      testCase "consumer-first prune can remove the last unpinned provider version" (testMaterializePruneKeepsExactPin ConsumerFirst),
+      testCase "failed consumer leaves the committed pin in force" (testMaterializePruneKeepsExactPin ConsumerFailed),
+      testCase "held consumer leaves the committed pin in force" (testMaterializePruneKeepsExactPin ConsumerHeld),
       testCase "sidecar SHA512 mismatch hard-fails reuse" testMaterializeSidecarMismatch
     ]
 
@@ -2086,13 +2092,19 @@ testMaterializePruneExtras =
     assertTrue "extra ebuild pruned" (not extraExists)
 
 -- | Remaining consumer exact pin keeps an unplanned provider PV.
-testMaterializePruneKeepsExactPin :: IO ()
-testMaterializePruneKeepsExactPin =
+data ConsumerScenario = ProviderFirst | ConsumerFirst | ConsumerFailed | ConsumerHeld
+  deriving (Eq)
+
+testMaterializePruneKeepsExactPin :: ConsumerScenario -> IO ()
+testMaterializePruneKeepsExactPin scenario =
   withSystemTempDirectory "mndz-mat-prune-pin-" $ \tmp -> do
     let overlayRoot = tmp </> "overlay"
         assetsRoot = tmp </> "assets"
         pkgDir = overlayRoot </> "dev-util" </> "openspec"
-        hkDir = overlayRoot </> "dev-util" </> "hk"
+        consumerDir = overlayRoot </> "dev-lang" </> "deno-bin"
+        consumerPath = consumerDir </> "deno-bin-1.0.ebuild"
+        consumerKey = mkPackageKey "dev-lang" "deno-bin"
+        consumer = PackageEntry consumerKey "deno-bin" (parseEbuildVersion "1.0") consumerPath
         pn = "openspec" :: T.Text
         entry =
           PackageEntry
@@ -2103,14 +2115,16 @@ testMaterializePruneKeepsExactPin =
             }
         extraName = "openspec-0.5.0.ebuild"
     createDirectoryIfMissing True assetsRoot
-    createDirectoryIfMissing True hkDir
+    createDirectoryIfMissing True consumerDir
     seedNpmLocalOk overlayRoot pkgDir pn
     TIO.writeFile
       (pkgDir </> extraName)
       (npmEbuildBody kwTilde ">=net-libs/nodejs-18.0.0[npm]")
     TIO.writeFile
-      (hkDir </> "hk-1.0.0.ebuild")
+      consumerPath
       "EAPI=8\nRDEPEND=\"=dev-util/openspec-0.5.0\"\n"
+    TIO.writeFile (consumerDir </> "Manifest") "DIST consumer 1\n"
+    writeMatchingCachesForPackage overlayRoot "dev-lang" "deno-bin" consumerDir
     writeMatchingCachesForPackage overlayRoot "dev-util" pn pkgDir
     depsOps <-
       mkDepsPlanOps
@@ -2120,12 +2134,18 @@ testMaterializePruneKeepsExactPin =
         unusedBun
         unusedCargo
         (Just overlayRoot)
+    let writeProviderManifest _ _ = do
+          names <- listDirectory pkgDir
+          let d = digestSHA512 (hashBytes npmAssetBytes)
+              linesForEbuild = ["DIST " <> T.pack (takeBaseName name) <> depsKind <> " 1 SHA512 " <> d | name <- names, takeExtension name == ".ebuild"]
+          TIO.writeFile (pkgDir </> "Manifest") (T.unlines linesForEbuild)
+          pure (Right ())
     env <-
       mkMatEnv
         cleanGitOps
         assetsRoot
         overlayRoot
-        (manifestRunner pkgDir depsKind npmAssetBytes)
+        writeProviderManifest
         releaseMissing
         depsOps
         fakeNpmSuccessOps
@@ -2133,11 +2153,61 @@ testMaterializePruneKeepsExactPin =
         fakeCargoSuccessOps
         unusedVendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env overlayRoot entry
-    let fails = [o | o@ApplyHardFail {} <- outcomes]
-    assertEq "no hard fail" 0 (length fails)
-    extraExists <- doesFileExist (pkgDir </> extraName)
-    assertTrue "exact-pin extra retained" extraExists
+    withSigningRepo overlayRoot cleanGitOps $ \gitOps -> do
+      held <- newIORef False
+      let readGit args = T.strip . T.pack <$> readProcess "git" (["-C", overlayRoot] <> args) ""
+          publish =
+            (aePublish env)
+              { pcPushOverlay = \_ _ commit -> do
+                  assertEq "pushed commit is HEAD" commit =<< readGit ["rev-parse", "HEAD"]
+                  assertTrue "each provider commit is signed" . T.isInfixOf "gpgsig" =<< readGit ["cat-file", "-p", T.unpack commit]
+                  parent <- readGit ["show", "-s", "--format=%P", T.unpack commit]
+                  tree <- readGit ["show", "-s", "--format=%T", T.unpack commit]
+                  assertRight "each signed tree is closed" =<< validateCandidateClosure productionCommandRunner overlayRoot (OverlayCandidate parent tree [])
+                  pure (Right ())
+              }
+          appliedEnv =
+            env
+              { aeGitOps = gitOps,
+                aePublish = publish,
+                aeFetcher = const (pure (Right (parseEbuildVersion "1.1"))),
+                aeEbuildRunner = \key dir name ->
+                  if key /= consumerKey
+                    then aeEbuildRunner env key dir name
+                    else do
+                      TIO.writeFile (dir </> name) "EAPI=8\nRDEPEND=\"dev-util/openspec\"\n"
+                      if scenario == ConsumerFailed
+                        then pure (Left "consumer manifest failed")
+                        else pure (Right ()),
+                aeGate =
+                  passThroughGate
+                    { ghGate = \request ->
+                        if grKey request == consumerKey && scenario == ConsumerHeld
+                          then pure (GateFailed (GateFailure HeldGate "consumer smoke failed" [] []))
+                          else pure (GatePassed [] [])
+                    },
+                aeHold = \_ -> writeIORef held True >> pure (Right "/held/consumer")
+              }
+          apply = do
+            outcomes <- applyPackagePhase1 appliedEnv overlayRoot entry
+            let fails = [o | o@ApplyHardFail {} <- outcomes]
+            assertEq "provider has no hard fails" [] (map show fails)
+          applyConsumer = do
+            outcomes <- applyPackagePhase1 appliedEnv overlayRoot consumer
+            case (scenario, outcomes) of
+              (ConsumerFailed, [ApplyHardFail _ msg _ _]) ->
+                assertTrue "consumer fails before its gate" ("consumer manifest failed" `T.isInfixOf` msg)
+              (ConsumerHeld, [ApplyHardFail {}]) -> assertTrue "consumer is held" =<< readIORef held
+              (_, [ApplySuccess {}]) -> pure ()
+              _ -> assertFailure ("unexpected consumer outcome: " <> show outcomes)
+      when (scenario /= ProviderFirst) applyConsumer
+      apply
+      assertEq "prune observes committed consumer" (scenario /= ConsumerFirst) =<< doesFileExist (pkgDir </> extraName)
+      when (scenario == ProviderFirst) $ do
+        applyConsumer
+        assertTrue "consumer commit did not retry provider prune" =<< doesFileExist (pkgDir </> extraName)
+        apply
+        assertEq "later prune-only update removes obsolete version" False =<< doesFileExist (pkgDir </> extraName)
 
 -- | Reuse path: assets-repo sidecar disagrees with downloaded release asset.
 testMaterializeSidecarMismatch :: IO ()

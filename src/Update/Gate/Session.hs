@@ -53,7 +53,7 @@ import Update.Gate
     GateWait (..),
     newGateScheduler,
   )
-import Update.Gate.Snapshot (buildUnitSnapshot)
+import Update.Gate.Snapshot (buildCandidateSnapshot, buildUnitSnapshot)
 import Update.Gate.Staging (buildStagingDirWith)
 import Update.Held (GateRunRecord (..), HeldReason (..))
 import Update.Process (CommandRunner)
@@ -162,7 +162,9 @@ runUnitGate cfg ops cache req = do
       (Nothing, _) -> failWith ("no update policy for " <> packageKeyText key)
       (_, Nothing) -> failWith ("no smoke definition for " <> packageKeyText key)
       (Just technique, Just def) -> do
-        snap <- buildUnitSnapshot (ugRunner cfg) (ugOverlay cfg) key overlayDir
+        snap <- case grCandidateTree req of
+          Just tree -> buildCandidateSnapshot (ugRunner cfg) (ugOverlay cfg) tree overlayDir
+          Nothing -> buildUnitSnapshot (ugRunner cfg) (ugOverlay cfg) key overlayDir
         staged <- case grPublishTags req of
           [] -> pure (Right Nothing)
           tags -> fmap (const (Just (StagedFetch stagingDir (grAssetsPrefix req) tags))) <$> buildStagingDirWith (grStageCopy req) stagingDir (grStaged req)

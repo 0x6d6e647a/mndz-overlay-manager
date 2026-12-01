@@ -37,7 +37,7 @@ import System.Timeout (timeout)
 import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.Metrics (evKind, field, firstId, spanStarts, withRecorded)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (testCase)
+import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Gate
   ( GateConfig (..),
     GateFailure (..),
@@ -49,8 +49,9 @@ import Update.Gate
     newGateScheduler,
   )
 import Update.Gate.Session (GateSessionCfg (..), UnitGateCfg (..), runUnitGate, withGateSession)
-import Update.Gate.Snapshot (buildUnitSnapshot, isCacheEntryOf)
+import Update.Gate.Snapshot (buildCandidateSnapshot, isCacheEntryOf)
 import Update.Gate.Staging (buildStagingDir, copyStagingFile)
+import Update.Git (OverlayCandidate (..), captureOverlayCandidate, gitRevParseHead, rebaseOverlayCandidate)
 import Update.Held (HeldInput (..), HeldMeta (..), HeldReason (..), captureHeld)
 import Update.Process (ProcessMode (..), ProcessRequest (..), ProcessResult (..), productionCommandRunner)
 import Update.Types (PackageKey, UpdateTechnique (..), mkPackageKey, packageKeyText)
@@ -120,7 +121,7 @@ testSnapshotIsolation =
     let repo = tmp </> "overlay"
         dest = tmp </> "snap"
     createDirectoryIfMissing True repo
-    (write, _) <- seedOverlay repo
+    (write, git) <- seedOverlay repo
     -- The unit (codex) renames its ebuild and regenerates its cache entry.
     renameFile (repo </> "dev-util/codex/codex-0.163.0.ebuild") (repo </> "dev-util/codex/codex-0.164.0.ebuild")
     renameFile (repo </> "metadata/md5-cache/dev-util/codex-0.163.0") (repo </> "metadata/md5-cache/dev-util/codex-0.164.0")
@@ -130,7 +131,18 @@ testSnapshotIsolation =
     renameFile (repo </> "metadata/md5-cache/dev-util/hk-2.12.0") (repo </> "metadata/md5-cache/dev-util/hk-2.13.0")
     -- An untracked file outside any unit.
     write "profiles/scratch" "dirt\n"
-    assertRight "snapshot" =<< buildUnitSnapshot productionCommandRunner repo (mkPackageKey "dev-util" "codex") dest
+    write "dev-util/codex/local-notes" "local\n"
+    git ["add", "dev-util/codex/local-notes"]
+    parent <- assertRight "parent" =<< gitRevParseHead productionCommandRunner repo
+    let paths =
+          [ "dev-util/codex/codex-0.163.0.ebuild",
+            "dev-util/codex/codex-0.164.0.ebuild",
+            "dev-util/codex/Manifest",
+            "metadata/md5-cache/dev-util/codex-0.163.0",
+            "metadata/md5-cache/dev-util/codex-0.164.0"
+          ]
+    candidate <- assertRight "candidate" =<< captureOverlayCandidate productionCommandRunner repo parent paths
+    assertRight "snapshot" =<< buildCandidateSnapshot productionCommandRunner repo (ocTree candidate) dest
     codexFiles <- listDirectory (dest </> "dev-util/codex")
     assertEq "unit rename present" ["Manifest", "codex-0.164.0.ebuild"] (sorted codexFiles)
     manifest <- TIO.readFile (dest </> "dev-util/codex/Manifest")
@@ -211,7 +223,7 @@ acpKey = mkPackageKey "dev-util" "codex-acp"
 hkKey = mkPackageKey "dev-util" "hk"
 
 req :: PackageKey -> GateRequest
-req k = GateRequest {grKey = k, grPv = "1.0", grStaged = [], grPublishTags = [], grStageCopy = copyStagingFile, grAssetsPrefix = "https://github.com/o/a/releases/download/", grStatus = \_ -> pure ()}
+req k = GateRequest {grKey = k, grPv = "1.0", grCandidateTree = Nothing, grRefreshCandidate = pure (Right Nothing), grStaged = [], grPublishTags = [], grStageCopy = copyStagingFile, grAssetsPrefix = "https://github.com/o/a/releases/download/", grStatus = \_ -> pure ()}
 
 baseCfg :: [PackageKey] -> (PackageKey -> [PackageKey]) -> (GateRequest -> IO GateResult) -> GateConfig
 baseCfg selected deps run =
@@ -280,10 +292,22 @@ testDependencySnapshot =
     (write, git) <- seedOverlay repo
     write provider (published "codex-0.163.0")
     git ["commit", "-q", "-m", "old provider URL", "--", provider]
+    let runner = productionCommandRunner
+        added = "dev-util/codex-acp/codex-acp-2.7.0.ebuild"
+        deleted = "dev-util/codex-acp/codex-acp-2.6.0.ebuild"
+    renameFile (repo </> deleted) (repo </> added)
+    parent <- assertRight "parent" =<< gitRevParseHead runner repo
+    candidate <- assertRight "prepared candidate" =<< captureOverlayCandidate runner repo parent [added, deleted]
     forM_ [False, True] $ \committed -> do
       let dest = tmp </> if committed then "commit" else "failed"
-          run _ = do
-            assertRight "dependent snapshot" =<< buildUnitSnapshot productionCommandRunner repo acpKey dest
+          refresh = do
+            latest <- assertRight "latest HEAD" =<< gitRevParseHead runner repo
+            fmap Just <$> rebaseOverlayCandidate runner repo latest candidate
+          run request = do
+            tree <- assertRight "refreshed candidate tree" (maybe (Left "missing smoke candidate") Right (grCandidateTree request) :: Either Text Text)
+            assertRight "dependent snapshot" =<< buildCandidateSnapshot runner repo tree dest
+            assertTrue "candidate addition present" =<< doesFileExist (dest </> added)
+            assertEq "candidate deletion present" False =<< doesFileExist (dest </> deleted)
             uri <- TIO.readFile (dest </> provider)
             assertEq "provider URL comes from settled HEAD" (published (if committed then "codex-0.164.0" else "codex-0.163.0")) uri
             let paths = FetchShimPaths (T.pack (dest </> "shim")) (T.pack (dest </> "staged")) (T.pack (dest </> "fetch")) (T.pack (dest </> "resume"))
@@ -301,14 +325,18 @@ testDependencySnapshot =
                   WaitExecution -> action
               }
       h <- newGateScheduler cfg
-      result <- timeout 5000000 $ withAsync (ghGate h (req acpKey)) $ \dependent -> do
+      result <- timeout 5000000 $ withAsync (ghGate h (req acpKey) {grRefreshCandidate = refresh}) $ \dependent -> do
         takeMVar waiting
         assertEq "snapshot absent while provider is in flight" False =<< doesFileExist (dest </> provider)
         write provider (published "codex-0.164.0")
         when committed (git ["commit", "-q", "-m", "provider", "--", provider])
         ghTerminal h codexKey
         wait dependent
-      assertEq "dependent ran after provider settled" (Just passed) result
+      latest <- assertRight "settled HEAD" =<< gitRevParseHead runner repo
+      case result of
+        Just (GatePassedCandidate _ _ tested) ->
+          assertEq "passed gate carries the refreshed parent" latest (ocParent tested)
+        _ -> assertFailure ("dependent did not pass with its candidate: " <> show result)
 
 testGatePackExclusion :: IO ()
 testGatePackExclusion = do

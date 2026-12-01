@@ -14,6 +14,9 @@ module Update.AtomClosure
     AtomClosureSession (..),
     AtomClosureTerminal (..),
     parseConsumerNeeds,
+    validateCandidateClosure,
+    committedKeepPVs,
+    committedRenamePlan,
     prettyOverlayAtom,
     atomMatchesPV,
     pvsSatisfyNeed,
@@ -40,6 +43,7 @@ module Update.AtomClosure
     recordAtomClosureTerminal,
     AtomClosureObserve (..),
     observeAtomClosure,
+    observeCommittedAtomClosure,
     awaitAtomProvider,
     guardGitMvRenameAway,
   )
@@ -58,28 +62,32 @@ import Control.Concurrent.MVar
   )
 import Control.Exception (bracket_)
 import Control.Monad (foldM, join, unless, void)
+import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE)
 import Data.Char (isAlphaNum)
 import Data.Containers.ListUtils (nubOrd)
 import Data.Foldable (find, for_)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, maybeToList)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Overlay.Discovery (parseEbuildFileName)
 import Overlay.Version
-  ( EbuildVersion,
+  ( EbuildVersion (..),
     comparePV,
     parseEbuildVersion,
     renderPV,
     samePV,
   )
 import System.Directory (doesDirectoryExist)
-import System.FilePath ((</>))
+import System.Exit (ExitCode (..))
+import System.FilePath (splitDirectories, (</>))
+import System.IO.Error (tryIOError)
 import Update.EbuildEdit (parseEbuildSlot)
+import Update.Git (OverlayCandidate (..), gitRevParseHead)
 import Update.Go.Plan (isLivePackageVersion)
 import Update.OverlayTree
   ( InTree,
@@ -87,6 +95,7 @@ import Update.OverlayTree
     readEbuildEither,
     tryEbuild,
   )
+import Update.Process (CommandRunner, Measure (..), ProcessMode (..), ProcessRequest (..), ProcessResult (..))
 import Update.Types
   ( PackageKey (..),
     mkPackageKey,
@@ -245,8 +254,12 @@ atomMatchesPV atom pv =
     (OpLe, Just want) -> comparePV pv want `elem` [Just LT, Just EQ]
     (OpGt, Just want) -> comparePV pv want == Just GT
     (OpLt, Just want) -> comparePV pv want == Just LT
-    (OpEq, Just want) -> samePV pv want
+    (OpEq, Just want) ->
+      samePV pv want && (oaKey atom /= bunBinKey || revision pv == revision want)
     (OpApprox, Just want) -> samePV pv want
+  where
+    revision (Numeric _ rev) = fromMaybe 0 rev
+    revision (Raw _) = 0
 
 -- | bun-bin floor / omitted-slot atoms match SLOT=0 only; compile-pin
 -- @=@ / @~@ matches that PV any SLOT (including @SLOT="${PV}"@ pins).
@@ -275,24 +288,17 @@ keepProviderPVs ::
   [DepNeed] ->
   [EbuildVersion]
 keepProviderPVs provider unique disk pvsOf needs =
-  let uniqueOnDisk = [p | p <- disk, any (samePV (pvVersion p)) unique]
-      extras = [p | p <- disk, not (any (samePV (pvVersion p)) unique)]
-      relevant = filter (needMentions provider) needs
-      pvsWith pPvs k
-        | k == provider = pPvs
-        | otherwise = pvsOf k
-      closed pPvs = all (pvsSatisfyNeed (pvsWith pPvs)) relevant
-      go kept [] = kept
-      go kept (e : es)
-        | closed kept = kept ++ skipRest es
-        | closed (kept ++ [e]) = go (kept ++ [e]) es
-        | otherwise = go kept es
-      skipRest _ = []
-      versions = map pvVersion
-   in -- If unique already closes, drop extras. Otherwise add extras that help.
-      if closed uniqueOnDisk
-        then versions uniqueOnDisk
-        else versions (go uniqueOnDisk extras)
+  map pvVersion (foldl' removeIfSafe disk extras)
+  where
+    extras = filter (not . planned) disk
+    planned p = any (samePV (pvVersion p)) unique
+    pvsWith current k
+      | k == provider = current
+      | otherwise = pvsOf k
+    relevant = filter (\need -> needMentions provider need && pvsSatisfyNeed (pvsWith disk) need) needs
+    removeIfSafe kept extra =
+      let remaining = filter (/= extra) kept
+       in if all (pvsSatisfyNeed (pvsWith remaining)) relevant then remaining else kept
 
 needMentions :: PackageKey -> DepNeed -> Bool
 needMentions k = \case
@@ -770,6 +776,128 @@ validCatPkg cat pkgVer =
 -- Overlay tree IO
 ------------------------------------------------------------------------
 
+-- | Read dependency inputs directly from Git objects. Keep live entries in
+-- the package inventory even though they cannot consume or provide atoms.
+readCommittedEbuilds :: CommandRunner -> FilePath -> Text -> IO (Either Text [(PackageKey, FilePath, EbuildVersion, IO (Either Text Text))])
+readCommittedEbuilds run root ref = do
+  listing <- git ["ls-tree", "-r", "-z", T.unpack ref]
+  pure $ do
+    records <- T.splitOn "\0" <$> listing
+    pure
+      [ ( mkPackageKey (T.pack cat) (T.pack pn),
+          path,
+          parseEbuildVersion (T.pack version),
+          if mode `elem` ["100644", "100755"] && kind == "blob"
+            then git ["cat-file", "blob", T.unpack oid]
+            else pure (Left "expected a regular ebuild file")
+        )
+      | record <- records,
+        let (fields, suffix) = T.breakOn "\t" record
+            path = T.unpack (T.drop 1 suffix),
+        [mode, kind, oid] <- [T.words fields],
+        [cat, pn, name] <- [splitDirectories path],
+        not (skipRootEntry cat),
+        Just (pkg, version) <- [parseEbuildFileName name],
+        pkg == pn
+      ]
+  where
+    git args = do
+      result <- tryIOError (run (ProcessRequest (ExecCmd "git" (["-C", root] <> args)) Nothing Nothing "" Timed))
+      pure $ case result of
+        Left err -> Left (T.pack (show err))
+        Right response -> case prExitCode response of
+          ExitSuccess -> Right (T.pack (prStdout response))
+          _ -> Left (T.strip (T.pack (prStderr response)))
+
+-- | The candidate is the authority. Parent violations are used only to
+-- classify findings, so a repair may remove even a historical parse error.
+validateCandidateClosure :: CommandRunner -> FilePath -> OverlayCandidate -> IO (Either Text ())
+validateCandidateClosure run root candidate = do
+  parent <- readCommittedEbuilds run root (ocParent candidate)
+  next <- readCommittedEbuilds run root (ocTree candidate)
+  case (parent, next) of
+    (Right before, Right after) -> do
+      let keySet entries = Set.fromList [key | (key, _, _, _) <- entries]
+          check entries = do
+            bodies <- traverse readEntry [entry | entry@(_, _, version, _) <- entries, not (isLivePackageVersion version)]
+            let providers =
+                  Map.fromListWith
+                    (<>)
+                    [(key, [ProviderVer version (parseEbuildSlot body == "0")]) | ((key, _, version), Right body) <- bodies]
+                pvs key = Map.findWithDefault [] key providers
+                keys = keySet before <> keySet entries
+                findings ((key, path, _), body) =
+                  case body >>= parseConsumerNeeds keys key of
+                    Left err -> [(path, "could not read or parse ebuild: " <> err)]
+                    Right needs ->
+                      [ (path, "unsatisfied overlay dependency " <> T.intercalate " or " (map prettyOverlayAtom (needAtoms need)))
+                      | need <- needs,
+                        not (pvsSatisfyNeed pvs need)
+                      ]
+            pure (concatMap findings bodies)
+      violations <- check after
+      case violations of
+        [] -> pure (Right ())
+        _ -> do
+          inherited <- Set.fromList <$> check before
+          pure . Left . T.intercalate "\n" $
+            [ T.pack path <> ": " <> err <> if violation `Set.member` inherited then " (already present in HEAD)" else " (introduced by candidate)"
+            | violation@(path, err) <- violations
+            ]
+    (Left err, _) -> pure (Left ("could not inspect candidate parent: " <> err))
+    (_, Left err) -> pure (Left ("could not inspect candidate tree: " <> err))
+  where
+    readEntry (key, path, version, readBody) = ((key, path, version),) <$> readBody
+
+-- | Observe a single committed parent for early provider decisions.
+committedProviderInputs :: CommandRunner -> FilePath -> PackageKey -> IO (Either Text (Map PackageKey [ProviderVer], [DepNeed]))
+committedProviderInputs run root provider = runExceptT $ do
+  parent <- ExceptT (gitRevParseHead run root)
+  entries <- ExceptT (readCommittedEbuilds run root parent)
+  let keys = Set.fromList [key | (key, _, _, _) <- entries]
+  ready <- traverse readEntry [entry | entry@(_, _, version, _) <- entries, not (isLivePackageVersion version)]
+  let pvs = Map.fromListWith (<>) [(key, [ver]) | (key, ver, _) <- ready]
+  needs <-
+    either throwE pure . sequence $
+      [ parseConsumerNeeds keys key body
+      | (key, _, body) <- ready,
+        key /= provider
+      ]
+  pure (pvs, concat needs)
+  where
+    readEntry (key, path, version, readBody) = do
+      body <- ExceptT (fmap (either (Left . ((T.pack path <> ": ") <>)) Right) readBody)
+      pure (key, ProviderVer version (parseEbuildSlot body == "0"), body)
+
+committedKeepPVs :: CommandRunner -> FilePath -> PackageKey -> [EbuildVersion] -> IO (Either Text [EbuildVersion])
+committedKeepPVs run root provider unique = fmap keep <$> committedProviderInputs run root provider
+  where
+    keep (providers, needs) =
+      let pvs key = Map.findWithDefault [] key providers
+       in keepProviderPVs provider unique (pvs provider) pvs needs
+
+committedRenamePlan :: CommandRunner -> FilePath -> PackageKey -> EbuildVersion -> EbuildVersion -> Text -> IO (Either Text GitMvRenamePlan)
+committedRenamePlan run root provider old new body = do
+  observed <- committedProviderInputs run root provider
+  pure $ do
+    (providers, needs) <- observed
+    let pvs key = Map.findWithDefault [] key providers
+        current = pvs provider
+        relevant = filter (\need -> needMentions provider need && pvsSatisfyNeed pvs need) needs
+        withReplacement newSlot oldPin key
+          | key == provider = ProviderVer new newSlot : oldPin <> filter ((/= old) . pvVersion) current
+          | otherwise = pvs key
+        renamed = withReplacement (parseEbuildSlot body == "0") []
+        addKeep = withReplacement True [ProviderVer old False]
+    case filter (not . pvsSatisfyNeed renamed) relevant of
+      [] -> Right GitMvRenameNewest
+      broken@(need : _)
+        | all (any (isExactBunBinPin provider old) . needAtoms) broken,
+          all (pvsSatisfyNeed addKeep) relevant ->
+            Right GitMvAddKeepPin
+        | otherwise ->
+            Left (packageKeyText provider <> ": GitMv rename-away would leave overlay-internal atom " <> T.intercalate " or " (map prettyOverlayAtom (needAtoms need)) <> " unsatisfied; not renaming")
+
 listOverlayPackageKeys :: InTree -> FilePath -> IO (Either Text (Set PackageKey))
 listOverlayPackageKeys tree overlayRoot = do
   exists <- doesDirectoryExist overlayRoot
@@ -1141,20 +1269,39 @@ observeAtomClosure tree mSession overlayRoot consumer body waited = do
         Left err -> pure (Left err)
         Right needs -> do
           ePvs <- currentPvs tree overlayRoot overlayKeys
-          case ePvs of
-            Left err -> pure (Left err)
-            Right pvs ->
-              pure $
-                Right $
-                  case find (not . pvsSatisfyNeed pvs) needs of
-                    Nothing -> AtomClosureSatisfied
-                    Just need ->
-                      case waitableAtom mSession waited need of
-                        WaitRefuse atom ->
-                          AtomClosureRefuse (atomClosureRefuseMessage consumer atom)
-                        WaitProvider p -> AtomClosureWait p
-                        WaitAlreadyDone atom ->
-                          AtomClosureRefuse (atomClosureRefuseMessage consumer atom)
+          pure (observeNeeds mSession consumer waited needs <$> ePvs)
+
+observeCommittedAtomClosure ::
+  CommandRunner ->
+  Maybe AtomClosureSession ->
+  FilePath ->
+  PackageKey ->
+  Text ->
+  Set PackageKey ->
+  IO (Either Text AtomClosureObserve)
+observeCommittedAtomClosure run session root consumer body waited = runExceptT $ do
+  parent <- ExceptT (gitRevParseHead run root)
+  entries <- ExceptT (readCommittedEbuilds run root parent)
+  let keys = Set.fromList [key | (key, _, _, _) <- entries]
+  needs <- either throwE pure (parseConsumerNeeds keys consumer body)
+  let required = Set.fromList (map oaKey (concatMap needAtoms needs))
+  providers <- traverse readProvider [entry | entry@(key, _, version, _) <- entries, key `Set.member` required, not (isLivePackageVersion version)]
+  let pvs = Map.fromListWith (<>) providers
+  pure (observeNeeds session consumer waited needs (\key -> Map.findWithDefault [] key pvs))
+  where
+    readProvider (key, path, version, readBody) = do
+      text <- ExceptT (fmap (either (Left . ((T.pack path <> ": ") <>)) Right) readBody)
+      pure (key, [ProviderVer version (parseEbuildSlot text == "0")])
+
+observeNeeds :: Maybe AtomClosureSession -> PackageKey -> Set PackageKey -> [DepNeed] -> (PackageKey -> [ProviderVer]) -> AtomClosureObserve
+observeNeeds session consumer waited needs pvs =
+  case find (not . pvsSatisfyNeed pvs) needs of
+    Nothing -> AtomClosureSatisfied
+    Just need ->
+      case waitableAtom session waited need of
+        WaitRefuse atom -> AtomClosureRefuse (atomClosureRefuseMessage consumer atom)
+        WaitProvider key -> AtomClosureWait key
+        WaitAlreadyDone atom -> AtomClosureRefuse (atomClosureRefuseMessage consumer atom)
 
 -- | Wait outside the ebuild exclusion and outside the overlay git lock.
 awaitAtomProvider ::

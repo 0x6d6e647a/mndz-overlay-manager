@@ -644,7 +644,7 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
                               -- two never wait on each other.
                               when (key `elem` gateKeys) (signalGateDone key (Right ()))
                               blockOn [(NodePackage key, Set.singleton NodeImage)]
-                              Right <$> gatePendingGitMv env pending
+                              Right <$> gatePendingGitMv env overlayRoot pending
                     case join started of
                       Left outcome -> do
                         presentApplyChrome mh key [outcome]

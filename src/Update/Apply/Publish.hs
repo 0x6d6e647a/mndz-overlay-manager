@@ -32,13 +32,13 @@ import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (getCurrentTime)
-import Update.Apply.Commit (CommitOutcome (..), commitAndPushOverlay)
+import Update.Apply.Commit (CommitOutcome (..), checkGatedCandidate, commitAndPushOverlay, prepareOverlayCandidate, refreshOverlayCandidate, rejectOverlayCandidate)
 import Update.Apply.Env (ApplyEnv (..), HoldRequest (..), PublishControl (..))
 import Update.Apply.Errors (ApplyUnitError (..), applyUnitErrorMessage)
 import Update.Assets.Verify (assetsDownloadPrefix)
 import Update.DiskSpace (diskUnitStaged)
 import Update.Gate (GateFailure (..), GateHandle (..), GateRequest (..), GateResult (..))
-import Update.Git (gitRevParseHead)
+import Update.Git (OverlayCandidate (..), gitRevParseHead)
 import Update.Held
   ( AssetRecord (..),
     GateRunRecord,
@@ -118,13 +118,14 @@ data UnitCtx = UnitCtx
 -- | A unit whose gate passed.
 data GatedUnit = GatedUnit
   { guRuns :: [GateRunRecord],
-    guLogs :: [FilePath]
+    guLogs :: [FilePath],
+    guCandidate :: Maybe OverlayCandidate
   }
 
 -- | Gate, publish and verify, commit, push.
 finishUnit :: ApplyEnv -> FilePath -> UnitCtx -> IO ApplyOutcome
 finishUnit env overlayRoot ctx =
-  gateUnitStep env ctx >>= either pure (publishAndCommitStep env overlayRoot ctx)
+  gateUnitStep env overlayRoot ctx >>= either pure (publishAndCommitStep env overlayRoot ctx)
 
 -- | Record the unit as in flight: an interrupt from now until it finishes
 -- holds it.
@@ -137,8 +138,15 @@ finishedInFlight :: ApplyEnv -> UnitCtx -> IO ()
 finishedInFlight env ctx = atomicModifyIORef' (aeInFlight env) (\m -> (Map.delete (ucKey ctx) m, ()))
 
 -- | The gate. A failure holds the unit ('Left' is its outcome).
-gateUnitStep :: ApplyEnv -> UnitCtx -> IO (Either ApplyOutcome GatedUnit)
-gateUnitStep env ctx = do
+gateUnitStep :: ApplyEnv -> FilePath -> UnitCtx -> IO (Either ApplyOutcome GatedUnit)
+gateUnitStep env root ctx = do
+  prepared <- prepareOverlayCandidate env root (ucPaths ctx)
+  case prepared of
+    Left err -> pure (Left (ApplyHardFail (ucKey ctx) err True (utPublishedBefore (ucTail ctx))))
+    Right candidate -> runPreparedGate env root ctx candidate
+
+runPreparedGate :: ApplyEnv -> FilePath -> UnitCtx -> Maybe OverlayCandidate -> IO (Either ApplyOutcome GatedUnit)
+runPreparedGate env root ctx candidate = do
   let key = ucKey ctx
       unitTail = ucTail ctx
   mhStatus (aeMulti env) key smokeTestingStatus
@@ -150,6 +158,8 @@ gateUnitStep env ctx = do
       GateRequest
         { grKey = key,
           grPv = ucPv ctx,
+          grCandidateTree = ocTree <$> candidate,
+          grRefreshCandidate = refreshOverlayCandidate env root candidate,
           grStaged = utStaged unitTail,
           grPublishTags = utPublishTags unitTail,
           grStageCopy = aeStageCopy env key,
@@ -168,9 +178,16 @@ gateUnitStep env ctx = do
           (utPublishedBefore unitTail)
           []
           (gateFailureText failure)
+    GateCandidateRejected err -> do
+      (message, dirty) <- rejectOverlayCandidate env root candidate err
+      finishedInFlight env ctx
+      pure (Left (candidateRejection ctx (utPublishedBefore unitTail) message dirty))
+    GatePassedCandidate runs logs refreshed -> do
+      utStepDone unitTail smokeTestingStatus
+      pure (Right (GatedUnit runs logs (Just refreshed)))
     GatePassed runs logs -> do
       utStepDone unitTail smokeTestingStatus
-      pure (Right (GatedUnit runs logs))
+      pure (Right (GatedUnit runs logs candidate))
 
 -- | After a passed gate: stop when publishing halted, publish and verify,
 -- then commit and push.
@@ -190,25 +207,40 @@ publishAndCommit env overlayRoot ctx gated = do
   case halted of
     Just cause -> hold HeldHalted before (applyUnitErrorMessage (ApplyPublishingHalted cause))
     Nothing -> do
-      after <- utAfterGate unitTail
-      let published = before || (not (null (utAssetNames unitTail)) && either (const False) (const True) after)
-      case after of
-        Left (StopPublishFailed err records) ->
-          holdWithRecords HeldPublish False records ("assets publish failed: " <> err)
-        Left (StopVerifyFailed url why) ->
-          hold HeldVerify True (applyUnitErrorMessage (ApplyVerifyFailed url why))
-        Left (StopHalted cause records) ->
-          holdWithRecords HeldHalted before records (applyUnitErrorMessage (ApplyPublishingHalted cause))
-        Right () -> do
-          mhStatus (aeMulti env) key committingOverlayStatus
-          committed <- commitAndPushOverlay env overlayRoot key (ucPaths ctx) (ucMessage ctx)
-          case committed of
-            Committed -> pure (ApplySuccess key (ucLines ctx) (ucPaths ctx))
-            CommitHalted cause ->
-              hold HeldHalted published (applyUnitErrorMessage (ApplyPublishingHalted cause))
-            CommitFailed err -> pure (ApplyHardFail key err True published)
-            PushFailed err ->
-              pure (ApplyHardFail key (applyUnitErrorMessage (ApplyOverlayPushFailed err)) False False)
+      checked <-
+        if before || null (utAssetNames unitTail)
+          then pure Nothing
+          else checkGatedCandidate env overlayRoot (guCandidate gated)
+      case checked of
+        Just (err, dirty) -> pure (candidateRejection ctx before err dirty)
+        Nothing -> do
+          after <- utAfterGate unitTail
+          let published = before || (not (null (utAssetNames unitTail)) && either (const False) (const True) after)
+          case after of
+            Left (StopPublishFailed err records) ->
+              holdWithRecords HeldPublish False records ("assets publish failed: " <> err)
+            Left (StopVerifyFailed url why) ->
+              hold HeldVerify True (applyUnitErrorMessage (ApplyVerifyFailed url why))
+            Left (StopHalted cause records) ->
+              holdWithRecords HeldHalted before records (applyUnitErrorMessage (ApplyPublishingHalted cause))
+            Right () -> do
+              mhStatus (aeMulti env) key committingOverlayStatus
+              committed <- commitAndPushOverlay env overlayRoot key (ucPaths ctx) (guCandidate gated) (ucMessage ctx)
+              case committed of
+                Committed -> pure (ApplySuccess key (ucLines ctx) (ucPaths ctx))
+                CommitHalted cause ->
+                  hold HeldHalted published (applyUnitErrorMessage (ApplyPublishingHalted cause))
+                CommitFailed err -> pure (ApplyHardFail key err True published)
+                CommitRejected err dirty -> pure (candidateRejection ctx published err dirty)
+                CommitIndexFailed err -> pure (ApplyHardFail key ("overlay commit was pushed but index reconciliation failed: " <> err) False False)
+                PushFailed err ->
+                  pure (ApplyHardFail key (applyUnitErrorMessage (ApplyOverlayPushFailed err)) False False)
+
+candidateRejection :: UnitCtx -> Bool -> Text -> Bool -> ApplyOutcome
+candidateRejection ctx published err dirty =
+  let names = utAssetNames (ucTail ctx)
+      assets = if published && not (null names) then "; already published assets: " <> T.intercalate ", " names else ""
+   in ApplyHardFail (ucKey ctx) (err <> assets) dirty published
 
 gateFailureText :: GateFailure -> Text
 gateFailureText failure = case gfReason failure of

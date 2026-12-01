@@ -9,16 +9,23 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Overlay.Version (EbuildVersion, parseEbuildVersion)
+import System.Directory (createDirectoryIfMissing, createFileLink, removeFile)
+import System.FilePath (takeDirectory, (</>))
+import System.IO.Temp (withSystemTempDirectory)
+import System.Process (callProcess)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.Apply.TestSupport
   ( DepNeed (..),
+    GitMvRenamePlan (..),
     OverlayAtom (..),
     ProviderVer (..),
     VersionOp (..),
     asSlotZero,
     atomMatchesPV,
+    committedKeepPVs,
+    committedRenamePlan,
     extrasBeyondKeep,
     keepProviderPVs,
     parseConsumerNeeds,
@@ -26,8 +33,11 @@ import Update.Apply.TestSupport
     prettyWaitCycle,
     pvsSatisfyNeed,
     renameAwayUnsatisfied,
+    validateCandidateClosure,
     waitCycleWithEdge,
   )
+import Update.Git (captureOverlayCandidate, gitRevParseHead)
+import Update.Process (productionCommandRunner)
 import Update.Types (PackageKey (..), mkPackageKey, packageKeyText)
 
 unitTests :: TestTree
@@ -48,10 +58,13 @@ unitTests =
       testCase "unknown operator is Left" testUnknownOpFailClosed,
       testCase "keep-set retains exact-pin extra" testKeepExactPin,
       testCase "keep-set drops unneeded siblings" testKeepDropsUnversionedExtra,
+      testCase "keep-set handles alternatives and disjoint exact pins together" testJointPins,
       testCase "keep-set does not invent a missing PV" testKeepDoesNotInvent,
       testCase "rename-away exact pin fails; >= and unversioned succeed" testRenameAway,
       testCase "bun-bin :0 floor matches SLOT=0 only" testBunBinSlotSatisfy,
-      testCase "wait cycle path names both packages" testWaitCycle
+      testCase "wait cycle path names both packages" testWaitCycle,
+      testCase "candidate closure uses committed consumers and providers" testCommittedClosure,
+      testCase "bun-bin concrete revision differs for exact pins" testBunRevision
     ]
 
 hkKey :: PackageKey
@@ -253,6 +266,18 @@ testKeepDropsUnversionedExtra = do
   assertEq "only planned" unique keep
   assertEq "drop 6.6.1" [parseEbuildVersion "6.6.1"] extras
 
+testJointPins :: IO ()
+testJointPins = do
+  let version = parseEbuildVersion
+      versions = map version ["1", "2", "3", "4"]
+      atom key pv = OverlayAtom key OpEq (Just (version pv))
+      needs = [NeedAtom (atom usageKey "1"), NeedAtom (atom usageKey "2"), NeedOr [atom usageKey "3", atom hkKey "1"]]
+      other key
+        | key == hkKey = asSlotZero [version "1"]
+        | otherwise = []
+      retained = keepProviderPVs usageKey [version "4"] (asSlotZero versions) other needs
+  assertEq "both exact pins retained and alternate provider used" (map version ["1", "2", "4"]) retained
+
 testKeepDoesNotInvent :: IO ()
 testKeepDoesNotInvent = do
   let unique = [parseEbuildVersion "6.8.0"]
@@ -359,3 +384,78 @@ testWaitCycle = do
     "no cycle on first edge"
     Nothing
     (waitCycleWithEdge Map.empty hkKey usageKey)
+
+testBunRevision :: IO ()
+testBunRevision = do
+  let version = parseEbuildVersion
+      atom op text = OverlayAtom bunBinKey op (Just (version text))
+  assertTrue "unrevisioned exact pin rejects r1" (not (atomMatchesPV (atom OpEq "1.4.2") (version "1.4.2-r1")))
+  assertTrue "tilde pin accepts r1" (atomMatchesPV (atom OpApprox "1.4.2") (version "1.4.2-r1"))
+  assertTrue "omitted and r0 compare equal" (atomMatchesPV (atom OpEq "1.4.2") (version "1.4.2-r0"))
+
+testCommittedClosure :: IO ()
+testCommittedClosure = withSystemTempDirectory "atom-candidate-" $ \root -> do
+  let run = productionCommandRunner
+      git args = callProcess "git" (["-C", root] <> args)
+      write path contents = do
+        createDirectoryIfMissing True (takeDirectory (root </> path))
+        writeFile (root </> path) contents
+      consumer = "dev-util/hk/hk-1.ebuild"
+      provider = "dev-util/usage/usage-1.ebuild"
+      repair = "dev-util/usage/usage-2.ebuild"
+      bun = "dev-lang/bun-bin/bun-bin-1.4.2.ebuild"
+      pin = "dev-util/opencode/opencode-1.ebuild"
+      body = "RDEPEND=\"=dev-util/usage-2\"\n"
+      base = assertRight "HEAD" =<< gitRevParseHead run root
+      capture paths = do
+        parent <- base
+        assertRight "candidate" =<< captureOverlayCandidate run root parent paths
+      validate paths = validateCandidateClosure run root =<< capture paths
+      commit msg = git ["add", "."] >> git ["commit", "-qm", msg]
+  git ["init", "-q"]
+  git ["config", "user.name", "Test"]
+  git ["config", "user.email", "test@example.com"]
+  git ["config", "commit.gpgsign", "false"]
+  write provider "EAPI=8\n"
+  write consumer body
+  write "dev-util/usage/usage-9999.ebuild" "EAPI=8\n"
+  write "dev-util/hk/hk-9999.ebuild" "RDEPEND=\"=dev-util/usage-100\"\n"
+  write bun "SLOT=\"0\"\n"
+  write pin "BDEPEND=\"=dev-lang/bun-bin-1.4.2\"\n"
+  commit "broken HEAD"
+  err <- assertLeft "inherited violation" =<< validate []
+  assertTrue "diagnostic names consumer and HEAD" (all (`T.isInfixOf` err) [T.pack consumer, "=dev-util/usage-2", "already present in HEAD"])
+  write repair "EAPI=8\n"
+  assertRight "new provider repairs inherited failure" =<< validate [repair]
+  commit "repair"
+  write consumer "RDEPEND=\"dev-util/usage\"\n"
+  keep <- assertRight "committed prune keep" =<< committedKeepPVs run root usageKey [parseEbuildVersion "1"]
+  assertTrue "local edit does not release committed pin" (parseEbuildVersion "2" `elem` keep)
+  mode <- assertRight "bun-bin plan" =<< committedRenamePlan run root bunBinKey (parseEbuildVersion "1.4.2") (parseEbuildVersion "1.4.2-r1") "SLOT=\"0\""
+  assertEq "same-PV revision replacement keeps committed bun pin" GitMvAddKeepPin mode
+  let revision = "dev-lang/bun-bin/bun-bin-1.4.2-r1.ebuild"
+  removeFile (root </> bun)
+  write revision "SLOT=\"0\"\n"
+  exact <- assertLeft "exact pin rejects concrete candidate revision" =<< validate [bun, revision]
+  assertTrue "exact revision diagnostic names the pin" ("=dev-lang/bun-bin-1.4.2" `T.isInfixOf` exact)
+  write pin "BDEPEND=\"~dev-lang/bun-bin-1.4.2\"\n"
+  assertRight "tilde pin allows the same replacement" =<< validate [bun, revision, pin]
+  write pin "BDEPEND=\"unterminated\n"
+  malformed <- assertLeft "candidate parse fails closed" =<< validate [pin]
+  assertTrue "invalid dependency text names its ebuild" (T.pack pin `T.isInfixOf` malformed)
+  removeFile (root </> pin)
+  createFileLink "missing-target" (root </> pin)
+  unreadable <- assertLeft "candidate requires a readable ebuild" =<< validate [pin]
+  assertTrue "unreadable candidate names its ebuild" (T.pack pin `T.isInfixOf` unreadable)
+  let newProvider = "dev-util/optional/optional-1.ebuild"
+  write consumer "RDEPEND=\"=dev-util/optional-2\"\n"
+  write newProvider "EAPI=8\n"
+  assertRight "the atom is external before the first provider is added" =<< validate [consumer]
+  added <- assertLeft "the first provider makes the atom internal" =<< validate [consumer, newProvider]
+  assertTrue "new provider's incompatible atom is reported" ("=dev-util/optional-2" `T.isInfixOf` added)
+  removeFile (root </> provider)
+  removeFile (root </> repair)
+  rejected <- assertLeft "live provider cannot replace the last non-live provider" =<< validate [provider, repair]
+  assertTrue "removed package named as introduced violation" (all (`T.isInfixOf` rejected) [T.pack consumer, "introduced by candidate"])
+  rejectedLast <- assertLeft "last provider deletion remains internal" =<< validate [provider, repair, "dev-util/usage/usage-9999.ebuild"]
+  assertTrue "deleted package stays internal" ("=dev-util/usage-2" `T.isInfixOf` rejectedLast)

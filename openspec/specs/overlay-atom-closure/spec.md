@@ -16,9 +16,22 @@ After every successful signed overlay commit produced by `update`, every retaine
 - **THEN** HEAD after the usage commit is atom-closed
 - **AND** HEAD after the hk commit is atom-closed
 
+#### Scenario: A candidate may repair broken HEAD
+
+- **WHEN** HEAD has an unsatisfied overlay-internal atom
+- **THEN** an unrelated candidate that leaves the violation fails before signing
+- **AND** the failure names the consumer ebuild path and atom and identifies that the violation already exists in HEAD
+- **AND** a candidate that restores closure can proceed if its other checks pass
+
+#### Scenario: Candidate validation rejects a changed dependency
+
+- **WHEN** another overlay commit lands after preparation and the prepared unit combined with the latest HEAD would break closure
+- **THEN** the unit does not create a signed commit
+- **AND** the failure identifies the consumer ebuild path and unsatisfied atom introduced by the candidate
+
 ### Requirement: Overlay-internal atoms come from ebuild DEPEND-family text
 
-The program SHALL discover overlay-internal atoms by reading ebuild `DEPEND`, `RDEPEND`, `BDEPEND`, `PDEPEND`, and `IDEPEND` assignments (including same-file `${RDEPEND}` / `${BDEPEND}` / `${DEPEND}` expansion in assignment order). An atom is overlay-internal when its `category/package` matches an overlay package directory. Gentoo-only atoms (for example `sys-apps/ripgrep`, `dev-lang/go`) SHALL NOT be overlay-internal. The program SHALL NOT require a second per-package edge map. The program SHALL evaluate the ebuild **as it will exist in the commit** for the unit being written, and all other remaining non-live overlay ebuilds as they will exist after this run’s already-decided applies and prunes (selected packages: planned remaining tree; unselected packages: on-disk non-live ebuilds).
+The program SHALL discover overlay-internal atoms by reading ebuild `DEPEND`, `RDEPEND`, `BDEPEND`, `PDEPEND`, and `IDEPEND` assignments (including same-file `${RDEPEND}` / `${BDEPEND}` / `${DEPEND}` expansion in assignment order). At commit validation an atom is overlay-internal when its `category/package` matches an overlay package in either the candidate parent or the candidate tree. Gentoo-only atoms (for example `sys-apps/ripgrep`, `dev-lang/go`) SHALL NOT be overlay-internal. The program SHALL NOT require a second per-package edge map. The program SHALL evaluate all retained non-live ebuilds from the candidate tree formed by the committed parent plus the unit’s exact path changes. Only candidate ebuilds can satisfy atoms at commit validation. The program SHALL fail the unit and name the path if a candidate ebuild cannot be read or its required dependency text cannot be parsed.
 
 This parse SHALL NOT create overlay wait-edges as specified by `overlay-apply-waves`.
 
@@ -37,6 +50,12 @@ This parse SHALL NOT create overlay wait-edges as specified by `overlay-apply-wa
 - **WHEN** `dev-util/ralph-tui` to-be-written `BDEPEND` contains `>=dev-lang/bun-bin-1.3.6:0`
 - **THEN** atom closure treats bun-bin as a provider package
 - **AND** the program does not create a technique wait-edge solely from that parse
+
+#### Scenario: Removing the last provider ebuild leaves an internal atom
+
+- **WHEN** the candidate removes the last ebuild of a package present in the parent and a retained consumer still depends on it
+- **THEN** the provider is still classified as overlay-internal
+- **AND** the candidate is rejected if the need has no satisfying alternative
 
 ### Requirement: Satisfiability is PV-only
 
@@ -73,6 +92,12 @@ A bun-bin atom whose slot is omitted or `0` (including `>=dev-lang/bun-bin-<min>
 
 - **WHEN** a retained hk ebuild contains `=dev-util/usage-6.6.1` and overlay usage has only `6.8.0`
 - **THEN** the atom is not satisfiable
+
+#### Scenario: bun-bin revision replacement breaks an exact pin
+
+- **WHEN** a candidate replaces the only `bun-bin-1.4.2.ebuild` with `bun-bin-1.4.2-r1.ebuild` and a retained consumer pins `=dev-lang/bun-bin-1.4.2`
+- **THEN** the exact pin is unsatisfied
+- **AND** the same replacement satisfies a `~dev-lang/bun-bin-1.4.2` pin under the compile-pin SLOT rule
 
 ### Requirement: USE conditionals are required anyway
 
@@ -135,11 +160,11 @@ If P hard-fails while C is waiting, C SHALL hard-fail naming P and SHALL NOT ove
 
 ### Requirement: Reverse-dep keep on DepsAndAssets prune
 
-When `DepsAndAssets` prune runs after a successful planned-PV apply for provider P, the program SHALL retain every non-live P PV that is either in P’s runtime-lane unique planned set or still required to satisfy overlay-internal atoms on **planned remaining** consumer ebuilds (selected consumers: their planned remaining trees; unselected consumers: on-disk non-live ebuilds). The program SHALL remove other non-live P ebuilds not in that keep-set, matching `runtime-lanes` failure isolation (do not prune if a planned target failed and pruning would drop a tip without its replacement). Reverse-dep keep SHALL NOT add a PV that is not already a non-live ebuild on disk.
+When `DepsAndAssets` prune runs after all planned PVs are satisfied for provider P, the program SHALL retain every non-live P PV that is either in P’s runtime-lane unique planned set or still required to satisfy overlay-internal atoms on retained consumer ebuilds in the prospective commit. The program SHALL remove other non-live P ebuilds not in that keep-set, matching `runtime-lanes` failure isolation (do not prune if a planned target failed and pruning would drop a tip without its replacement). Reverse-dep keep SHALL retain only existing non-live ebuilds and SHALL account for the combined effect of all proposed removals and the provider alternatives in the candidate tree.
 
 #### Scenario: Exact pin keeps an extra usage PV
 
-- **WHEN** usage’s runtime-lane plan unique set is `{6.8.0}`, overlay also has `6.6.1`, and a planned-remaining hk ebuild contains `=dev-util/usage-6.6.1`
+- **WHEN** usage’s runtime-lane plan unique set is `{6.8.0}`, overlay also has `6.6.1`, and a retained committed hk ebuild contains `=dev-util/usage-6.6.1`
 - **THEN** after usage apply both `6.6.1` and `6.8.0` remain
 - **AND** the program does not delete `6.6.1`
 
@@ -149,14 +174,25 @@ When `DepsAndAssets` prune runs after a successful planned-PV apply for provider
 - **THEN** after successful usage apply `6.6.1` may be pruned
 - **AND** `6.8.0` remains
 
-#### Scenario: Keep uses planned remaining consumers
+#### Scenario: Keep honors committed consumer pins
 
-- **WHEN** hk is selected and will prune an old hk PV that was the only ebuild naming `=dev-util/usage-6.6.1`, and usage’s lane plan is `{6.8.0}`
-- **THEN** usage prune is not required to keep `6.6.1` solely because the pre-run hk tree still had that pin
+- **WHEN** usage reaches prune while committed hk still pins `=dev-util/usage-6.6.1` and the selected hk unit plans or has locally prepared removal of that pin
+- **THEN** usage retains `6.6.1` in the signed tree while that pin is committed
+- **AND** that version remains available if hk fails or is held
+
+#### Scenario: Committed pin removal permits a later prune
+
+- **WHEN** hk commits removal of the last pin to `6.6.1` before an eligible usage prune attempt
+- **THEN** usage can prune `6.6.1` in that attempt
+
+#### Scenario: Distinct exact pins jointly require multiple extras
+
+- **WHEN** retained consumers require two distinct extra provider versions and neither alone satisfies both exact pins
+- **THEN** pruning retains both required extras
 
 ### Requirement: GitMv rename-away does not unsatisfy retained consumers
 
-When `GitMvAndManifest` would rename the newest non-live provider ebuild from PV Old to PV New, the program SHALL hard-fail that unit without renaming if dropping Old would leave some planned-remaining consumer overlay-internal atom unsatisfied and no remaining sibling provider PV (including New, once renamed) would satisfy it. Other non-newest versions SHALL remain as already specified for GitMv.
+When `GitMvAndManifest` would rename the newest non-live provider ebuild from PV Old to PV New, the program SHALL hard-fail that unit without renaming if dropping Old would leave an overlay-internal atom of a retained consumer in the prospective commit unsatisfied and no remaining sibling provider PV (including New, once renamed) would satisfy it. Other non-newest versions SHALL remain as already specified for GitMv.
 
 For `dev-lang/bun-bin` only, when that unsatisfied atom is a compile pin `=dev-lang/bun-bin-Old` or `~dev-lang/bun-bin-Old`, the program SHALL NOT hard-fail: it SHALL add New and keep Old as specified by update-apply bun-bin GitMv add-latest. The program SHALL NOT copy Old aside as a new exact-set for GitMv packages other than bun-bin compile-pin keep.
 
@@ -177,6 +213,11 @@ For `dev-lang/bun-bin` only, when that unsatisfied atom is a compile pin `=dev-l
 - **WHEN** usage GitMv would rename the only ebuild `6.6.1` to `6.8.0` and a remaining hk ebuild contains `=dev-util/usage-6.6.1`
 - **THEN** usage hard-fails without renaming
 - **AND** `6.6.1` remains on disk
+
+#### Scenario: An uncommitted pin removal does not authorize a rename
+
+- **WHEN** the committed consumer still pins Old but its selected update has already removed the pin in the worktree
+- **THEN** the committed pin still governs the provider's rename-away decision
 
 ### Requirement: Closure and keep scans do not drop an unreadable ebuild
 

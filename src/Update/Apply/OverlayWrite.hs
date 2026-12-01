@@ -33,6 +33,7 @@ import Update.AtomClosure
   ( AtomClosureObserve (..),
     awaitAtomProvider,
     observeAtomClosure,
+    observeCommittedAtomClosure,
   )
 import Update.Bun.Cache (isBunCompilePinPackage)
 import Update.Check (PackageEntry (..))
@@ -421,24 +422,29 @@ publishOverlayBody
   waited = do
     let newName = ebuildFileNameWithRev pn targetVer
         newPath = pkgDir </> newName
+    newRelBefore <- relativeOverlayPath overlayRoot newPath
     eWrote <-
       withOverlayTreeChecked (aeTreeLock env) $ \tree -> do
-        eObs <-
-          observeAtomClosure
-            tree
-            (aeAtomClosure env)
-            overlayRoot
-            key
-            fixed
-            waited
+        eObs <- case aeGitOps env of
+          CandidateGitOps {goCandidateRunner = run} ->
+            observeCommittedAtomClosure run (aeAtomClosure env) overlayRoot key fixed waited
+          GitOps {} ->
+            observeAtomClosure tree (aeAtomClosure env) overlayRoot key fixed waited
         case eObs of
           Left err -> pure (Left err)
           Right (AtomClosureRefuse msg) -> pure (Left msg)
           Right (AtomClosureWait provider) -> pure (Right (Left provider))
           Right AtomClosureSatisfied -> do
-            writeEbuild tree newPath fixed
-            removedTemplate <- removeTemplateIfTarget tree templatePath newPath newName targetVer
-            pure (Right (Right removedTemplate))
+            dirty <- case aeGitOps env of
+              CandidateGitOps {goPathsDirty = check} -> check overlayRoot [newRelBefore]
+              GitOps {} -> pure (Right False)
+            case dirty of
+              Left err -> pure (Left err)
+              Right True -> pure (Left ("target ebuild contains pre-existing changes: " <> T.pack newRelBefore))
+              Right False -> do
+                writeEbuild tree newPath fixed
+                removedTemplate <- removeTemplateIfTarget tree templatePath newPath newName targetVer
+                pure (Right (Right removedTemplate))
     case eWrote of
       Left err ->
         pure $ ApplyHardFail key err True orphan
@@ -482,7 +488,7 @@ publishOverlayBody
                 let unitPaths =
                       nubOrd $
                         [newRel, manRel]
-                          <> [ebuildRel | removedTemplate || templatePath /= newPath]
+                          <> [ebuildRel | removedTemplate]
                     msg = unitCommitMessage key (renderPV targetVer)
                     pv = T.pack (drop (T.length pn + 1) (dropExtension newName))
                 ePaths <- egencacheUnitPaths env overlayRoot key unitPaths

@@ -90,7 +90,7 @@ import Update.Assets.Release
     lookupNamedAssets,
   )
 import Update.Assets.Verify (assetsDownloadPrefix)
-import Update.AtomClosure (keepPVsForProvider)
+import Update.AtomClosure (committedKeepPVs, keepPVsForProvider)
 import Update.Bun.Cache (BunCacheProgress (..), BunProbe (..), buildBunDepsTarball, bunPackagingModeFor, isBunCompilePinPackage, mkBunCacheOps)
 import Update.Cargo.Crates
   ( CargoOps (..),
@@ -722,11 +722,13 @@ materializeDepsPlan env overlayRoot entry src eco plan localPVs contentFix force
               committed <- case ePaths of
                 Left err -> pure (Left (ApplyHardFail key err True False))
                 Right paths ->
-                  commitAndPushOverlay env overlayRoot key paths (pruneCommitMessage key) >>= \case
+                  commitAndPushOverlay env overlayRoot key paths Nothing (pruneCommitMessage key) >>= \case
                     Committed -> pure (Right paths)
                     CommitHalted cause ->
                       pure (Left (applyUnitHardFail key (ApplyPublishingHalted cause) True False))
+                    CommitRejected err dirty -> pure (Left (ApplyHardFail key err dirty False))
                     CommitFailed err -> pure (Left (ApplyHardFail key err True False))
+                    CommitIndexFailed err -> pure (Left (ApplyHardFail key ("overlay commit was pushed but index reconciliation failed: " <> err) False False))
                     PushFailed err ->
                       pure (Left (applyUnitHardFail key (ApplyOverlayPushFailed err) False False))
               pure $ case committed of
@@ -869,13 +871,9 @@ pruneExtras env overlayRoot entry plan = do
   eRemoved <-
     underTree env $ \tree -> do
       names <- listEbuildNames tree pkgDir
-      keepResult <-
-        keepPVsForProvider
-          (aeAtomClosure env)
-          tree
-          overlayRoot
-          key
-          (glpUniquePVs plan)
+      keepResult <- case aeGitOps env of
+        CandidateGitOps {goCandidateRunner = run} -> committedKeepPVs run overlayRoot key (glpUniquePVs plan)
+        GitOps {} -> keepPVsForProvider (aeAtomClosure env) tree overlayRoot key (glpUniquePVs plan)
       case keepResult of
         Left err -> pure (Left err)
         Right keep -> do
@@ -886,16 +884,25 @@ pruneExtras env overlayRoot entry plan = do
                   T.pack pkg == pn,
                   let v = parseEbuildVersion (T.pack verStr),
                   not (isLivePackageVersion v),
-                  not (any (samePV v) keep)
+                  v `notElem` keep
                 ]
-          mapM_ (removeEbuild tree) extras
-          let keptNames =
-                [ n
-                | n <- names,
-                  ".ebuild" `T.isSuffixOf` T.pack n,
-                  n `notElem` map takeFileName extras
-                ]
-          pure (Right (extras, keptNames))
+          dirty <- case (aeGitOps env, extras) of
+            (CandidateGitOps {goPathsDirty = check}, _ : _) -> do
+              paths <- mapM (relativeOverlayPath overlayRoot) ((pkgDir </> "Manifest") : extras)
+              check overlayRoot paths
+            _ -> pure (Right False)
+          case dirty of
+            Left err -> pure (Left err)
+            Right True -> pure (Left "prune paths contain pre-existing overlay changes")
+            Right False -> do
+              mapM_ (removeEbuild tree) extras
+              let keptNames =
+                    [ n
+                    | n <- names,
+                      ".ebuild" `T.isSuffixOf` T.pack n,
+                      n `notElem` map takeFileName extras
+                    ]
+              pure (Right (extras, keptNames))
   case eRemoved of
     Left err -> pure (Left err)
     Right (Left err) -> pure (Left err)

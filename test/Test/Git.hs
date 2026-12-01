@@ -2,16 +2,16 @@
 
 -- | Unit coverage for Update.Git production helpers via controlled temp repos
 -- and injectable GpgHandle (no live pinentry).
-module Test.Git (clearGitLocalEnv, tests) where
+module Test.Git (clearGitLocalEnv, withSigningRepo, tests) where
 
-import Control.Exception (IOException, try)
+import Control.Exception (IOException, bracket, try)
 import Control.Monad (forM_, unless, void, when)
 import Data.ByteString qualified as BS
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Text qualified as T
 import Metrics.Core (noopMetrics)
 import Metrics.Process (timedRunner)
-import System.Directory (createDirectoryIfMissing)
+import System.Directory (createDirectoryIfMissing, executable, getPermissions, setPermissions)
 import System.Environment (getEnvironment, getExecutablePath, lookupEnv, unsetEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (isAbsolute, takeDirectory, (</>))
@@ -29,7 +29,8 @@ import Test.Metrics (spanStarts, withRecorded)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.Git
-  ( UpstreamSync (..),
+  ( GitOps (..),
+    UpstreamSync (..),
     checkUpstreamSync,
     gitAddAndSignedCommit,
     gitPush,
@@ -70,6 +71,8 @@ tests =
       testCase "Paths Dirty Clean And Dirty" testPathsDirty,
       testCase "Paths Dirty Treats Deleted And Untracked" testPathsDirtyDeletedUntracked,
       testCase "Paths Dirty Git Status Failure" testPathsDirtyStatusFailure,
+      testCase "Overlay candidate captures only exact unit changes" testOverlayCandidate,
+      testCase "Overlay candidate signing isolates the index and checks the branch parent" testSignOverlayCandidate,
       testCase "Relative Overlay Path" testRelativeOverlayPath,
       testCase "Git Push No Remote Fails" testGitPushNoRemote,
       testCase "Git Add Commit Gpg Not Ready" testGitAddCommitGpgNotReady,
@@ -199,6 +202,124 @@ initRepo root = do
   writeFile (root </> "README") "hello\n"
   callProcess "git" ["-C", root, "add", "README"]
   callProcess "git" ["-C", root, "commit", "-m", "init"]
+
+testOverlayCandidate :: IO ()
+testOverlayCandidate =
+  withSystemTempDirectory "git-candidate-" $ \root -> do
+    initRepo root
+    let run = productionCommandRunner
+        git args = callProcess "git" (["-C", root] <> args)
+        old = "cat/pkg/pkg-1.ebuild"
+        new = "cat/pkg/pkg-2.ebuild"
+        manifest = "cat/pkg/Manifest"
+        unrelated = "cat/pkg/notes"
+        oldCache = "metadata/md5-cache/cat/pkg-1"
+        newCache = "metadata/md5-cache/cat/pkg-2"
+        write path = writeFile (root </> path)
+        readGit args = do
+          (code, out, err) <- readProcessWithExitCode "git" (["-C", root] <> args) ""
+          assertEq err ExitSuccess code
+          pure out
+    createDirectoryIfMissing True (root </> takeDirectory old)
+    createDirectoryIfMissing True (root </> takeDirectory oldCache)
+    mapM_ (`write` "original\n") [old, manifest, oldCache, unrelated]
+    git ["add", "."]
+    git ["commit", "-m", "package"]
+    parent <- assertRight "parent" =<< gitRevParseHead run root
+    git ["mv", old, new]
+    git ["rm", oldCache]
+    createDirectoryIfMissing True (root </> takeDirectory newCache)
+    write new "new ebuild\n"
+    write newCache "new cache\n"
+    write manifest "updated manifest\n"
+    write unrelated "staged\n"
+    git ["add", unrelated]
+    write unrelated "unstaged\n"
+    status <- readGit ["status", "--porcelain=v1"]
+    candidate <- assertRight "candidate" =<< Git.captureOverlayCandidate run root parent [old, new, oldCache, newCache, manifest, "absent"]
+    assertEq "base" parent (Git.ocParent candidate)
+    assertEq "exact changes" [manifest, old, new, oldCache, newCache] (Git.ocPaths candidate)
+    write new "later edit\n"
+    let readTree path = readGit ["show", T.unpack (Git.ocTree candidate) <> ":" <> path]
+    assertEq "immutable addition" "new ebuild\n" =<< readTree new
+    assertEq "new cache" "new cache\n" =<< readTree newCache
+    assertEq "replacement" "updated manifest\n" =<< readTree manifest
+    assertEq "unrelated path comes from parent" "original\n" =<< readTree unrelated
+    write new "new ebuild\n"
+    assertEq "index and worktree status unchanged" status =<< readGit ["status", "--porcelain=v1"]
+    assertEq "unrelated staged bytes" "staged\n" =<< readGit ["show", ":" <> unrelated]
+    assertEq "unrelated worktree bytes" "unstaged\n" =<< readFile (root </> unrelated)
+
+testSignOverlayCandidate :: IO ()
+testSignOverlayCandidate =
+  withSystemTempDirectory "git-sign-candidate-" $ \root -> do
+    initRepo root
+    let run = productionCommandRunner
+        git args = callProcess "git" (["-C", root] <> args)
+        signer = root </> "signer"
+        readGit args = do
+          (code, out, err) <- readProcessWithExitCode "git" (["-C", root] <> args) ""
+          assertEq err ExitSuccess code
+          pure (T.strip (T.pack out))
+    branch <- readGit ["symbolic-ref", "HEAD"]
+    parent <- readGit ["rev-parse", "HEAD"]
+    let target = Git.OverlayTarget branch "origin" branch "unused"
+    writeFile (root </> "unit") "candidate\n"
+    writeFile (root </> "README") "staged\n"
+    git ["add", "README"]
+    writeFile (root </> "README") "unstaged\n"
+    candidate <- assertRight "candidate" =<< Git.captureOverlayCandidate run root parent ["unit"]
+    git ["config", "gpg.format", "openpgp"]
+    git ["config", "gpg.program", signer]
+    writeFile signer "#!/bin/sh\nexit 1\n"
+    perms <- getPermissions signer
+    setPermissions signer perms {executable = True}
+    handle <- newGpgHandle fakeGpgOps
+    void $ assertLeft "signing fails" =<< Git.signOverlayCandidate run handle root target candidate "candidate"
+    assertEq "failed signer leaves HEAD" parent =<< readGit ["rev-parse", "HEAD"]
+    writeFile signer fakeSignProgram
+    signed <- assertRight "signed" =<< Git.signOverlayCandidate run handle root target candidate "candidate"
+    assertEq "no reconciliation error" Nothing (Git.scIndexError signed)
+    assertEq "signed commit advanced HEAD" (Git.scCommit signed) =<< readGit ["rev-parse", "HEAD"]
+    assertEq "validated tree signed" (Git.ocTree candidate) =<< readGit ["show", "-s", "--format=%T", "HEAD"]
+    assertEq "only committed parent" parent =<< readGit ["show", "-s", "--format=%P", "HEAD"]
+    assertTrue "signature embedded" . T.isInfixOf "gpgsig" =<< readGit ["cat-file", "-p", "HEAD"]
+    assertEq "unit reconciled" "candidate" =<< readGit ["show", ":unit"]
+    assertEq "unrelated index preserved" "staged" =<< readGit ["show", ":README"]
+    assertEq "unrelated worktree preserved" "unstaged\n" =<< readFile (root </> "README")
+    void $ assertLeft "branch has advanced" =<< Git.signOverlayCandidate run handle root target candidate "stale"
+    assertEq "branch race leaves newer commit" (Git.scCommit signed) =<< readGit ["rev-parse", "HEAD"]
+    teardownGpgHandle handle
+
+-- | Give an integration fixture an actual overlay Git repository and signer.
+-- The fake OpenPGP process produces a signature so Git takes its signing path.
+withSigningRepo :: FilePath -> GitOps -> (GitOps -> IO a) -> IO a
+withSigningRepo root base action = do
+  let run = productionCommandRunner
+      git args = callProcess "git" (["-C", root] <> args)
+      signer = root </> ".git" </> "test-signer"
+  git ["init", "-q", "-b", "main"]
+  git ["config", "user.name", "Test"]
+  git ["config", "user.email", "test@example.com"]
+  git ["config", "commit.gpgsign", "false"]
+  git ["config", "gpg.format", "openpgp"]
+  git ["config", "gpg.program", signer]
+  writeFile signer fakeSignProgram
+  perms <- getPermissions signer
+  setPermissions signer perms {executable = True}
+  git ["add", "."]
+  git ["commit", "-qm", "seed overlay"]
+  bracket (newGpgHandle fakeGpgOps) teardownGpgHandle $ \handle ->
+    action
+      ( (productionGitOps noopMetrics handle)
+          { goAddAndCommit = goAddAndCommit base,
+            goPush = goPush base,
+            goRevParseHead = \dir -> if dir == root then gitRevParseHead run dir else goRevParseHead base dir
+          }
+      )
+
+fakeSignProgram :: String
+fakeSignProgram = "#!/bin/sh\ncat >/dev/null\nprintf '[GNUPG:] SIG_CREATED test\\n' >&2\nprintf '%s\\n' '-----BEGIN PGP SIGNATURE-----' 'test' '-----END PGP SIGNATURE-----'\n"
 
 testIsGitWorkTree :: IO ()
 testIsGitWorkTree =

@@ -42,8 +42,10 @@ import Update.AtomClosure
   ( AtomClosureObserve (..),
     GitMvRenamePlan (..),
     awaitAtomProvider,
+    committedRenamePlan,
     guardGitMvRenameAway,
     observeAtomClosure,
+    observeCommittedAtomClosure,
   )
 import Update.Check (PackageEntry (..))
 import Update.CheckCache
@@ -168,7 +170,7 @@ applyGitMvWithRemote env overlayRoot entry src remote = do
   case result of
     Left outcome -> pure outcome
     Right pending ->
-      gatePendingGitMv env pending
+      gatePendingGitMv env overlayRoot pending
         >>= either pure (commitPendingGitMv env overlayRoot)
 
 -- | Rename, @ebuild … manifest@, and package @egencache@ without committing.
@@ -235,10 +237,11 @@ applyGitMvFilesWithRemote env overlayRoot entry src remote = do
 -- | Smoke-gate finished GitMv file work. A failure holds the unit.
 gatePendingGitMv ::
   ApplyEnv ->
+  FilePath ->
   PendingGitMvCommit ->
   IO (Either ApplyOutcome (PendingGitMvCommit, GatedUnit))
-gatePendingGitMv env pending =
-  fmap (pending,) <$> gateUnitStep env (pendingCtx pending)
+gatePendingGitMv env overlayRoot pending =
+  fmap (pending,) <$> gateUnitStep env overlayRoot (pendingCtx pending)
 
 -- | Create and push the signed overlay commit for gated GitMv file work.
 commitPendingGitMv ::
@@ -313,32 +316,24 @@ publishGitMv env key local remote oldPath pkgDir pn overlayRoot ebuildRel src wa
               pure $
                 GitMvTreePlainFail ("target ebuild already exists: " <> T.pack newName)
             else do
-              ePlan <-
-                guardGitMvRenameAway
-                  tree
-                  (aeAtomClosure env)
-                  overlayRoot
-                  key
-                  local
-                  remote
-              case ePlan of
-                Left err -> pure (GitMvTreeAtomFail err)
-                Right plan -> do
-                  eBody <- readEbuildEither tree oldPath
-                  case eBody of
+              eBody <- readEbuildEither tree oldPath
+              case eBody of
+                Left err -> pure (GitMvTreePlainFail err)
+                Right body ->
+                  case prepareGrokBotBody mCommit body of
                     Left err -> pure (GitMvTreePlainFail err)
-                    Right body ->
-                      case prepareGrokBotBody mCommit body of
-                        Left err -> pure (GitMvTreePlainFail err)
-                        Right body' -> do
-                          eObs <-
-                            observeAtomClosure
-                              tree
-                              (aeAtomClosure env)
-                              overlayRoot
-                              key
-                              body
-                              waited
+                    Right body' -> do
+                      ePlan <- case aeGitOps env of
+                        CandidateGitOps {goCandidateRunner = run} -> committedRenamePlan run overlayRoot key local remote body'
+                        GitOps {} -> guardGitMvRenameAway tree (aeAtomClosure env) overlayRoot key local remote
+                      case ePlan of
+                        Left err -> pure (GitMvTreeAtomFail err)
+                        Right plan -> do
+                          eObs <- case aeGitOps env of
+                            CandidateGitOps {goCandidateRunner = run} ->
+                              observeCommittedAtomClosure run (aeAtomClosure env) overlayRoot key body' waited
+                            GitOps {} ->
+                              observeAtomClosure tree (aeAtomClosure env) overlayRoot key body' waited
                           case eObs of
                             Left err -> pure (GitMvTreeAtomFail err)
                             Right (AtomClosureRefuse msg) -> pure (GitMvTreeAtomFail msg)

@@ -47,6 +47,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Overlay.Discovery (parseEbuildFileName)
 import System.FilePath ((</>))
+import Update.Git (OverlayCandidate (..))
 import Update.Held (GateRunRecord (..), HeldReason (..))
 import Update.Types (PackageKey, mkPackageKey, packageKeyText, splitPackageKey)
 
@@ -55,6 +56,8 @@ data GateRequest = GateRequest
   { grKey :: PackageKey,
     -- | Version of the new ebuild (@PVR@, as in its file name).
     grPv :: Text,
+    grCandidateTree :: Maybe Text,
+    grRefreshCandidate :: IO (Either Text (Maybe OverlayCandidate)),
     -- | Built, unpublished distfiles to stage (absolute). Empty for GitMv
     -- and reuse-path units.
     grStaged :: [FilePath],
@@ -80,6 +83,8 @@ data GateFailure = GateFailure
 data GateResult
   = -- | Every run passed; the runs and their log directories.
     GatePassed [GateRunRecord] [FilePath]
+  | GatePassedCandidate [GateRunRecord] [FilePath] OverlayCandidate
+  | GateCandidateRejected Text
   | GateFailed GateFailure
   deriving (Eq, Show)
 
@@ -151,7 +156,17 @@ newGateScheduler cfg = do
               pure $ case ready of
                 Left err -> Left (GateFailure HeldGate ("smoke gate prerequisites are not ready: " <> err) [] [])
                 Right () -> Right ()
-        either (pure . GateFailed) (const (gcRun cfg req)) readiness
+        case readiness of
+          Left failure -> pure (GateFailed failure)
+          Right () ->
+            grRefreshCandidate req >>= \case
+              Left err -> pure (GateCandidateRejected err)
+              Right Nothing -> gcRun cfg req
+              Right (Just candidate) -> do
+                result <- gcRun cfg req {grCandidateTree = Just (ocTree candidate)}
+                pure $ case result of
+                  GatePassed runs logs -> GatePassedCandidate runs logs candidate
+                  _ -> result
   pure
     GateHandle
       { ghGate = gate,

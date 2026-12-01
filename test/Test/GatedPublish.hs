@@ -9,7 +9,7 @@ module Test.GatedPublish (tests) where
 import CLI.Jobs (newWorkBudget)
 import CLI.Progress (MultiHandle (..), noopMultiHandle)
 import Control.Concurrent.Async (wait, withAsync)
-import Control.Concurrent.MVar (newMVar)
+import Control.Concurrent.MVar (newMVar, tryReadMVar)
 import Control.Monad (forM_, when)
 import Data.Aeson (Value (..), decode, toJSON)
 import Data.Aeson.KeyMap qualified as KM
@@ -26,12 +26,13 @@ import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
 import Metrics.Core (noopMetrics)
 import Overlay.Version (parseEbuildVersion)
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getFileSize, listDirectory)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getFileSize, listDirectory, removeFile)
 import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess, readProcess)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
+import Test.Git (withSigningRepo)
 import Test.HttpFake (fakeResponse)
 import Test.Support
   ( mkTestApplyEnv,
@@ -74,7 +75,7 @@ import Update.Check (PackageEntry (..))
 import Update.DiskSpace (DiskSpaceProbe (..), MaterializeClass (..), diskGateWait, newDiskAdmission, seedWithDiskAdmission, unitPlan, withDiskUnit)
 import Update.Distfiles (seedManagerDistfiles)
 import Update.Gate (GateFailure (..), GateHandle (..), GateRequest (..), GateResult (..), passThroughGate)
-import Update.Git (GitOps (..), overlayRecoveryCommand)
+import Update.Git (GitOps (..), gitRevParseHead, overlayRecoveryCommand)
 import Update.Go.Plan (PlanOps (..))
 import Update.Go.Vendor (VendorOps (..))
 import Update.Held (AssetRecord (..), GateRunRecord (..), HeldReason (..), ReleaseRecord (..), renderHeldReason)
@@ -90,12 +91,17 @@ tests =
         [ testCase "commit and push alternate across two units" testCommitPushOrder,
           testCase "push failure keeps the commit, prints no success" testPushFailureNoSuccess,
           testCase "Git Operations outage stops the push and halts" testGitOperationsBeforePush,
+          testCase "empty parent advance reuses an identical gated tree" (testGatedParentAdvance IdenticalTree),
+          testCase "unrelated committed change defers the stale tree" (testGatedParentAdvance StaleTree),
+          testCase "newly committed pin rejects a gated rename and restores its paths" (testGatedParentAdvance BrokenClosure),
+          testCase "stale gate preserves a competing worktree edit" (testGatedParentAdvance ConflictingEdit),
           testCase "second push fails: first pushed, second kept, third held halted" testHaltAcrossThree
         ],
       testGroup
         "gate"
         [ testCase "GitMv gate failure: no commit, held" testGitMvGateFailureHeld,
           testCase "full path: nothing published before the gate" testFullPathNothingBeforeGate,
+          testCase "stale candidate after assets reports the release and restores the unit" testStaleAfterRelease,
           testCase "full path: a finished DISTDIR copy does not block the provider it waits for" testFullPathCopyHandoff,
           testCase "full path gate failure publishes nothing and holds" testFullPathGateFailure,
           testCase "Manifest command failure stops before the gate" (testFullPathManifestFailure False),
@@ -269,6 +275,88 @@ testCommitPushOrder = withGitMv [deno, kiroCli] $ \overlayRoot entries -> do
       "push"
     ]
     events
+
+data ParentAdvance = IdenticalTree | StaleTree | BrokenClosure | ConflictingEdit
+  deriving (Eq)
+
+testGatedParentAdvance :: ParentAdvance -> IO ()
+testGatedParentAdvance scenario = withGitMv [deno, kiroCli] $ \root entries -> do
+  ev <- newIORef []
+  let git args = callProcess "git" (["-C", root] <> args)
+      readGit args = T.strip . T.pack <$> readProcess "git" (["-C", root] <> args) ""
+      consumer = "dev-util/kiro-cli-bin/kiro-cli-bin-1.0.ebuild"
+      old = "dev-lang/deno-bin/deno-bin-1.0.ebuild"
+      new = "dev-lang/deno-bin/deno-bin-1.1.ebuild"
+      manifest = "dev-lang/deno-bin/Manifest"
+      cache = "metadata/md5-cache/dev-lang/deno-bin-1.0"
+      readHead = assertRight "HEAD" =<< gitRevParseHead productionCommandRunner root
+  withSigningRepo root (recordingGit ev (root </> "assets")) $ \gitOps -> do
+    originalManifest <- TIO.readFile (root </> manifest)
+    originalCache <- BS.readFile (root </> cache)
+    writeFile (root </> "unrelated") "staged\n"
+    git ["add", "unrelated"]
+    writeFile (root </> "unrelated") "unstaged\n"
+    advanced <- newIORef ""
+    env0 <- gatedEnv ev root (root </> "assets") (manifestWriter root) unusedReleaseOps unusedVendorOps passGate
+    let gateFn req = do
+          assertEq "smoke outside repo lock" (Just ()) =<< tryReadMVar (aeOverlayLock env0)
+          assertTrue "gate receives candidate tree" (isJust (grCandidateTree req))
+          case scenario of
+            IdenticalTree -> git ["commit", "-qm", "empty advance", "--allow-empty", "--only"]
+            BrokenClosure -> do
+              writeFile (root </> consumer) "RDEPEND=\"=dev-lang/deno-bin-1.0\"\n"
+              git ["commit", "-qm", "keep old", "--", consumer]
+            _ -> do
+              writeFile (root </> consumer) "# changed in HEAD\n"
+              git ["commit", "-qm", "unrelated change", "--", consumer]
+          when (scenario == ConflictingEdit) $
+            writeFile (root </> manifest) "conflicting edit\n"
+          readHead >>= writeIORef advanced
+          passGate req
+        publish =
+          (aePublish env0)
+            { pcPushOverlay = \_ _ commit -> do
+                before <- readIORef advanced
+                assertEq "push happens after branch advances" commit =<< readHead
+                assertEq "signed parent is latest HEAD" before =<< readGit ["show", "-s", "--format=%P", T.unpack commit]
+                assertTrue "pushed object is signed" . T.isInfixOf "gpgsig" =<< readGit ["cat-file", "-p", T.unpack commit]
+                note ev "push"
+                pure (Right ())
+            }
+        env =
+          env0
+            { aePublish = publish,
+              aeGitOps = gitOps,
+              aeGate = passThroughGate {ghGate = gateFn},
+              aeEgencacheRunner = \request -> do
+                result <- aeEgencacheRunner env0 request
+                removeFile (root </> cache)
+                pure result
+            }
+    result <- concat <$> mapM (applyPackagePhase1 env root) (take 1 entries)
+    events <- readIORef ev
+    case scenario of
+      IdenticalTree -> do
+        assertTrue ("identical tree can sign: " <> show result) (any isSuccess result)
+        assertEq "exact commit pushed" ["push"] events
+      _ -> do
+        before <- readIORef advanced
+        assertEq "advanced commit preserved" before =<< readHead
+        assertEq "nothing pushed on rejection" [] events
+        assertTrue "old ebuild restored" =<< doesFileExist (root </> old)
+        assertEq "prepared ebuild removed" False =<< doesFileExist (root </> new)
+        assertEq "cache restored" originalCache =<< BS.readFile (root </> cache)
+        let expectedManifest = if scenario == ConflictingEdit then "conflicting edit\n" else originalManifest
+        assertEq "Manifest ownership respected" expectedManifest =<< TIO.readFile (root </> manifest)
+        case result of
+          [ApplyHardFail _ msg dirty False] -> do
+            let expected = if scenario == BrokenClosure then "introduced by candidate" else "changed after smoke passed"
+            assertTrue ("rejection reason: " <> T.unpack msg) (expected `T.isInfixOf` msg)
+            assertEq "only conflict leaves prepared paths" (scenario == ConflictingEdit) dirty
+            when dirty (assertTrue "conflicting path reported" (T.pack manifest `T.isInfixOf` msg))
+          other -> assertFailure ("expected candidate rejection, got " <> show other)
+    assertEq "unrelated index preserved" "staged" =<< readGit ["show", ":unrelated"]
+    assertEq "unrelated worktree preserved" "unstaged\n" =<< readFile (root </> "unrelated")
 
 testPushFailureNoSuccess :: IO ()
 testPushFailureNoSuccess = withGitMv [deno] $ \overlayRoot entries -> do
@@ -524,6 +612,35 @@ testFullPathNothingBeforeGate = withFullPath $ \overlayRoot assetsRoot entry mkE
   assertTrue "the Manifest hashed the seeded distfile, fetching nothing" (not fetched)
   seededBytes <- BS.readFile (fullPathDistDir overlayRoot </> "crush-0.84.0-vendor.tar.xz")
   assertEq "DISTDIR holds the built tarball" fullPathAssetBytes seededBytes
+
+testStaleAfterRelease :: IO ()
+testStaleAfterRelease = withFullPath $ \root assets entry mkEnv -> do
+  ev <- newIORef []
+  let git args = callProcess "git" (["-C", root] <> args)
+      manifest = takeDirectory (pePath entry) </> "Manifest"
+  original <- TIO.readFile manifest
+  withSigningRepo root (recordingGit ev assets) $ \gitOps -> do
+    let release = recordingRelease ev
+        advance =
+          release
+            { roCreateReleaseWithAssets = \meta paths -> do
+                writeFile (root </> "committed-during-release") "advance\n"
+                git ["add", "committed-during-release"]
+                git ["commit", "-qm", "concurrent publish", "--", "committed-during-release"]
+                roCreateReleaseWithAssets release meta paths
+            }
+    env <- mkEnv ev passGate advance
+    result <- runFullPath env {aeGitOps = gitOps} root entry
+    case result of
+      ApplyHardFail _ msg False True ->
+        assertTrue "reports stale gate and published asset" (all (`T.isInfixOf` msg) ["changed after smoke passed", "crush-0.84.0-vendor.tar.xz"])
+      other -> assertFailure ("expected rejection after publication, got " <> show other)
+    assertEq "Manifest restored" original =<< TIO.readFile manifest
+    assertTrue "earlier commit preserved" =<< doesFileExist (root </> "committed-during-release")
+    assertEq
+      "assets were published and overlay push was skipped"
+      ["gate app-misc/crush", "assets-commit app-misc/crush: 0.84.0", "assets-push", "release", "verify app-misc/crush"]
+      =<< readIORef ev
 
 -- | The unit's DISTDIR copy lowers free space, then the unit waits for
 -- provider B before its manifest run. B must be admitted: the copy has

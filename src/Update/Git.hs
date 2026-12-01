@@ -4,6 +4,12 @@ module Update.Git
   ( isGitWorkTree,
     pathsDirty,
     gitAddAndSignedCommit,
+    OverlayCandidate (..),
+    captureOverlayCandidate,
+    rebaseOverlayCandidate,
+    restoreOverlayCandidate,
+    SignedCandidate (..),
+    signOverlayCandidate,
     gitPush,
     OverlayTarget (..),
     resolveOverlayTarget,
@@ -20,23 +26,30 @@ module Update.Git
   )
 where
 
-import Control.Exception (bracket_)
-import Control.Monad (void)
+import Control.Exception (bracket_, finally, mask_)
+import Control.Monad (unless, void)
+import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE)
+import Data.Containers.ListUtils (nubOrd)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Metrics.Core (Metrics)
 import Metrics.Process (timedRunner)
 import Smoke.Tree (shellQuote)
 import System.Directory (makeAbsolute)
+import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
-import System.FilePath (makeRelative, normalise, takeFileName)
+import System.FilePath (isAbsolute, makeRelative, normalise, splitDirectories, takeFileName, (</>))
+import System.IO.Error (tryIOError)
 import System.IO.Temp (withSystemTempDirectory)
 import Update.GpgAgent
   ( GpgHandle,
     ensureGpgReady,
+    readySigningKey,
     signingChildEnv,
   )
+import Update.OverlayTree (InTree, removeEbuild)
 import Update.Process
   ( CommandRunner,
     Measure (..),
@@ -47,25 +60,37 @@ import Update.Process
   )
 
 -- | Injectable git operations for tests.
-data GitOps = GitOps
-  { goIsWorkTree :: FilePath -> IO Bool,
-    goPathsDirty :: FilePath -> [FilePath] -> IO (Either Text Bool),
-    goAddAndCommit :: FilePath -> [FilePath] -> Text -> IO (Either Text ()),
-    goPush :: FilePath -> IO (Either Text ()),
-    -- | @git rev-parse HEAD@ in @dir@ (sidecar commit SHA for target_commitish).
-    goRevParseHead :: FilePath -> IO (Either Text Text)
-  }
+data GitOps
+  = GitOps
+      { goIsWorkTree :: FilePath -> IO Bool,
+        goPathsDirty :: FilePath -> [FilePath] -> IO (Either Text Bool),
+        goAddAndCommit :: FilePath -> [FilePath] -> Text -> IO (Either Text ()),
+        goPush :: FilePath -> IO (Either Text ()),
+        -- | @git rev-parse HEAD@ in @dir@ (sidecar commit SHA for target_commitish).
+        goRevParseHead :: FilePath -> IO (Either Text Text)
+      }
+  | CandidateGitOps
+      { goIsWorkTree :: FilePath -> IO Bool,
+        goPathsDirty :: FilePath -> [FilePath] -> IO (Either Text Bool),
+        goAddAndCommit :: FilePath -> [FilePath] -> Text -> IO (Either Text ()),
+        goPush :: FilePath -> IO (Either Text ()),
+        goRevParseHead :: FilePath -> IO (Either Text Text),
+        goCandidateRunner :: CommandRunner,
+        goSignCandidate :: FilePath -> OverlayTarget -> OverlayCandidate -> Text -> IO (Either Text SignedCandidate)
+      }
 
 -- | Production git ops: GPG readiness before every signed commit, TTY pinentry
 -- environment for @git commit -S@. Each git call is a measured @proc@ span.
 productionGitOps :: Metrics -> GpgHandle -> GitOps
 productionGitOps m gpg =
-  GitOps
+  CandidateGitOps
     { goIsWorkTree = isGitWorkTree run,
       goPathsDirty = pathsDirty run,
       goAddAndCommit = gitAddAndSignedCommit run gpg,
       goPush = gitPush run,
-      goRevParseHead = gitRevParseHead run
+      goRevParseHead = gitRevParseHead run,
+      goCandidateRunner = run,
+      goSignCandidate = signOverlayCandidate run gpg
     }
   where
     run = timedRunner m productionCommandRunner
@@ -92,6 +117,166 @@ gitReadWith run measure env args = do
           prMeasure = measure
         }
   pure (prExitCode res, prStdout res, prStderr res)
+
+-- | The committed base, immutable tree, and exact paths changed by a unit.
+data OverlayCandidate = OverlayCandidate
+  { ocParent :: Text,
+    ocTree :: Text,
+    ocPaths :: [FilePath]
+  }
+  deriving (Eq, Show)
+
+-- | Capture the requested paths from the worktree using a temporary index.
+-- Paths absent from both the parent and the worktree need no index update.
+captureOverlayCandidate :: CommandRunner -> FilePath -> Text -> [FilePath] -> IO (Either Text OverlayCandidate)
+captureOverlayCandidate run root parent paths =
+  withCandidateIndex run root $ \git -> do
+    let exactPaths = nubOrd paths
+        valid path =
+          not (null path || isAbsolute path)
+            && all (`notElem` [".", "..", ".git"]) (splitDirectories path)
+    case filter (not . valid) exactPaths of
+      [] -> pure ()
+      invalid -> throwE ("invalid overlay candidate paths: " <> T.pack (show invalid))
+    void (git ["read-tree", T.unpack parent])
+    case exactPaths of
+      [] -> pure ()
+      _ -> do
+        entries <- splitPaths <$> git (["ls-files", "-z", "--cached", "--others", "--"] <> exactPaths)
+        let requested = Set.fromList exactPaths
+        case filter (`Set.notMember` requested) entries of
+          [] -> pure ()
+          nested -> throwE ("overlay candidate paths must name files: " <> T.pack (show nested))
+        case nubOrd entries of
+          [] -> pure ()
+          present -> void (git (["add", "-A", "--"] <> present))
+    tree <- T.strip <$> git ["write-tree"]
+    changed <- treeChanges git parent tree
+    pure (OverlayCandidate parent tree changed)
+
+withCandidateIndex :: CommandRunner -> FilePath -> (([String] -> ExceptT Text IO Text) -> ExceptT Text IO a) -> IO (Either Text a)
+withCandidateIndex run root action =
+  withSystemTempDirectory "overlay-candidate-" $ \tmp -> do
+    base <- getEnvironment
+    let env = Just (("GIT_INDEX_FILE", tmp </> "index") : filter ((/= "GIT_INDEX_FILE") . fst) base)
+        git args = ExceptT $ do
+          (code, out, err) <- gitReadWith run Timed env (["-C", root, "--literal-pathspecs"] <> args)
+          pure $ case code of
+            ExitSuccess -> Right (T.pack out)
+            _ -> Left ("overlay candidate: git " <> T.pack (unwords (take 1 args)) <> " failed: " <> T.strip (T.pack err))
+    runExceptT (action git)
+
+splitPaths :: Text -> [FilePath]
+splitPaths = map T.unpack . filter (not . T.null) . T.splitOn "\0"
+
+treeChanges :: ([String] -> ExceptT Text IO Text) -> Text -> Text -> ExceptT Text IO [FilePath]
+treeChanges git before after =
+  splitPaths <$> git ["diff-tree", "--no-renames", "--name-only", "-r", "-z", T.unpack before, T.unpack after]
+
+-- | Carry the original captured changes forward without reading the worktree.
+rebaseOverlayCandidate :: CommandRunner -> FilePath -> Text -> OverlayCandidate -> IO (Either Text OverlayCandidate)
+rebaseOverlayCandidate run root parent candidate
+  | parent == ocParent candidate = pure (Right candidate)
+  | otherwise = withCandidateIndex run root $ \git -> do
+      concurrent <- Set.fromList <$> treeChanges git (ocParent candidate) parent
+      let conflicts = filter (`Set.member` concurrent) (ocPaths candidate)
+      unless (null conflicts) $
+        throwE ("committed changes overlap prepared unit paths: " <> T.pack (show conflicts))
+      -- The isolated index needs Git's trivial deletion merge as well as
+      -- its replacement and addition rules.
+      void (git ["read-tree", "-i", "-m", "--aggressive", T.unpack (ocParent candidate), T.unpack parent, T.unpack (ocTree candidate)])
+      tree <- T.strip <$> git ["write-tree"]
+      pure (candidate {ocParent = parent, ocTree = tree})
+
+-- | Restore paths whose prepared bytes and index entries still belong to the
+-- unit. Paths changed in the meantime are left in place and reported.
+restoreOverlayCandidate :: InTree -> CommandRunner -> FilePath -> OverlayCandidate -> IO [Text]
+restoreOverlayCandidate tree run root candidate =
+  case ocPaths candidate of
+    [] -> pure []
+    paths -> do
+      checked <- runExceptT $ do
+        headNow <- ExceptT (gitRevParseHead run root)
+        actual <- ExceptT (captureOverlayCandidate run root (ocParent candidate) paths)
+        committed <- treeChanges git (ocParent candidate) headNow
+        edited <- treeChanges git (ocTree candidate) (ocTree actual)
+        staged <- splitPaths <$> git (["diff", "--cached", "--no-renames", "--name-only", "-z", T.unpack (ocParent candidate), "--"] <> paths)
+        tracked <- splitPaths <$> git (["ls-tree", "-r", "-z", "--name-only", T.unpack (ocParent candidate), "--"] <> paths)
+        pure (Set.fromList (committed <> edited <> staged), Set.fromList tracked)
+      case checked of
+        Left err -> pure [T.pack (show paths) <> ": " <> err]
+        Right (conflicts, tracked) ->
+          concat <$> traverse (restorePath conflicts tracked) paths
+  where
+    git args = ExceptT $ do
+      (code, out, err) <- gitRead run (["-C", root, "--literal-pathspecs"] <> args)
+      pure $ case code of
+        ExitSuccess -> Right (T.pack out)
+        _ -> Left (T.strip (T.pack err))
+    restorePath conflicts tracked path
+      | path `Set.member` conflicts = pure [T.pack path]
+      | path `Set.member` tracked = do
+          result <- runExceptT (git ["restore", "--source=" <> T.unpack (ocParent candidate), "--worktree", "--", path])
+          pure (either (\err -> [T.pack path <> ": " <> err]) (const []) result)
+      | otherwise = do
+          removed <- tryIOError (removeEbuild tree (root </> path))
+          pure (either (\err -> [T.pack path <> ": " <> T.pack (show err)]) (const []) removed)
+
+-- | Once the ref advances, a reconciliation error is a committed outcome.
+data SignedCandidate = SignedCandidate
+  { scCommit :: Text,
+    scIndexError :: Maybe Text
+  }
+  deriving (Eq, Show)
+
+signOverlayCandidate :: CommandRunner -> GpgHandle -> FilePath -> OverlayTarget -> OverlayCandidate -> Text -> IO (Either Text SignedCandidate)
+signOverlayCandidate run gpg root target candidate message = runExceptT $ do
+  key <- ExceptT (readySigningKey gpg root)
+  commit <- ExceptT $ withSystemTempDirectory "overlay-sign-" $ \tmp -> do
+    let checkout = tmp </> "checkout"
+        local = git root Timed Nothing
+        detached = git checkout Timed Nothing
+        remove = void (runExceptT (local ["worktree", "remove", "--force", checkout]))
+    runExceptT $ do
+      void (local ["worktree", "add", "--detach", "--no-checkout", checkout, parent])
+      ExceptT $ flip finally remove $ runExceptT $ do
+        void (detached ["read-tree", "--reset", "-u", tree])
+        env <- liftIO (signingChildEnv gpg)
+        void (git checkout TimedInteractive (Just env) ["commit", "-S" <> T.unpack key, "-m", T.unpack message])
+        result <- detached ["rev-parse", "HEAD"]
+        actual <- detached ["show", "-s", "--format=%T%n%P", T.unpack result]
+        unless (T.lines actual == [ocTree candidate, ocParent candidate]) $
+          throwE "signed overlay commit has an unexpected tree or parent"
+        pure result
+  ExceptT $ mask_ $ runExceptT $ do
+    let local = git root Timed Nothing
+        branch = T.unpack (otLocalBranch target)
+    current <- local ["symbolic-ref", "HEAD"]
+    unless (current == otLocalBranch target) $
+      throwE "the checked overlay branch is no longer checked out"
+    case ocPaths candidate of
+      [] -> pure ()
+      paths -> do
+        staged <- local (["--literal-pathspecs", "diff", "--cached", "--name-only", "-z", parent, "--"] <> paths)
+        unless (T.null staged) $
+          throwE ("index changed on prepared overlay paths: " <> T.pack (show (splitPaths staged)))
+    void (local ["update-ref", "--no-deref", branch, T.unpack commit, parent])
+    reconciled <- liftIO $ case ocPaths candidate of
+      [] -> pure (Right ())
+      paths -> do
+        result <-
+          tryIOError . runExceptT $
+            void (local (["--literal-pathspecs", "reset", "--quiet", T.unpack commit, "--"] <> paths))
+        pure (either (Left . T.pack . show) id result)
+    pure (SignedCandidate commit (either Just (const Nothing) reconciled))
+  where
+    parent = T.unpack (ocParent candidate)
+    tree = T.unpack (ocTree candidate)
+    git dir measure env args = ExceptT $ do
+      (code, out, err) <- gitReadWith run measure env (["-C", dir] <> args)
+      pure $ case code of
+        ExitSuccess -> Right (T.strip (T.pack out))
+        _ -> Left ("overlay signing: git " <> T.pack (unwords (take 1 args)) <> " failed: " <> T.strip (T.pack err))
 
 -- | True if @dir@ is inside a git work tree.
 isGitWorkTree :: CommandRunner -> FilePath -> IO Bool
