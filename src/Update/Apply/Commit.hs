@@ -7,6 +7,8 @@ module Update.Apply.Commit
     refreshOverlayCandidate,
     rejectOverlayCandidate,
     checkGatedCandidate,
+    SmokedCandidate (..),
+    GatedCheck (..),
     CommitOutcome (..),
     commitAndPushOverlay,
     pushingOverlayStatus,
@@ -19,7 +21,7 @@ where
 import CLI.Progress (MultiHandle (..))
 import Control.Concurrent.Async (wait, withAsync)
 import Control.Exception (mask)
-import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE)
+import Control.Monad.Trans.Except (ExceptT (..), runExceptT)
 import Data.Containers.ListUtils (nubOrd)
 import Data.IORef (atomicModifyIORef', readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
@@ -27,12 +29,13 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Metrics.Core (captureSpanContext, trySync)
 import Update.Apply.Env (ApplyEnv (..), PublishControl (..))
-import Update.AtomClosure (validateCandidateClosure)
+import Update.AtomClosure (ObservableSet, firstObservableChange, validateCandidateClosure)
 import Update.Git
   ( GitOps (..),
     OverlayCandidate (..),
     SignedCandidate (..),
     captureOverlayCandidate,
+    changedTreePaths,
     overlayRecoveryCommand,
     rebaseOverlayCandidate,
     restoreOverlayCandidate,
@@ -87,15 +90,39 @@ rejectOverlayCandidate env root original err =
         restoreRejected env run root candidate err
     _ -> pure (err, True)
 
-validateLatestCandidate :: CommandRunner -> FilePath -> Text -> Maybe OverlayCandidate -> OverlayCandidate -> IO (Either Text OverlayCandidate)
-validateLatestCandidate run root parent gated original = runExceptT $ do
-  candidate <- ExceptT (rebaseOverlayCandidate run root parent original)
-  ExceptT (validateCandidateClosure run root candidate)
-  case gated of
-    Just smoked
-      | ocTree smoked /= ocTree candidate ->
-          throwE "overlay candidate changed after smoke passed; retry the update"
-    _ -> pure candidate
+-- | A candidate that passed its gate and the packages that gate could observe.
+data SmokedCandidate = SmokedCandidate
+  { smCandidate :: OverlayCandidate,
+    smObservable :: ObservableSet
+  }
+  deriving (Eq, Show)
+
+-- | The latest candidate measured against a passed gate.
+data CandidateCheck
+  = CandidateCurrent OverlayCandidate
+  | -- | Rebase, closure, or comparison failed.
+    CandidateInvalid Text
+  | -- | Closure holds but another commit changed this path, which the gate
+    -- could observe.
+    CandidateStale FilePath
+
+-- | Rebase the unit onto the current parent and recheck closure. The passed
+-- gate stays valid unless the latest candidate differs from the smoked one on
+-- a path the gate could observe.
+validateLatestCandidate :: CommandRunner -> FilePath -> Text -> Maybe SmokedCandidate -> OverlayCandidate -> IO CandidateCheck
+validateLatestCandidate run root parent gated original =
+  rebaseOverlayCandidate run root parent original >>= \case
+    Left err -> pure (CandidateInvalid err)
+    Right candidate ->
+      validateCandidateClosure run root candidate >>= \case
+        Left err -> pure (CandidateInvalid err)
+        Right ()
+          | Just smoked <- gated,
+            ocTree (smCandidate smoked) /= ocTree candidate ->
+              changedTreePaths run root (ocTree (smCandidate smoked)) (ocTree candidate) >>= \case
+                Left err -> pure (CandidateInvalid ("could not compare the smoked candidate with the latest candidate: " <> err))
+                Right changed -> pure $ maybe (CandidateCurrent candidate) CandidateStale (firstObservableChange (smObservable smoked) changed)
+          | otherwise -> pure (CandidateCurrent candidate)
 
 restoreRejected :: ApplyEnv -> CommandRunner -> FilePath -> OverlayCandidate -> Text -> IO (Text, Bool)
 restoreRejected env run root original reason = do
@@ -105,19 +132,32 @@ restoreRejected env run root original reason = do
       then (reason, False)
       else (reason <> "; prepared paths left in place: " <> T.intercalate ", " conflicts, True)
 
+-- | What the check before a gated unit publishes assets found.
+data GatedCheck
+  = -- | The passed gate still holds, or the unit has no gated candidate.
+    GatedCurrent
+  | -- | The first changed path the passed gate could observe. Nothing is
+    -- restored.
+    GatedStale FilePath
+  | -- | The unit was rejected: the reason and whether its paths stayed dirty.
+    GatedRejected Text Bool
+
 -- | Check before a gated unit publishes assets, then check again before signing.
-checkGatedCandidate :: ApplyEnv -> FilePath -> Maybe OverlayCandidate -> IO (Maybe (Text, Bool))
+checkGatedCandidate :: ApplyEnv -> FilePath -> Maybe SmokedCandidate -> IO GatedCheck
 checkGatedCandidate env root gated =
   case (aeGitOps env, gated) of
-    (CandidateGitOps {goCandidateRunner = run, goRevParseHead = headAt}, Just original) ->
-      pcWithRepoLock (aePublish env) (aeOverlayLock env) $ do
-        result <- runExceptT $ do
-          parent <- ExceptT (headAt root)
-          ExceptT (validateLatestCandidate run root parent gated original)
-        case result of
-          Left err -> Just <$> restoreRejected env run root original err
-          Right _ -> pure Nothing
-    _ -> pure Nothing
+    (CandidateGitOps {goCandidateRunner = run, goRevParseHead = headAt}, Just smoked) ->
+      pcWithRepoLock (aePublish env) (aeOverlayLock env) $
+        headAt root >>= \case
+          Left err -> reject run (smCandidate smoked) err
+          Right parent ->
+            validateLatestCandidate run root parent gated (smCandidate smoked) >>= \case
+              CandidateInvalid err -> reject run (smCandidate smoked) err
+              CandidateStale path -> pure (GatedStale path)
+              CandidateCurrent _ -> pure GatedCurrent
+    _ -> pure GatedCurrent
+  where
+    reject run original err = uncurry GatedRejected <$> restoreRejected env run root original err
 
 -- | Result of a unit's commit and overlay push.
 data CommitOutcome
@@ -126,6 +166,9 @@ data CommitOutcome
     CommitHalted Text
   | CommitFailed Text
   | CommitRejected Text Bool
+  | -- | The passed gate went stale: the first changed path it could observe.
+    -- The unit's changes stay in place.
+    CommitStale FilePath
   | CommitIndexFailed Text
   | -- | The commit exists; the push (or its Git Operations check) failed and
     -- publishing is now halted.
@@ -141,7 +184,7 @@ commitAndPushOverlay ::
   FilePath ->
   PackageKey ->
   [FilePath] ->
-  Maybe OverlayCandidate ->
+  Maybe SmokedCandidate ->
   Text ->
   IO CommitOutcome
 commitAndPushOverlay env overlayRoot key paths gated msg =
@@ -157,15 +200,16 @@ commitAndPushOverlay env overlayRoot key paths gated msg =
             headAt overlayRoot >>= \case
               Left err -> pure (Left (CommitFailed err))
               Right parent -> do
-                captured <- maybe (captureOverlayCandidate run overlayRoot parent paths) (pure . Right) gated
+                captured <- maybe (captureOverlayCandidate run overlayRoot parent paths) (pure . Right . smCandidate) gated
                 case captured of
                   Left err -> pure (Left (CommitFailed err))
                   Right original ->
                     validateLatestCandidate run overlayRoot parent gated original >>= \case
-                      Left err -> do
+                      CandidateInvalid err -> do
                         (detail, dirty) <- restoreRejected env run overlayRoot original err
                         pure (Left (CommitRejected detail dirty))
-                      Right candidate ->
+                      CandidateStale path -> pure (Left (CommitStale path))
+                      CandidateCurrent candidate ->
                         either (Left . CommitFailed) (Right . Just) <$> sign overlayRoot target candidate msg
           GitOps {goAddAndCommit = addCommit} ->
             either (Left . CommitFailed) (Right . const Nothing) <$> addCommit overlayRoot paths msg

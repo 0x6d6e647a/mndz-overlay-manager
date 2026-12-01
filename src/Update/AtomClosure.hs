@@ -15,6 +15,10 @@ module Update.AtomClosure
     AtomClosureTerminal (..),
     parseConsumerNeeds,
     validateCandidateClosure,
+    ObservableSet (..),
+    observableSet,
+    observablePath,
+    firstObservableChange,
     committedKeepPVs,
     committedRenamePlan,
     prettyOverlayAtom,
@@ -848,6 +852,65 @@ validateCandidateClosure run root candidate = do
     (_, Left err) -> pure (Left ("could not inspect candidate tree: " <> err))
   where
     readEntry (key, path, version, readBody) = ((key, path, version),) <$> readBody
+
+-- | The overlay packages a passed gate could observe in its smoked tree.
+data ObservableSet
+  = -- | The tree could not be read: every path counts as observable.
+    ObserveAll
+  | -- | The unit's package and every overlay package reached from it.
+    ObservePackages (Set PackageKey)
+  deriving (Eq, Show)
+
+-- | The unit's own package plus the overlay packages it reaches transitively
+-- through the dependencies of every retained non-live ebuild in the smoked
+-- tree. Reading every retained ebuild rather than the gated one only widens
+-- the set. Any unreadable or unparseable ebuild makes everything observable.
+observableSet :: CommandRunner -> FilePath -> Text -> PackageKey -> IO ObservableSet
+observableSet run root tree unit =
+  readCommittedEbuilds run root tree >>= \case
+    Left _ -> pure ObserveAll
+    Right entries -> do
+      let keys = Set.fromList [key | (key, _, _, _) <- entries]
+          readers =
+            Map.fromListWith
+              (<>)
+              [(key, [readBody]) | (key, _, version, readBody) <- entries, not (isLivePackageVersion version)]
+          walk seen [] = pure (Just seen)
+          walk seen (key : rest)
+            | key `Set.member` seen = walk seen rest
+            | otherwise = do
+                bodies <- sequence (Map.findWithDefault [] key readers)
+                case traverse (>>= parseConsumerNeeds keys key) bodies of
+                  Left _ -> pure Nothing
+                  Right needs -> walk (Set.insert key seen) ([oaKey atom | need <- concat needs, atom <- needAtoms need] <> rest)
+      maybe ObserveAll ObservePackages <$> walk Set.empty [unit]
+
+-- | Whether a changed overlay-relative path could be seen by a gate with the
+-- given observable set. @\<category\>/\<pn\>/...@ and
+-- @metadata/md5-cache/\<category\>/\<pn\>-\<pv\>@ belong to a package; every
+-- other path, including anything that does not parse as one of those shapes,
+-- is shared and always observable.
+observablePath :: ObservableSet -> FilePath -> Bool
+observablePath ObserveAll _ = True
+observablePath (ObservePackages keys) path =
+  case splitDirectories path of
+    ["metadata", "md5-cache", cat, entry]
+      | isCategory cat,
+        Just (pn, _) <- parseEbuildFileName (entry <> ".ebuild") ->
+          mkPackageKey (T.pack cat) (T.pack pn) `Set.member` keys
+    cat : pn : _ : _
+      | isCategory cat,
+        validName pn ->
+          mkPackageKey (T.pack cat) (T.pack pn) `Set.member` keys
+    _ -> True
+  where
+    isCategory cat =
+      not (skipRootEntry cat) && validName cat && ('-' `elem` cat || cat == "virtual")
+    validName name = not (null name) && take 1 name /= "." && '/' `notElem` name
+
+-- | The first path in the list that a gate with this set could observe.
+firstObservableChange :: ObservableSet -> [FilePath] -> Maybe FilePath
+firstObservableChange observable = find (observablePath observable)
 
 -- | Observe a single committed parent for early provider decisions.
 committedProviderInputs :: CommandRunner -> FilePath -> PackageKey -> IO (Either Text (Map PackageKey [ProviderVer], [DepNeed]))

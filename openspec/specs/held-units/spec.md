@@ -8,7 +8,7 @@ Save an `update` unit's uncommitted work for later inspection, and a future `res
 
 ### Requirement: Units are held instead of left dirty
 
-A unit SHALL be held when it has changed overlay files and has not committed, and one of these happens: its gate fails, its post-gate assets publication fails, the verification of its published assets fails, the command is interrupted, publishing halted, or it is in a dependency cycle. Holding means saving its work, then rolling its overlay changes back.
+A unit SHALL be held when it has changed overlay files and has not committed, and one of these happens: its gate fails, its post-gate assets publication fails, the verification of its published assets fails, the command is interrupted, publishing halted, it is in a dependency cycle, or its passed gate went stale again after its one re-gate. Holding means saving its work, then rolling its overlay changes back.
 
 #### Scenario: Gate failure
 
@@ -26,6 +26,13 @@ A unit SHALL be held when it has changed overlay files and has not committed, an
 
 - **WHEN** `ebuild … manifest` fails for a unit after its rename
 - **THEN** no held entry is written and the half-applied warning specified by `update-apply` is logged
+
+#### Scenario: Stale gate after the re-gate
+
+- **WHEN** a unit's re-gate passed and a resolved provider commits again before signing
+- **THEN** a held entry with reason `stale-gate` exists for that unit
+- **AND** the unit's overlay paths match `HEAD`
+- **AND** no overlay commit is created for the unit
 
 ### Requirement: Held entry location
 
@@ -61,7 +68,7 @@ The metadata file SHALL be JSON with a schema version. For a PV unit it SHALL re
 
 - the package, PV, technique, and path (full or reuse);
 - the lanes gated and each run's outcome;
-- why it was held (`gate`, `publish`, `verify`, `interrupted`, `halted`, or `cycle`);
+- why it was held (`gate`, `publish`, `verify`, `interrupted`, `halted`, `cycle`, or `stale-gate`);
 - the base `HEAD` commit;
 - the planned release identities and their associated assets, and what is known about each asset's publication;
 - the run id and time.
@@ -75,6 +82,17 @@ The metadata file SHALL be JSON with a schema version. For a PV unit it SHALL re
 
 - **WHEN** a unit is held because its gate failed
 - **THEN** the metadata records reason `gate`, each run's `fail: <stage>` or skip outcome, and that nothing was published
+
+#### Scenario: Stale gate after publishing
+
+- **WHEN** a unit is held with reason `stale-gate` after its assets were published
+- **THEN** the metadata records reason `stale-gate`, the outcomes of both gates, and that the assets were published
+
+#### Scenario: Re-gate fails after publishing
+
+- **WHEN** a unit's assets were published and its re-gate then fails a gated run
+- **THEN** the unit is held with reason `gate`
+- **AND** the metadata records that the assets were published
 
 ### Requirement: Rollback only after a complete capture
 

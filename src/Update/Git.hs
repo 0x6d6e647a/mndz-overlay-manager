@@ -7,6 +7,7 @@ module Update.Git
     OverlayCandidate (..),
     captureOverlayCandidate,
     rebaseOverlayCandidate,
+    changedTreePaths,
     restoreOverlayCandidate,
     SignedCandidate (..),
     signOverlayCandidate,
@@ -172,6 +173,18 @@ splitPaths = map T.unpack . filter (not . T.null) . T.splitOn "\0"
 treeChanges :: ([String] -> ExceptT Text IO Text) -> Text -> Text -> ExceptT Text IO [FilePath]
 treeChanges git before after =
   splitPaths <$> git ["diff-tree", "--no-renames", "--name-only", "-r", "-z", T.unpack before, T.unpack after]
+
+-- | Paths whose content differs between two trees or commits, deletions
+-- included, without rename detection.
+changedTreePaths :: CommandRunner -> FilePath -> Text -> Text -> IO (Either Text [FilePath])
+changedTreePaths run root before after =
+  runExceptT (treeChanges git before after)
+  where
+    git args = ExceptT $ do
+      (code, out, err) <- gitRead run (["-C", root, "--literal-pathspecs"] <> args)
+      pure $ case code of
+        ExitSuccess -> Right (T.pack out)
+        _ -> Left (T.strip (T.pack err))
 
 -- | Carry the original captured changes forward without reading the worktree.
 rebaseOverlayCandidate :: CommandRunner -> FilePath -> Text -> OverlayCandidate -> IO (Either Text OverlayCandidate)

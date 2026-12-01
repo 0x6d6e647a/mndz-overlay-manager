@@ -72,6 +72,7 @@ tests =
       testCase "Paths Dirty Treats Deleted And Untracked" testPathsDirtyDeletedUntracked,
       testCase "Paths Dirty Git Status Failure" testPathsDirtyStatusFailure,
       testCase "Overlay candidate captures only exact unit changes" testOverlayCandidate,
+      testCase "Changed tree paths report additions, edits, and deletions" testChangedTreePaths,
       testCase "Overlay candidate signing isolates the index and checks the branch parent" testSignOverlayCandidate,
       testCase "Relative Overlay Path" testRelativeOverlayPath,
       testCase "Git Push No Remote Fails" testGitPushNoRemote,
@@ -249,6 +250,42 @@ testOverlayCandidate =
     assertEq "index and worktree status unchanged" status =<< readGit ["status", "--porcelain=v1"]
     assertEq "unrelated staged bytes" "staged\n" =<< readGit ["show", ":" <> unrelated]
     assertEq "unrelated worktree bytes" "unstaged\n" =<< readFile (root </> unrelated)
+
+testChangedTreePaths :: IO ()
+testChangedTreePaths =
+  withSystemTempDirectory "git-changed-" $ \root -> do
+    initRepo root
+    let run = productionCommandRunner
+        git args = callProcess "git" (["-C", root] <> args)
+        write path body = do
+          createDirectoryIfMissing True (root </> takeDirectory path)
+          writeFile (root </> path) body
+        headNow = assertRight "HEAD" =<< gitRevParseHead run root
+        changed before after = assertRight "changed" =<< Git.changedTreePaths run root before after
+    write "cat/a/a-1.ebuild" "a\n"
+    write "cat/b/b-1.ebuild" "b\n"
+    write "cat/b/Manifest" "m\n"
+    git ["add", "."]
+    git ["commit", "-m", "packages"]
+    base <- headNow
+    write "cat/a/a-2.ebuild" "a2\n"
+    git ["add", "."]
+    git ["commit", "-m", "unrelated package change"]
+    first <- headNow
+    assertEq "an unrelated package change" ["cat/a/a-2.ebuild"] =<< changed base first
+    write "cat/b/Manifest" "changed\n"
+    write "cat/b/b-2.ebuild" "b2\n"
+    git ["add", "."]
+    git ["commit", "-m", "inside one package"]
+    second <- headNow
+    assertEq "changes inside one package directory" ["cat/b/Manifest", "cat/b/b-2.ebuild"] =<< changed first second
+    git ["rm", "-q", "cat/a/a-1.ebuild"]
+    git ["commit", "-m", "deletion"]
+    third <- headNow
+    assertEq "a deletion" ["cat/a/a-1.ebuild"] =<< changed second third
+    assertEq "identical trees" [] =<< changed third third
+    failed <- Git.changedTreePaths run root "0000000000000000000000000000000000000000" third
+    void (assertLeft "unknown tree" failed)
 
 testSignOverlayCandidate :: IO ()
 testSignOverlayCandidate =

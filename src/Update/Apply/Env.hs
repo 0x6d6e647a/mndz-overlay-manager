@@ -171,6 +171,8 @@ data HoldRequest = HoldRequest
     -- | @full@ or @reuse@ for a DepsAndAssets unit.
     hrPath :: Maybe Text,
     hrRuns :: [GateRunRecord],
+    -- | The first gate's runs for a re-gated unit; empty otherwise.
+    hrFirstRuns :: [GateRunRecord],
     hrReason :: HeldReason,
     hrDetail :: Text,
     hrRelease :: Maybe Text,

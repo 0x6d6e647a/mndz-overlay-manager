@@ -149,7 +149,7 @@ import Update.Distfiles
     resolveDistfilesPath,
   )
 import Update.Gate (GateHandle, GateIdentity (..), GateRequest (..), md5CacheDependencies, md5CacheEntryPath)
-import Update.Gate.Session (GateSessionCfg (..), UnitGateCfg (..), candidateDependencies, gateWaitSpan, runUnitGate, withGateSession)
+import Update.Gate.Session (GateSessionCfg (..), UnitGateCfg (..), candidateDependencies, gateWaitSpan, runUnitGate, unitObservable, withGateSession)
 import Update.GentooTree (GentooTree, gentooTreeCommit, gentooTreePath, productionTreeEnv, releaseGentooTree, resolveGentooTree)
 import Update.Git (checkOverlaySync, checkUpstreamSync, isGitWorkTree, productionGitOps, pushOverlayCommit, resolveOverlayTarget)
 import Update.GitHub
@@ -1088,6 +1088,7 @@ productionGateSession rt senv run overlay tree arch noCompileCache withImageSlot
     GateSessionCfg
       { gscSmokeOps = ops {soEnsureImage = withImageSlot (soEnsureImage ops)},
         gscRunUnit = runUnitGate unitCfg ops,
+        gscObservable = unitObservable unitCfg,
         gscDependencies = \req -> case grIdentity req of
           GatePrune -> candidateDependencies unitCfg req
           GatePV pv -> case md5CacheEntryPath overlay (grKey req) pv of

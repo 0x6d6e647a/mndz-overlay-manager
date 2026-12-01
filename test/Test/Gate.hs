@@ -39,6 +39,7 @@ import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.Metrics (evKind, field, firstId, spanStarts, withRecorded)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
+import Update.Apply.TestSupport (ObservableSet (..))
 import Update.Gate
   ( GateConfig (..),
     GateFailure (..),
@@ -78,6 +79,7 @@ tests =
           testCase "dependent gates after its selected dependency is terminal" testDependencyWait,
           testCase "unselected dependency adds no wait" testUnselectedNoWait,
           testCase "refreshed candidate waits for newly discovered dependency" testRefreshedDependencies,
+          testCase "a passed gate carries the observable set and a failed gate computes none" testObservableCarried,
           testCase "prune dependencies come from all runnable candidate versions" testPruneDependencies,
           testCase "dependent snapshot sees provider commit and excludes failed work" testDependencySnapshot,
           testCase "a gate and pack cannot overlap at one slot" testGatePackExclusion,
@@ -90,6 +92,7 @@ tests =
       testGroup
         "unit gate"
         [ testCase "runs the PV on its snapshot with the session's cache use" testUnitGateRuns,
+          testCase "a re-gate of published assets installs no fetch shim" testRegateFromRelease,
           testCase "prune gates retained versions without staging assets" testPruneGate,
           testCase "prune with no host runnable versions fails" testPruneGateNoRunnable,
           testCase "prune plans retained versions per distinct lane ceiling" (testPruneLanes True),
@@ -242,6 +245,7 @@ baseCfg selected deps run =
       gcDependencies = pure . Right . deps . grKey,
       gcReady = pure (Right ()),
       gcRun = run,
+      gcObservable = \_ _ -> pure (ObservePackages Set.empty),
       gcAroundWait = \_ _ act -> act
     }
 
@@ -310,7 +314,26 @@ testRefreshedDependencies = do
     assertEq "gate has not run before new dependency finishes" False =<< readIORef ran
     ghTerminal h codexKey
     wait worker
-  assertEq "uses refreshed candidate" (Just (GatePassedCandidate [] [] candidate)) result
+  assertEq "uses refreshed candidate" (Just (GatePassedCandidate [] [] candidate (ObservePackages Set.empty))) result
+
+testObservableCarried :: IO ()
+testObservableCarried = do
+  asked <- newIORef []
+  let candidate = OverlayCandidate "parent" "refreshed" []
+      observed = ObservePackages (Set.fromList [hkKey, codexKey])
+      request = (req hkKey) {grCandidateTree = Just "initial", grRefreshCandidate = pure (Right (Just candidate))}
+      cfg run =
+        (baseCfg [hkKey] (const []) run)
+          { gcObservable = \r c -> modifyIORef' asked ((grKey r, c) :) >> pure observed
+          }
+      failure = GateFailed (GateFailure HeldGate "hk-1.0: fail: build" [] [])
+  passing <- newGateScheduler (cfg (const (pure passed)))
+  assertEq "a passed gate returns the set" (GatePassedCandidate [] [] candidate observed) =<< ghGate passing request
+  assertEq "the set is read from the refreshed candidate" [(hkKey, candidate)] =<< readIORef asked
+  writeIORef asked []
+  failing <- newGateScheduler (cfg (const (pure failure)))
+  assertEq "a failed gate returns its failure" failure =<< ghGate failing request
+  assertEq "a failed gate reads no set" [] =<< readIORef asked
 
 testPruneDependencies :: IO ()
 testPruneDependencies = withSystemTempDirectory "om-prune-deps" $ \tmp -> do
@@ -390,7 +413,7 @@ testDependencySnapshot =
         wait dependent
       latest <- assertRight "settled HEAD" =<< gitRevParseHead runner repo
       case result of
-        Just (GatePassedCandidate _ _ tested) ->
+        Just (GatePassedCandidate _ _ tested _) ->
           assertEq "passed gate carries the refreshed parent" latest (ocParent tested)
         _ -> assertFailure ("dependent did not pass with its candidate: " <> show result)
 
@@ -549,6 +572,7 @@ testUnitGateRuns = withDenoOverlay $ \tmp repo -> do
       GateSessionCfg
         { gscSmokeOps = noOps,
           gscRunUnit = runUnitGate (unitCfg tmp repo "amd64" seen) noOps,
+          gscObservable = \_ _ -> pure ObserveAll,
           gscDependencies = \_ -> pure (Right []),
           gscAroundWait = \_ _ act -> act
         }
@@ -565,6 +589,21 @@ testUnitGateRuns = withDenoOverlay $ \tmp repo -> do
       assertEq "publish tag reaches the mount" ["deno-bin-2.9.3"] (sfPublishTags staged)
       assertEq "staged prefix" "https://github.com/o/a/releases/download/" (sfPrefix staged)
     other -> assertTrue ("expected one snapshot run, got " <> show other) False
+
+-- | A re-gate of a unit with published assets names no staged files or publish
+-- tags, so the run installs no fetch shim and Portage fetches the release.
+testRegateFromRelease :: IO ()
+testRegateFromRelease = withDenoOverlay $ \tmp repo -> do
+  seen <- newIORef []
+  let request = (req (mkPackageKey "dev-lang" "deno-bin")) {grIdentity = GatePV "2.9.3", grStaged = [], grPublishTags = []}
+  got <- runUnitGate (unitCfg tmp repo "amd64" seen) noOps CacheOff request
+  case got of
+    GatePassed runs _ -> assertEq "one run" 1 (length runs)
+    other -> assertFailure ("expected a pass, got " <> show other)
+  calls <- readIORef seen
+  case calls of
+    [(SnapshotMount _ Nothing, _)] -> pure ()
+    other -> assertFailure ("expected a snapshot without a fetch shim, got " <> show other)
 
 testPruneGate :: IO ()
 testPruneGate = withDenoOverlay $ \tmp repo -> do
@@ -697,7 +736,7 @@ testHeldDiagnostic =
     case result of
       GateFailed failure | [logDir] <- gfLogDirs failure -> do
         now <- getCurrentTime
-        let meta = HeldMeta key (GatePV "2.9.3") [] [] "GitMvAndManifest" Nothing (gfRuns failure) (gfReason failure) (gfMessage failure) "" Nothing [] [] [] "fixture" now
+        let meta = HeldMeta key (GatePV "2.9.3") [] [] "GitMvAndManifest" Nothing (gfRuns failure) [] (gfReason failure) (gfMessage failure) "" Nothing [] [] [] "fixture" now
         assertRight "capture held entry" =<< captureHeld productionCommandRunner (HeldInput repo entry meta [] [logDir])
         json <- eitherDecodeFileStrict (entry </> "held.json")
         case json of

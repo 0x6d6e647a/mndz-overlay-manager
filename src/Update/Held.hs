@@ -17,6 +17,7 @@ module Update.Held
     ReleaseRecord (..),
     HeldMeta (..),
     heldSchemaVersion,
+    heldPruneSchemaVersion,
 
     -- * Location
     heldRootFromEnv,
@@ -70,7 +71,11 @@ import Update.Types (PackageKey, packageKeyText)
 -- Metadata
 
 heldSchemaVersion :: Int
-heldSchemaVersion = 2
+heldSchemaVersion = 3
+
+-- | The schema version of a held prune unit.
+heldPruneSchemaVersion :: Int
+heldPruneSchemaVersion = 4
 
 -- | Why a unit was held.
 data HeldReason
@@ -80,6 +85,7 @@ data HeldReason
   | HeldInterrupted
   | HeldHalted
   | HeldCycle
+  | HeldStaleGate
   deriving (Eq, Show, Enum, Bounded)
 
 renderHeldReason :: HeldReason -> Text
@@ -90,6 +96,7 @@ renderHeldReason = \case
   HeldInterrupted -> "interrupted"
   HeldHalted -> "halted"
   HeldCycle -> "cycle"
+  HeldStaleGate -> "stale-gate"
 
 -- | A PV or package-level prune unit.
 data GateIdentity = GatePV Text | GatePrune
@@ -146,8 +153,11 @@ data HeldMeta = HeldMeta
     hmTechnique :: Text,
     -- | @full@ or @reuse@ for a DepsAndAssets unit.
     hmPath :: Maybe Text,
-    -- | Gated runs, in order; empty when no run happened.
+    -- | Gated runs, in order; empty when no run happened. For a re-gated unit,
+    -- the re-gate's runs.
     hmRuns :: [GateRunRecord],
+    -- | The first gate's runs for a re-gated unit; empty otherwise.
+    hmFirstRuns :: [GateRunRecord],
     hmReason :: HeldReason,
     -- | One-line cause, as logged.
     hmDetail :: Text,
@@ -166,7 +176,7 @@ data HeldMeta = HeldMeta
 instance ToJSON HeldMeta where
   toJSON m =
     object
-      ( [ "version" .= case hmIdentity m of GatePV _ -> heldSchemaVersion; GatePrune -> (3 :: Int),
+      ( [ "version" .= case hmIdentity m of GatePV _ -> heldSchemaVersion; GatePrune -> heldPruneSchemaVersion,
           "package" .= packageKeyText (hmPackage m)
         ]
           <> ( case hmIdentity m of
@@ -184,6 +194,7 @@ instance ToJSON HeldMeta where
                "run_id" .= hmRunId m,
                "time" .= iso8601Show (hmTime m)
              ]
+          <> ["first_gate_runs" .= map runJSON (hmFirstRuns m) | not (null (hmFirstRuns m))]
       )
     where
       runJSON r =

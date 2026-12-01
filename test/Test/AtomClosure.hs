@@ -19,6 +19,7 @@ import Test.Tasty.HUnit (testCase)
 import Update.Apply.TestSupport
   ( DepNeed (..),
     GitMvRenamePlan (..),
+    ObservableSet (..),
     OverlayAtom (..),
     ProviderVer (..),
     VersionOp (..),
@@ -27,7 +28,10 @@ import Update.Apply.TestSupport
     committedKeepPVs,
     committedRenamePlan,
     extrasBeyondKeep,
+    firstObservableChange,
     keepProviderPVs,
+    observablePath,
+    observableSet,
     parseConsumerNeeds,
     prettyOverlayAtom,
     prettyWaitCycle,
@@ -36,7 +40,7 @@ import Update.Apply.TestSupport
     validateCandidateClosure,
     waitCycleWithEdge,
   )
-import Update.Git (captureOverlayCandidate, gitRevParseHead)
+import Update.Git (OverlayCandidate (..), captureOverlayCandidate, gitRevParseHead)
 import Update.Process (productionCommandRunner)
 import Update.Types (PackageKey (..), mkPackageKey, packageKeyText)
 
@@ -64,7 +68,15 @@ unitTests =
       testCase "bun-bin :0 floor matches SLOT=0 only" testBunBinSlotSatisfy,
       testCase "wait cycle path names both packages" testWaitCycle,
       testCase "candidate closure uses committed consumers and providers" testCommittedClosure,
-      testCase "bun-bin concrete revision differs for exact pins" testBunRevision
+      testCase "bun-bin concrete revision differs for exact pins" testBunRevision,
+      testGroup
+        "observable set"
+        [ testCase "direct and transitive overlay providers are observable" testObservableProviders,
+          testCase "Gentoo-only atoms add nothing" testObservableGentooOnly,
+          testCase "an unreadable ebuild makes everything observable" testObservableUnreadable,
+          testCase "every retained non-live PV of a prune unit contributes" testObservableRetainedPvs,
+          testCase "path attribution maps package paths and keeps shared paths observable" testObservablePaths
+        ]
     ]
 
 hkKey :: PackageKey
@@ -459,3 +471,123 @@ testCommittedClosure = withSystemTempDirectory "atom-candidate-" $ \root -> do
   assertTrue "removed package named as introduced violation" (all (`T.isInfixOf` rejected) [T.pack consumer, "introduced by candidate"])
   rejectedLast <- assertLeft "last provider deletion remains internal" =<< validate [provider, repair, "dev-util/usage/usage-9999.ebuild"]
   assertTrue "deleted package stays internal" ("=dev-util/usage-2" `T.isInfixOf` rejectedLast)
+
+-- | A committed overlay of the given ebuild bodies, and the observable set of
+-- @unit@ read from its tree.
+observableFrom :: [(FilePath, String)] -> PackageKey -> IO ObservableSet
+observableFrom files unit = withSystemTempDirectory "atom-observable-" $ \root -> do
+  let run = productionCommandRunner
+      git args = callProcess "git" (["-C", root] <> args)
+  git ["init", "-q"]
+  git ["config", "user.name", "Test"]
+  git ["config", "user.email", "test@example.com"]
+  git ["config", "commit.gpgsign", "false"]
+  mapM_
+    ( \(path, contents) -> do
+        createDirectoryIfMissing True (takeDirectory (root </> path))
+        writeFile (root </> path) contents
+    )
+    files
+  git ["add", "."]
+  git ["commit", "-qm", "overlay"]
+  parent <- assertRight "HEAD" =<< gitRevParseHead run root
+  candidate <- assertRight "candidate" =<< captureOverlayCandidate run root parent []
+  observableSet run root (ocTree candidate) unit
+
+packages :: [PackageKey] -> ObservableSet
+packages = ObservePackages . Set.fromList
+
+testObservableProviders :: IO ()
+testObservableProviders = do
+  direct <-
+    observableFrom
+      [ ("dev-util/hk/hk-1.ebuild", "RDEPEND=\"dev-util/usage\"\n"),
+        ("dev-util/usage/usage-1.ebuild", "EAPI=8\n"),
+        ("dev-util/other/other-1.ebuild", "RDEPEND=\"dev-util/hk\"\n")
+      ]
+      hkKey
+  assertEq "a direct provider is observable and an unselected consumer is not" (packages [hkKey, usageKey]) direct
+  let deep = mkPackageKey "dev-libs" "deep"
+  transitive <-
+    observableFrom
+      [ ("dev-util/hk/hk-1.ebuild", "RDEPEND=\"dev-util/usage\"\n"),
+        ("dev-util/usage/usage-1.ebuild", "BDEPEND=\"dev-libs/deep\"\n"),
+        ("dev-libs/deep/deep-1.ebuild", "EAPI=8\n"),
+        ("dev-libs/unrelated/unrelated-1.ebuild", "EAPI=8\n")
+      ]
+      hkKey
+  assertEq "a transitive provider is observable" (packages [hkKey, usageKey, deep]) transitive
+
+testObservableGentooOnly :: IO ()
+testObservableGentooOnly = do
+  observed <-
+    observableFrom
+      [ ("dev-util/hk/hk-1.ebuild", "RDEPEND=\"dev-libs/openssl:= || ( app-misc/foo app-misc/bar )\"\n"),
+        ("dev-util/usage/usage-1.ebuild", "EAPI=8\n")
+      ]
+      hkKey
+  assertEq "only the unit's own package" (packages [hkKey]) observed
+
+testObservableUnreadable :: IO ()
+testObservableUnreadable = do
+  unparseable <-
+    observableFrom
+      [ ("dev-util/hk/hk-1.ebuild", "RDEPEND=\"dev-util/usage\"\n"),
+        ("dev-util/usage/usage-1.ebuild", "BDEPEND=\"unterminated\n")
+      ]
+      hkKey
+  assertEq "an unparseable provider ebuild" ObserveAll unparseable
+  withSystemTempDirectory "atom-observable-empty-" $ \root -> do
+    -- Not a repository: the tree cannot be read.
+    observed <- observableSet productionCommandRunner root "0000000000000000000000000000000000000000" hkKey
+    assertEq "an unreadable tree" ObserveAll observed
+
+testObservableRetainedPvs :: IO ()
+testObservableRetainedPvs = do
+  let old = mkPackageKey "dev-libs" "old"
+      new = mkPackageKey "dev-libs" "new"
+  observed <-
+    observableFrom
+      [ ("dev-util/hk/hk-1.ebuild", "RDEPEND=\"dev-libs/old\"\n"),
+        ("dev-util/hk/hk-2.ebuild", "RDEPEND=\"dev-libs/new\"\n"),
+        ("dev-util/hk/hk-9999.ebuild", "RDEPEND=\"dev-libs/live\"\n"),
+        ("dev-libs/old/old-1.ebuild", "EAPI=8\n"),
+        ("dev-libs/new/new-1.ebuild", "EAPI=8\n"),
+        ("dev-libs/live/live-1.ebuild", "EAPI=8\n")
+      ]
+      hkKey
+  assertEq "both retained PVs contribute and the live ebuild does not" (packages [hkKey, old, new]) observed
+  assertTrue "the live provider stays unobserved" (not (observablePath observed "dev-libs/live/live-1.ebuild"))
+  assertTrue "the reached provider is observed" (observablePath observed "dev-libs/old/old-1.ebuild")
+
+testObservablePaths :: IO ()
+testObservablePaths = do
+  let observed = packages [hkKey, usageKey]
+      table =
+        [ ("own ebuild", "dev-util/hk/hk-1.ebuild", True),
+          ("own Manifest", "dev-util/hk/Manifest", True),
+          ("own files directory", "dev-util/hk/files/fix.patch", True),
+          ("resolved provider", "dev-util/usage/usage-2.ebuild", True),
+          ("unrelated package", "dev-util/other/other-1.ebuild", False),
+          ("unrelated package files", "dev-util/other/files/fix.patch", False),
+          ("own md5-cache entry", "metadata/md5-cache/dev-util/hk-1", True),
+          ("provider md5-cache entry", "metadata/md5-cache/dev-util/usage-2-r1", True),
+          ("unrelated md5-cache entry", "metadata/md5-cache/dev-util/other-1", False),
+          ("an eclass", "eclass/foo.eclass", True),
+          ("profiles", "profiles/package.mask/overlay", True),
+          ("profiles three levels deep", "profiles/updates/1Q-2026", True),
+          ("licenses", "licenses/Proprietary", True),
+          ("layout.conf", "metadata/layout.conf", True),
+          ("metadata outside the cache", "metadata/news/2026-01-01-x/x.txt", True),
+          ("scripts", "scripts/tool/run", True),
+          ("a root file", "README.md", True),
+          ("a hidden directory", ".github/workflows/ci.yml", True),
+          ("a category file", "dev-util/README", True),
+          ("a malformed md5-cache entry", "metadata/md5-cache/dev-util/not-a-version", True),
+          ("an md5-cache path with a missing category", "metadata/md5-cache/hk-1", True),
+          ("an empty path", "", True)
+        ]
+  mapM_ (\(label, path, expected) -> assertEq label expected (observablePath observed path)) table
+  assertTrue "every path is observable when the tree was unreadable" (all (\(_, path, _) -> observablePath ObserveAll path) table)
+  assertEq "the first observable change is reported" (Just "dev-util/usage/usage-2.ebuild") (firstObservableChange observed ["dev-util/other/other-1.ebuild", "dev-util/usage/usage-2.ebuild", "eclass/x.eclass"])
+  assertEq "no observable change" Nothing (firstObservableChange observed ["dev-util/other/other-1.ebuild"])

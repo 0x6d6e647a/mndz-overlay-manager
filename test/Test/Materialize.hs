@@ -49,7 +49,8 @@ import Update.Apply.Errors
     applyUnitErrorMessage,
   )
 import Update.Apply.TestSupport
-  ( fullPathMaterializeSteps,
+  ( ObservableSet (..),
+    fullPathMaterializeSteps,
     orderNeedPlannedUnits,
     overlayAfterAssets,
     reusedTail,
@@ -150,7 +151,8 @@ integrationTests =
       testCase "prune gates a separate deletion candidate after the PV commit" (testMaterializePruneGate PruneGatePasses),
       testCase "failed prune gate is held and leaves the PV commit intact" (testMaterializePruneGate PruneGateFails),
       testCase "prune commit accepts an identical tree after HEAD advances empty" (testMaterializePruneGate PruneHeadEmpty),
-      testCase "prune commit is deferred when HEAD advances to a different tree" (testMaterializePruneGate PruneHeadMoved),
+      testCase "prune commit is signed when HEAD advances only in unobserved packages" (testMaterializePruneGate PruneHeadMoved),
+      testCase "prune is re-gated once and then held when its gate goes stale twice" (testMaterializePruneGate PruneHeadStale),
       testCase "sidecar SHA512 mismatch hard-fails reuse" testMaterializeSidecarMismatch
     ]
 
@@ -2301,7 +2303,7 @@ testMaterializePruneInterrupt =
 
 -- | A PV unit commits, then the separate prune unit is gated against a candidate
 -- tree that holds its deletions and none of the unrelated worktree or index work.
-data PruneGateMode = PruneGatePasses | PruneGateFails | PruneHeadEmpty | PruneHeadMoved
+data PruneGateMode = PruneGatePasses | PruneGateFails | PruneHeadEmpty | PruneHeadMoved | PruneHeadStale
   deriving (Eq)
 
 testMaterializePruneGate :: PruneGateMode -> IO ()
@@ -2368,6 +2370,14 @@ testMaterializePruneGate mode =
               TIO.writeFile (overlayRoot </> movedRel) "moved\n"
               callProcess "git" ["-C", overlayRoot, "add", movedRel]
               callProcess "git" ["-C", overlayRoot, "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "unrelated advance", "--", movedRel]
+            PruneHeadStale -> do
+              -- A shared path the prune gate always observes, changed on every gate.
+              let sharedRel = "eclass/x.eclass"
+              n <- length <$> readIORef gates
+              createDirectoryIfMissing True (takeDirectory (overlayRoot </> sharedRel))
+              TIO.writeFile (overlayRoot </> sharedRel) (T.pack (show n) <> "\n")
+              callProcess "git" ["-C", overlayRoot, "add", sharedRel]
+              callProcess "git" ["-C", overlayRoot, "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "shared advance", "--", sharedRel]
             _ -> pure ()
       let publish =
             (aePublish env)
@@ -2381,10 +2391,15 @@ testMaterializePruneGate mode =
               tree <- maybe (assertFailure "prune gate has a candidate tree") pure (grCandidateTree request)
               files <- treeFiles tree
               modifyIORef' gates (++ [(GatePrune, files, grPublishTags request)])
+              refreshed <- assertRight "refreshed candidate" =<< grRefreshCandidate request
               advance
               pure $
                 if gatePasses
-                  then GatePassed [PruneGateRunRecord "2.0.0" Nothing "pass"] []
+                  then case refreshed of
+                    Just candidate
+                      | mode `elem` [PruneHeadMoved, PruneHeadStale] ->
+                          GatePassedCandidate [PruneGateRunRecord "2.0.0" Nothing "pass"] [] candidate (ObservePackages (Set.singleton (mkPackageKey "dev-util" "openspec")))
+                    _ -> GatePassed [PruneGateRunRecord "2.0.0" Nothing "pass"] []
                   else GateFailed (GateFailure HeldGate "openspec-2.0.0: fail: check" [PruneGateRunRecord "2.0.0" Nothing "fail: check"] ["/logs/prune"])
           appliedEnv =
             env
@@ -2398,20 +2413,22 @@ testMaterializePruneGate mode =
       outcomes <- applyPackagePhase1 appliedEnv overlayRoot entry
       recorded <- readIORef gates
       case [(files, tags) | (GatePrune, files, tags) <- recorded] of
-        [(files, tags)] -> do
+        (files, tags) : rest -> do
+          assertEq "prune gates" (if mode == PruneHeadStale then 2 else 1) (1 + length rest)
           assertTrue "candidate deletes the extra ebuild" (extraRel `notElem` files)
           assertTrue "candidate keeps the committed PV" ("dev-util/openspec/openspec-2.0.0.ebuild" `elem` files)
           assertEq "candidate sees unrelated file at the parent" True (otherRel `elem` files)
           assertEq "candidate omits staged unrelated work" True (stagedRel `notElem` files)
           assertEq "prune publishes no assets" [] tags
-        other -> assertFailure ("expected one prune gate, got " <> show (length other))
-      assertEq "PV gate precedes prune gate" True (case map (\(i, _, _) -> i) recorded of [GatePV _, GatePrune] -> True; _ -> False)
+        [] -> assertFailure "expected a prune gate"
+      assertEq "PV gate precedes prune gate" True (case map (\(i, _, _) -> i) recorded of GatePV _ : GatePrune : more -> all (== GatePrune) more; _ -> False)
       pushedCommits <- readIORef pushed
       headNow <- readGit ["rev-parse", "HEAD"]
       pvCommit <- case mode of
         PruneGatePasses -> readGit ["rev-parse", "HEAD~1"]
         PruneHeadEmpty -> readGit ["rev-parse", "HEAD~2"]
-        PruneHeadMoved -> readGit ["rev-parse", "HEAD~1"]
+        PruneHeadMoved -> readGit ["rev-parse", "HEAD~2"]
+        PruneHeadStale -> readGit ["rev-parse", "HEAD~2"]
         PruneGateFails -> readGit ["rev-parse", "HEAD"]
       assertEq "PV commit sits on the seed" parentBefore =<< readGit ["rev-parse", T.unpack pvCommit <> "~1"]
       pvTreeFiles <- treeFiles =<< readGit ["rev-parse", T.unpack pvCommit <> "^{tree}"]
@@ -2428,6 +2445,14 @@ testMaterializePruneGate mode =
               assertEq "gate logs are kept" ["/logs/prune"] (hrLogDirs req)
               assertTrue "hold names the deleted ebuild" (extraRel `elem` hrPaths req)
             other -> assertFailure ("expected one held prune, got " <> show (length other))
+        PruneHeadStale ->
+          case requests of
+            [req] -> do
+              assertEq "held as a prune" GatePrune (hrIdentity req)
+              assertEq "reason" HeldStaleGate (hrReason req)
+              assertEq "both gates are recorded" (1, 1) (length (hrFirstRuns req), length (hrRuns req))
+              assertEq "prune holds no assets" [] (hrAssets req)
+            other -> assertFailure ("expected one held prune, got " <> show (length other))
         _ -> assertEq "nothing held" 0 (length requests)
       let fails = [o | o@ApplyHardFail {} <- outcomes]
       case mode of
@@ -2435,14 +2460,15 @@ testMaterializePruneGate mode =
           assertEq "only the PV commit was pushed" 1 (length pushedCommits)
           assertEq "HEAD is the PV commit" pvCommit headNow
           assertEq "one hard fail for the prune" 1 (length fails)
-        PruneHeadMoved -> do
+        PruneHeadStale -> do
           assertEq "prune was not pushed" 1 (length pushedCommits)
           case fails of
-            [ApplyHardFail _ msg _ _] -> assertTrue "deferred without signing" ("changed after smoke passed" `T.isInfixOf` msg)
-            other -> assertFailure ("expected one deferral, got " <> show other)
+            [ApplyHardFail _ msg _ _] -> do
+              assertTrue "names the changed path" ("eclass/x.eclass" `T.isInfixOf` msg)
+              assertTrue "names the held entry" ("/held/openspec/prune" `T.isInfixOf` msg)
+            other -> assertFailure ("expected one hold, got " <> show other)
           headFiles <- treeFiles =<< readGit ["rev-parse", "HEAD^{tree}"]
           assertTrue "HEAD keeps the extra ebuild" (extraRel `elem` headFiles)
-          assertTrue "deletion restored in the worktree" =<< doesFileExist (overlayRoot </> extraRel)
         _ -> do
           assertEq "PV and prune commits pushed in order" 2 (length pushedCommits)
           headTree <- treeFiles =<< readGit ["rev-parse", "HEAD^{tree}"]

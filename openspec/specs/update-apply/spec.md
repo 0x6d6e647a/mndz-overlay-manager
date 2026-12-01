@@ -871,7 +871,7 @@ Each signed overlay commit SHALL use the validated candidate tree formed by appl
 
 ### Requirement: Candidate rejection preserves unrelated overlay work
 
-If closure validation or a stale smoke gate rejects a prepared unit, the program SHALL restore only that unit's uncommitted changes when safe. If safe restoration cannot be established, it SHALL preserve the prepared changes and identify the affected paths. The outcome SHALL name the reason and report any assets already published by the unit.
+If closure validation rejects a prepared unit, the program SHALL restore only that unit's uncommitted changes when safe. If safe restoration cannot be established, it SHALL preserve the prepared changes and identify the affected paths. The outcome SHALL name the reason and report any assets already published by the unit. A stale smoke gate does not reject the unit: it follows the re-gate and `stale-gate` hold rules of `update-smoke-gate` and `held-units`.
 
 #### Scenario: A rejected prune leaves earlier commits and unrelated edits intact
 
@@ -886,8 +886,14 @@ If closure validation or a stale smoke gate rejects a prepared unit, the program
 
 #### Scenario: A stale gate is discovered after asset publication
 
-- **WHEN** assets were published for a gated unit whose overlay candidate subsequently changes before signing
-- **THEN** the program defers the overlay commit and reports the already-published assets
+- **WHEN** assets were published for a gated unit whose gate then goes stale before signing
+- **THEN** the program gates the unit again against its published release
+- **AND** if that re-gate also goes stale, the unit is held with reason `stale-gate` and the report names the already-published assets
+
+#### Scenario: A stale gate is not a candidate rejection
+
+- **WHEN** a unit's passed gate is stale and its latest candidate passes closure validation
+- **THEN** the unit is re-gated or held, and the overlay paths are restored only by the hold's rollback
 
 ### Requirement: Prune is a separately gated apply unit
 

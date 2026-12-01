@@ -18,29 +18,32 @@ module Update.Apply.Publish
     holdForStop,
     mkHold,
     smokeTestingStatus,
+    smokeTestingAgainStatus,
   )
 where
 
 import CLI.Progress (MultiHandle (..))
 import Control.Concurrent.MVar (withMVar)
-import Control.Monad (filterM)
+import Control.Exception (IOException, try)
+import Control.Monad (filterM, void)
 import Data.Either (fromRight)
 import Data.Foldable (for_)
 import Data.IORef (atomicModifyIORef', readIORef)
 import Data.List (find)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (getCurrentTime)
 import Overlay.Discovery (parseEbuildFileName)
 import Overlay.Version (parseEbuildVersion)
-import System.Directory (doesFileExist, listDirectory)
+import System.Directory (doesDirectoryExist, doesFileExist, listDirectory, removePathForcibly, renamePath)
 import System.FilePath ((</>))
-import Update.Apply.Commit (CommitOutcome (..), checkGatedCandidate, commitAndPushOverlay, prepareOverlayCandidate, refreshOverlayCandidate, rejectOverlayCandidate)
+import Update.Apply.Commit (CommitOutcome (..), GatedCheck (..), SmokedCandidate (..), checkGatedCandidate, commitAndPushOverlay, prepareOverlayCandidate, refreshOverlayCandidate, rejectOverlayCandidate)
 import Update.Apply.Env (ApplyEnv (..), HoldRequest (..), PublishControl (..))
 import Update.Apply.Errors (ApplyUnitError (..), applyUnitErrorMessage)
 import Update.Assets.Verify (assetsDownloadPrefix)
+import Update.AtomClosure (ObservableSet (..))
 import Update.DiskSpace (diskUnitStaged)
 import Update.Gate (GateFailure (..), GateHandle (..), GateIdentity (..), GateRequest (..), GateResult (..))
 import Update.Git (OverlayCandidate (..), captureOverlayCandidate, gitRevParseHead, restoreOverlayCandidate)
@@ -112,6 +115,10 @@ noPublish technique path =
 smokeTestingStatus :: Text
 smokeTestingStatus = "smoke testing"
 
+-- | Shown on the unit's row while its stale gate is run again.
+smokeTestingAgainStatus :: Text
+smokeTestingAgainStatus = "smoke testing again: candidate changed"
+
 -- | One unit at the end of its pipeline.
 data UnitCtx = UnitCtx
   { ucKey :: PackageKey,
@@ -128,8 +135,22 @@ data UnitCtx = UnitCtx
 data GatedUnit = GatedUnit
   { guRuns :: [GateRunRecord],
     guLogs :: [FilePath],
-    guCandidate :: Maybe OverlayCandidate
+    guCandidate :: Maybe OverlayCandidate,
+    -- | The packages that gate could observe.
+    guObservable :: ObservableSet,
+    -- | The first gate's runs and log directories once the unit was gated
+    -- again. Its presence means the unit's one re-gate is spent.
+    guFirst :: Maybe FirstGate
   }
+
+-- | A superseded gate's outcomes and kept log directories.
+type FirstGate = ([GateRunRecord], [FilePath])
+
+-- | The first gate of a unit, or its one re-gate.
+data GateMode
+  = FirstGate
+  | -- | Whether the unit's assets are published, and the first gate.
+    Regate Bool FirstGate
 
 -- | Gate, publish and verify, commit, push.
 finishUnit :: ApplyEnv -> FilePath -> UnitCtx -> IO ApplyOutcome
@@ -154,13 +175,15 @@ gateUnitStep env root ctx = do
     Left err -> do
       finishedInFlight env ctx
       pure (Left (ApplyHardFail (ucKey ctx) err True (utPublishedBefore (ucTail ctx))))
-    Right candidate -> runPreparedGate env root ctx candidate
+    Right candidate -> runPreparedGate env root ctx candidate FirstGate
 
-runPreparedGate :: ApplyEnv -> FilePath -> UnitCtx -> Maybe OverlayCandidate -> IO (Either ApplyOutcome GatedUnit)
-runPreparedGate env root ctx candidate = do
+runPreparedGate :: ApplyEnv -> FilePath -> UnitCtx -> Maybe OverlayCandidate -> GateMode -> IO (Either ApplyOutcome GatedUnit)
+runPreparedGate env root ctx candidate mode = do
   let key = ucKey ctx
       unitTail = ucTail ctx
-  mhStatus (aeMulti env) key smokeTestingStatus
+      -- A unit with published assets is gated against its release.
+      fromRelease = isJust first && published
+  mhStatus (aeMulti env) key (maybe smokeTestingStatus (const smokeTestingAgainStatus) first)
   registerInFlight env ctx
   for_ (aeDiskAdmission env) (`diskUnitStaged` key)
   gate <-
@@ -171,8 +194,8 @@ runPreparedGate env root ctx candidate = do
           grIdentity = ucIdentity ctx,
           grCandidateTree = ocTree <$> candidate,
           grRefreshCandidate = refreshOverlayCandidate env root candidate,
-          grStaged = utStaged unitTail,
-          grPublishTags = utPublishTags unitTail,
+          grStaged = if fromRelease then [] else utStaged unitTail,
+          grPublishTags = if fromRelease then [] else utPublishTags unitTail,
           grStageCopy = aeStageCopy env key,
           grAssetsPrefix = assetsDownloadPrefix (aeAssetsOwner env) (aeAssetsRepo env),
           grStatus = mhStatus (aeMulti env) key,
@@ -187,24 +210,51 @@ runPreparedGate env root ctx candidate = do
           (gfReason failure)
           (gfRuns failure)
           (gfLogDirs failure)
-          (utPublishedBefore unitTail)
+          first
+          published
           []
           (gateFailureText failure)
     GateCandidateRejected err -> do
       (message, dirty) <- rejectOverlayCandidate env root candidate err
       finishedInFlight env ctx
-      pure (Left (candidateRejection ctx (utPublishedBefore unitTail) message dirty))
-    GatePassedCandidate runs logs refreshed -> do
+      pure (Left (candidateRejection ctx published message dirty))
+    GatePassedCandidate runs logs refreshed observable -> do
       registerGated runs logs
-      utStepDone unitTail smokeTestingStatus
-      pure (Right (GatedUnit runs logs (Just refreshed)))
+      stepDone
+      pure (Right (GatedUnit runs logs (Just refreshed) observable first))
     GatePassed runs logs -> do
       registerGated runs logs
-      utStepDone unitTail smokeTestingStatus
-      pure (Right (GatedUnit runs logs candidate))
+      stepDone
+      -- Without a smoked candidate, every path counts as observable.
+      pure (Right (GatedUnit runs logs candidate ObserveAll first))
   where
+    stepDone = case mode of
+      FirstGate -> utStepDone (ucTail ctx) smokeTestingStatus
+      Regate {} -> pure ()
     registerGated runs logs = atomicModifyIORef' (aeInFlight env) $ \units ->
-      (Map.insert (ucKey ctx) (holdUnitAs env ctx HeldInterrupted runs logs (utPublishedBefore (ucTail ctx)) [] "update was interrupted") units, ())
+      (Map.insert (ucKey ctx) (holdUnitAs env ctx HeldInterrupted runs logs first published [] "update was interrupted") units, ())
+    first = case mode of
+      FirstGate -> Nothing
+      Regate _ previous -> Just previous
+    published = case mode of
+      FirstGate -> utPublishedBefore (ucTail ctx)
+      Regate assetsPublished _ -> assetsPublished || utPublishedBefore (ucTail ctx)
+
+-- | Gate a stale unit again against the latest candidate. The superseded
+-- gate's log directories are renamed so the re-gate cannot overwrite them.
+regateUnit :: ApplyEnv -> FilePath -> UnitCtx -> GatedUnit -> Bool -> IO (Either ApplyOutcome GatedUnit)
+regateUnit env root ctx gated assetsPublished = do
+  kept <- traverse keepLogDir (guLogs gated)
+  runPreparedGate env root ctx (guCandidate gated) (Regate assetsPublished (guRuns gated, kept))
+  where
+    keepLogDir dir = do
+      let moved = dir <> ".first-gate"
+      present <- doesDirectoryExist dir
+      if not present
+        then pure dir
+        else do
+          renamed <- try @IOException (removePathForcibly moved >> renamePath dir moved)
+          pure (either (const dir) (const moved) renamed)
 
 -- | After a passed gate: stop when publishing halted, publish and verify,
 -- then commit and push.
@@ -214,50 +264,83 @@ publishAndCommitStep env overlayRoot ctx gated =
   publishAndCommit env overlayRoot ctx gated <* finishedInFlight env ctx
 
 publishAndCommit :: ApplyEnv -> FilePath -> UnitCtx -> GatedUnit -> IO ApplyOutcome
-publishAndCommit env overlayRoot ctx gated = do
-  let key = ucKey ctx
-      unitTail = ucTail ctx
-      before = utPublishedBefore unitTail
-      holdWithRecords reason = holdUnitAs env ctx reason (guRuns gated) (guLogs gated)
-      hold reason published = holdWithRecords reason published []
-  halted <- readIORef (pcHalted (aePublish env))
-  case halted of
-    Just cause -> hold HeldHalted before (applyUnitErrorMessage (ApplyPublishingHalted cause))
-    Nothing -> do
-      checked <-
-        if before || null (utAssetNames unitTail)
-          then pure Nothing
-          else checkGatedCandidate env overlayRoot (guCandidate gated)
-      case checked of
-        Just (err, dirty) -> pure (candidateRejection ctx before err dirty)
+publishAndCommit env overlayRoot ctx = attempt False
+  where
+    key = ucKey ctx
+    unitTail = ucTail ctx
+    before = utPublishedBefore unitTail
+    -- @afterDone@: the unit's assets were already published by an earlier
+    -- attempt that then went stale.
+    attempt afterDone gated = do
+      let published0 = before || (afterDone && not (null (utAssetNames unitTail)))
+          smoked = SmokedCandidate <$> guCandidate gated <*> pure (guObservable gated)
+          holdWithRecords reason = holdUnitAs env ctx reason (guRuns gated) (guLogs gated) (guFirst gated)
+          hold reason published = holdWithRecords reason published []
+          -- One re-gate per unit, shared by both checks.
+          stale path published done
+            | isJust (guFirst gated) =
+                hold HeldStaleGate published (staleGateDetail ctx published path)
+            | otherwise =
+                regateUnit env overlayRoot ctx gated published >>= \case
+                  Left outcome -> pure outcome
+                  Right regated -> attempt done regated
+      halted <- readIORef (pcHalted (aePublish env))
+      case halted of
+        Just cause -> hold HeldHalted published0 (applyUnitErrorMessage (ApplyPublishingHalted cause))
         Nothing -> do
-          after <- utAfterGate unitTail
-          let published = before || (not (null (utAssetNames unitTail)) && either (const False) (const True) after)
-          case after of
-            Left (StopPublishFailed err records) ->
-              holdWithRecords HeldPublish False records ("assets publish failed: " <> err)
-            Left (StopVerifyFailed url why) ->
-              hold HeldVerify True (applyUnitErrorMessage (ApplyVerifyFailed url why))
-            Left (StopHalted cause records) ->
-              holdWithRecords HeldHalted before records (applyUnitErrorMessage (ApplyPublishingHalted cause))
-            Right () -> do
-              mhStatus (aeMulti env) key committingOverlayStatus
-              committed <- commitAndPushOverlay env overlayRoot key (ucPaths ctx) (guCandidate gated) (ucMessage ctx)
-              case committed of
-                Committed -> pure (ApplySuccess key (ucLines ctx) (ucPaths ctx))
-                CommitHalted cause ->
-                  hold HeldHalted published (applyUnitErrorMessage (ApplyPublishingHalted cause))
-                CommitFailed err -> pure (ApplyHardFail key err True published)
-                CommitRejected err dirty -> pure (candidateRejection ctx published err dirty)
-                CommitIndexFailed err -> pure (ApplyHardFail key ("overlay commit was pushed but index reconciliation failed: " <> err) False False)
-                PushFailed err ->
-                  pure (ApplyHardFail key (applyUnitErrorMessage (ApplyOverlayPushFailed err)) False False)
+          checked <-
+            if before || null (utAssetNames unitTail) || afterDone
+              then pure GatedCurrent
+              else checkGatedCandidate env overlayRoot smoked
+          case checked of
+            GatedRejected err dirty -> pure (candidateRejection ctx published0 err dirty)
+            GatedStale path -> stale path False afterDone
+            GatedCurrent -> do
+              after <- if afterDone then pure (Right ()) else utAfterGate unitTail
+              let published = before || (not (null (utAssetNames unitTail)) && either (const False) (const True) after)
+              case after of
+                Left (StopPublishFailed err records) ->
+                  holdWithRecords HeldPublish False records ("assets publish failed: " <> err)
+                Left (StopVerifyFailed url why) ->
+                  hold HeldVerify True (applyUnitErrorMessage (ApplyVerifyFailed url why))
+                Left (StopHalted cause records) ->
+                  holdWithRecords HeldHalted before records (applyUnitErrorMessage (ApplyPublishingHalted cause))
+                Right () -> do
+                  mhStatus (aeMulti env) key committingOverlayStatus
+                  committed <- commitAndPushOverlay env overlayRoot key (ucPaths ctx) smoked (ucMessage ctx)
+                  case committed of
+                    Committed -> do
+                      dropFirstGateLogs gated
+                      pure (ApplySuccess key (ucLines ctx) (ucPaths ctx))
+                    CommitHalted cause ->
+                      hold HeldHalted published (applyUnitErrorMessage (ApplyPublishingHalted cause))
+                    CommitFailed err -> pure (ApplyHardFail key err True published)
+                    CommitRejected err dirty -> pure (candidateRejection ctx published err dirty)
+                    -- Published assets stay published; the re-gate fetches them.
+                    CommitStale path -> stale path published True
+                    CommitIndexFailed err -> pure (ApplyHardFail key ("overlay commit was pushed but index reconciliation failed: " <> err) False False)
+                    PushFailed err ->
+                      pure (ApplyHardFail key (applyUnitErrorMessage (ApplyOverlayPushFailed err)) False False)
+
+-- | A committed unit no longer needs the superseded gate's logs.
+dropFirstGateLogs :: GatedUnit -> IO ()
+dropFirstGateLogs gated =
+  for_ (maybe [] snd (guFirst gated)) $ \dir ->
+    void (try @IOException (removePathForcibly dir))
+
+staleGateDetail :: UnitCtx -> Bool -> FilePath -> Text
+staleGateDetail ctx published path =
+  "smoke gate went stale again after its re-gate: " <> T.pack path <> " changed" <> publishedAssetsNote ctx published
+
+-- | Names the unit's assets once they are published.
+publishedAssetsNote :: UnitCtx -> Bool -> Text
+publishedAssetsNote ctx published =
+  let names = utAssetNames (ucTail ctx)
+   in if published && not (null names) then "; already published assets: " <> T.intercalate ", " names else ""
 
 candidateRejection :: UnitCtx -> Bool -> Text -> Bool -> ApplyOutcome
 candidateRejection ctx published err dirty =
-  let names = utAssetNames (ucTail ctx)
-      assets = if published && not (null names) then "; already published assets: " <> T.intercalate ", " names else ""
-   in ApplyHardFail (ucKey ctx) (err <> assets) dirty published
+  ApplyHardFail (ucKey ctx) (err <> publishedAssetsNote ctx published) dirty published
 
 gateFailureText :: GateFailure -> Text
 gateFailureText failure = case gfReason failure of
@@ -267,7 +350,7 @@ gateFailureText failure = case gfReason failure of
 -- | Hold the unit for a reason found outside its gate (an interrupt).
 holdForStop :: ApplyEnv -> UnitCtx -> HeldReason -> Text -> IO ApplyOutcome
 holdForStop env ctx reason =
-  holdUnitAs env ctx reason [] [] (utPublishedBefore (ucTail ctx)) []
+  holdUnitAs env ctx reason [] [] Nothing (utPublishedBefore (ucTail ctx)) []
 
 -- | Capture and roll back; the hard-fail names the held entry, or says the
 -- work was left in place when the capture failed. Held units never get the
@@ -278,11 +361,12 @@ holdUnitAs ::
   HeldReason ->
   [GateRunRecord] ->
   [FilePath] ->
+  Maybe FirstGate ->
   Bool ->
   [ReleaseRecord] ->
   Text ->
   IO ApplyOutcome
-holdUnitAs env ctx reason runs logs published records detail = do
+holdUnitAs env ctx reason runs logs first published records detail = do
   let unitTail = ucTail ctx
       key = ucKey ctx
       releases =
@@ -309,6 +393,7 @@ holdUnitAs env ctx reason runs logs published records detail = do
             hrTechnique = utTechnique unitTail,
             hrPath = utPath unitTail,
             hrRuns = runs,
+            hrFirstRuns = maybe [] fst first,
             hrReason = reason,
             hrDetail = detail,
             hrRelease = utRelease unitTail,
@@ -316,7 +401,7 @@ holdUnitAs env ctx reason runs logs published records detail = do
             hrReleases = releases,
             hrPaths = ucPaths ctx,
             hrDistfiles = utStaged unitTail,
-            hrLogDirs = logs
+            hrLogDirs = logs <> maybe [] snd first
           }
   pure $ case held of
     Right entry -> ApplyHardFail key (detail <> "; held in " <> T.pack entry) False published
@@ -357,6 +442,7 @@ mkHold run treeLock overlayRoot heldRoot runId req =
               hmTechnique = hrTechnique req,
               hmPath = hrPath req,
               hmRuns = hrRuns req,
+              hmFirstRuns = hrFirstRuns req,
               hmReason = hrReason req,
               hmDetail = hrDetail req,
               hmBaseHead = fromRight "unknown" base,

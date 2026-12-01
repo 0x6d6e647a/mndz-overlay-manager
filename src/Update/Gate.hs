@@ -48,6 +48,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Overlay.Discovery (parseEbuildFileName)
 import System.FilePath ((</>))
+import Update.AtomClosure (ObservableSet)
 import Update.Git (OverlayCandidate (..))
 import Update.Held (GateIdentity (..), GateRunRecord (..), HeldReason (..))
 import Update.Types (PackageKey, mkPackageKey, packageKeyText, splitPackageKey)
@@ -85,7 +86,9 @@ data GateFailure = GateFailure
 data GateResult
   = -- | Every run passed; the runs and their log directories.
     GatePassed [GateRunRecord] [FilePath]
-  | GatePassedCandidate [GateRunRecord] [FilePath] OverlayCandidate
+  | -- | Every run passed against the refreshed candidate; the packages whose
+    -- paths that gate could observe.
+    GatePassedCandidate [GateRunRecord] [FilePath] OverlayCandidate ObservableSet
   | GateCandidateRejected Text
   | GateFailed GateFailure
   deriving (Eq, Show)
@@ -127,6 +130,8 @@ data GateConfig = GateConfig
     gcReady :: IO (Either Text ()),
     -- | The unit's gated runs, holding a package slot.
     gcRun :: GateRequest -> IO GateResult,
+    -- | The packages a passed gate against this candidate could observe.
+    gcObservable :: GateRequest -> OverlayCandidate -> IO ObservableSet,
     -- | Around each wait (status and @slot.wait@ span).
     gcAroundWait :: forall a. PackageKey -> GateWait -> IO a -> IO a
   }
@@ -179,9 +184,9 @@ newGateScheduler cfg = do
           Left failure -> pure failure
           Right (prepared, candidate) -> do
             result <- gcRun cfg prepared
-            pure $ case (result, candidate) of
-              (GatePassed runs logs, Just refreshed) -> GatePassedCandidate runs logs refreshed
-              _ -> result
+            case (result, candidate) of
+              (GatePassed runs logs, Just refreshed) -> GatePassedCandidate runs logs refreshed <$> gcObservable cfg prepared refreshed
+              _ -> pure result
   pure
     GateHandle
       { ghGate = gate,

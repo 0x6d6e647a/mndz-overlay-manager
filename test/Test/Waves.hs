@@ -66,6 +66,7 @@ import Test.Support
   )
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
+import Update.Apply.TestSupport (ObservableSet (..))
 import Update.Assets.Hash (digestSHA512, hashBytes)
 import Update.Assets.Layout (depsTarballName)
 import Update.Assets.Release
@@ -1136,6 +1137,7 @@ testProbeFailsHeld =
                       soProbe failingProbeOps
                   },
               gscRunUnit = \_ _ -> pure (GatePassed [] []),
+              gscObservable = \_ _ -> pure ObserveAll,
               gscDependencies = \_ -> pure (Right []),
               gscAroundWait = \_ _ act -> act
             }
@@ -2601,6 +2603,7 @@ testBootstrapDiskAdmission scenario = withSystemTempDirectory "om-bootstrap-disk
                   GatePV pv -> Right . md5CacheDependencies <$> (cachePath (grKey req) pv >>= TIO.readFile)
                   GatePrune -> pure (Right []),
                 gcReady = pure (Right ()),
+                gcObservable = \_ _ -> pure ObserveAll,
                 gcRun = \req -> do
                   when (recovery && grKey req == independent && isPVGate (grIdentity req)) $ do
                     assertEq "independent staging can cover the shortage" (Right archiveSize)

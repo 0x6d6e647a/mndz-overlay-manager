@@ -13,6 +13,7 @@ module Update.Gate.Session
     UnitGateCfg (..),
     runUnitGate,
     candidateDependencies,
+    unitObservable,
   )
 where
 
@@ -49,6 +50,7 @@ import Smoke.Plan
 import Smoke.Run (ItemOutcome (..), SmokeOps (..), runItem, withSmokeSession)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, removeDirectoryRecursive)
 import System.FilePath ((</>))
+import Update.AtomClosure (ObservableSet, observableSet)
 import Update.Gate
   ( GateConfig (..),
     GateFailure (..),
@@ -63,6 +65,7 @@ import Update.Gate
   )
 import Update.Gate.Snapshot (buildCandidateSnapshot, buildUnitSnapshot)
 import Update.Gate.Staging (buildStagingDirWith)
+import Update.Git (OverlayCandidate (..))
 import Update.Held (GateRunRecord (..), HeldReason (..))
 import Update.Process (CommandRunner)
 import Update.Types (PackageKey, UpdateTechnique, packageKeyText)
@@ -75,6 +78,8 @@ data GateSessionCfg = GateSessionCfg
     gscSmokeOps :: SmokeOps,
     -- | One unit's gated runs in the open session.
     gscRunUnit :: CacheUse -> GateRequest -> IO GateResult,
+    -- | The packages a passed gate against this candidate could observe.
+    gscObservable :: GateRequest -> OverlayCandidate -> IO ObservableSet,
     gscDependencies :: GateRequest -> IO (Either Text [PackageKey]),
     gscAroundWait :: forall a. PackageKey -> GateWait -> IO a -> IO a
   }
@@ -112,6 +117,7 @@ withGateSession cfg selected k = do
               readMVar ready >>= \case
                 Left err -> pure (GateFailed (GateFailure HeldGate err [] []))
                 Right cache -> gscRunUnit cfg cache req,
+            gcObservable = gscObservable cfg,
             gcAroundWait = gscAroundWait cfg
           }
     let stop =
@@ -152,6 +158,11 @@ data UnitGateCfg = UnitGateCfg
     -- callback gets the run's atom and each stage.
     ugRun :: OverlayMount -> (Text -> Text -> IO ()) -> CacheUse -> SmokeRun -> SmokeDef -> FilePath -> IO RunOutcome
   }
+
+-- | The packages a passed gate against the candidate could observe, read from
+-- the candidate's tree.
+unitObservable :: UnitGateCfg -> GateRequest -> OverlayCandidate -> IO ObservableSet
+unitObservable cfg req candidate = observableSet (ugRunner cfg) (ugOverlay cfg) (ocTree candidate) (grKey req)
 
 -- | Derive prune dependencies from the same candidate and host plan used by smoke.
 candidateDependencies :: UnitGateCfg -> GateRequest -> IO (Either Text [PackageKey])
