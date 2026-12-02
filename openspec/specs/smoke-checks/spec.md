@@ -72,8 +72,20 @@ When a package's capability spec states smoke commands and their expected result
 - **WHEN** `dev-util/autolith` is tested after installation
 - **THEN** checks assert the candidate version, healthy active and recovery cores, required runtime data and manifest inputs, and a clean packaged Git tree
 - **AND** a non-root trailing-slash clone obtains the packaged commit
-- **AND** forcing active execution to fail with fresh user state reaches pristine committed source and returns the candidate version
+- **AND** from 0.72.0, forcing active execution to fail with fresh user state exits with the injected status, prints the pristine-session advice, and does not start recovery
+- **AND** explicitly requesting recovery with fresh user state reaches pristine committed source and returns the candidate version
 - **AND** positive offline checks exercise the relocated helper and verify Gentoo bootstrap guidance
+
+#### Scenario: Earlier version keeps automatic recovery
+
+- **WHEN** `dev-util/autolith` below 0.72.0 is tested and forcing active execution to fail with fresh user state exits successfully after recovery reaches pristine committed source and returns the candidate version
+- **THEN** the forced-failure check passes
+- **AND** the same outcome from 0.72.0 fails that check
+
+#### Scenario: Failure and recovery are reported independently
+
+- **WHEN** `dev-util/autolith` is tested and the forced active failure unexpectedly starts recovery, while explicit recovery still reaches pristine committed source
+- **THEN** only the forced-failure check fails and the explicit-recovery check passes
 
 ### Requirement: Checks are named and independent
 

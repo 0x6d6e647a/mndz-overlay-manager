@@ -208,9 +208,9 @@ The packaged share `.qlot` tree SHALL remain read-only for an unprivileged user.
 - **WHEN** a user starts packaged Autolith or `autolith --from-source` without write access to `/usr/share/autolith`
 - **THEN** the process does not fail because `/usr/share/autolith/.qlot/local-projects/system-index.txt` is not writable
 
-### Requirement: Operator smoke acceptance
+### Requirement: Operator smoke acceptance covers failure and explicit recovery
 
-The operator SHALL verify the published candidate under an unprivileged account, with successful candidate version output, healthy active and recovery probes, a clone of packaged provenance, and positive session-start evidence for the relocated helper and default tool registry. Acceptance SHALL include forced active failure followed by a successful pristine recovery.
+The operator SHALL verify the published candidate under an unprivileged account, with successful candidate version output, healthy active and recovery probes, a clone of packaged provenance, and positive session-start evidence for the relocated helper and default tool registry. Acceptance SHALL include a forced active failure that surfaces its status with pristine-session advice, and an explicit recovery that boots pristine committed source.
 
 #### Scenario: smoke commands
 
@@ -219,10 +219,17 @@ The operator SHALL verify the published candidate under an unprivileged account,
 - **AND** both packaged core probes report valid records
 - **AND** an offline exercise builds the default tool registry and resolves the packaged search worker under the share directory
 
-#### Scenario: Pristine recovery after active failure
+#### Scenario: Active failure does not recover automatically
 
 - **WHEN** an unprivileged user forces the installed active path to fail with fresh user state
+- **THEN** the launcher exits with the injected status and prints the advice to run `autolith --pristine`
+- **AND** no recovery checkout is created
+
+#### Scenario: Explicit pristine recovery
+
+- **WHEN** an unprivileged user requests recovery with fresh user state
 - **THEN** recovery clones the packaged commit and boots pristine committed source
+- **AND** exactly one recovery checkout exists, at the packaged commit, with a clean working tree
 - **AND** a version request reports the installed PV and exits successfully
 
 ### Requirement: Staged runtime input validation

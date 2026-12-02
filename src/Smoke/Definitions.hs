@@ -19,6 +19,7 @@ import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
+import Overlay.Version (comparePV, parseEbuildVersion)
 import Smoke.Check
   ( Check (..),
     CheckCtx (..),
@@ -35,6 +36,7 @@ import Smoke.Check
     networked,
     outputContains,
     outputContainsPv,
+    outputLacks,
     shell,
     smokeDef,
     step,
@@ -340,11 +342,11 @@ autolithDef =
         installedCheck 30 "runtime-data" [exitsWith 0, firstLineIs "{PV}"],
         installedCheck 30 "git-parity" [exitsWith 0],
         installedCheck 30 "clone" [exitsWith 0],
+        installedCheck 600 "forced-failure" [forcedFailure],
         installedCheck
           600
-          "forced-recovery"
+          "explicit-recovery"
           [ exitsWith 0,
-            outputContains "Active Autolith exited with status 86.",
             outputContains "Starting clean committed source",
             outputContains "Pristine checkout at",
             installedVersion
@@ -360,6 +362,29 @@ autolithDef =
     { sdPackageUse = ["dev-lisp/sbcl source"]
     }
   where
+    -- Upstream stopped recovering automatically in 0.72.0, and an earlier
+    -- version stays in the overlay for lanes that cannot run the newest.
+    forcedFailure ctx
+      | recoversAutomatically =
+          allOf
+            [ exitsWith 0,
+              outputContains "Active Autolith exited with status 86.",
+              outputContains "Starting clean committed source",
+              outputContains "Pristine checkout at",
+              installedVersion
+            ]
+            ctx
+      | otherwise =
+          allOf
+            [ exitsWith 86,
+              outputContains "Injected active execution failure (86)",
+              outputContains "Run autolith --pristine to start a pristine session.",
+              outputLacks "Starting clean committed source"
+            ]
+            ctx
+      where
+        recoversAutomatically =
+          comparePV (ccVersion ctx) (parseEbuildVersion "0.72.0") == Just LT
     installedVersion ctx outcome
       | expected `elem` map T.strip (T.lines (oStdout outcome)) = Right ()
       | otherwise = Left ("expected version line " <> expected)

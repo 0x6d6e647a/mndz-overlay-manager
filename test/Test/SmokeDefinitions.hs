@@ -52,6 +52,7 @@ tests =
       testCase "cargo-outdated: network check expects libc" testCargoOutdated,
       testCase "caddy-analyzer: JSON request count" testCaddyAnalyzer,
       testCase "autolith: independent offline installed checks" testAutolith,
+      testCase "autolith: automatic recovery only before 0.72.0" testAutolithEarlier,
       testCase "bun-bin: runs the slotted binary" testBunBin,
       testCase "cmake-language-server: accepts testing pdm" $
         assertTrue "keywords" ("dev-python/pdm" `elem` sdAcceptKeywords (def "dev-util/cmake-language-server")),
@@ -137,25 +138,70 @@ testCaddyAnalyzer = do
 testAutolith :: IO ()
 testAutolith = do
   let respond cmd = case reverse (cmdArgv cmd) of
-        "--version" : _ -> ok "autolith version 0.67.47"
+        "--version" : _ -> ok "autolith version 0.72.2"
         "active" : _ -> ok "(:SBCL-GENERATIONS-IMAGE-PROBE :VERSION 1)"
         "recovery" : _ -> ok "(:RECOVERY-PROBE :VERSION 2)"
-        "runtime-data" : _ -> ok "0.67.47"
-        "forced-recovery" : _ ->
-          Outcome 0 "autolith version 0.67.47\nPristine checkout at abc" "Active Autolith exited with status 86.\nStarting clean committed source abc."
+        "runtime-data" : _ -> ok "0.72.2"
+        "forced-failure" : _ ->
+          Outcome 86 "" "Injected active execution failure (86)\nRun autolith --pristine to start a pristine session.\n"
+        "explicit-recovery" : _ ->
+          Outcome 0 "autolith version 0.72.2\nPristine checkout at abc" "Starting clean committed source abc."
         "registry" : _ -> ok "Default registry and installed search worker OK"
         ["/usr/share/autolith/script/bootstrap"] -> Outcome 1 "" "Re-emerge dev-util/autolith"
         _ -> ok ""
-  (rs, cmds, net) <- runDef "dev-util/autolith" "0.67.47" respond
+  (rs, cmds, net) <- runDef "dev-util/autolith" "0.72.2" respond
   assertEq "passes" [] (failedCheckNames rs)
   assertTrue "offline" ("attach" `notElem` net)
-  assertEq "one command per check" 10 (length cmds)
-  (failed, _, _) <- runDef "dev-util/autolith" "0.67.47" $ \cmd ->
+  assertEq "one command per check" 11 (length cmds)
+  (failed, _, _) <- runDef "dev-util/autolith" "0.72.2" $ \cmd ->
     case reverse (cmdArgv cmd) of
       "active" : _ -> ok "no probe record"
-      "forced-recovery" : _ -> ok "autolith version 0.67.47"
+      "explicit-recovery" : _ -> ok "autolith version 0.72.2"
       _ -> respond cmd
-  assertEq "missing probe and fallback evidence fail independently" ["active", "forced-recovery"] (failedCheckNames failed)
+  assertEq "missing probe and recovery evidence fail independently" ["active", "explicit-recovery"] (failedCheckNames failed)
+  (autoRecovers, _, _) <- runDef "dev-util/autolith" "0.72.2" $ \cmd ->
+    case reverse (cmdArgv cmd) of
+      "forced-failure" : _ ->
+        Outcome 0 "autolith version 0.72.2" "Injected active execution failure (86)\nStarting clean committed source abc."
+      _ -> respond cmd
+  assertEq "failure that auto-recovers fails only forced-failure" ["forced-failure"] (failedCheckNames autoRecovers)
+  (noRecovery, _, _) <- runDef "dev-util/autolith" "0.72.2" $ \cmd ->
+    case reverse (cmdArgv cmd) of
+      "explicit-recovery" : _ -> Outcome 0 "autolith version 0.72.2" ""
+      _ -> respond cmd
+  assertEq "recovery without output fails only explicit-recovery" ["explicit-recovery"] (failedCheckNames noRecovery)
+
+-- | A version before 0.72.0 recovers from a forced failure on its own, and the
+-- same check is held to that contract only for such versions.
+testAutolithEarlier :: IO ()
+testAutolithEarlier = do
+  let respond cmd = case reverse (cmdArgv cmd) of
+        "--version" : _ -> ok "autolith version 0.71.1"
+        "active" : _ -> ok "(:SBCL-GENERATIONS-IMAGE-PROBE :VERSION 1)"
+        "recovery" : _ -> ok "(:RECOVERY-PROBE :VERSION 2)"
+        "runtime-data" : _ -> ok "0.71.1"
+        "forced-failure" : _ ->
+          Outcome 0 "autolith version 0.71.1\nPristine checkout at abc" "Active Autolith exited with status 86.\nStarting clean committed source abc."
+        "explicit-recovery" : _ ->
+          Outcome 0 "autolith version 0.71.1\nPristine checkout at abc" "Starting clean committed source abc."
+        "registry" : _ -> ok "Default registry and installed search worker OK"
+        ["/usr/share/autolith/script/bootstrap"] -> Outcome 1 "" "Re-emerge dev-util/autolith"
+        _ -> ok ""
+  (rs, _, _) <- runDef "dev-util/autolith" "0.71.1" respond
+  assertEq "automatic recovery passes before 0.72.0" [] (failedCheckNames rs)
+  (stops, _, _) <- runDef "dev-util/autolith" "0.71.1" $ \cmd ->
+    case reverse (cmdArgv cmd) of
+      "forced-failure" : _ -> Outcome 86 "" "Injected active execution failure (86)\nRun autolith --pristine to start a pristine session.\n"
+      _ -> respond cmd
+  assertEq "no automatic recovery fails before 0.72.0" ["forced-failure"] (failedCheckNames stops)
+  (limit, _, _) <- runDef "dev-util/autolith" "0.72.0" $ \cmd ->
+    case reverse (cmdArgv cmd) of
+      "forced-failure" : _ -> Outcome 0 "autolith version 0.72.0\nPristine checkout at abc" "Active Autolith exited with status 86.\nStarting clean committed source abc."
+      "--version" : _ -> ok "autolith version 0.72.0"
+      "runtime-data" : _ -> ok "0.72.0"
+      "explicit-recovery" : _ -> Outcome 0 "autolith version 0.72.0\nPristine checkout at abc" "Starting clean committed source abc."
+      _ -> respond cmd
+  assertEq "automatic recovery fails from 0.72.0" ["forced-failure"] (failedCheckNames limit)
 
 testKiroIde :: IO ()
 testKiroIde = do
