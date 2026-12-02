@@ -56,13 +56,13 @@ local linters = new Mapping<String, Step> {
     exclusive = true
     workspace_indicator = "mndz-overlay-manager.cabal"
     // Library HIE only (stan analyzes package sources; exe/test are thin Mains).
-    check = "\(stan) --hiedir=dist/release/hie/lib"
+    check = "\(stan) --config-file=.config/stan.toml --hiedir=dist/release/hie/lib"
   }
   ["weeder"] {
     exclusive = true
     workspace_indicator = "mndz-overlay-manager.cabal"
     // Separate component dirs so app and test Main.hie do not clobber each other.
-    check = "\(weeder) --config=weeder.toml --hie-directory=dist/release/hie/lib --hie-directory=dist/release/hie/exe --hie-directory=dist/release/hie/test"
+    check = "\(weeder) --config=.config/weeder.toml --hie-directory=dist/release/hie/lib --hie-directory=dist/release/hie/exe --hie-directory=dist/release/hie/test"
   }
 }
 

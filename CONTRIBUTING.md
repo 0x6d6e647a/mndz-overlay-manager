@@ -16,7 +16,7 @@ AI coding agents should also read **[AGENTS.md](AGENTS.md)**.
 7. **Do not** `cabal install` quality tools into `~/.local/bin` for “convenience” in this repo’s workflow.
 8. **Do not** disable pre-commit (`--no-verify`) to land work that fails gates.
 9. **Do not** lower `cabal-version` or drop HIE flags just to silence tools.
-10. Prefer fixing code over broadening `.stan.toml` / `weeder.toml` without justification. Do not leave scaffold or unused exports that weeder will flag without updating `weeder.toml` deliberately.
+10. Prefer fixing code over broadening `.config/stan.toml` / `.config/weeder.toml` without justification. Do not leave scaffold or unused exports that weeder will flag without updating `.config/weeder.toml` deliberately.
 
 ### Tool pins
 
@@ -33,13 +33,13 @@ Current pins (verified on GHC 9.10.3): ormolu `0.8.1.1`, hlint `3.10`, stan `0.2
 
 | File | Role |
 |------|------|
-| `hk.pkl` | Hook steps and ordering |
+| `.config/hk.pkl` | Hook steps and ordering |
 | `justfile` | Recipes for build, test, run, coverage, and `just check` |
 | `scripts/with-flavor` | Per-flavor build directory and Cabal flags |
 | `cabal.project` | Package root, tool version constraints, multi-core build defaults |
 | `scripts/install-dev-tools` | Installs tools; pins must match `cabal.project` |
-| `weeder.toml` | Dead-code roots / root-modules |
-| `.stan.toml` | Stan include/exclude baseline |
+| `.config/weeder.toml` | Dead-code roots / root-modules |
+| `.config/stan.toml` | Stan include/exclude baseline |
 | `mndz-overlay-manager.cabal` | Components; `-fwrite-ide-info` in `common warnings` |
 
 ### Multi-core Cabal builds
@@ -115,7 +115,7 @@ just init
 - If install fails with disk/tmp errors: ensure home disk has free space; do not rely on a 1G tmpfs `/tmp` for `ghc-lib-parser` builds.
 - If install OOMs on a high core-count machine, cap jobs for that run (edit the script temporarily or set a lower concurrency in your user Cabal config).
 
-`hk install --global` is hk’s machine-wide setup. With a global install, repos **without** `hk.pkl` are a no-op; this repo has `hk.pkl`, so hooks run here.
+`hk install --global` is hk’s machine-wide setup. With a global install, HK picks up this repository's `.config/hk.pkl`.
 
 ### 2. Confirm the pipeline
 
@@ -133,7 +133,7 @@ See **[README.md](README.md)** for commands, configuration, and how to build and
 
 ### Full quality pipeline (blocking)
 
-Same order as `hk.pkl` / pre-commit:
+Same order as `.config/hk.pkl` / pre-commit:
 
 | # | Step | Role / command |
 |---|------|----------------|
@@ -142,8 +142,8 @@ Same order as `hk.pkl` / pre-commit:
 | 2 | Build (HIE) | `scripts/with-flavor release -- build all` — non-coverage release flavor (`dist/release`). Collects HIE into `dist/release/hie/{lib,exe,test}/` |
 | 3 | Coverage tests + reports | `./scripts/coverage` — debug coverage flavor `coverage-dev` (Overall, then Unit, then Integration) and HPC reports |
 | 4 | Lint | `.tools/bin/hlint` on `*.hs` |
-| 5 | Stan | `.tools/bin/stan --hiedir=dist/release/hie/lib` (config: `.stan.toml`) |
-| 6 | Weeder | `.tools/bin/weeder --config=weeder.toml --hie-directory=dist/release/hie/lib --hie-directory=dist/release/hie/exe --hie-directory=dist/release/hie/test` |
+| 5 | Stan | `.tools/bin/stan --config-file=.config/stan.toml --hiedir=dist/release/hie/lib` |
+| 6 | Weeder | `.tools/bin/weeder --config=.config/weeder.toml --hie-directory=dist/release/hie/lib --hie-directory=dist/release/hie/exe --hie-directory=dist/release/hie/test` |
 
 Coverage is the **blocking test gate**, and that gate builds the **coverage-dev** flavor (unoptimized, with debug info and stack provenance). There is no separate uninstrumented `cabal test all` in the hook path. Stan and weeder always consume HIE from the release build (step 2), not from a coverage build. `just coverage-release` is not a pipeline step.
 
@@ -161,7 +161,7 @@ Every test is bounded by a **60 s per-test timeout** by default, so a test that 
 
 #### Stan baseline
 
-`.stan.toml` is the committed include/exclude baseline. Intent (see comments in that file for per-inspection notes):
+`.config/stan.toml` is the committed include/exclude baseline. Intent (see comments in that file for per-inspection notes):
 
 | Class | Status |
 |-------|--------|
@@ -171,7 +171,7 @@ Every test is bounded by a **60 s per-test timeout** by default, so a test that 
 | **Warning** | Deferred |
 | **Infinite** category | Deferred |
 
-Prefer fixing new findings over widening excludes. When you deliberately change the baseline, update `.stan.toml` comments and this table in the same change.
+Prefer fixing new findings over widening excludes. When you deliberately change the baseline, update `.config/stan.toml` comments and this table in the same change.
 
 **Preferred single entrypoint:**
 
@@ -263,8 +263,8 @@ Generated coverage output is **gitignored** — do not commit HTML, `.tix`, or s
 | coverage gate fails | The binary is coverage-dev. Rerun `just coverage <pattern>`. For a stack dump, see the `+RTS -xc` example above. A `Timed out after 60s` failure names the hung test: rerun it with `just coverage <pattern>`, and use `TASTY_TIMEOUT=<value>` to change the 60 s default for that run |
 | coverage report missing / script error | Ensure `hpc` is on PATH (ships with GHC); inspect `scripts/coverage` output; confirm `.tix` under `dist/coverage-dev/.../hpc/vanilla/tix/` |
 | hlint hints | Apply suggestions or adjust code; default hlint must be clean |
-| stan observations | Fix code; update `.stan.toml` only with intent (baseline excludes are deliberate) |
-| weeder weeds (exit 228) | Remove dead code or adjust `weeder.toml` `roots` / `root-modules` with justification |
+| stan observations | Fix code; update `.config/stan.toml` only with intent (baseline excludes are deliberate) |
+| weeder weeds (exit 228) | Remove dead code or adjust `.config/weeder.toml` `roots` / `root-modules` with justification |
 | weeder GHC/HIE mismatch | Rebuild with project GHC: `just build-release`; reinstall weeder via `./scripts/install-dev-tools` if the tool was built with the wrong GHC |
 | Stale HIE after deleting modules | `just clean release && just build-release` |
 
@@ -289,9 +289,9 @@ scripts/with-flavor  Cabal flavor flags and build directories
 scripts/install-dev-tools
 scripts/coverage     HPC coverage entrypoint (coverage-dev by default)
 coverage/            generated reports (gitignored)
-hk.pkl               hook configuration
-weeder.toml          weeder roots
-.stan.toml           stan baseline checks
+.config/hk.pkl       hook configuration
+.config/weeder.toml  weeder roots
+.config/stan.toml    Stan baseline checks
 cabal.project        package + tool pins
 openspec/            product specs and change proposals
 README.md            build, run, configuration
