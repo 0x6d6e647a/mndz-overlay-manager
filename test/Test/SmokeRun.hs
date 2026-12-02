@@ -215,7 +215,8 @@ testParallelPackages = withSystemTempDirectory "om-smoke-parallel" $ \tmp -> do
   assertEq "both packages ran concurrently" (Just (Right (SmokeSummary 3 2 1))) result
   active <- T.pack <$> readIORef overlap
   assertTrue "second item has its own stage and lane" ("beads-1.3.4 (dev-lang/go amd64) building" `T.isInfixOf` active)
-  assertTrue "first item still shows its stage" ("deno-bin-2.9.8 installing dependencies" `T.isInfixOf` active)
+  -- The group aligns its key column, so the shorter key is padded before its stage.
+  assertTrue "first item still shows its stage" (any (\row -> "deno-bin-2.9.8 " `T.isInfixOf` row && " installing dependencies" `T.isInfixOf` row) (T.lines active))
   finished <- T.pack <$> frame
   assertTrue "every terminal item counted once" ("Smoke items 6/6" `T.isInfixOf` finished)
   assertTrue "planned skip retained" ("full skip reason" `T.isInfixOf` finished)

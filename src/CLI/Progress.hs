@@ -525,7 +525,10 @@ renderMulti color dimensions tick displayKey MultiState {..} =
     header =
       [(ColorBrightCyan, barLines width 0 title done msTotal)]
         <> [(ColorBrightCyan, wrap width 0 outcomes) | skipped + failed > 0]
-    jobs = [(jobState job, renderJob width tick (displayKey key) job) | (key, job) <- ordered]
+    rows = [(jobState job, rowText tick (displayKey key) job) | (key, job) <- ordered]
+    -- Widths come from every row of the group, before the viewport folds any.
+    layouts = Map.map (groupLayout width) (Map.fromListWith (flip (<>)) [(st, [r]) | (st, r) <- rows])
+    jobs = [(st, renderRow (Map.findWithDefault Unaligned st layouts) width r) | (st, r) <- rows]
     renderLine (shade, line) = renderElement (maybeColor color shade (text line))
 
 data JobState = Running | Waiting | FailedState | SkippedState
@@ -538,24 +541,91 @@ jobState = \case
   JobFailed _ -> FailedState
   JobSkipped _ -> SkippedState
 
-renderJob :: Int -> Int -> Text -> JobRow -> (Color, [String])
-renderJob width tick key job =
+-- | One panel row split into the columns that can be aligned.
+data RowText = RowText
+  { rtShade :: Color,
+    rtMarker :: String,
+    rtKey :: String,
+    rtAction :: String,
+    -- | Step counters when the row shows a bar.
+    rtBar :: Maybe (Int, Int)
+  }
+
+-- | Column layout for one state group.
+data Layout
+  = Unaligned
+  | -- | Key cells, bar-row action cells, shared bar width.
+    Aligned Int Int Int
+
+rowText :: Int -> Text -> JobRow -> RowText
+rowText tick key job =
   case job of
     JobActive ActiveJob {..} ->
-      let marker = renderElement (spinner "RUNNING" tick SpinnerDots)
-          details = description marker ajName
-          step = fraction ajStepDone ajStepTotal
-       in ( ColorBrightWhite,
-            if ajStepTotal > 1
-              then actionLines width details step ajStepDone ajStepTotal
-              else wrap width 2 details
-          )
-    JobWaiting reason -> (ColorBrightCyan, wrap width 2 (description "WAITING" reason))
-    JobFailed reason -> (ColorBrightRed, wrap width 2 (description "FAILED" reason))
-    JobSkipped reason -> (ColorBrightYellow, wrap width 2 (description "SKIPPED" reason))
+      mk
+        ColorBrightWhite
+        (renderElement (spinner "RUNNING" tick SpinnerDots))
+        (T.unpack ajName)
+        (if ajStepTotal > 1 then Just (ajStepDone, ajStepTotal) else Nothing)
+    JobWaiting reason -> mk ColorBrightCyan "WAITING" (T.unpack reason) Nothing
+    JobFailed reason -> mk ColorBrightRed "FAILED" (T.unpack reason) Nothing
+    JobSkipped reason -> mk ColorBrightYellow "SKIPPED" (T.unpack reason) Nothing
   where
-    description marker reason =
-      cleanText (T.unpack (T.pack marker <> " " <> key <> " " <> reason))
+    mk shade marker action = RowText shade (cleanText marker) (cleanText (T.unpack key)) (cleanText action)
+
+unalignedLabel :: RowText -> String
+unalignedLabel RowText {..} = cleanText (unwords [rtMarker, rtKey, rtAction])
+
+-- | Pad with spaces to a width in terminal cells.
+padCells :: Int -> String -> String
+padCells n s = s <> replicate (n - cells s) ' '
+
+-- | Padded label of a row; only bar rows pad the action column.
+alignedLabel :: Int -> Int -> RowText -> String
+alignedLabel keyWidth actionWidth RowText {..} =
+  case rtBar of
+    Just _ -> unwords [rtMarker, padCells keyWidth rtKey, padCells actionWidth rtAction]
+    Nothing
+      | null rtAction -> unwords [rtMarker, rtKey]
+      | otherwise -> unwords [rtMarker, padCells keyWidth rtKey, rtAction]
+
+-- | Aligned columns when no row that fits one line unaligned would newly wrap;
+-- otherwise the unaligned layout.
+groupLayout :: Int -> [RowText] -> Layout
+groupLayout width rows
+  | all ok rows = aligned
+  | otherwise = Unaligned
+  where
+    widest = foldl' max 0
+    bars = [(r, d, t) | r@RowText {rtBar = Just (d, t)} <- rows]
+    keyWidth = widest (map (cells . rtKey) rows)
+    actionWidth = widest [cells (rtAction r) | (r, _, _) <- bars]
+    markerWidth = widest (map (cells . rtMarker) rows)
+    stepWidth = widest [cells (fraction d t) | (_, d, t) <- bars]
+    barWidth = min 10 (width - (markerWidth + keyWidth + actionWidth + 2) - (1 + stepWidth) - 3)
+    aligned = Aligned keyWidth actionWidth barWidth
+    ok r =
+      not (fitsUnaligned r) || fitsAligned r
+    fitsUnaligned r = case rtBar r of
+      Just (d, t) -> width - cells (unalignedLabel r) - (1 + cells (fraction d t)) - 3 >= 2
+      Nothing -> cells (unalignedLabel r) <= width
+    fitsAligned r = case rtBar r of
+      Just _ -> barWidth >= 2
+      Nothing -> cells (alignedLabel keyWidth actionWidth r) <= width
+
+renderRow :: Layout -> Int -> RowText -> (Color, [String])
+renderRow layout width row@RowText {..} = (rtShade, rendered)
+  where
+    unaligned = case rtBar of
+      Just (d, t) -> actionLines width (unalignedLabel row) (fraction d t) d t
+      Nothing -> wrap width 2 (unalignedLabel row)
+    rendered = case (layout, rtBar) of
+      (Aligned keyWidth actionWidth barWidth, Just (d, t))
+        | barWidth >= 2 ->
+            [alignedLabel keyWidth actionWidth row <> " " <> bar barWidth d t <> " " <> fraction d t]
+      (Aligned keyWidth actionWidth _, Nothing)
+        | cells (alignedLabel keyWidth actionWidth row) <= width ->
+            [alignedLabel keyWidth actionWidth row]
+      _ -> unaligned
 
 fraction :: Int -> Int -> String
 fraction done total = show done <> "/" <> show total

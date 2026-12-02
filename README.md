@@ -198,13 +198,17 @@ Global options apply **before** the subcommand (for example `mndz-overlay-manage
 Interactive progress appears on stderr. The aggregate counts finished packages, including skips and failures. A running row shows the current action before its step counter. The step counter advances after a step succeeds. Waiting rows name the provider or prerequisite. Skips and failures stay visible until the panel clears, and the header adds an outcome summary.
 
 ```text
-Updating packages 4/7 [#####-----]
-2 succeeded 1 skipped 1 failed
+Updating packages 5/7 [#######---]
+2 succeeded 2 skipped 1 failed
 ⠋ RUNNING dev-lang/bun-bin regenerating Manifest [##--------] 1/4
+⠋ RUNNING dev-util/beads   building              [#######---] 3/4
 WAITING dev-util/ralph-tui waiting on dev-lang/bun-bin
 FAILED dev-util/crush build failed
-SKIPPED dev-util/hk already at latest upstream version
+SKIPPED app-misc/foo unsupported
+SKIPPED dev-util/hk  already at latest upstream version
 ```
+
+Within each state group the package column is padded to the group's widest package, so action or reason text starts at one column. Rows that show a step bar also pad the action, so the bars and counters line up. Groups align independently. Widths follow the rows currently in the group and are recomputed every frame, so they narrow when the widest row finishes. When padding would make a row wrap that otherwise fits on one line, that group falls back to single-space separation.
 
 When space runs short, the panel wraps long descriptions and folds rows, starting with skips. The footer counts hidden items by state. A very small viewport abbreviates these counts as `r=` (running), `w=` (waiting), `f=` (failed), and `s=` (skipped). After the panel clears, package reasons appear in the diagnostic logs on stderr. Smoke skip reasons appear in the stdout result lines and smoke failure reasons in the stderr diagnostics.
 
@@ -460,7 +464,7 @@ just run smoke --no-compile-cache crush
 
 ```text
 Smoke items 1/4 [##--------]
-⠋ RUNNING dev-lang/deno-bin-2.9.8 installing dependencies
+⠋ RUNNING dev-lang/deno-bin-2.9.8                  installing dependencies
 ⠋ RUNNING dev-util/beads-1.3.4 (dev-lang/go amd64) building
 ```
 

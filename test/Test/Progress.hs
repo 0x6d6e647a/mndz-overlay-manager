@@ -48,7 +48,7 @@ import Data.Aeson (eitherDecodeStrict')
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString qualified as BS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (isInfixOf, nub, sort, sortBy)
+import Data.List (isInfixOf, isPrefixOf, nub, sort, sortBy, tails)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
 import Data.Text qualified as T
@@ -300,6 +300,8 @@ unitTests =
       testCase "Completion while drawing preserves package updates" testDrawOverlap,
       testCase "Sequential preflight counts successful work only" testSequentialCompletion,
       testCase "Rows fit the viewport and restore on growth" testViewport,
+      testCase "Rows align their columns within a state group" testColumnAlignment,
+      testCase "Alignment yields to single-line fit" testAlignmentFallback,
       testCase "Multi Progress Draw Throw No Hang" testMultiProgressDrawThrowNoHang,
       testCase "Multi Progress Body Throw No Hang" testMultiProgressBodyThrowNoHang,
       testCase "Multi Progress Panel Fail Success" testMultiProgressPanelFailSuccess,
@@ -1106,6 +1108,117 @@ testViewport = do
     any (\line -> "building [" `isInfixOf` line && "] 1/4" `isInfixOf` line && not ("[##--------]" `isInfixOf` line)) compact
   assertTrue "continuations indent the long provider" (any (isInfixOf "  dev-lang/") narrow)
   assertTrue "larger frame retains the full reason" (any (isInfixOf "full skip reason") wide)
+
+-- | Display column (terminal cells) where the first occurrence of a needle starts.
+columnOf :: String -> String -> Maybe Int
+columnOf needle line =
+  case [pre | (pre, rest) <- zip (inits' line) (tails line), needle `isPrefixOf` rest] of
+    pre : _ -> Just (displayWidth pre)
+    [] -> Nothing
+  where
+    inits' l = [take n l | n <- [0 .. length l]]
+
+displayWidth :: String -> Int
+displayWidth = sum . map width
+  where
+    width c
+      | c == '界' = 2
+      | c == '\x0301' = 0
+      | otherwise = 1
+
+testColumnAlignment :: IO ()
+testColumnAlignment = do
+  let frameAt height width jobs =
+        lines
+          ( renderMulti
+              ColorOff
+              (Just (TerminalSize height width))
+              0
+              id
+              (MultiState "Checking" 9 1 (Map.fromList jobs))
+          )
+      frame = frameAt 30
+      running name = (name, JobActive (ActiveJob 4 1 "building"))
+      rowWith needle rows = case filter (isInfixOf needle) rows of
+        row : _ -> row
+        [] -> error ("missing row " <> needle)
+  -- Equal actions, different key lengths: action text and bars share columns.
+  let sameAction = frame 80 [running "a/bb", running "dev-util/z-last"]
+      short = rowWith "a/bb" sameAction
+      long = rowWith "z-last" sameAction
+  assertEq "action column" (columnOf "building" long) (columnOf "building" short)
+  assertEq "bar column" (columnOf "[" long) (columnOf "[" short)
+  assertEq "bar width" (columnOf "]" long) (columnOf "]" short)
+  assertEq "exact aligned row" "\10240 RUNNING a/bb            building [##--------] 1/4" (map spinnerFree short)
+  -- Different actions pad so bars share a column; a bar-less row neither pads nor widens.
+  let mixed =
+        frame
+          80
+          [ ("a/one", JobActive (ActiveJob 4 1 "building")),
+            ("a/two", JobActive (ActiveJob 4 2 "fetching distfiles")),
+            ("a/zero", JobActive (ActiveJob 1 0 "a very long action without any bar at all"))
+          ]
+      one = rowWith "a/one" mixed
+      two = rowWith "a/two" mixed
+      zero = rowWith "a/zero" mixed
+  assertEq "bars share a column" (columnOf "[" two) (columnOf "[" one)
+  assertEq "bar sits after the widest bar action" ((+ (length ("fetching distfiles" :: String) + 1)) <$> columnOf "building" one) (columnOf "[" one)
+  assertEq "bar-less row is not padded" (Just (length zero)) (Just (length (dropWhileEnd' (== ' ') zero)))
+  -- Groups align independently: SKIPPED rows carry no spinner offset.
+  let grouped =
+        frame
+          80
+          [ running "a/bb",
+            ("dev-util/failure", JobSkipped "full skip reason"),
+            ("a/s", JobSkipped "r")
+          ]
+      skippedShort = rowWith "a/s" grouped
+      skippedLong = rowWith "dev-util/failure" grouped
+  assertEq "skipped keys start after the state word" (Just 8) (columnOf "a/s" skippedShort)
+  assertEq "short skipped reason lines up" (Just 25) (columnOf "r" skippedShort)
+  assertEq "skipped reason column" (Just 25) (columnOf "full skip reason" skippedLong)
+  -- The widest row finishing narrows the next frame.
+  let before = frame 80 [running "a/bb", running "dev-util/z-last"]
+      after = frame 80 [running "a/bb"]
+  assertTrue "finished widest row narrows the group" (columnOf "building" (rowWith "a/bb" before) > columnOf "building" (rowWith "a/bb" after))
+  -- Folded rows keep the widths of the whole group.
+  let folded = frameAt 4 80 [("a/s", JobSkipped "r"), ("dev-util/failure", JobSkipped "full skip reason")]
+  assertEq "folded group keeps the full key width" (Just 25) (columnOf "r" (rowWith "a/s" folded))
+  -- Wide and combining characters align by display cells.
+  let wideKeys = frame 80 [running "a/界界", running "a/e\x0301\&e", running "a/eeee"]
+      actionColumn name = columnOf "building" (rowWith name wideKeys)
+  assertEq "wide keys align" (actionColumn "a/eeee") (actionColumn "a/界界")
+  assertEq "combining keys align" (actionColumn "a/eeee") (actionColumn "a/e\x0301\&e")
+  where
+    spinnerFree c = if c >= '\x2800' && c <= '\x28ff' then '\10240' else c
+    dropWhileEnd' p = reverse . dropWhile p . reverse
+
+testAlignmentFallback :: IO ()
+testAlignmentFallback = do
+  let jobs =
+        Map.fromList
+          [ ("dev-util/a-quite-long-package-name", JobActive (ActiveJob 4 1 "b")),
+            ("a/b", JobActive (ActiveJob 4 2 "building distfiles"))
+          ]
+      render width =
+        lines
+          ( renderMulti
+              ColorOff
+              (Just (TerminalSize 30 width))
+              0
+              id
+              (MultiState "Checking" 9 1 jobs)
+          )
+      barColumns rows = [columnOf "[" row | row <- rows, "/4" `isInfixOf` row]
+  -- Roomy terminal: aligned rows, one line each, bars in one column.
+  let roomy = render 80
+  assertEq "roomy rows stay on one line" 3 (length roomy)
+  assertTrue "roomy bars share a column" (length (nub (barColumns roomy)) == 1)
+  -- Tight terminal: each row fits unaligned, but padding would wrap the long key row.
+  let tight = render 60
+  assertEq "tight rows stay on one line" 3 (length tight)
+  assertTrue "tight group drops its padding" (any (isInfixOf "a/b building distfiles [") tight)
+  assertTrue "tight bars no longer share a column" (length (nub (barColumns tight)) == 2)
 
 testMultiProgressDrawThrowNoHang :: IO ()
 testMultiProgressDrawThrowNoHang = do
