@@ -90,7 +90,7 @@ Binaries embed a build identity that run metrics write into each run header (`bu
 |------|--------|
 | [GHC](https://www.haskell.org/ghc/) + [cabal-install](https://www.haskell.org/cabal/) | Project targets GHC **9.10.x** (see `ghc --version`) |
 | [just](https://just.systems/) **1.55 or newer** | Task runner for build, test, run, coverage, and `just check`. System install; `./scripts/install-dev-tools` does not install it |
-| [hk](https://hk.jdx.dev/) | Git hook runner (system install; not vendored in the repo) |
+| [hk](https://hk.jdx.dev/) **2.15.0 or newer** | System-managed Git hook runner with bundled Pkl modules |
 | Network | First-time tool install pulls from Hackage |
 
 Optional: [GHCup](https://www.haskell.org/ghcup/) to install GHC and Cabal.
@@ -105,7 +105,7 @@ From the repository root:
 just init
 ```
 
-`just init` runs `./scripts/install-dev-tools`, then `hk install`. It does not build the manager, and it does not install `just`.
+`just init` runs `./scripts/install-dev-tools`, then `hk install`. Install `just` and HK before running it. To build the manager afterward, run `just build`.
 
 `./scripts/install-dev-tools` installs pinned versions of **ormolu**, **hlint**, **stan**, and **weeder** into `.tools/bin`.
 

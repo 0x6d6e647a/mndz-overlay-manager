@@ -1,4 +1,4 @@
-amends "package://github.com/jdx/hk/releases/download/v1.50.0/hk@1.50.0#/Config.pkl"
+amends "hk:/Config.pkl"
 
 // Project-local tools only (strict). Install with: ./scripts/install-dev-tools
 local toolsBin = ".tools/bin"
