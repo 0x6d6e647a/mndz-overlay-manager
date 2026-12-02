@@ -220,3 +220,12 @@ The project quality gate SHALL support system-managed HK 2.15.0 or newer. The ho
 
 - **WHEN** a contributor runs `hk validate` with HK 2.15.0, an empty HK cache, and no network access
 - **THEN** HK loads and validates the repository hook configuration
+
+### Requirement: Overlay HK provides offline Pkl modules
+
+Every supported build of `dev-util/hk` from the mndz overlay SHALL resolve `hk:/Config.pkl` and `hk:/Builtins.pkl` offline with empty HK and Pkl caches.
+
+#### Scenario: Overlay package validates both bundled module entry points
+
+- **WHEN** a contributor runs the overlay-packaged `hk validate` on a configuration that amends `hk:/Config.pkl` and imports and uses a builtin from `hk:/Builtins.pkl`, with empty caches and no network access
+- **THEN** validation succeeds

@@ -59,7 +59,7 @@ smokeDefinitions =
       floorVersion "dev-util/beads" "bd" ["version"],
       floorVersion "dev-util/crush" "crush" ["--version"],
       floorVersion "dev-util/grok-build-bin" "grok" ["--version"],
-      floorVersion "dev-util/hk" "hk" ["--version"],
+      (PackageKey "dev-util/hk", hkDef),
       floorVersion "dev-util/mise" "mise" ["--version"],
       floorVersion "dev-util/opencode" "opencode" ["--version"],
       floorVersion "dev-util/openspec" "openspec" ["--version"],
@@ -166,6 +166,46 @@ exitsWithAny :: [Int] -> Expect
 exitsWithAny codes _ o
   | oExit o `elem` codes = Right ()
   | otherwise = Left ("exited " <> T.pack (show (oExit o)) <> ", expected one of " <> T.pack (show codes))
+
+-- | Version, plus a validation of a configuration that amends @hk:/Config.pkl@
+-- and imports @hk:/Builtins.pkl@. A build without its embedded Pkl modules
+-- reports a version but rejects both imports. The check starts from empty HK
+-- and Pkl caches and sets offline mode, so nothing can be fetched.
+hkDef :: SmokeDef
+hkDef =
+  smokeDef
+    (versionCheck "hk" ["--version"])
+    [ check
+        "embedded-pkl"
+        (step (const (shell hkEmbeddedPklWorkload)) (allOf [exitsWith 0, outputContains "is valid"]))
+        []
+    ]
+
+hkEmbeddedPklWorkload :: Text
+hkEmbeddedPklWorkload =
+  T.unlines
+    [ "set -e",
+      "d=/home/smoke/hk-embedded-pkl",
+      "rm -rf \"$d\"",
+      "mkdir -p \"$d/project\"",
+      "cd \"$d/project\"",
+      "git init -q .",
+      "cat > hk.pkl <<'EOF'",
+      "amends \"hk:/Config.pkl\"",
+      "import \"hk:/Builtins.pkl\"",
+      "",
+      "hooks {",
+      "  [\"check\"] {",
+      "    steps {",
+      "      [\"fmt\"] = Builtins.prettier",
+      "    }",
+      "  }",
+      "}",
+      "EOF",
+      "export HK_CACHE_DIR=\"$d/cache\" HK_PKL_CACHE_DIR=\"$d/pkl-cache\"",
+      "export HK_STATE_DIR=\"$d/state\" HK_CONFIG_DIR=\"$d/config\" HK_PKL_OFFLINE=1",
+      "hk validate"
+    ]
 
 cargoLlvmCovDef :: SmokeDef
 cargoLlvmCovDef =
