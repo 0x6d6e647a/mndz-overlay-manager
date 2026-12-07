@@ -572,7 +572,7 @@ testBunExactInvocationRewrite = do
             "src_compile() {",
             "\t# keep bun-1.3.14 in this comment",
             "\tcd packages/cli || die",
-            "\tbun-1.3.14 --bun ./script/build.ts --single --skip-install || die",
+            "\tbun-1.3.14 --bun ./script/build.ts --single --skip-install --skip-ripgrep || die",
             "}",
             "src_test() {",
             "\tcd packages/cli || die",
@@ -583,7 +583,10 @@ testBunExactInvocationRewrite = do
     assertRight "compile pin bdepend" (ensureBunBdependFor opencodeKey "1.4.2" donor)
   let rewritten = rewriteBunExactInvocations "1.4.2" withBdepend
   assertTrue "exact BDEPEND" (bunCompilePinBdependAtom "1.4.2" `T.isInfixOf` rewritten)
-  assertTrue "compile bun-exact" ("bun-1.4.2 --bun" `T.isInfixOf` rewritten)
+  assertTrue
+    "compile bun-exact, options kept"
+    ("\tbun-1.4.2 --bun ./script/build.ts --single --skip-install --skip-ripgrep || die" `elem` T.lines rewritten)
+  assertTrue "--bun option not versioned" (not ("--bun-1.4.2" `T.isInfixOf` rewritten))
   assertTrue "test bun-exact" ("bun-1.4.2 test" `T.isInfixOf` rewritten)
   assertTrue "comment unchanged" ("# keep bun-1.3.14 in this comment" `T.isInfixOf` rewritten)
   assertTrue "old compile token gone" (not ("bun-1.3.14 --bun" `T.isInfixOf` rewritten))

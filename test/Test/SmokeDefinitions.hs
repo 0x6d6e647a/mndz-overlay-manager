@@ -69,6 +69,7 @@ tests =
       testCase "USE lines and check groups where Gentoo defaults fall short" testUseAndGroups,
       testCase "kiro-ide: first line is the PV" testKiroIde,
       testCase "witen-warden: validate may fail overall but parts must be ok" testWarden,
+      testCase "opencode: offline file search" testOpencode,
       testCase "sccache: version, help, and a cache check with C and Rust hits" testSccache,
       testCase "sccache: a missed second compile fails the cache check" testSccacheMiss
     ]
@@ -225,6 +226,23 @@ testBunBin = do
   (rs, cmds, _) <- runDef "dev-lang/bun-bin" "1.4.2" (\_ -> ok "1.4.2")
   assertEq "passes" [] (failedCheckNames rs)
   assertEq "slotted name" [["bun-1.4.2", "--version"]] (map snd cmds)
+
+testOpencode :: IO ()
+testOpencode = do
+  let respond search cmd
+        | cmdArgv cmd == ["opencode", "--version"] = ok "2.4.5"
+        | otherwise = search
+      found = "{\"data\":[{\"path\":\"needle-file.txt\",\"type\":\"file\"}]}"
+      run search = runDef "dev-util/opencode" "2.4.5" (respond search)
+  (rs, cmds, net) <- run (ok found)
+  assertEq "passes" [] (failedCheckNames rs)
+  assertEq "both checks" ["version", "search"] (map crName rs)
+  assertTrue "offline" ("attach" `notElem` net)
+  assertTrue "private server" (any (any ("opencode api --standalone get" `T.isInfixOf`) . snd) cmds)
+  (failed, _, _) <- run (Outcome 1 found "HTTP 500")
+  assertEq "non-zero exit fails only search" ["search"] (failedCheckNames failed)
+  (missing, _, _) <- run (ok "{\"data\":[]}")
+  assertEq "result without the file fails only search" ["search"] (failedCheckNames missing)
 
 testUseAndGroups :: IO ()
 testUseAndGroups = do

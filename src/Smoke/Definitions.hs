@@ -71,7 +71,7 @@ smokeDefinitions =
       floorVersion "dev-util/grok-build-bin" "grok" ["--version"],
       (PackageKey "dev-util/hk", hkDef),
       floorVersion "dev-util/mise" "mise" ["--version"],
-      floorVersion "dev-util/opencode" "opencode" ["--version"],
+      (PackageKey "dev-util/opencode", opencodeDef),
       floorVersion "dev-util/openspec" "openspec" ["--version"],
       floorVersion "dev-util/ralph-tui" "ralph-tui" ["--version"],
       floorVersion "dev-util/usage" "usage" ["--version"],
@@ -235,6 +235,31 @@ hkEmbeddedPklWorkload =
       "export HK_CACHE_DIR=\"$d/cache\" HK_PKL_CACHE_DIR=\"$d/pkl-cache\"",
       "export HK_STATE_DIR=\"$d/state\" HK_CONFIG_DIR=\"$d/config\" HK_PKL_OFFLINE=1",
       "hk validate"
+    ]
+
+-- | Version, plus a file search through a private server that ends with the
+-- command. A build that finds no @rg@ reports a version but fails the search.
+-- The directory is outside Git because opencode searches a Git repository
+-- with an in-process engine instead of @rg@.
+opencodeDef :: SmokeDef
+opencodeDef =
+  smokeDef
+    (versionCheck "opencode" ["--version"])
+    [ check
+        "search"
+        (step (const (shell opencodeSearchWorkload)) (allOf [exitsWith 0, outputContains "\"path\":\"needle-file.txt\""]))
+        []
+    ]
+
+opencodeSearchWorkload :: Text
+opencodeSearchWorkload =
+  T.unlines
+    [ "set -e",
+      "d=/home/smoke/opencode-search",
+      "rm -rf \"$d\"",
+      "mkdir -p \"$d\"",
+      "echo needle > \"$d/needle-file.txt\"",
+      "opencode api --standalone get \"/api/fs/find?query=needle&location%5Bdirectory%5D=$d\""
     ]
 
 cargoLlvmCovDef :: SmokeDef

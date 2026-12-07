@@ -74,7 +74,7 @@ A **compile-pin** Bun package is a `DepsAndAssets Bun` package whose overlay ebu
 #### Scenario: Opencode compile uses versioned bun
 
 - **WHEN** `src_compile` runs for `dev-util/opencode` whose exact pin is `1.4.2`
-- **THEN** the compile invokes `bun-1.4.2` with `build.ts --single --skip-install` (and optional `--skip-web-ui` when `-webui`)
+- **THEN** the compile invokes `bun-1.4.2 --bun` with `build.ts --single --skip-install --skip-ripgrep` (and optional `--skip-web-ui` when `-webui`)
 
 ### Requirement: Compile-pin ebuild invokes bun-exact after apply rewrite
 
@@ -90,6 +90,16 @@ When applying overlay ebuild changes for a planned PV of a compile-pin Bun packa
 
 - **WHEN** the donor opencode ebuild has `src_test` that invokes `bun test` or `bun-<old> test` and the planned exact pin is `1.4.2`
 - **THEN** after overlay rewrite `src_test` invokes `bun-1.4.2 test` (not unversioned `bun`)
+
+### Requirement: Versioned Bun rewrite leaves options unchanged
+
+When the program rewrites `bun` commands in a compile-pin ebuild to `bun-<exact>`, it SHALL leave command options unchanged, including `--bun`.
+
+#### Scenario: The --bun option is not a command
+
+- **WHEN** the donor ebuild compiles with `bun-1.3.14 --bun ./script/build.ts` and the planned exact pin is `1.4.2`
+- **THEN** after overlay rewrite the invocation is `bun-1.4.2 --bun ./script/build.ts`
+- **AND** the ebuild does not contain `--bun-1.4.2`
 
 ### Requirement: Clone-time compile cwd and build.ts guard
 
@@ -274,3 +284,22 @@ The overlay ebuild contract for `dev-util/opencode` SHALL install the Bun-compil
 - **WHEN** an operator runs the installed `/usr/bin/opencode` TUI or background service
 - **THEN** `OPENCODE_DISABLE_AUTOUPDATE` is set in the process environment
 - **AND** `OPENCODE_DISABLE_MODELS_FETCH` is not forced by the wrapper
+
+### Requirement: Opencode build uses the system ripgrep
+
+The `dev-util/opencode` ebuild SHALL build without downloading or embedding a ripgrep executable, by passing `--skip-ripgrep` to every `build.ts` invocation. The ebuild SHALL list `sys-apps/ripgrep` in `RDEPEND` so the installed program finds `rg` on `PATH`.
+
+#### Scenario: Compile without network
+
+- **WHEN** `src_compile` runs for an opencode version whose `build.ts` embeds ripgrep by default and the build has no network
+- **THEN** the compile succeeds without requesting a ripgrep archive
+
+#### Scenario: Both web UI settings skip ripgrep
+
+- **WHEN** opencode is compiled with `USE=webui` or with `USE=-webui`
+- **THEN** the `build.ts` invocation includes `--skip-ripgrep`
+
+#### Scenario: Version bump keeps the flag
+
+- **WHEN** `update` writes a new opencode PV from a donor ebuild that passes `--skip-ripgrep`
+- **THEN** the new ebuild passes `--skip-ripgrep` in the same invocations

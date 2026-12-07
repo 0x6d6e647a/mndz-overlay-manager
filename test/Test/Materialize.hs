@@ -639,7 +639,7 @@ opencodeEbuildBodyWithCwd keywords bdepend cwd bunCmd =
       "SRC_URI+=\" https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/opencode-${PV}/opencode-${PV}-deps.tar.xz\"",
       "src_compile() {",
       "\tcd " <> cwd <> " || die",
-      "\t" <> bunCmd <> " --bun ./script/build.ts --single --skip-install || die",
+      "\t" <> bunCmd <> " --bun ./script/build.ts --single --skip-install --skip-ripgrep || die",
       "}",
       "src_test() {",
       "\tcd " <> cwd <> " || die",
@@ -1348,7 +1348,10 @@ testOpencodeBunExactRewriteApply =
     expectSuccess "opencode bun-exact apply" outcomes
     written <- TIO.readFile (pkgDir </> "opencode-2.0.0.ebuild")
     assertTrue "BDEPEND tracks pin" ("~dev-lang/bun-bin-1.4.2" `T.isInfixOf` written)
-    assertTrue "compile tracks pin" ("bun-1.4.2 --bun" `T.isInfixOf` written)
+    assertTrue
+      "compile tracks pin, options kept"
+      ("\tbun-1.4.2 --bun ./script/build.ts --single --skip-install --skip-ripgrep || die" `elem` T.lines written)
+    assertTrue "--bun option not versioned" (not ("--bun-1.4.2" `T.isInfixOf` written))
     assertTrue "test tracks pin" ("bun-1.4.2 test" `T.isInfixOf` written)
     assertTrue "old compile token gone" (not ("bun-1.3.14 --bun" `T.isInfixOf` written))
 

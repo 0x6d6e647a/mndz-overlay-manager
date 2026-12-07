@@ -1365,6 +1365,7 @@ rewritePhaseLine exact ln =
           let (code, hashAndComment) = T.break (== '#') ln
            in rewriteBunCommandTokens exact code <> hashAndComment
 
+-- | A @bun@ after a hyphen is an option such as @--bun@, not a command.
 rewriteBunCommandTokens :: Text -> Text -> Text
 rewriteBunCommandTokens exact = go
   where
@@ -1375,9 +1376,9 @@ rewriteBunCommandTokens exact = go
           | T.null rest -> t
           | otherwise ->
               let after = T.drop (T.length needle) rest
-                  leftOk =
-                    T.null before
-                      || not (isIdentChar (T.last before))
+                  leftOk = case T.unsnoc before of
+                    Nothing -> True
+                    Just (_, c) -> not (isIdentChar c || c == '-')
                in if not leftOk
                     then before <> needle <> go after
                     else case parseAfterBun after of
