@@ -1,0 +1,19 @@
+--- a/scripts/bootstrap-prefix.sh
++++ b/scripts/bootstrap-prefix.sh
+@@ -2206,8 +2206,14 @@
+ 		emerge_pkgs --nodeps "${pkg}" || return 1
+ 	done
+ 
+-	# we got a linker now
+-	unset BINUTILS_CONFIG_LD
++	# we got a linker now; the stage1 ldwrapper only searches stage1's
++	# EPREFIX, so point it at the stage2 linker explicitly
++	BINUTILS_CONFIG_LD=$(ls -d "${STAGE2_ROOT}"/usr/${CHOST}/binutils-bin/*/ld 2>/dev/null | tail -n1)
++	if [[ -x ${BINUTILS_CONFIG_LD} ]] ; then
++		export BINUTILS_CONFIG_LD
++	else
++		unset BINUTILS_CONFIG_LD
++	fi
+ 
+ 	# GCC doesn't respect CPPFLAGS because of its own meddling as well
+ 	# as toolchain.eclass, so provide a wrapper here to force just

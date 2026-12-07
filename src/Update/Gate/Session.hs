@@ -39,7 +39,6 @@ import Smoke.Plan
     PackageInput (..),
     PlannedItem (..),
     SmokeRun,
-    itemAtom,
     itemEbuild,
     laneRuntimeFor,
     planPvRuns,
@@ -47,7 +46,8 @@ import Smoke.Plan
     readPackageInput,
     runLabel,
   )
-import Smoke.Run (ItemOutcome (..), SmokeOps (..), runItem, withSmokeSession)
+import Smoke.Run (ItemOutcome (..), SmokeOps (..), runItem, typedAtom, withSmokeSession)
+import Smoke.Type (SmokeType (..), allSmokeTypes, smokeTypeLabel)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, removeDirectoryRecursive)
 import System.FilePath ((</>))
 import Update.AtomClosure (ObservableSet, observableSet)
@@ -99,7 +99,7 @@ withGateSession cfg selected k = do
   let session = do
         r <-
           try @SomeException $
-            withSmokeSession (gscSmokeOps cfg) $ \cache -> do
+            withSmokeSession allSmokeTypes (gscSmokeOps cfg) $ \cache -> do
               putMVar ready (Right cache)
               takeMVar done
         case r of
@@ -156,7 +156,7 @@ data UnitGateCfg = UnitGateCfg
     ugMetrics :: Metrics,
     -- | One run in a fresh container with the given overlay mount; the
     -- callback gets the run's atom and each stage.
-    ugRun :: OverlayMount -> (Text -> Text -> IO ()) -> CacheUse -> SmokeRun -> SmokeDef -> FilePath -> IO RunOutcome
+    ugRun :: OverlayMount -> (Text -> Text -> IO ()) -> CacheUse -> SmokeType -> SmokeRun -> SmokeDef -> FilePath -> IO RunOutcome
   }
 
 -- | The packages a passed gate against the candidate could observe, read from
@@ -203,8 +203,10 @@ candidateDependencies cfg req = case (grCandidateTree req, ugTechnique cfg (grKe
           Right content -> Right (md5CacheDependencies content)
 
 -- | The unit's PV, run once per lane ceiling as @smoke@ would plan it,
--- against @HEAD@ plus the unit's own changes. The first failed or skipped
--- run fails the gate; nothing is retried.
+-- against @HEAD@ plus the unit's own changes, in every smoke type: each
+-- ceiling's native run, then its prefix run. The first failed or skipped
+-- run fails the gate, so a prefix run starts only after its native run
+-- passed; a prefix-unsupported skip passes. Nothing is retried.
 runUnitGate :: UnitGateCfg -> SmokeOps -> CacheUse -> GateRequest -> IO GateResult
 runUnitGate cfg ops cache req = do
   let key = grKey req
@@ -242,27 +244,32 @@ runUnitGate cfg ops cache req = do
                   Right cs -> case grIdentity req of
                     GatePV pv -> case planPvRuns (ugArch cfg) cs pkg pv of
                       [] -> failWith ("no ebuild for " <> packageKeyText key <> "-" <> pv <> " in the gate snapshot")
-                      items -> runItems (SnapshotMount overlayDir mStaged) def items []
-                    GatePrune -> runItems (SnapshotMount overlayDir mStaged) def (planSmokeRuns (ugArch cfg) cs [pkg]) []
+                      items -> runItems (SnapshotMount overlayDir mStaged) def (typed items) []
+                    GatePrune -> runItems (SnapshotMount overlayDir mStaged) def (typed (planSmokeRuns (ugArch cfg) cs [pkg])) []
     )
     `finally` void (try @IOException (removeDirectoryRecursive dir))
   where
+    typed items = [(ty, item) | item <- items, ty <- allSmokeTypes]
     runItems _ _ [] done
       | grIdentity req == GatePrune && not (any ((== "pass") . grOutcome . fst) done) =
           failed done ("no runnable retained PV for host keyword " <> ugArch cfg)
       | otherwise = pure (GatePassed (map fst done) [d | (_, Just d) <- done])
-    runItems mount def (item : rest) done = do
-      grStatus req ("smoke testing " <> itemAtom item)
-      let progress atom stage = grStatus req ("smoke testing " <> atom <> ": " <> stage)
+    runItems mount def ((ty, item) : rest) done = do
+      grStatus req ("smoke testing " <> typedAtom ty item)
+      let progress atom stage = grStatus req ("smoke testing " <> atom <> " [" <> smokeTypeLabel ty <> "]: " <> stage)
           ops' = ops {soRun = const (ugRun cfg mount progress)}
-          lane = case item of
+          runLane = case item of
             PlannedRun run -> runLabel run
             _ -> Nothing
+          -- Prefix runs are recorded with the type before the lane.
+          lane = case ty of
+            Native -> runLane
+            Prefix -> Just ("[" <> smokeTypeLabel Prefix <> "]" <> maybe "" (" " <>) runLane)
           record outcome = case grIdentity req of
             GatePV _ -> GateRunRecord lane outcome
             GatePrune -> PruneGateRunRecord (ebuildVersion (itemEbuild item)) lane outcome
           logDir = case item of
-            PlannedRun run -> Just (runLogDir (ugLogsDir cfg) run)
+            PlannedRun run -> Just (runLogDir (ugLogsDir cfg) ty run)
             _ -> Nothing
       grRecordProgress req (map fst done) ([d | (_, Just d) <- done] <> maybeToList logDir)
       outcome <-
@@ -271,25 +278,28 @@ runUnitGate cfg ops cache req = do
           "gate.run"
           ( ["package" .= packageKeyText (grKey req)]
               <> (case grIdentity req of GatePV pv -> ["pv" .= pv]; GatePrune -> ["unit" .= ("prune" :: Text)])
-              <> ["lane" .= l | Just l <- [lane]]
+              <> ["lane" .= l | Just l <- [runLane]]
+              <> ["type" .= smokeTypeLabel ty]
           )
           ( \case
               Passed -> (OutcomeOk, ["stage" .= ("checks" :: Text), "gate_outcome" .= ("pass" :: Text)])
               Skipped reason -> (OutcomeFail, ["stage" .= ("plan" :: Text), "gate_outcome" .= ("skip: " <> reason)])
               Failed stage _ _ -> (OutcomeFail, ["stage" .= stage, "gate_outcome" .= ("fail: " <> stage)])
           )
-          (runItem ops' (const def) (ugLogsDir cfg) cache item)
+          (runItem ops' (const def) (ugLogsDir cfg) cache ty item)
       case outcome of
         Passed -> runItems mount def rest (done <> [(record "pass", logDir)])
         Skipped reason
-          | grIdentity req == GatePrune ->
+          | grIdentity req == GatePrune || prefixUnsupported ->
               runItems mount def rest (done <> [(record ("skip: " <> reason), logDir)])
+          where
+            prefixUnsupported = ty == Prefix && "prefix unsupported: " `T.isPrefixOf` reason
         Skipped reason ->
-          failed (done <> [(record ("skip: " <> reason), logDir)]) (itemAtom item <> ": skip: " <> reason)
+          failed (done <> [(record ("skip: " <> reason), logDir)]) (typedAtom ty item <> ": skip: " <> reason)
         Failed stage why mFile ->
           failed
             (done <> [(record ("fail: " <> stage), logDir)])
-            ( itemAtom item
+            ( typedAtom ty item
                 <> ": fail: "
                 <> stage
                 <> " ("

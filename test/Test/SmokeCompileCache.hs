@@ -15,6 +15,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Smoke.CompileCache
+import Smoke.Type (SmokeType (..))
 import System.Directory (doesPathExist, findExecutable)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
@@ -52,7 +53,9 @@ tests =
           testCase "default budget" testPlanDefaultBudget,
           testCase "per-package sccache limit" testSccacheSize,
           testCase "reset one package" testPlanReset,
-          testCase "directories to create and stamp" testPlanCreate
+          testCase "directories to create and stamp" testPlanCreate,
+          testCase "both volumes under one budget" testPlanBothVolumes,
+          testCase "only the selected type's volume changes" testPlanOneType
         ],
       testGroup
         "helper"
@@ -140,11 +143,12 @@ testInspectParse :: IO ()
 testInspectParse = do
   insp <-
     assertRight "parses" $
-      parseInspection "pkg 1024 1794900000 dev-util/crush\npkg 2048 - dev-util/beads\n\nfs 4000 8000\n"
+      parseInspection "pkg native 1024 1794900000 dev-util/crush\npkg native 2048 - dev-util/beads\npkg prefix 512 - dev-util/crush\n\nfs 4000 8000\n"
   assertEq
-    "entries"
-    [CacheEntry "dev-util/crush" 1024 (Just 1794900000), CacheEntry "dev-util/beads" 2048 Nothing]
+    "entries of both volumes"
+    [CacheEntry Native "dev-util/crush" 1024 (Just 1794900000), CacheEntry Native "dev-util/beads" 2048 Nothing, CacheEntry Prefix "dev-util/crush" 512 Nothing]
     (inEntries insp)
+  assertTrue "inspection walks both volumes" ("cd /cache\n" `T.isInfixOf` inspectScript && "cd /cache-prefix\n" `T.isInfixOf` inspectScript)
   assertEq "available" 4000 (inAvailable insp)
   assertEq "total" 8000 (inTotal insp)
   empty <- assertRight "empty volume" (parseInspection "fs 1 2\n")
@@ -152,10 +156,11 @@ testInspectParse = do
 
 testInspectMalformed :: IO ()
 testInspectMalformed = do
-  _ <- assertLeft "garbage line" (parseInspection "pkg 12 - dev-util/crush\ndu: cannot read\nfs 1 2\n")
-  _ <- assertLeft "bad size" (parseInspection "pkg big - dev-util/crush\nfs 1 2\n")
-  _ <- assertLeft "key without category" (parseInspection "pkg 1 - crush\nfs 1 2\n")
-  _ <- assertLeft "no filesystem line" (parseInspection "pkg 1 - dev-util/crush\n")
+  _ <- assertLeft "garbage line" (parseInspection "pkg native 12 - dev-util/crush\ndu: cannot read\nfs 1 2\n")
+  _ <- assertLeft "bad size" (parseInspection "pkg native big - dev-util/crush\nfs 1 2\n")
+  _ <- assertLeft "key without category" (parseInspection "pkg native 1 - crush\nfs 1 2\n")
+  _ <- assertLeft "unknown volume" (parseInspection "pkg chroot 1 - dev-util/crush\nfs 1 2\n")
+  _ <- assertLeft "no filesystem line" (parseInspection "pkg native 1 - dev-util/crush\n")
   pure ()
 
 ------------------------------------------------------------------------
@@ -169,12 +174,16 @@ hour = 60 * 60
 day = 24 * hour
 
 entry :: Text -> Integer -> Maybe Integer -> CacheEntry
-entry key size age = CacheEntry key size (fmap (now -) age)
+entry = entryOf Native
+
+entryOf :: SmokeType -> Text -> Integer -> Maybe Integer -> CacheEntry
+entryOf ty key size age = CacheEntry ty key size (fmap (now -) age)
 
 input :: [CacheEntry] -> CleanupInput
 input es =
   CleanupInput
-    { ciInventory = ["dev-util/crush", "dev-util/beads", "dev-util/hk", "dev-lang/deno-bin", "dev-build/node-gyp"],
+    { ciTypes = [Native],
+      ciInventory = ["dev-util/crush", "dev-util/beads", "dev-util/hk", "dev-lang/deno-bin", "dev-build/node-gyp"],
       ciSelected = [],
       ciReset = [],
       ciNow = now,
@@ -186,7 +195,7 @@ testPlanNotInInventory :: IO ()
 testPlanNotInInventory = do
   let plan = planCleanup (input [entry "dev-util/old" 10 (Just hour), entry "dev-util/crush" 10 (Just hour)])
   assertEq "removed" [("dev-util/old", RemovedNotInInventory)] (cpRemoved plan)
-  assertEq "applied" ["dev-util/old"] (apRemove (cpApply plan))
+  assertEq "applied" [(Native, "dev-util/old")] (apRemove (cpApply plan))
   assertTrue "prunes kept caches" (apPrune (cpApply plan))
 
 testPlanIdle :: IO ()
@@ -253,16 +262,16 @@ testSccacheSize :: IO ()
 testSccacheSize = do
   assertEq "capped at 4 GiB" (4 * gib) (packageSccacheSize (24 * gib))
   assertEq "within a small budget" (3 * gib) (packageSccacheSize (3 * gib))
-  let confLines budget = cacheMakeConfLines budget Nothing
+  let confLines budget = cacheMakeConfLines nativeCacheLayout budget Nothing
   assertTrue "24 GiB budget" ("MNDZ_SCCACHE_SIZE=\"4096M\"" `elem` confLines (24 * gib))
   assertTrue "3 GiB budget" ("MNDZ_SCCACHE_SIZE=\"3072M\"" `elem` confLines (3 * gib))
   assertTrue "ccache still 1 GiB" ("CCACHE_MAXSIZE=\"1048576Ki\"" `elem` confLines (24 * gib))
-  assertTrue "ccache.conf from the budget" ("max_size = 1048576Ki" `T.isInfixOf` ccacheConf (24 * gib))
+  assertTrue "ccache.conf from the budget" ("max_size = 1048576Ki" `T.isInfixOf` ccacheConf nativeCacheLayout (24 * gib))
 
 -- | The body of one bashrc function.
 bashrcFunction :: Text -> [Text]
 bashrcFunction name =
-  takeWhile (/= "}") (drop 1 (dropWhile (/= (name <> "() {")) (T.lines portageBashrc)))
+  takeWhile (/= "}") (drop 1 (dropWhile (/= (name <> "() {")) (T.lines (portageBashrc nativeCacheLayout))))
 
 testSccacheHook :: IO ()
 testSccacheHook = do
@@ -294,7 +303,7 @@ testSccacheHook = do
   assertTrue "both remaps" (builddir `T.isInfixOf` body && src `T.isInfixOf` body)
   assertTrue "build directory remap before the source remap" (builddir `T.isInfixOf` beforeSrc)
   assertTrue "the guard returns before any export" (T.breakOn "return 0" body `before` "export RUSTC_WRAPPER")
-  assertTrue "compile and install phases only" (not ("pre_src_test() { mndz_cache_hook; mndz_sccache_hook" `T.isInfixOf` portageBashrc))
+  assertTrue "compile and install phases only" (not ("pre_src_test() { mndz_cache_hook; mndz_sccache_hook" `T.isInfixOf` portageBashrc nativeCacheLayout))
   where
     before (pre, _) needle = not (needle `T.isInfixOf` pre)
 
@@ -312,9 +321,12 @@ testSccacheStats = do
 testBashrcSyntax :: IO ()
 testBashrcSyntax = withSystemTempDirectory "om-bashrc" $ \tmp -> do
   let file = tmp </> "bashrc"
-  TIO.writeFile file portageBashrc
+  TIO.writeFile file (portageBashrc nativeCacheLayout)
   (code, _, err) <- readCreateProcessWithExitCode (proc "bash" ["-n", file]) ""
   assertEq ("bash -n: " <> err) ExitSuccess code
+  TIO.writeFile file (portageBashrc prefixCacheLayout)
+  (codeP, _, errP) <- readCreateProcessWithExitCode (proc "bash" ["-n", file]) ""
+  assertEq ("bash -n prefix: " <> errP) ExitSuccess codeP
 
 testPlanReset :: IO ()
 testPlanReset = do
@@ -325,7 +337,7 @@ testPlanReset = do
               ciReset = ["dev-util/crush"]
             }
   assertEq "only the reset package" [("dev-util/crush", RemovedReset)] (cpRemoved plan)
-  assertEq "recreated empty" ["dev-util/crush"] (apCreate (cpApply plan))
+  assertEq "recreated empty" [(Native, "dev-util/crush")] (apCreate (cpApply plan))
 
 testPlanCreate :: IO ()
 testPlanCreate = do
@@ -334,14 +346,58 @@ testPlanCreate = do
           (input [entry "dev-util/crush" 10 (Just hour)])
             { ciSelected = ["dev-util/crush", "dev-util/beads"]
             }
-  assertEq "missing directory created" ["dev-util/beads"] (apCreate (cpApply plan))
-  assertEq "every selected cache marked used" ["dev-util/crush", "dev-util/beads"] (apStamp (cpApply plan))
+  assertEq "missing directory created" [(Native, "dev-util/beads")] (apCreate (cpApply plan))
+  assertEq "every selected cache marked used" [(Native, "dev-util/crush"), (Native, "dev-util/beads")] (apStamp (cpApply plan))
+
+-- | Both volumes count against one budget, least recently used first
+-- across them.
+testPlanBothVolumes :: IO ()
+testPlanBothVolumes = do
+  let plan =
+        planCleanup
+          ( input
+              [ entryOf Native "dev-util/crush" gib (Just (2 * day)),
+                entryOf Prefix "dev-util/crush" gib (Just (5 * day)),
+                entryOf Native "dev-util/hk" gib (Just (3 * day)),
+                entryOf Prefix "dev-util/hk" gib (Just (4 * day))
+              ]
+          )
+            { ciTypes = [Native, Prefix]
+            }
+  assertEq "oldest across both volumes" [("prefix:dev-util/crush", RemovedOverBudget)] (cpRemoved plan)
+  assertEq "applied to the prefix volume" [(Prefix, "dev-util/crush")] (apRemove (cpApply plan))
+  assertEq "before" (4 * gib) (cpSizeBefore plan)
+  assertEq "after" (3 * gib) (cpSizeAfter plan)
+
+-- | A prefix-only command changes only the prefix volume, but the native
+-- caches still count against the budget.
+testPlanOneType :: IO ()
+testPlanOneType = do
+  let plan =
+        planCleanup
+          ( input
+              [ entryOf Native "dev-util/old" gib (Just (40 * day)),
+                entryOf Native "dev-util/crush" (2 * gib) (Just (9 * day)),
+                entryOf Prefix "dev-util/crush" gib (Just (2 * day)),
+                entryOf Prefix "dev-util/hk" gib (Just (3 * day))
+              ]
+          )
+            { ciTypes = [Prefix],
+              ciSelected = ["dev-util/crush"],
+              ciReset = ["dev-util/crush"]
+            }
+  assertEq
+    "native caches kept, prefix reset and trimmed"
+    [("prefix:dev-util/crush", RemovedReset), ("prefix:dev-util/hk", RemovedOverBudget)]
+    (cpRemoved plan)
+  assertEq "only prefix directories created" [(Prefix, "dev-util/crush")] (apCreate (cpApply plan))
+  assertEq "only prefix caches stamped" [(Prefix, "dev-util/crush")] (apStamp (cpApply plan))
 
 ------------------------------------------------------------------------
 -- Helper
 
 helperCfg :: HelperCfg
-helperCfg = HelperCfg {hcImage = "mndz-overlay-manager/smoke:local", hcRunId = "r1", hcCliPid = "4242"}
+helperCfg = HelperCfg {hcImage = "mndz-overlay-manager/smoke:local", hcPrefixUid = 1000, hcRunId = "r1", hcCliPid = "4242"}
 
 testHelperArgs :: IO ()
 testHelperArgs = do
@@ -351,32 +407,39 @@ testHelperArgs = do
   assertTrue "product label" (isSub ["--label", "mndz.overlay-manager=1"] args)
   assertTrue "pid label" (isSub ["--label", "mndz.overlay-manager.pid=4242"] args)
   assertTrue "whole volume at /cache" (isSub ["--mount", "type=volume,src=mndz-smoke-compile-cache,dst=/cache"] args)
+  assertTrue "prefix volume at /cache-prefix" (isSub ["--mount", "type=volume,src=mndz-smoke-prefix-compile-cache,dst=/cache-prefix"] args)
   assertTrue "no capability" ("--cap-add" `notElem` args)
   assertEq "image and script last" ["mndz-overlay-manager/smoke:local", "sh", "-c", "true"] (drop (length args - 4) args)
 
 testApplyScript :: IO ()
 testApplyScript = do
-  let s = applyScript (Apply ["dev-util/old"] ["dev-util/crush"] ["dev-util/crush"] True)
+  let s = applyScript 1000 (Apply [(Native, "dev-util/old")] [(Native, "dev-util/crush")] [(Native, "dev-util/crush")] True)
   mapM_
     (\needle -> assertTrue ("apply has " <> T.unpack needle) (needle `T.isInfixOf` s))
-    [ "rm -rf -- 'dev-util/old'",
-      "install -d -o root -g root -m 0755 -- 'dev-util' 'dev-util/crush'",
-      "for s in ccache go autoconf zig sccache; do install -d -o root -g portage -m 2775 -- 'dev-util/crush'/$s; done",
-      "date +%s > 'dev-util/crush/.last-used'",
+    [ "rm -rf -- '/cache/dev-util/old'",
+      "install -d -o root -g root -m 0755 -- '/cache/dev-util' '/cache/dev-util/crush'",
+      "for s in ccache go autoconf zig sccache; do install -d -o root -g portage -m 2775 -- '/cache/dev-util/crush'/$s; done",
+      "date +%s > '/cache/dev-util/crush/.last-used'",
       "find /cache -path '/cache/*/*/go/??/*' -type f -name '*-[ad]' -mmin +43200 -delete",
       "find /cache -path '/cache/*/*/zig/*' -type f -mmin +43200 -delete"
     ]
-  let existing = applyScript (Apply [] [] ["dev-util/beads"] False)
+  let existing = applyScript 1000 (Apply [] [] [(Native, "dev-util/beads")] False)
   assertTrue
     "an existing cache gains missing subdirectories"
-    ("for s in ccache go autoconf zig sccache; do install -d -o root -g portage -m 2775 -- 'dev-util/beads'/$s; done" `T.isInfixOf` existing)
+    ("for s in ccache go autoconf zig sccache; do install -d -o root -g portage -m 2775 -- '/cache/dev-util/beads'/$s; done" `T.isInfixOf` existing)
   assertTrue "an existing package directory is not recreated" (not ("-m 0755" `T.isInfixOf` existing))
   assertEq
     "a created package gets its subdirectories once"
     1
-    (length (filter ("for s in " `T.isPrefixOf`) (T.lines (applyScript (Apply [] ["dev-util/crush"] ["dev-util/crush"] False)))))
-  let resetOnly = applyScript (Apply ["dev-util/crush"] [] [] False)
-  assertTrue "reset removes" ("rm -rf -- 'dev-util/crush'" `T.isInfixOf` resetOnly)
+    (length (filter ("for s in " `T.isPrefixOf`) (T.lines (applyScript 1000 (Apply [] [(Native, "dev-util/crush")] [(Native, "dev-util/crush")] False)))))
+  let prefix = applyScript 1000 (Apply [] [(Prefix, "dev-util/crush")] [(Prefix, "dev-util/crush")] True)
+  assertTrue
+    "prefix caches belong to the prefix owner"
+    ("for s in ccache go autoconf zig sccache; do install -d -o 1000 -g 1000 -m 2775 -- '/cache-prefix/dev-util/crush'/$s; done" `T.isInfixOf` prefix)
+  assertTrue "prefix volume pruned" ("find /cache-prefix -path '/cache-prefix/*/*/go/??/*'" `T.isInfixOf` prefix)
+  assertTrue "native volume untouched" (not ("/cache/" `T.isInfixOf` prefix))
+  let resetOnly = applyScript 1000 (Apply [(Native, "dev-util/crush")] [] [] False)
+  assertTrue "reset removes" ("rm -rf -- '/cache/dev-util/crush'" `T.isInfixOf` resetOnly)
   assertTrue "reset does not prune" (not ("find " `T.isInfixOf` resetOnly))
   assertTrue "reset creates nothing" (not ("install " `T.isInfixOf` resetOnly))
 
@@ -409,6 +472,7 @@ prepareCfg :: Fake -> FilePath -> PrepareCfg
 prepareCfg fake lockPath =
   PrepareCfg
     { pcRun = runFake fake,
+      pcTypes = [Native],
       pcHelper = helperCfg,
       pcLockPath = lockPath,
       pcNow = pure now,
@@ -425,7 +489,7 @@ scriptOf = last
 testPrepare :: IO ()
 testPrepare =
   withSystemTempDirectory "om-cc-prepare" $ \tmp -> do
-    fake <- newFake (helperFake "pkg 100 1794899000 dev-util/crush\npkg 50 - dev-util/old\nfs 107374182400 214748364800\n")
+    fake <- newFake (helperFake "pkg native 100 1794899000 dev-util/crush\npkg native 50 - dev-util/old\nfs 107374182400 214748364800\n")
     r <- prepareCompileCache (prepareCfg fake (tmp </> "compile-cache.lock"))
     assertEq "cache on with the 3 GiB budget" (CacheOn (3 * gib)) (prUse r)
     assertEq "no warnings" [] (prWarnings r)
@@ -435,9 +499,9 @@ testPrepare =
       [inspect, apply] -> do
         assertEq "docker" ["docker"] (take 1 inspect)
         assertTrue "inspect lists packages and free space" ("df -B1" `isInfixOf` scriptOf inspect)
-        assertTrue "apply removes the old package" ("rm -rf -- 'dev-util/old'" `isInfixOf` scriptOf apply)
-        assertTrue "apply keeps crush" (not ("rm -rf -- 'dev-util/crush'" `isInfixOf` scriptOf apply))
-        assertTrue "apply marks crush used" ("date +%s > 'dev-util/crush/.last-used'" `isInfixOf` scriptOf apply)
+        assertTrue "apply removes the old package" ("rm -rf -- '/cache/dev-util/old'" `isInfixOf` scriptOf apply)
+        assertTrue "apply keeps crush" (not ("rm -rf -- '/cache/dev-util/crush'" `isInfixOf` scriptOf apply))
+        assertTrue "apply marks crush used" ("date +%s > '/cache/dev-util/crush/.last-used'" `isInfixOf` scriptOf apply)
       other -> assertFailure ("expected inspect and apply, got " <> show (length other))
 
 testPrepareFails :: IO ()
@@ -490,9 +554,17 @@ testResetNoCache =
     calls <- readIORef (fCalls fake)
     case calls of
       [apply] -> do
-        assertTrue "deletes crush" ("rm -rf -- 'dev-util/crush'" `isInfixOf` scriptOf apply)
+        assertTrue "deletes crush" ("rm -rf -- '/cache/dev-util/crush'" `isInfixOf` scriptOf apply)
         assertTrue "keeps other packages" (not ("dev-util/beads" `isInfixOf` scriptOf apply))
         assertTrue "no cleanup" (not ("find " `isInfixOf` scriptOf apply))
+      other -> assertFailure ("expected one apply, got " <> show (length other))
+    prefixOnly <- newFake (const (ok ""))
+    _ <- prepareCompileCache (prepareCfg prefixOnly (tmp </> "l")) {pcEnabled = False, pcReset = ["dev-util/crush"], pcTypes = [Prefix]}
+    pcalls <- readIORef (fCalls prefixOnly)
+    case pcalls of
+      [apply] -> do
+        assertTrue "deletes the prefix cache" ("rm -rf -- '/cache-prefix/dev-util/crush'" `isInfixOf` scriptOf apply)
+        assertTrue "keeps the native cache" (not ("rm -rf -- '/cache/dev-util/crush'" `isInfixOf` scriptOf apply))
       other -> assertFailure ("expected one apply, got " <> show (length other))
 
 ------------------------------------------------------------------------
@@ -502,13 +574,14 @@ testPackageLockWaits :: IO ()
 testPackageLockWaits =
   withSystemTempDirectory "om-cc-pkglock" $ \tmp -> do
     let hk = mkPackageKey "dev-util" "hk"
-    assertEq "lock path" (tmp </> "compile-cache.d/dev-util/hk.lock") (packageCacheLockPath tmp hk)
-    held <- acquireFileLock ExclusiveLock (packageCacheLockPath tmp hk)
+    assertEq "lock path" (tmp </> "compile-cache.d/dev-util/hk.lock") (packageCacheLockPath tmp Native hk)
+    assertEq "prefix lock path" (tmp </> "compile-cache-prefix.d/dev-util/hk.lock") (packageCacheLockPath tmp Prefix hk)
+    held <- acquireFileLock ExclusiveLock (packageCacheLockPath tmp Native hk)
     logs <- newIORef []
     started <- newIORef False
     done <- newEmptyMVar
     _ <- forkIO $ do
-      withPackageCache (\l -> modifyIORef' logs (++ [l])) tmp (CacheOn gib) hk (modifyIORef' started (const True))
+      withPackageCache (\l -> modifyIORef' logs (++ [l])) tmp (CacheOn gib) Native hk (modifyIORef' started (const True))
       putMVar done ()
     threadDelay 200000
     waiting <- readIORef logs
@@ -523,10 +596,12 @@ testPackageLockWaits =
 testPackageLockOther :: IO ()
 testPackageLockOther =
   withSystemTempDirectory "om-cc-pkglock" $ \tmp -> do
-    held <- acquireFileLock ExclusiveLock (packageCacheLockPath tmp (mkPackageKey "dev-util" "hk"))
+    held <- acquireFileLock ExclusiveLock (packageCacheLockPath tmp Native (mkPackageKey "dev-util" "hk"))
     logs <- newIORef []
-    r <- withPackageCache (\l -> modifyIORef' logs (++ [l])) tmp (CacheOn gib) (mkPackageKey "dev-util" "usage") (pure (42 :: Int))
+    r <- withPackageCache (\l -> modifyIORef' logs (++ [l])) tmp (CacheOn gib) Native (mkPackageKey "dev-util" "usage") (pure (42 :: Int))
     assertEq "ran" 42 r
+    r2 <- withPackageCache (\l -> modifyIORef' logs (++ [l])) tmp (CacheOn gib) Prefix (mkPackageKey "dev-util" "hk") (pure (43 :: Int))
+    assertEq "the prefix cache of the same package is another lock" 43 r2
     said <- readIORef logs
     assertEq "no wait" [] said
     releaseFileLock held
@@ -535,8 +610,8 @@ testPackageLockOff :: IO ()
 testPackageLockOff =
   withSystemTempDirectory "om-cc-pkglock" $ \tmp -> do
     let hk = mkPackageKey "dev-util" "hk"
-    held <- acquireFileLock ExclusiveLock (packageCacheLockPath tmp hk)
-    r <- withPackageCache (const (pure ())) (tmp </> "other") CacheOff hk (pure (7 :: Int))
+    held <- acquireFileLock ExclusiveLock (packageCacheLockPath tmp Native hk)
+    r <- withPackageCache (const (pure ())) (tmp </> "other") CacheOff Native hk (pure (7 :: Int))
     assertEq "ran without the lock" 7 r
     exists <- doesPathExist (tmp </> "other")
     assertTrue "no lock file" (not exists)

@@ -177,6 +177,10 @@ nonEbuildAllowlist =
     "src/Overlay/Validation.hs",
     "src/Smoke/Container.hs",
     "src/Smoke/Image.hs",
+    -- Embeds data/prefix at compile time.
+    "src/Smoke/Prefix/Embed.hs",
+    -- Prefix image recipes, build contexts, logs, and sidecar under the cache.
+    "src/Smoke/Prefix/Image.hs",
     -- Reads ebuilds from a gate's private overlay snapshot.
     "src/Smoke/Plan.hs",
     "src/Update/Assets/Hash.hs",

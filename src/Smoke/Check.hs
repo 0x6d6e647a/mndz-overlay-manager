@@ -15,6 +15,9 @@ module Smoke.Check
     Step (..),
     Check (..),
     SmokeDef (..),
+    PrefixSupport (..),
+    prefixUnsupported,
+    definitionError,
     defaultCheckTimeout,
 
     -- * Commands
@@ -45,6 +48,8 @@ module Smoke.Check
     runChecks,
     failedCheckNames,
     renderCommand,
+    resolveCommand,
+    resolvePath,
   )
 where
 
@@ -74,11 +79,13 @@ data Outcome = Outcome
   }
   deriving (Eq, Show)
 
--- | The ebuild under test. @ccPv@ is its PV without revision.
+-- | The ebuild under test. @ccPv@ is its PV without revision. @ccEprefix@
+-- is the prefix's @EPREFIX@ in a prefix run and empty in a native run.
 data CheckCtx = CheckCtx
   { ccKey :: PackageKey,
     ccVersion :: EbuildVersion,
-    ccPv :: Text
+    ccPv :: Text,
+    ccEprefix :: Text
   }
   deriving (Eq, Show)
 
@@ -107,8 +114,28 @@ data SmokeDef = SmokeDef
     sdPackageUse :: [Text],
     -- | Groups the check user joins after the installs, for this
     -- package's runs only.
-    sdCheckGroups :: [Text]
+    sdCheckGroups :: [Text],
+    -- | Whether the package runs in the prefix smoke type.
+    sdPrefix :: PrefixSupport
   }
+
+-- | A package the prefix smoke type cannot test, with the reason shown in
+-- its @skip: prefix unsupported: \<reason\>@ result.
+data PrefixSupport
+  = PrefixSupported
+  | PrefixUnsupported Text
+  deriving (Eq, Show)
+
+-- | Declare a definition unsupported in prefix.
+prefixUnsupported :: Text -> SmokeDef -> SmokeDef
+prefixUnsupported reason d = d {sdPrefix = PrefixUnsupported reason}
+
+-- | Why a definition is invalid: a prefix-unsupported declaration needs a
+-- non-empty reason.
+definitionError :: SmokeDef -> Maybe Text
+definitionError d = case sdPrefix d of
+  PrefixUnsupported reason | T.null (T.strip reason) -> Just "a prefix-unsupported declaration has no reason"
+  _ -> Nothing
 
 defaultCheckTimeout :: Int
 defaultCheckTimeout = 60
@@ -175,25 +202,45 @@ helpCheck :: Text -> Check
 helpCheck prog = check "help" (step (const (argv [prog, "--help"])) (exitsWith 0)) []
 
 -- | @files@: every path exists (floor for packages that install no program).
+-- Absolute paths resolve under @EPREFIX@ in a prefix run.
 filesExist :: [Text] -> Check
 filesExist paths =
   check
     "files"
     ( step
-        ( const
-            ( argv
-                ( [ "sh",
-                    "-c",
-                    "for f; do test -e \"$f\" || { echo \"missing $f\"; exit 1; }; done",
-                    "sh"
-                  ]
-                    <> paths
-                )
-            )
+        ( \ctx ->
+            argv
+              ( [ "sh",
+                  "-c",
+                  "for f; do test -e \"$f\" || { echo \"missing $f\"; exit 1; }; done",
+                  "sh"
+                ]
+                  <> map (resolvePath ctx) paths
+              )
         )
         (exitsWith 0)
     )
     []
+
+-- | An absolute path under the run's @EPREFIX@ (unchanged natively).
+resolvePath :: CheckCtx -> Text -> Text
+resolvePath ctx path
+  | "/" `T.isPrefixOf` path = ccEprefix ctx <> path
+  | otherwise = path
+
+-- | A command as a prefix run executes it: an absolute program resolves
+-- under @EPREFIX@, and @EPREFIX@ is exported so shell snippets can use it.
+-- Natively the command is unchanged.
+resolveCommand :: CheckCtx -> Command -> Command
+resolveCommand ctx cmd
+  | T.null (ccEprefix ctx) = cmd
+  | otherwise =
+      cmd
+        { cmdArgv = case cmdArgv cmd of
+            prog : rest -> resolvePath ctx prog : rest
+            [] -> [],
+          cmdEnv = ("EPREFIX", ccEprefix ctx) : filter ((/= "EPREFIX") . fst) (cmdEnv cmd)
+        }
 
 networked :: Check -> Check
 networked c = c {ckNetwork = True}
@@ -208,7 +255,8 @@ smokeDef c cs =
       sdExtraAtoms = [],
       sdAcceptKeywords = [],
       sdPackageUse = [],
-      sdCheckGroups = []
+      sdCheckGroups = [],
+      sdPrefix = PrefixSupported
     }
 
 ------------------------------------------------------------------------
@@ -233,6 +281,7 @@ data CheckResult = CheckResult
 
 -- | Run every check in order. A failing command stops its check; later
 -- checks still run. A network check is attached for its duration only.
+-- Commands are resolved for the run's type ('resolveCommand').
 runChecks :: CheckIO -> CheckCtx -> NonEmpty Check -> IO [CheckResult]
 runChecks cio ctx = traverse one . NE.toList
   where
@@ -252,7 +301,7 @@ runChecks cio ctx = traverse one . NE.toList
       where
         go [] logs = pure (CheckResult (ckName c) Nothing (T.concat (reverse logs)))
         go (s : rest) logs = do
-          let cmd = stCommand s ctx
+          let cmd = resolveCommand ctx (stCommand s ctx)
           o <- cioExec cio (ckTimeout c) cmd
           let entry = logEntry cmd o
               verdict

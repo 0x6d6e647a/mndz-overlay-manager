@@ -12,18 +12,23 @@ module Smoke.Container
     StagedFetch (..),
     overlayMountArgs,
     smokeBinpkgsVolume,
+    prefixBinpkgsVolume,
+    prefixBinpkgsRoot,
     smokeDistfilesVolume,
     smokeDistDir,
     checkUser,
     checkHome,
     checkUidFor,
+    prefixCheckUidFor,
     smokeContainerName,
     smokeCreateArgs,
 
     -- * Portage configuration
     portageConfigFiles,
     makeConfLines,
+    prefixMakeConfLines,
     setupScript,
+    prefixSetupScript,
     runSetupScript,
 
     -- * Disk measurements
@@ -47,6 +52,7 @@ module Smoke.Container
     runSandboxProbe,
 
     -- * Emerge steps
+    prefixOwnerArgv,
     dependenciesArgv,
     packageArgv,
     extrasArgv,
@@ -72,7 +78,7 @@ import Control.Monad (void, when)
 import Data.Aeson (object, (.=))
 import Data.Aeson.Types (Pair)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
-import Data.List (find)
+import Data.List (find, isPrefixOf)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -95,10 +101,12 @@ import Smoke.Check
     runChecks,
   )
 import Smoke.CompileCache
-  ( CacheReport,
+  ( CacheLayout (..),
+    CacheReport,
     CacheUse (..),
     GoChecks,
     TrimCheck,
+    cacheLayoutFor,
     cacheMakeConfLines,
     cacheSetupLines,
     ccacheConf,
@@ -119,7 +127,9 @@ import Smoke.Plan
     SmokeRun (..),
     runtimeCapPackages,
   )
+import Smoke.Prefix.Recipe (prefixEnvWrapper, prefixEprefix, prefixOwner, prefixOwnerHome, pruneBinpkgKeysLine)
 import Smoke.Tree (dockerSafe, shellQuote)
+import Smoke.Type (SmokeType (..), smokeTypeLabel)
 import System.Directory (createDirectoryIfMissing)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (</>))
@@ -162,7 +172,12 @@ data SmokeContainerCfg = SmokeContainerCfg
     -- | Compile cache use for this command's runs.
     sccCache :: CacheUse,
     -- | The manager's effective priority, applied to every workload exec.
-    sccPriority :: EffectivePriority
+    sccPriority :: EffectivePriority,
+    -- | The smoke type of this command's runs and probe.
+    sccType :: SmokeType,
+    -- | The prefix toolchain key (@glibc-\<ver\>-gcc\<major\>@) its
+    -- binary packages are stored under; empty for native runs.
+    sccPrefixToolchain :: Text
   }
   deriving (Eq, Show)
 
@@ -204,6 +219,14 @@ stagedFetchOf cfg = case sccOverlay cfg of
 smokeBinpkgsVolume :: String
 smokeBinpkgsVolume = "mndz-smoke-binpkgs"
 
+-- | Binary packages of prefix runs, one directory per prefix toolchain.
+prefixBinpkgsVolume :: String
+prefixBinpkgsVolume = "mndz-smoke-prefix-binpkgs"
+
+-- | Where a prefix run container mounts 'prefixBinpkgsVolume'.
+prefixBinpkgsRoot :: Text
+prefixBinpkgsRoot = "/var/cache/mndz-prefix-binpkgs"
+
 smokeDistfilesVolume :: String
 smokeDistfilesVolume = "mndz-smoke-distfiles"
 
@@ -222,10 +245,19 @@ checkUidFor :: Int -> Int
 checkUidFor 0 = 1000
 checkUidFor uid = uid
 
--- | @mndz-smoke-\<run-id\>-\<cat\>-\<pn\>-\<pvr\>[-plain|-tilde]@.
+-- | The check user of prefix runs: a user other than the prefix owner,
+-- which has the operator's uid.
+prefixCheckUidFor :: Int -> Int
+prefixCheckUidFor operator = checkUidFor operator + 1
+
+-- | @mndz-smoke-\<run-id\>-\<cat\>-\<pn\>-\<pvr\>[-plain|-tilde][-prefix]@.
 smokeContainerName :: SmokeContainerCfg -> SmokeRun -> String
 smokeContainerName cfg run =
-  dockerSafe ("mndz-smoke-" <> sccRunId cfg <> "-" <> runSlug run)
+  dockerSafe ("mndz-smoke-" <> sccRunId cfg <> "-" <> runSlug run <> suffix)
+  where
+    suffix = case sccType cfg of
+      Native -> ""
+      Prefix -> "-prefix"
 
 runSlug :: SmokeRun -> String
 runSlug run =
@@ -240,7 +272,9 @@ tierSlug = \case
 
 -- | @docker create@ argv (no @docker@ binary). @SYS_ADMIN@ is the only added
 -- capability; no token, GPG, or SSH variable is passed. With the compile
--- cache on, the package's part of the cache volume is mounted.
+-- cache on, the package's part of the type's cache volume is mounted. A
+-- prefix run mounts the prefix binary-package volume instead of the native
+-- one and shares the distfiles volume.
 smokeCreateArgs :: SmokeContainerCfg -> SmokeRun -> [String]
 smokeCreateArgs cfg run =
   [ "create",
@@ -259,11 +293,13 @@ smokeCreateArgs cfg run =
   ]
     <> overlayMountArgs (sccOverlay cfg)
     <> [ "--mount",
-         "type=volume,src=" <> smokeBinpkgsVolume <> ",dst=/var/cache/binpkgs",
+         case sccType cfg of
+           Native -> "type=volume,src=" <> smokeBinpkgsVolume <> ",dst=/var/cache/binpkgs"
+           Prefix -> "type=volume,src=" <> prefixBinpkgsVolume <> ",dst=" <> T.unpack prefixBinpkgsRoot,
          "--mount",
          "type=volume,src=" <> smokeDistfilesVolume <> ",dst=/var/cache/distfiles"
        ]
-    <> concat [["--mount", compileCacheMount (srKey run)] | CacheOn _ <- [sccCache cfg]]
+    <> concat [["--mount", compileCacheMount (sccType cfg) (srKey run)] | CacheOn _ <- [sccCache cfg]]
     <> concat [["--mount", "type=bind,src=" <> d <> ",dst=" <> d] | Just d <- [sccTimeDir cfg]]
     <> [sccImage cfg, "sleep", "infinity"]
 
@@ -278,7 +314,23 @@ makeConfLines cache run =
     "ACCEPT_LICENSE=\"*\""
   ]
     <> case cache of
-      CacheOn budget -> cacheMakeConfLines budget (capTier <$> srCap run)
+      CacheOn budget -> cacheMakeConfLines (cacheLayoutFor Native) budget (capTier <$> srCap run)
+      CacheOff -> []
+
+-- | Lines of the prefix's @make.conf@ fragment: Portage's sandboxes back on
+-- (the bootstrap turns @sandbox@ off for RAP), binary packages under the
+-- toolchain's directory, the shared distfiles, and the compile cache
+-- settings when on.
+prefixMakeConfLines :: Text -> Int -> CacheUse -> SmokeRun -> [Text]
+prefixMakeConfLines toolchain jobs cache run =
+  [ "FEATURES=\"${FEATURES} buildpkg sandbox network-sandbox ipc-sandbox pid-sandbox" <> (case cache of CacheOn _ -> " ccache"; CacheOff -> "") <> "\"",
+    "ACCEPT_LICENSE=\"*\"",
+    "PKGDIR=\"" <> prefixBinpkgsRoot <> "/" <> toolchain <> "\"",
+    "DISTDIR=\"/var/cache/distfiles\"",
+    "MAKEOPTS=\"-j" <> tshow jobs <> " -l" <> tshow (jobs + 1) <> "\""
+  ]
+    <> case cache of
+      CacheOn budget -> cacheMakeConfLines (cacheLayoutFor Prefix) budget (capTier <$> srCap run)
       CacheOff -> []
 
 -- | Files written under @/etc/portage@ for a run: the @mndz@ repository, the
@@ -319,7 +371,7 @@ setupScript uid jobs cache run extraAccepts uses =
       <> concatMap writeFile' (portageConfigFiles run extraAccepts uses <> cacheFiles)
       <> ["printf '%s\\n' '' " <> T.unwords (map q (makeConfLines cache run)) <> " >> /etc/portage/make.conf"]
       <> [configureMakeOpts (tshow jobs)]
-      <> (case cache of CacheOn _ -> cacheSetupLines; CacheOff -> [])
+      <> (case cache of CacheOn _ -> cacheSetupLines (cacheLayoutFor Native); CacheOff -> [])
       <> ["useradd --create-home --uid " <> tshow uid <> " --user-group " <> T.pack checkUser]
   where
     writeFile' (path, body) =
@@ -328,7 +380,50 @@ setupScript uid jobs cache run extraAccepts uses =
       ]
     q = T.pack . shellQuote . T.unpack
     cacheFiles = case cache of
-      CacheOn budget -> [(T.unpack ccacheConfPath, ccacheConf budget), ("/etc/portage/bashrc", portageBashrc)]
+      CacheOn budget -> [(T.unpack ccacheConfPath, ccacheConf (cacheLayoutFor Native) budget), ("/etc/portage/bashrc", portageBashrc (cacheLayoutFor Native))]
+      CacheOff -> []
+
+-- | Root script of a prefix run: the same Portage configuration under
+-- @$EPREFIX/etc/portage@ (a @make.conf@ fragment instead of an append),
+-- the toolchain's binary-package directory (pruned to it and the most
+-- recently used other one), a distfiles volume the owner can write, the
+-- package step's empty @DISTDIR@, the compile cache files of the prefix
+-- layout, and a check user other than the owner.
+prefixSetupScript :: Int -> Text -> Int -> CacheUse -> SmokeRun -> [Text] -> [Text] -> Text
+prefixSetupScript checkUid toolchain jobs cache run extraAccepts uses =
+  T.unlines $
+    ["set -eu"]
+      <> concatMap writeFile' ([(T.unpack prefixEprefix <> path, body) | (path, body) <- portageConfigFiles run extraAccepts uses] <> cacheFiles)
+      <> [ "conf=" <> q (prefixEprefix <> "/etc/portage/make.conf"),
+           "if [ -d \"$conf\" ]; then conf=\"$conf/9000-mndz-smoke.conf\"; fi",
+           "printf '%s\\n' '' " <> T.unwords (map q (prefixMakeConfLines toolchain jobs cache run)) <> " >> \"$conf\"",
+           "pkgdir=" <> q pkgdir,
+           "mkdir -p \"$pkgdir\"",
+           "chown " <> prefixOwner <> ": \"$pkgdir\"",
+           "touch \"$pkgdir\"",
+           pruneBinpkgKeysLine prefixBinpkgsRoot "\"$pkgdir\"",
+           -- Not sticky: native Portage (uid 250) and the prefix owner both
+           -- replace shared files such as @.layout.conf.*@ by rename.
+           "chmod 0777 /var/cache/distfiles",
+           -- Prefix Portage treats its owner as privileged and copies a
+           -- rewritten file's owner (native's uid 250, unmapped in its
+           -- sandbox), so the shared metadata files become the owner's.
+           "find /var/cache/distfiles -maxdepth 1 -type f -name '.*' -exec chown " <> prefixOwner <> ": {} +",
+           "install -d -o " <> prefixOwner <> " -g " <> prefixOwner <> " " <> T.pack smokeDistDir
+         ]
+      <> (case cache of CacheOn _ -> cacheSetupLines (cacheLayoutFor Prefix); CacheOff -> [])
+      <> ["useradd --create-home --uid " <> tshow checkUid <> " --user-group " <> T.pack checkUser]
+  where
+    pkgdir = prefixBinpkgsRoot <> "/" <> toolchain
+    writeFile' (path, body) =
+      [ "mkdir -p " <> q (T.pack (takeDirectory path)),
+        "printf '%s' " <> q body <> " > " <> q (T.pack path)
+      ]
+        -- Files in the prefix belong to its owner, like the rest of it.
+        <> ["chown -R " <> prefixOwner <> ": " <> q (T.pack (takeDirectory path)) | T.unpack prefixEprefix `isPrefixOf` path]
+    q = T.pack . shellQuote . T.unpack
+    cacheFiles = case cache of
+      CacheOn budget -> [(T.unpack ccacheConfPath, ccacheConf (cacheLayoutFor Prefix) budget), (T.unpack (clBashrc (cacheLayoutFor Prefix)), portageBashrc (cacheLayoutFor Prefix))]
       CacheOff -> []
 
 -- | The setup script of one run: the priority tool check (when a priority
@@ -337,10 +432,13 @@ setupScript uid jobs cache run extraAccepts uses =
 runSetupScript :: SmokeContainerCfg -> SmokeDef -> SmokeRun -> Text
 runSetupScript cfg def run =
   T.unlines (maybe [] pure (priorityToolCheck (sccPriority cfg)))
-    <> setupScript (checkUidFor (sccOperatorUid cfg)) (sccJobs cfg) (sccCache cfg) run (sdAcceptKeywords def) (sdPackageUse def)
-    <> T.unlines (maybe [] (fetchShimSetupLines fetchShimPaths) (stagedFetchOf cfg))
+    <> ( case sccType cfg of
+           Native -> setupScript (checkUidFor (sccOperatorUid cfg)) (sccJobs cfg) (sccCache cfg) run (sdAcceptKeywords def) (sdPackageUse def)
+           Prefix -> prefixSetupScript (prefixCheckUidFor (sccOperatorUid cfg)) (sccPrefixToolchain cfg) (sccJobs cfg) (sccCache cfg) run (sdAcceptKeywords def) (sdPackageUse def)
+       )
+    <> T.unlines (maybe [] (fetchShimSetupLines (sccType cfg) fetchShimPaths) (stagedFetchOf cfg))
     -- The time directory is set only while metrics are recording.
-    <> T.unlines (if isJust (sccTimeDir cfg) then diskHookSetupLines else [])
+    <> T.unlines (if isJust (sccTimeDir cfg) then diskHookSetupLines (cacheLayoutFor (sccType cfg)) else [])
 
 ------------------------------------------------------------------------
 -- Disk measurements
@@ -351,10 +449,10 @@ diskMarkerDir = "/var/tmp/mndz-builddir-sizes"
 -- | Root setup lines: a @post_src_install@ hook that appends
 -- @\<category\>/\<pf\> \<kb\>@ of the Portage build directory to a marker
 -- file the sandbox may write.
-diskHookSetupLines :: [Text]
-diskHookSetupLines =
-  [ "install -d -m 2775 -o root -g portage " <> diskMarkerDir,
-    "cat >> /etc/portage/bashrc <<'MNDZ_DISK'",
+diskHookSetupLines :: CacheLayout -> [Text]
+diskHookSetupLines layout =
+  [ "install -d -m 2775 -o root -g " <> clBuildGroup layout <> " " <> diskMarkerDir,
+    "cat >> " <> clBashrc layout <> " <<'MNDZ_DISK'",
     "post_src_install() {",
     "\taddwrite " <> diskMarkerDir,
     "\tlocal kb",
@@ -488,23 +586,30 @@ fetchMakeConfLines paths =
   ]
 
 -- | Root setup lines: capture Portage's stock commands before overriding
--- them, write the shim, and append 'fetchMakeConfLines'.
-fetchShimSetupLines :: FetchShimPaths -> StagedFetch -> [Text]
-fetchShimSetupLines paths sf =
+-- them, write the shim, and append 'fetchMakeConfLines' (to the prefix's
+-- @make.conf@ fragment in a prefix run, where Portage's tools run in the
+-- prefix environment).
+fetchShimSetupLines :: SmokeType -> FetchShimPaths -> StagedFetch -> [Text]
+fetchShimSetupLines ty paths sf =
   [ "mkdir -p " <> q (T.pack (takeDirectory (T.unpack (fspStockFetch paths)))) <> " " <> q (T.pack (takeDirectory (T.unpack (fspShim paths)))),
-    "portageq envvar FETCHCOMMAND > " <> q (fspStockFetch paths),
-    "portageq envvar RESUMECOMMAND > " <> q (fspStockResume paths),
+    portageq <> "envvar FETCHCOMMAND > " <> q (fspStockFetch paths),
+    portageq <> "envvar RESUMECOMMAND > " <> q (fspStockResume paths),
     "printf '%s' " <> q (fetchShimScript paths (sfPrefix sf) (sfPublishTags sf)) <> " > " <> q (fspShim paths),
     "chmod 0755 " <> q (fspShim paths),
-    "printf '%s\\n' " <> T.unwords (map q (fetchMakeConfLines paths)) <> " >> /etc/portage/make.conf"
+    "printf '%s\\n' " <> T.unwords (map q (fetchMakeConfLines paths)) <> " >> " <> makeConf
   ]
   where
     q = T.pack . shellQuote . T.unpack
+    (portageq, makeConf) = case ty of
+      Native -> ("portageq ", "/etc/portage/make.conf")
+      Prefix -> (prefixEnvWrapper <> " portageq ", "\"$conf\"")
 
 ------------------------------------------------------------------------
 -- Sandbox probe
 
--- | @docker run@ argv of the probe: same privileges as a run container.
+-- | @docker run@ argv of the probe: same privileges as a run container. The
+-- prefix probe runs as the prefix owner, in the child user namespace its
+-- emerges run in ('prefixOwnerArgv').
 sandboxProbeArgs :: SmokeContainerCfg -> [String]
 sandboxProbeArgs cfg =
   [ "run",
@@ -518,19 +623,26 @@ sandboxProbeArgs cfg =
     "--cap-add",
     "SYS_ADMIN",
     "--network",
-    "none",
-    sccImage cfg,
-    "sh",
-    "-c",
-    "unshare --net true && unshare --ipc true && unshare --pid --fork true"
+    "none"
   ]
+    <> case sccType cfg of
+      Native -> [sccImage cfg, "sh", "-c", probe]
+      Prefix -> ["--user", T.unpack prefixOwner, sccImage cfg] <> prefixOwnerArgv [] ["sh", "-c", probe]
+  where
+    probe = "unshare --net true && unshare --ipc true && unshare --pid --fork true"
 
-sandboxProbeMessage :: Text -> Text
-sandboxProbeMessage detail =
-  "Portage's network, IPC, and PID sandboxes cannot be enforced on this host: \
-  \a container with SYS_ADMIN could not create the namespaces ("
-    <> detail
-    <> ")"
+sandboxProbeMessage :: SmokeType -> Text -> Text
+sandboxProbeMessage ty detail = case ty of
+  Native ->
+    "Portage's network, IPC, and PID sandboxes cannot be enforced on this host: \
+    \a container with SYS_ADMIN could not create the namespaces ("
+      <> detail
+      <> ")"
+  Prefix ->
+    "Portage's network, IPC, and PID sandboxes cannot be enforced for the prefix smoke type on this host: \
+    \the prefix owner could not create the namespaces in a container with SYS_ADMIN ("
+      <> detail
+      <> ")"
 
 runSandboxProbe :: CommandRunner -> SmokeContainerCfg -> IO (Either Text ())
 runSandboxProbe run cfg = do
@@ -538,13 +650,25 @@ runSandboxProbe run cfg = do
   pure $
     if prExitCode res == ExitSuccess
       then Right ()
-      else Left (sandboxProbeMessage (T.strip (T.pack (prStderr res <> prStdout res))))
+      else Left (sandboxProbeMessage (sccType cfg) (T.strip (T.pack (prStderr res <> prStdout res))))
 
 ------------------------------------------------------------------------
 -- Emerge steps
 
 atomFor :: SmokeRun -> String
 atomFor run = T.unpack ("=" <> ebuildAtom (srEbuild run) <> "::mndz")
+
+-- | A command run by the prefix owner in the prefix environment with the
+-- given variables, inside a child user namespace mapping the owner to
+-- itself. The owner holds no capability in the container, so Portage could
+-- not create its sandbox namespaces; in the child namespace it can, while
+-- every file it writes stays the owner's.
+prefixOwnerArgv :: [(String, String)] -> [String] -> [String]
+prefixOwnerArgv vars cmd =
+  [T.unpack prefixEnvWrapper]
+    <> [k <> "=" <> v | (k, v) <- vars]
+    <> ["unshare", "--user", "--map-current-user", "--keep-caps", "--"]
+    <> cmd
 
 excludeFlags :: [Text] -> [String]
 excludeFlags [] = []
@@ -576,7 +700,8 @@ extrasArgv atoms = ["emerge", "--oneshot", "--jobs=1", "--usepkg"] <> map T.unpa
 ------------------------------------------------------------------------
 -- Session
 
-data ExecUser = AsRoot | AsCheckUser
+-- | Who runs a request: root, the check user, or the prefix owner.
+data ExecUser = AsRoot | AsCheckUser | AsPrefixOwner
   deriving (Eq, Show)
 
 data SmokeSession = SmokeSession
@@ -594,8 +719,8 @@ data SmokeSession = SmokeSession
 -- @innerTime@, the command runs under GNU time writing that @.inner@ file;
 -- the priority prelude runs outside GNU time, which still measures the
 -- command.
-smokeExecArgs :: EffectivePriority -> String -> ExecUser -> Maybe FilePath -> ProcessRequest -> [String]
-smokeExecArgs priority name user innerTime req =
+smokeExecArgs :: SmokeType -> EffectivePriority -> String -> ExecUser -> Maybe FilePath -> ProcessRequest -> [String]
+smokeExecArgs ty priority name user innerTime req =
   ["exec"]
     <> userFlags
     <> concat [["--env", k <> "=" <> v] | (k, v) <- fromMaybe [] (prEnv req)]
@@ -603,12 +728,23 @@ smokeExecArgs priority name user innerTime req =
     <> [name]
     <> inner
   where
-    userFlags = case user of
-      AsRoot -> []
-      AsCheckUser -> ["--user", checkUser, "--workdir", checkHome]
-    cmdline = case prMode req of
+    -- The prefix check user does not have the operator's uid (the prefix
+    -- owner does), so it cannot write GNU time's file in the bind-mounted
+    -- metrics directory. A measured check therefore execs as root, and time
+    -- (as root) runs the command through runuser as the check user.
+    viaRoot = ty == Prefix && user == AsCheckUser && isJust innerTime
+    userFlags
+      | viaRoot = ["--workdir", checkHome]
+      | otherwise = case user of
+          AsRoot -> []
+          AsCheckUser -> ["--user", checkUser, "--workdir", checkHome]
+          AsPrefixOwner -> ["--user", T.unpack prefixOwner, "--workdir", T.unpack prefixOwnerHome]
+    command = case prMode req of
       ExecCmd c as -> c : as
       ShellCmd s -> ["sh", "-c", s]
+    cmdline
+      | viaRoot = ["runuser", "-u", checkUser, "--"] <> command
+      | otherwise = command
     inner = priorityWrap priority $ case innerTime of
       Nothing -> cmdline
       Just file -> let (t, ts) = timeWrapArgs file cmdline in t : ts
@@ -664,7 +800,7 @@ withSmokeContainer m roots run cfg smokeRun k = do
         _ -> run (wrap priority name user Nothing req)
     wrap priority name user innerTime req =
       ProcessRequest
-        { prMode = ExecCmd "docker" (smokeExecArgs priority name user innerTime req),
+        { prMode = ExecCmd "docker" (smokeExecArgs (sccType cfg) priority name user innerTime req),
           prCwd = Nothing,
           prEnv = Nothing,
           prStdin = prStdin req,
@@ -723,9 +859,9 @@ data RunOutcome = RunOutcome
   }
   deriving (Eq, Show)
 
--- | @\<logs\>/\<cat\>-\<pn\>-\<pvr\>[-plain|-tilde]@.
-runLogDir :: FilePath -> SmokeRun -> FilePath
-runLogDir logsRoot run = logsRoot </> runSlug run
+-- | @\<logs\>/\<cat\>-\<pn\>-\<pvr\>[-plain|-tilde]-\<type\>@.
+runLogDir :: FilePath -> SmokeType -> SmokeRun -> FilePath
+runLogDir logsRoot ty run = logsRoot </> (runSlug run <> "-" <> T.unpack (smokeTypeLabel ty))
 
 -- | Configure the container, run the three emerge steps, detach the
 -- network, and run the checks. Each step's output goes to its own log file
@@ -785,7 +921,7 @@ performRun session cfg goChecks key def run logDir progress = do
                   Left e -> pure (Left e)
                   Right () ->
                     either (\(why, file) -> Left (FailCheck ["groups"], why, file)) Right
-                      <$> step "groups" AsRoot (ExecCmd "usermod" (groupsArgs gs)) Nothing ""
+                      <$> step "groups" AsRoot (groupsMode gs) Nothing ""
               case groups of
                 Left (stage, why, file) -> pure (RunFail stage why file)
                 Right () -> do
@@ -800,8 +936,24 @@ performRun session cfg goChecks key def run logDir progress = do
       CheckCtx
         { ccKey = key,
           ccVersion = srVersion run,
-          ccPv = renderPVNoRev (srVersion run)
+          ccPv = renderPVNoRev (srVersion run),
+          ccEprefix = case sccType cfg of
+            Native -> ""
+            Prefix -> prefixEprefix
         }
+    -- In a prefix run the prefix has no system groups of its own, so the
+    -- definition's groups are created on the container's system when missing.
+    groupsMode gs = case sccType cfg of
+      Native -> ExecCmd "usermod" (groupsArgs gs)
+      Prefix ->
+        ExecCmd
+          "sh"
+          ( [ "-c",
+              "for g; do getent group \"$g\" >/dev/null || groupadd \"$g\" || exit 1; done; usermod --append --groups \"$(IFS=,; echo \"$*\")\" " <> checkUser,
+              "sh"
+            ]
+              <> map T.unpack gs
+          )
     request mode env stdin = ProcessRequest {prMode = mode, prCwd = Nothing, prEnv = env, prStdin = stdin, prMeasure = Timed}
     step label user mode env stdin = logged label (ssExec session user (request mode env stdin))
     -- Run, write the output to @label.log@, and classify the exit.
@@ -815,15 +967,24 @@ performRun session cfg goChecks key def run logDir progress = do
         if prExitCode res == ExitSuccess
           then Right ()
           else Left (exitText (prExitCode res) <> diskError <> tailNote res, file)
-    emerge label args env = case args of
-      c : as -> step label AsRoot (ExecCmd c as) env "" >>= either (fmap Left . configureNote) (pure . Right)
-      [] -> pure (Right ())
+    emerge label args env = case (sccType cfg, args) of
+      (_, []) -> pure (Right ())
+      (Native, c : as) -> step label AsRoot (ExecCmd c as) env "" >>= either (fmap Left . configureNote) (pure . Right)
+      (Prefix, _) ->
+        case prefixOwnerArgv (fromMaybe [] env) args of
+          c : as -> step label AsPrefixOwner (ExecCmd c as) Nothing "" >>= either (fmap Left . configureNote) (pure . Right)
+          [] -> pure (Right ())
+    -- A root shell; in a prefix run in the prefix environment (its ccache
+    -- and go).
+    inPrefixEnv vars cmd = case sccType cfg of
+      Native -> (cmd, if null vars then Nothing else Just vars)
+      Prefix -> (T.unpack prefixEnvWrapper : [k <> "=" <> v | (k, v) <- vars] <> cmd, Nothing)
     rootSh :: Text -> IO ProcessResult
     rootSh script =
-      ssExec
-        session
-        AsRoot
-        ProcessRequest {prMode = ExecCmd "sh" ["-c", T.unpack script], prCwd = Nothing, prEnv = Nothing, prStdin = "", prMeasure = Timed}
+      let (argv', env') = inPrefixEnv [] ["sh", "-c", T.unpack script]
+       in case argv' of
+            c : as -> ssExec session AsRoot ProcessRequest {prMode = ExecCmd c as, prCwd = Nothing, prEnv = env', prStdin = "", prMeasure = Timed}
+            [] -> pure (ProcessResult (ExitFailure 1) "" "empty command")
     -- A failure in a configure phase that loaded a configure cache names it.
     configureNote (why, file) = case sccCache cfg of
       CacheOff -> pure (why, file)
@@ -847,14 +1008,15 @@ performRun session cfg goChecks key def run logDir progress = do
           first <- claimGoCheck goChecks version
           when first $ do
             progress "go trim check"
+            let (trimArgv, trimEnv) = inPrefixEnv [("TMPDIR", "/var/tmp")] ["sh", "-s"]
             res <-
               ssExec
                 session
                 AsRoot
                 ProcessRequest
-                  { prMode = ExecCmd "sh" ["-s"],
+                  { prMode = ExecCmd (head' trimArgv) (drop 1 trimArgv),
                     prCwd = Nothing,
-                    prEnv = Just [("TMPDIR", "/var/tmp")],
+                    prEnv = trimEnv,
                     prStdin = T.unpack goTrimCheckScript,
                     prMeasure = Timed
                   }
@@ -885,9 +1047,15 @@ performRun session cfg goChecks key def run logDir progress = do
                   { prMode =
                       ExecCmd
                         "timeout"
-                        (["--kill-after=5", show limit] <> loginEnvArgv <> map T.unpack (cmdArgv cmd)),
+                        ( ["--kill-after=5", show limit]
+                            <> case sccType cfg of
+                              Native -> loginEnvArgv <> map T.unpack (cmdArgv cmd)
+                              Prefix -> [T.unpack prefixEnvWrapper] <> [T.unpack (k <> "=" <> v) | (k, v) <- cmdEnv cmd] <> map T.unpack (cmdArgv cmd)
+                        ),
                     prCwd = Nothing,
-                    prEnv = if null (cmdEnv cmd) then Nothing else Just [(T.unpack k, T.unpack v) | (k, v) <- cmdEnv cmd],
+                    prEnv = case sccType cfg of
+                      Native | not (null (cmdEnv cmd)) -> Just [(T.unpack k, T.unpack v) | (k, v) <- cmdEnv cmd]
+                      _ -> Nothing,
                     prStdin = T.unpack (cmdStdin cmd),
                     prMeasure = Timed
                   }
@@ -901,6 +1069,11 @@ performRun session cfg goChecks key def run logDir progress = do
                 },
           cioNetwork = ssNetwork session
         }
+
+head' :: [String] -> String
+head' = \case
+  c : _ -> c
+  [] -> "true"
 
 -- | @docker exec@ does not read @/etc/profile@, so variables a user's login
 -- shell gets from @/etc/env.d@ (such as @SBCL_HOME@) would be missing. Each

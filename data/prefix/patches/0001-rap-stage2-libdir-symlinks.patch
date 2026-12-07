@@ -1,0 +1,37 @@
+Fix: give the stage-2 root the lib64/lib32/libx32 -> lib symlinks.
+Root cause: commit 39d92c2 split stage 1 and stage 2 into separate roots,
+but only STAGE1_ROOT still gets the libdir symlinks, so a RAP stage 2
+installs into a real usr/lib64 that later stages do not search.
+
+--- a/scripts/bootstrap-prefix.sh
++++ b/scripts/bootstrap-prefix.sh
+@@ -1631,19 +1631,21 @@
+ 	# found by python.  Don't do this when we're using a Gentoo host to
+ 	# speed up bootstrapping, it should be good, and we shouldn't be
+ 	# touching the host either.  Bug #927957
+-	if is-rap && [[ ! -L "${STAGE1_ROOT}" ]] ; then
+-		mkdir -p "${STAGE1_ROOT}"/usr/lib
+-		local libdir
++	# stage1 and stage2 are separate roots; both need the libdir symlinks
++	local sroot libdir
++	for sroot in "${STAGE1_ROOT}" "${STAGE2_ROOT}" ; do
++		is-rap && [[ ! -L "${sroot}" ]] || continue
++		mkdir -p "${sroot}"/usr/lib
+ 		for libdir in lib64 lib32 libx32; do
+-			if [[ ! -L "${STAGE1_ROOT}/usr/${libdir}" ]] ; then
+-				if [[ -e "${STAGE1_ROOT}/usr/${libdir}" ]] ; then
+-					echo "${STAGE1_ROOT}/usr/${libdir} should be a symlink to lib"
++			if [[ ! -L "${sroot}/usr/${libdir}" ]] ; then
++				if [[ -e "${sroot}/usr/${libdir}" ]] ; then
++					echo "${sroot}/usr/${libdir} should be a symlink to lib"
+ 					return 1
+ 				fi
+-				ln -s lib "${STAGE1_ROOT}"/usr/${libdir}
++				ln -s lib "${sroot}"/usr/${libdir}
+ 			fi
+ 		done
+-	fi
++	done
+ 
+ 	# In order to run Portage, it requires GNU variants of the utilities
+ 	# ebuilds expect to use.  While it is tempting to use the host tools

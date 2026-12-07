@@ -4,6 +4,7 @@
 -- with a scripted Docker fake (no daemon).
 module Test.SmokeImage (tests) where
 
+import Config.Types (defaultSmokeImageRefreshInterval)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
@@ -59,6 +60,8 @@ tests =
         [ testCase "first build records the sidecar" testFirstBuild,
           testCase "recorded image is reused" testReuse,
           testCase "tree moved alone does not build" testTreeMoved,
+          testCase "within the refresh interval reuses" testWithinRefreshInterval,
+          testCase "refresh interval passed builds" testRefreshIntervalPassed,
           testCase "generator mismatch builds" testGeneratorMismatch,
           testCase "missing image id builds" testMissingImage,
           testCase "newer stage3 builds from the new digest" testNewerStage3,
@@ -249,6 +252,8 @@ mkCfg dir fake probe digest warns =
       sicNow = pure (addUTCTime (10 * 24 * 3600) epoch),
       sicStage3Digest = digest,
       sicBaseCheckInterval = 3 * 24 * 3600,
+      -- Built at 'epoch', now is ten days later: within this interval.
+      sicRefreshInterval = 30 * 24 * 3600,
       sicWarn = \w -> modifyIORef' warns (++ [w])
     }
 
@@ -361,6 +366,29 @@ testTreeMoved = withDir $ \dir warns -> do
   assertEq "reused" (Right SmokeImageReused) got
   bs <- builds fake
   assertEq "no build" [] bs
+
+-- | Built ten days ago with an eleven-day interval: reused, even with a moved tree.
+testWithinRefreshInterval :: IO ()
+testWithinRefreshInterval = withDir $ \dir warns -> do
+  writeSide dir (sidecar "sha256:cur" smokeGeneratorId "sha256:d1" recent)
+  fake <- newFake (Just "sha256:cur") True
+  got <- ensureSmokeImage (mkCfg dir fake plenty (registry "sha256:d1") warns) {sicRefreshInterval = 11 * 24 * 3600}
+  assertEq "reused" (Right SmokeImageReused) got
+  assertEq "no build" [] =<< builds fake
+
+-- | Built ten days ago with the default seven-day interval: a new image
+-- from the same digest against the current tree.
+testRefreshIntervalPassed :: IO ()
+testRefreshIntervalPassed = withDir $ \dir warns -> do
+  writeSide dir (sidecar "sha256:cur" smokeGeneratorId "sha256:d1" recent)
+  fake <- newFake (Just "sha256:cur") True
+  got <- ensureSmokeImage (mkCfg dir fake plenty (registry "sha256:d1") warns) {sicRefreshInterval = defaultSmokeImageRefreshInterval}
+  assertEq "built" (Right SmokeImageBuilt) got
+  assertEq "one build" 1 . length =<< builds fake
+  side <- readSide dir
+  assertEq "same digest" "sha256:d1" (ssStage3Digest side)
+  assertEq "current tree recorded" "c0ffee" (ssTreeCommit side)
+  assertEq "build time is now" (addUTCTime (10 * 24 * 3600) epoch) (ssBuiltAt side)
 
 testGeneratorMismatch :: IO ()
 testGeneratorMismatch = withDir $ \dir warns -> do

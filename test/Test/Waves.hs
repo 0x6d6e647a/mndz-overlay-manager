@@ -44,6 +44,7 @@ import Smoke.CompileCache (CacheUse (..))
 import Smoke.Container (OverlayMount (..), SmokeContainerCfg (..), smokeContainerName, withSmokeContainer)
 import Smoke.Plan (SmokeRun (..))
 import Smoke.Run (SmokeOps (..))
+import Smoke.Type (SmokeType (..))
 import System.Directory
   ( createDirectoryIfMissing,
     doesDirectoryExist,
@@ -1094,12 +1095,12 @@ failingProbeOps :: SmokeOps
 failingProbeOps =
   SmokeOps
     { soSweep = pure (),
-      soEnsureImage = pure (Right ()),
+      soEnsureImage = \_ -> pure (Right ()),
       soWithSnapshot = fmap Right,
       soReleaseTree = pure (),
-      soProbe = pure (Left "Portage's sandboxes cannot be enforced on this host"),
+      soProbe = \_ -> pure (Left "Portage's sandboxes cannot be enforced on this host"),
       soPrepareCache = pure CacheOff,
-      soRun = \_ _ _ _ _ -> error "no run after a failed probe",
+      soRun = \_ _ _ _ _ _ -> error "no run after a failed probe",
       soEmit = \_ -> pure (),
       soLogFailure = \_ -> pure (),
       soLogWarning = \_ -> pure (),
@@ -1128,12 +1129,12 @@ testProbeFailsHeld =
           GateSessionCfg
             { gscSmokeOps =
                 failingProbeOps
-                  { soProbe = do
+                  { soProbe = \ty -> do
                       -- Fail only once the unit has renamed its ebuild.
                       let renamed = overlay </> "dev-lang" </> "bun-bin" </> "bun-bin-1.2.0.ebuild"
                           waitRename = doesFileExist renamed >>= \done -> if done then pure () else threadDelay 5000 >> waitRename
                       waitRename
-                      soProbe failingProbeOps
+                      soProbe failingProbeOps ty
                   },
               gscRunUnit = \_ _ -> pure (GatePassed [] []),
               gscObservable = \_ _ -> pure ObserveAll,
@@ -1148,7 +1149,7 @@ testProbeFailsHeld =
           IO a
         withSession withImageSlot keys action =
           let ops = gscSmokeOps session
-           in withGateSession session {gscSmokeOps = ops {soEnsureImage = withImageSlot (soEnsureImage ops)}} keys action
+           in withGateSession session {gscSmokeOps = ops {soEnsureImage = withImageSlot . soEnsureImage ops}} keys action
         deps = deps0 {usdWithGate = withSession, usdHeldRoot = held}
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
@@ -1205,6 +1206,8 @@ testInterruptHolds =
             []
             CacheOff
             defaultEffectivePriority
+            Native
+            ""
         docker request = do
           out <- case prMode request of
             ExecCmd "docker" ["rm", "-f", name] ->

@@ -44,6 +44,7 @@ import Test.SmokeContainer qualified as SmokeContainer
 import Test.SmokeDefinitions qualified as SmokeDefinitions
 import Test.SmokeImage qualified as SmokeImage
 import Test.SmokePlan qualified as SmokePlan
+import Test.SmokePrefix qualified as SmokePrefix
 import Test.SmokeRun qualified as SmokeRun
 import Test.Ssh qualified as Ssh
 import Test.Targets qualified as Targets
@@ -145,6 +146,7 @@ main = do
                   SmokeCompileCache.tests,
                   SmokeContainer.tests,
                   SmokeDefinitions.tests,
+                  SmokePrefix.tests,
                   Properties.tests
                 ],
               testGroup

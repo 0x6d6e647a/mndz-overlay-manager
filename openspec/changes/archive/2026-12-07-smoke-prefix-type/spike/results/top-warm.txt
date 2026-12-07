@@ -1,0 +1,12 @@
+  7027 sys-devel/gcc-16.2.1_p20260926::gentoo
+   239 sys-libs/ncurses-6.5_p20251220::gentoo
+   188 dev-lang/perl-5.44.0::gentoo
+   164 dev-libs/openssl-3.5.9::gentoo
+   158 sys-devel/gettext-0.23.2::gentoo
+   109 sys-apps/coreutils-9.12::gentoo
+   109 dev-db/sqlite-3.53.4::gentoo
+   102 sys-devel/binutils-2.47::gentoo
+    99 sys-libs/glibc-2.43-r4::gentoo
+    92 sys-devel/m4-1.4.21::gentoo
+    79 sys-apps/sed-4.10-r1::gentoo
+    75 app-shells/bash-5.3_p20-r1::gentoo

@@ -1,0 +1,4 @@
+# Static ccache for the prefix bootstrap's compile cache (builder stage only).
+version=3.7.12
+sha256=a02f4e8360dc6618bc494ca35b0ae21cea080f804a4898eab1ad3fcd108eb400
+url=https://github.com/ccache/ccache/releases/download/v{version}/ccache-{version}.tar.xz

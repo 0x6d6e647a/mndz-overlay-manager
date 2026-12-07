@@ -92,11 +92,11 @@ After a successful build the program SHALL record the image in `<cache>/mndz/ove
 
 ### Requirement: When the smoke image is built
 
-`smoke`, and `update` when it needs the smoke image, SHALL build the image when no image is recorded, when the recorded image id no longer exists in Docker, when the recorded generator identity differs from the program's, when the base check finds a different stage3 digest, or when the `dev-util/sccache` version at overlay `HEAD` differs from the recorded one. Otherwise it SHALL reuse the recorded image. A changed managed tree commit alone, or any other overlay commit, SHALL NOT cause a build.
+`smoke`, and `update` when it needs the smoke image, SHALL build the image when no image is recorded, when the recorded image id no longer exists in Docker, when the recorded generator identity differs from the program's, when the base check finds a different stage3 digest, when the `dev-util/sccache` version at overlay `HEAD` differs from the recorded one, or when `smoke-image-refresh-interval` has passed since the recorded build time. Otherwise it SHALL reuse the recorded image. A changed managed tree commit alone, or any other overlay commit, SHALL NOT cause a build.
 
 #### Scenario: Recorded image is reused
 
-- **WHEN** the recorded image exists, its generator identity matches, and the base check is not due
+- **WHEN** the recorded image exists, its generator identity matches, the base check is not due, and the refresh interval has not passed
 - **THEN** `smoke` does not run `docker build`
 
 #### Scenario: Tree moved
@@ -123,6 +123,11 @@ After a successful build the program SHALL record the image in `<cache>/mndz/ove
 
 - **WHEN** the overlay's `HEAD` moved but its `dev-util/sccache` version matches the sidecar
 - **THEN** `smoke` does not run `docker build`
+
+#### Scenario: Refresh interval passed
+
+- **WHEN** the stage3 digest is unchanged and the recorded build time is older than `smoke-image-refresh-interval`
+- **THEN** `smoke` builds a new image against the current managed tree before any run
 
 ### Requirement: Smoke image base freshness check
 
@@ -213,3 +218,17 @@ When the smoke image must be built, a failure to build sccache, or to read the o
 
 - **WHEN** `update` needs the smoke image and compiling sccache fails
 - **THEN** no unit of that command is committed and `update` exits with status `1`
+
+### Requirement: Smoke image refresh interval
+
+The config key `smoke-image-refresh-interval` SHALL set the longest time a smoke image is used before it is refreshed against the current managed tree. It uses the duration format of `materialize-base-check-interval` and defaults to seven days. It SHALL apply to the native smoke image and to the prefix image's refresh layer. An invalid value SHALL be a configuration error. The materialize image SHALL NOT use it.
+
+#### Scenario: Default interval
+
+- **WHEN** the config file has no `smoke-image-refresh-interval` and the native smoke image was built eight days ago
+- **THEN** the next command that needs the native smoke image builds a new one
+
+#### Scenario: Invalid interval
+
+- **WHEN** the config file sets `smoke-image-refresh-interval = "soon"`
+- **THEN** the program reports a configuration error and exits with status `1`

@@ -6,6 +6,7 @@
 module Smoke.Definitions
   ( smokeDefinitions,
     lookupSmokeDef,
+    definitionErrors,
     craftAppDef,
     craftApps,
   )
@@ -29,6 +30,7 @@ import Smoke.Check
     allOf,
     argv,
     check,
+    definitionError,
     exitsWith,
     filesExist,
     firstLineIs,
@@ -48,6 +50,14 @@ import Update.Types (PackageKey (..), mkPackageKey)
 
 lookupSmokeDef :: PackageKey -> Maybe SmokeDef
 lookupSmokeDef = (`Map.lookup` smokeDefinitions)
+
+-- | Invalid definitions, named by package; checked before any smoke work.
+definitionErrors :: [Text]
+definitionErrors =
+  [ k <> ": " <> err
+  | (PackageKey k, d) <- Map.toList smokeDefinitions,
+    Just err <- [definitionError d]
+  ]
 
 smokeDefinitions :: Map PackageKey SmokeDef
 smokeDefinitions =
@@ -90,10 +100,11 @@ smokeDefinitions =
           }
       ),
       ( PackageKey "dev-util/grok-bot-bin",
-        (smokeDef (filesExist ["/usr/bin/grok-bot", "/opt/Grok Bot/grok-bot"]) []) {sdPackageUse = pulseaudioUse}
+        smokeDef (filesExist ["/usr/bin/grok-bot", "/opt/Grok Bot/grok-bot"]) []
+          `withUse` (pulseaudioUse <> gtkStackUse <> xdgUtilsUse)
       ),
       (PackageKey "dev-util/kiro-cli-bin", smokeDef (versionCheck "kiro-cli" ["--version"]) []),
-      (PackageKey "dev-util/kiro-ide-bin", (smokeDef (exactFirstLine "kiro" "{PV}") []) {sdPackageUse = pulseaudioUse}),
+      (PackageKey "dev-util/kiro-ide-bin", smokeDef (exactFirstLine "kiro" "{PV}") [] `withUse` (pulseaudioUse <> gtkStackUse)),
       (PackageKey "net-analyzer/witen-warden-bin", wardenDef)
     ]
       <> [(mkPackageKey cat name, craftAppDef name) | (cat, name) <- craftApps]
@@ -138,16 +149,35 @@ craftApps =
 pulseaudioUse :: [Text]
 pulseaudioUse = ["media-libs/libpulse X", "media-plugins/alsa-plugins pulseaudio"]
 
+-- | Flags of the GTK stack behind @libsecret@'s secret service and Electron
+-- apps. Native resolves these from Gentoo's binary packages, which carry
+-- them; the prefix builds from source on a profile that does not.
+gtkStackUse :: [Text]
+gtkStackUse =
+  [ "app-crypt/gcr:0 gtk",
+    "x11-libs/cairo X",
+    "media-libs/libglvnd X",
+    "media-libs/freetype harfbuzz"
+  ]
+
+-- | @xdg-utils@ builds its manual pages with @xmlto[text]@. Native installs
+-- @xdg-utils@ as a binary package and never needs it; the prefix does.
+xdgUtilsUse :: [Text]
+xdgUtilsUse = ["app-text/xmlto text"]
+
+-- | Append @package.use@ lines to a definition.
+withUse :: SmokeDef -> [Text] -> SmokeDef
+withUse d uses = d {sdPackageUse = sdPackageUse d <> uses}
+
 -- | @\<name\> --version@ and @\<name\>-cli --version@, offline, no display.
--- The apps' default @USE=X@ needs @libxkbcommon[X]@.
+-- The apps' default @USE=X@ needs @libxkbcommon[X]@, and their @xdg-utils@
+-- dependency needs 'xdgUtilsUse' in prefix.
 craftAppDef :: Text -> SmokeDef
 craftAppDef name =
-  ( smokeDef
-      (versionCheck name ["--version"])
-      [(versionCheck (name <> "-cli") ["--version"]) {ckName = "cli-version"}]
-  )
-    { sdPackageUse = ["x11-libs/libxkbcommon X"]
-    }
+  smokeDef
+    (versionCheck name ["--version"])
+    [(versionCheck (name <> "-cli") ["--version"]) {ckName = "cli-version"}]
+    `withUse` ("x11-libs/libxkbcommon X" : xdgUtilsUse)
 
 badgerDef :: SmokeDef
 badgerDef =
@@ -236,6 +266,7 @@ cargoOutdatedDef =
               (allOf [exitsWith 0, outputContains "libc"])
           ]
     ]
+    `withUse` gtkStackUse
 
 -- | Version, help, and a local cache check. The cache check compiles one C
 -- file twice and builds a @--lib@ crate twice through @RUSTC_WRAPPER@ (a
@@ -304,6 +335,7 @@ cargoUpdateDef =
     [ check "help" (step (const (argv ["cargo", "install-update", "--help"])) (exitsWith 0)) [],
       check "config-help" (step (const (argv ["cargo", "install-update-config", "--help"])) (exitsWith 0)) []
     ]
+    `withUse` gtkStackUse
 
 caddyAnalyzerDef :: SmokeDef
 caddyAnalyzerDef =
@@ -437,7 +469,7 @@ autolithDef =
           (step (const (argv ["bash", "-c", dispatch, "autolith-smoke", name])) (allOf expectations))
           []
     dispatch =
-      "for check in /usr/lib*/autolith/libexec/installed-check; do "
+      "for check in \"${EPREFIX}\"/usr/lib*/autolith/libexec/installed-check; do "
         <> "if test -x \"$check\"; then exec \"$check\" "
         <> "\"$@\"; fi; done; echo 'Autolith installed-check is missing' >&2; exit 1"
 

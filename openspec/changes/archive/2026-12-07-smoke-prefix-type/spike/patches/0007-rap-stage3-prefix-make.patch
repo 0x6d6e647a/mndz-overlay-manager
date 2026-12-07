@@ -1,0 +1,16 @@
+--- a/scripts/bootstrap-prefix.sh	2026-12-02 03:46:51.679651017 -0800
++++ b/scripts/bootstrap-prefix.sh	2026-12-02 03:46:51.691980576 -0800
+@@ -2699,8 +2699,13 @@
+ 	TIME_T_32_BIT_OK=yes \
+ 	pre_emerge_pkgs "" "sys-apps/grep" || return 1
+ 
++	# make must come from the Prefix before @system: package builds run
++	# it with Prefix libs in LD_LIBRARY_PATH/LD_PRELOAD (e.g. perl's
++	# libperl.so -> libcrypt.so.2), which a host-linked stage1 make
++	# cannot load on hosts lacking those sonames
+ 	pkgs=(
+ 		sys-apps/coreutils
++		dev-build/make
+ 		sys-apps/file
+ 		virtual/os-headers
+ 		sys-devel/gettext

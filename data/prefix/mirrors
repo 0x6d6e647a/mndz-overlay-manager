@@ -1,0 +1,10 @@
+# Archive mirrors for the frozen CentOS 7.9.2009 and EPEL 7 repositories.
+# <family> <arches> <baseurl>; ${repo} is the repository name and $basearch
+# is expanded by yum. Every mirror of a family is listed for each repository.
+centos x86_64 https://archive.kernel.org/centos-vault/7.9.2009/${repo}/$basearch/
+centos x86_64 https://vault.centos.org/7.9.2009/${repo}/$basearch/
+centos x86_64 https://mirror.nsc.liu.se/centos-store/7.9.2009/${repo}/$basearch/
+centos aarch64,ppc64le https://vault.centos.org/altarch/7.9.2009/${repo}/$basearch/
+centos aarch64,ppc64le https://mirror.nsc.liu.se/centos-store/altarch/7.9.2009/${repo}/$basearch/
+epel * https://archive.fedoraproject.org/pub/archive/epel/7/$basearch/
+epel * https://dl.fedoraproject.org/pub/archive/epel/7/$basearch/

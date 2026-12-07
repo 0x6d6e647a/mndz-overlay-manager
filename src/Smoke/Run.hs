@@ -21,6 +21,8 @@ module Smoke.Run
     ItemOutcome (..),
     runItem,
     runSmoke,
+    expandTypes,
+    typedAtom,
     resultLine,
     summaryLines,
 
@@ -44,11 +46,12 @@ import Data.Ord (Down (..))
 import Data.Text (Text)
 import Data.Text qualified as T
 import Metrics.Core (Metrics, Outcome (..), withSpan)
-import Overlay.Types (Ebuild (..))
-import Smoke.Check (SmokeDef)
+import Overlay.Types (Ebuild (..), ebuildAtom)
+import Smoke.Check (PrefixSupport (..), SmokeDef (..))
 import Smoke.CompileCache (CacheUse, reportLine, reportWarning)
 import Smoke.Container (RunOutcome (..), RunResult (..), renderFailStage, runLogDir)
-import Smoke.Plan (PlannedItem (..), SmokeRun (..), itemAtom, itemEbuild)
+import Smoke.Plan (PlannedItem (..), SmokeRun (..), itemEbuild, runLabel)
+import Smoke.Type (SmokeType (..), smokeTypeLabel)
 import System.Directory
   ( createDirectoryIfMissing,
     doesDirectoryExist,
@@ -74,17 +77,19 @@ missingDefinitions lookupDef keys = [k | k <- keys, Nothing <- [lookupDef k]]
 data SmokeOps = SmokeOps
   { -- | Remove leftover containers and snapshots of dead commands.
     soSweep :: IO (),
-    soEnsureImage :: IO (Either Text ()),
+    -- | Build or reuse the image of one smoke type.
+    soEnsureImage :: SmokeType -> IO (Either Text ()),
     -- | Snapshot the tree, run the continuation with it, and remove it.
     soWithSnapshot :: forall a. IO a -> IO (Either Text a),
     -- | Release the shared tree lock (called once the snapshot exists).
     soReleaseTree :: IO (),
-    soProbe :: IO (Either Text ()),
+    -- | Sandbox probe in one smoke type's image.
+    soProbe :: SmokeType -> IO (Either Text ()),
     -- | Clean, reset, and prepare the compile cache; decides whether the
     -- runs use it (never fails the command).
     soPrepareCache :: IO CacheUse,
     -- | One run in a fresh container, logs under the given directory.
-    soRun :: (Text -> IO ()) -> CacheUse -> SmokeRun -> SmokeDef -> FilePath -> IO RunOutcome,
+    soRun :: (Text -> IO ()) -> CacheUse -> SmokeType -> SmokeRun -> SmokeDef -> FilePath -> IO RunOutcome,
     -- | Write one result line to stdout.
     soEmit :: Text -> IO (),
     -- | Report a failed run with its log path.
@@ -110,59 +115,76 @@ data SmokeSummary = SmokeSummary
   }
   deriving (Eq, Show)
 
--- | Open a session: sweep, image, snapshot, tree release, probe, and cache
--- preparation, then run the continuation with the prepared cache use. The
--- snapshot is removed when the continuation returns or throws. 'Left' is a
--- failure before the continuation ran.
-withSmokeSession :: SmokeOps -> (CacheUse -> IO a) -> IO (Either Text a)
-withSmokeSession ops k = do
+-- | Open a session for the selected smoke types: sweep, each type's image,
+-- snapshot, tree release, each type's probe, and cache preparation, then run
+-- the continuation with the prepared cache use. The snapshot is removed when
+-- the continuation returns or throws. 'Left' is a failure before the
+-- continuation ran.
+withSmokeSession :: [SmokeType] -> SmokeOps -> (CacheUse -> IO a) -> IO (Either Text a)
+withSmokeSession types ops k = do
   soSweep ops
-  image <- soEnsureImage ops
+  image <- firstFailure (soEnsureImage ops) types
   case image of
     Left err -> pure (Left err)
     Right () -> do
       result <- soWithSnapshot ops $ do
         soReleaseTree ops
-        probe <- soProbe ops
+        probe <- firstFailure (soProbe ops) types
         case probe of
           Left err -> pure (Left err)
           Right () -> Right <$> (soPrepareCache ops >>= k)
       pure (join result)
+  where
+    firstFailure step = \case
+      [] -> pure (Right ())
+      t : rest -> step t >>= either (pure . Left) (const (firstFailure step rest))
 
--- | Perform one planned item in an open session, logging its compile cache
--- report. A run's logs go under @logsDir@.
-runItem :: SmokeOps -> (PackageKey -> SmokeDef) -> FilePath -> CacheUse -> PlannedItem -> IO ItemOutcome
+-- | Perform one planned item of one smoke type in an open session, logging
+-- its compile cache report. A run's logs go under @logsDir@.
+runItem :: SmokeOps -> (PackageKey -> SmokeDef) -> FilePath -> CacheUse -> SmokeType -> PlannedItem -> IO ItemOutcome
 runItem = runItemWithStage (\_ -> pure ())
 
 runItemWithStage ::
-  (Text -> IO ()) -> SmokeOps -> (PackageKey -> SmokeDef) -> FilePath -> CacheUse -> PlannedItem -> IO ItemOutcome
-runItemWithStage progress ops defFor logsDir cache item = case item of
+  (Text -> IO ()) -> SmokeOps -> (PackageKey -> SmokeDef) -> FilePath -> CacheUse -> SmokeType -> PlannedItem -> IO ItemOutcome
+runItemWithStage progress ops defFor logsDir cache ty item = case item of
   PlannedSkip _ reason -> pure (Skipped reason)
   PlannedFail _ reason -> pure (Failed "plan" reason Nothing)
+  PlannedRun run
+    | Prefix <- ty,
+      PrefixUnsupported reason <- sdPrefix (defFor (srKey run)) ->
+        pure (Skipped ("prefix unsupported: " <> reason))
   PlannedRun run -> do
-    r <- soRun ops progress cache run (defFor (srKey run)) (runLogDir logsDir run)
+    r <- soRun ops progress cache ty run (defFor (srKey run)) (runLogDir logsDir ty run)
     forM_ (roCache r) $ \report -> do
-      soLogInfo ops (itemAtom item <> ": " <> reportLine report)
+      soLogInfo ops (typedAtom ty item <> ": " <> reportLine report)
       forM_ (reportWarning report) (soLogWarning ops)
     pure $ case roResult r of
       RunPass -> Passed
       RunFail stage why file -> Failed (renderFailStage stage) why (Just file)
 
+-- | Each planned item once per selected type, in plan order, with the types
+-- of one item adjacent and in the given order (native before prefix).
+expandTypes :: [SmokeType] -> [PlannedItem] -> [(SmokeType, PlannedItem)]
+expandTypes types items = [(ty, item) | item <- items, ty <- types]
+
 -- | The pipeline from the sweep to the last run. 'Left' is a hard failure
--- before the first run. @logsDir@ is this command's log directory.
+-- before the first run. @logsDir@ is this command's log directory. Every
+-- planned item runs once per selected type; a failed run of one type does
+-- not stop the run of the other.
 runSmoke ::
   Metrics ->
   Int ->
+  [SmokeType] ->
   SmokeOps ->
   SmokeProgress ->
   (PackageKey -> SmokeDef) ->
   FilePath ->
   [PlannedItem] ->
   IO (Either Text SmokeSummary)
-runSmoke metrics jobs ops progress defFor logsDir items =
-  withSpan metrics "steps" [] $ withSmokeSession ops $ \cache -> do
+runSmoke metrics jobs types ops progress defFor logsDir planned =
+  withSpan metrics "steps" [] $ withSmokeSession types ops $ \cache -> do
     createDirectoryIfMissing True logsDir
-    let groups = groupBy ((==) `on` (key . snd)) (zip [1 ..] items)
+    let groups = groupBy ((==) `on` (key . snd . snd)) (zip [1 ..] items)
         runGroup = mapM (execute cache)
     results <- concat <$> if jobs == 1 then mapM runGroup groups else mapConcurrentlyN metrics jobs runGroup groups
     pure
@@ -172,28 +194,30 @@ runSmoke metrics jobs ops progress defFor logsDir items =
           ssSkipped = length [() | Skipped _ <- results]
         }
   where
+    items = expandTypes types planned
     key item = let eb = itemEbuild item in (ebuildCategory eb, ebuildPackage eb)
     total = length items
-    execute cache (i, item) = do
-      let identity = (itemAtom item, i)
+    execute cache (i, (ty, item)) = do
+      let atom = typedAtom ty item
+          identity = (atom, i)
       smokeStarted progress identity
       outcome <- instrumentStepTransitions metrics noopStepHandle $ \steps -> do
-        shStatus steps ("[" <> tshow i <> "/" <> tshow total <> "] " <> itemAtom item)
+        shStatus steps ("[" <> tshow i <> "/" <> tshow total <> "] " <> atom)
         let stage name = do
-              shStatus steps (itemAtom item <> ": " <> name)
+              shStatus steps (atom <> ": " <> name)
               smokeStage progress identity name
-        result <- runItemWithStage stage ops defFor logsDir cache item
+        result <- runItemWithStage stage ops defFor logsDir cache ty item
         shFinish steps $ case result of
           Passed -> OutcomeOk
           Skipped _ -> OutcomeSkip
           Failed {} -> OutcomeFail
         pure result
       smokeFinished progress identity outcome
-      soEmit ops (resultLine item outcome)
+      soEmit ops (resultLine ty item outcome)
       case outcome of
         Failed _ why mFile ->
           soLogFailure ops $
-            itemAtom item
+            atom
               <> ": "
               <> why
               <> maybe "" (\f -> " (log: " <> T.pack f <> ")") mFile
@@ -208,10 +232,23 @@ data ItemOutcome
     Failed Text Text (Maybe FilePath)
   deriving (Eq, Show)
 
--- | @\<atom\> [(\<lane\>)]: pass@, @: skip: \<reason\>@, or @: fail: \<stage\>@.
-resultLine :: PlannedItem -> ItemOutcome -> Text
-resultLine item outcome =
-  itemAtom item <> ": " <> case outcome of
+-- | @\<atom\> [\<type\>]@ followed by the lane label in parentheses when
+-- the run has one.
+typedAtom :: SmokeType -> PlannedItem -> Text
+typedAtom ty item =
+  ebuildAtom (itemEbuild item)
+    <> " ["
+    <> smokeTypeLabel ty
+    <> "]"
+    <> case item of
+      PlannedRun run -> maybe "" (" " <>) (runLabel run)
+      _ -> ""
+
+-- | @\<atom\> [\<type\>] [(\<lane\>)]: pass@, @: skip: \<reason\>@, or
+-- @: fail: \<stage\>@.
+resultLine :: SmokeType -> PlannedItem -> ItemOutcome -> Text
+resultLine ty item outcome =
+  typedAtom ty item <> ": " <> case outcome of
     Passed -> "pass"
     Skipped reason -> "skip: " <> reason
     Failed stage _ _ -> "fail: " <> stage

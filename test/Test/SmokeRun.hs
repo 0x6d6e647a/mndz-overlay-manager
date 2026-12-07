@@ -20,7 +20,7 @@ import Data.Time (addUTCTime, getCurrentTime)
 import Metrics.Core (noopMetrics)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (parseEbuildVersion)
-import Smoke.Check (SmokeDef)
+import Smoke.Check (SmokeDef, prefixUnsupported)
 import Smoke.CompileCache (CacheReport (..), CacheUse (..), TrimCheck (..))
 import Smoke.Container (FailStage (..), RunOutcome (..), RunResult (..), runLogDir)
 import Smoke.Definitions (lookupSmokeDef, smokeDefinitions)
@@ -30,16 +30,19 @@ import Smoke.Run
     SmokeOps (..),
     SmokeProgress (..),
     SmokeSummary (..),
+    expandTypes,
     keptRunLogs,
     missingDefinitions,
     noopSmokeProgress,
     pruneRunLogs,
+    resultLine,
     runItem,
     runSmoke,
     summaryLines,
     uncommittedPackages,
     withSmokeSession,
   )
+import Smoke.Type (SmokeType (..), smokeTypeLabel)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, setModificationTime)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
@@ -58,6 +61,11 @@ tests =
   testGroup
     "SmokeRun"
     [ testCase "mixed results: lines, summary, failure exit, continuation" testMixed,
+      testCase "two lanes, two types: native before prefix per lane" testTwoTypesOrder,
+      testCase "native failure does not suppress the prefix run" testNativeFailureKeepsPrefix,
+      testCase "skips and planning failures repeat per type" testSkipsPerType,
+      testCase "result line labels the smoke type" testLabels,
+      testCase "prefix-unsupported skips without a container" testPrefixUnsupported,
       testCase "parallel packages preserve per-package PV and lane order" testParallelPackages,
       testCase "tree lock is released before the first run" testLockRelease,
       testCase "compile cache report is logged, stdout unchanged" testCacheReportLogged,
@@ -99,23 +107,29 @@ fakeOps :: Trace -> (SmokeRun -> IO RunResult) -> SmokeOps
 fakeOps t runOne =
   SmokeOps
     { soSweep = note t "sweep",
-      soEnsureImage = note t "image" >> pure (Right ()),
+      soEnsureImage = \ty -> note t ("image " <> smokeTypeLabel ty) >> pure (Right ()),
       soWithSnapshot = \k -> do
         note t "snapshot"
         r <- k
         note t "snapshot removed"
         pure (Right r),
       soReleaseTree = note t "release",
-      soProbe = note t "probe" >> pure (Right ()),
+      soProbe = \ty -> note t ("probe " <> smokeTypeLabel ty) >> pure (Right ()),
       soPrepareCache = note t "compile cache" >> pure CacheOff,
-      soRun = \_ _ run _ _ -> do
-        note t ("run " <> ebuildVersion (srEbuild run))
+      soRun = \_ _ ty run _ _ -> do
+        note t ("run " <> ebuildVersion (srEbuild run) <> runSuffix ty)
         (`RunOutcome` Nothing) <$> runOne run,
       soEmit = \l -> modifyIORef' (tLines t) (++ [l]),
       soLogFailure = \e -> modifyIORef' (tErrors t) (++ [e]),
       soLogWarning = \e -> modifyIORef' (tErrors t) (++ ["warning: " <> e]),
       soLogInfo = \e -> modifyIORef' (tErrors t) (++ ["info: " <> e])
     }
+
+-- | Native runs keep the bare event; prefix runs are marked.
+runSuffix :: SmokeType -> Text
+runSuffix = \case
+  Native -> ""
+  Prefix -> " prefix"
 
 defFor :: PackageKey -> SmokeDef
 defFor k = case lookupSmokeDef k of
@@ -129,14 +143,14 @@ testMixed = withSystemTempDirectory "om-smoke-mixed" $ \tmp -> do
         ("beads", Just _) | "1.3.4" == ebuildVersion (srEbuild run), isPlain run -> RunFail FailBuild "Fetch failed" "/logs/beads/build.log"
         _ -> RunPass
       isPlain run = fmap capTier (srCap run) == Just Plain
-  got <- runSmoke noopMetrics 1 (fakeOps t runOne) noopSmokeProgress defFor (tmp </> "r1") items
+  got <- runSmoke noopMetrics 1 [Native] (fakeOps t runOne) noopSmokeProgress defFor (tmp </> "r1") items
   outLines <- readIORef (tLines t)
   assertEq
     "lines"
-    [ "dev-lang/deno-bin-2.9.8: pass",
-      "dev-util/beads-1.3.4 (dev-lang/go amd64): fail: build",
-      "dev-util/beads-1.3.4 (dev-lang/go ~amd64): pass",
-      "dev-util/kiro-cli-bin-3.3.0: skip: KEYWORDS has neither amd64 nor ~amd64"
+    [ "dev-lang/deno-bin-2.9.8 [native]: pass",
+      "dev-util/beads-1.3.4 [native] (dev-lang/go amd64): fail: build",
+      "dev-util/beads-1.3.4 [native] (dev-lang/go ~amd64): pass",
+      "dev-util/kiro-cli-bin-3.3.0 [native]: skip: KEYWORDS has neither amd64 nor ~amd64"
     ]
     outLines
   assertEq "summary" (Right (SmokeSummary 2 1 1)) got
@@ -184,7 +198,7 @@ testParallelPackages = withSystemTempDirectory "om-smoke-parallel" $ \tmp -> do
       ceilings = Map.singleton RuntimeGo (HostCeilings (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion "1.27.4")))
       ops =
         (fakeOps t (const (pure RunPass)))
-          { soRun = \stage _ run _ logDir -> do
+          { soRun = \stage _ _ run _ logDir -> do
               createDirectoryIfMissing True logDir
               let logFile = logDir </> "build.log"
                   pv = ebuildVersion (srEbuild run)
@@ -211,12 +225,12 @@ testParallelPackages = withSystemTempDirectory "om-smoke-parallel" $ \tmp -> do
           <> [ PlannedSkip (eb "dev-util" "skip" "1") "full skip reason",
                PlannedFail (eb "dev-util" "fail" "1") "full plan failure reason"
              ]
-  result <- timeout 5000000 (runSmoke noopMetrics 2 ops progress defFor tmp planned)
+  result <- timeout 5000000 (runSmoke noopMetrics 2 [Native] ops progress defFor tmp planned)
   assertEq "both packages ran concurrently" (Just (Right (SmokeSummary 3 2 1))) result
   active <- T.pack <$> readIORef overlap
-  assertTrue "second item has its own stage and lane" ("beads-1.3.4 (dev-lang/go amd64) building" `T.isInfixOf` active)
+  assertTrue "second item has its own stage and lane" ("beads-1.3.4 [native] (dev-lang/go amd64) building" `T.isInfixOf` active)
   -- The group aligns its key column, so the shorter key is padded before its stage.
-  assertTrue "first item still shows its stage" (any (\row -> "deno-bin-2.9.8 " `T.isInfixOf` row && " installing dependencies" `T.isInfixOf` row) (T.lines active))
+  assertTrue "first item still shows its stage" (any (\row -> "deno-bin-2.9.8 [native]" `T.isInfixOf` row && " installing dependencies" `T.isInfixOf` row) (T.lines active))
   finished <- T.pack <$> frame
   assertTrue "every terminal item counted once" ("Smoke items 6/6" `T.isInfixOf` finished)
   assertTrue "planned skip retained" ("full skip reason" `T.isInfixOf` finished)
@@ -237,7 +251,7 @@ testParallelPackages = withSystemTempDirectory "om-smoke-parallel" $ \tmp -> do
     "failed run is attributed to the later PV and its log"
     (any (\err -> "beads-1.3.5" `T.isInfixOf` err && "build.log" `T.isInfixOf` err) errors)
   forM_ [run | PlannedRun run <- planned] $ \run ->
-    assertTrue "each run has its own log" =<< doesFileExist (runLogDir tmp run </> "build.log")
+    assertTrue "each run has its own log" =<< doesFileExist (runLogDir tmp Native run </> "build.log")
 
 testCacheReportLogged :: IO ()
 testCacheReportLogged = withSystemTempDirectory "om-smoke-report" $ \tmp -> do
@@ -249,24 +263,24 @@ testCacheReportLogged = withSystemTempDirectory "om-smoke-report" $ \tmp -> do
       ops =
         (fakeOps t (\_ -> pure RunPass))
           { soPrepareCache = pure (CacheOn 1024),
-            soRun = \_ cache run _ _ -> do
+            soRun = \_ cache _ run _ _ -> do
               modifyIORef' used (++ [cache])
               pure (RunOutcome RunPass (Just (report run)))
           }
-  _ <- runSmoke noopMetrics 1 ops noopSmokeProgress defFor (tmp </> "r1") items
+  _ <- runSmoke noopMetrics 1 [Native] ops noopSmokeProgress defFor (tmp </> "r1") items
   outLines <- readIORef (tLines t)
   assertEq
     "stdout result lines unchanged"
-    [ "dev-lang/deno-bin-2.9.8: pass",
-      "dev-util/beads-1.3.4 (dev-lang/go amd64): pass",
-      "dev-util/beads-1.3.4 (dev-lang/go ~amd64): pass",
-      "dev-util/kiro-cli-bin-3.3.0: skip: KEYWORDS has neither amd64 nor ~amd64"
+    [ "dev-lang/deno-bin-2.9.8 [native]: pass",
+      "dev-util/beads-1.3.4 [native] (dev-lang/go amd64): pass",
+      "dev-util/beads-1.3.4 [native] (dev-lang/go ~amd64): pass",
+      "dev-util/kiro-cli-bin-3.3.0 [native]: skip: KEYWORDS has neither amd64 nor ~amd64"
     ]
     outLines
   logs <- readIORef (tErrors t)
   assertTrue
     "report names atom and lane"
-    ( "info: dev-util/beads-1.3.4 (dev-lang/go amd64): compile cache: ccache 3 hits, 4 misses; rust 7/1; go cache +12 entries; go trim check fail (go1.27.3)"
+    ( "info: dev-util/beads-1.3.4 [native] (dev-lang/go amd64): compile cache: ccache 3 hits, 4 misses; rust 7/1; go cache +12 entries; go trim check fail (go1.27.3)"
         `elem` logs
     )
   assertEq "one report per run" 3 (length (filter ("info: " `T.isPrefixOf`) logs))
@@ -284,7 +298,7 @@ testLockRelease =
     let ops =
           (fakeOps t (\_ -> pure RunPass))
             { soReleaseTree = note t "release" >> releaseFileLock shared,
-              soRun = \_ _ run _ _ -> do
+              soRun = \_ _ _ run _ _ -> do
                 note t ("run " <> ebuildVersion (srEbuild run))
                 -- Blocking with a limit: a process forked by a parallel test
                 -- holds the released lock's description until it execs.
@@ -293,11 +307,11 @@ testLockRelease =
                 mapM_ releaseFileLock ex
                 pure (RunOutcome RunPass Nothing)
             }
-    _ <- runSmoke noopMetrics 1 ops noopSmokeProgress defFor (tmp </> "logs") items
+    _ <- runSmoke noopMetrics 1 [Native] ops noopSmokeProgress defFor (tmp </> "logs") items
     events <- readIORef (tEvents t)
     assertEq
       "order"
-      ["sweep", "image", "snapshot", "release", "probe", "compile cache", "run 2.9.8", "run 1.3.4", "run 1.3.4", "snapshot removed"]
+      ["sweep", "image native", "snapshot", "release", "probe native", "compile cache", "run 2.9.8", "run 1.3.4", "run 1.3.4", "snapshot removed"]
       events
     seen <- readIORef exclusiveSeen
     assertTrue "a second resolver can take the exclusive lock during runs" (not (null seen) && and seen)
@@ -305,8 +319,8 @@ testLockRelease =
 testProbeFails :: IO ()
 testProbeFails = do
   t <- newTrace
-  let ops = (fakeOps t (\_ -> pure RunPass)) {soProbe = pure (Left "sandboxes cannot be enforced")}
-  got <- runSmoke noopMetrics 1 ops noopSmokeProgress defFor "/logs/r1" items
+  let ops = (fakeOps t (\_ -> pure RunPass)) {soProbe = \_ -> pure (Left "sandboxes cannot be enforced")}
+  got <- runSmoke noopMetrics 1 [Native] ops noopSmokeProgress defFor "/logs/r1" items
   assertEq "hard failure" (Left "sandboxes cannot be enforced") got
   events <- readIORef (tEvents t)
   assertTrue "no run" (not (any ("run " `T.isPrefixOf`) events))
@@ -319,9 +333,9 @@ testSessionExecutor = withSystemTempDirectory "om-smoke-session" $ \tmp -> do
         | isJust (srCap run) = pure (RunFail FailBuild "Fetch failed" "/logs/beads/build.log")
         | otherwise = pure RunPass
       runs = [i | i@(PlannedRun _) <- items]
-  got <- withSmokeSession (fakeOps t runOne) $ \cache -> do
+  got <- withSmokeSession [Native] (fakeOps t runOne) $ \cache -> do
     note t "session open"
-    mapM (runItem (fakeOps t runOne) defFor tmp cache) (take 2 runs)
+    mapM (runItem (fakeOps t runOne) defFor tmp cache Native) (take 2 runs)
   assertEq
     "outcomes"
     (Right [Passed, Failed "build" "Fetch failed" (Just "/logs/beads/build.log")])
@@ -329,7 +343,7 @@ testSessionExecutor = withSystemTempDirectory "om-smoke-session" $ \tmp -> do
   events <- readIORef (tEvents t)
   assertEq
     "one session around both runs"
-    ["sweep", "image", "snapshot", "release", "probe", "compile cache", "session open", "run 2.9.8", "run 1.3.4", "snapshot removed"]
+    ["sweep", "image native", "snapshot", "release", "probe native", "compile cache", "session open", "run 2.9.8", "run 1.3.4", "snapshot removed"]
     events
   outLines <- readIORef (tLines t)
   assertEq "the executor prints no result line" [] outLines
@@ -379,3 +393,87 @@ testUncommitted =
     write "dev-util/c/files/new.patch" "x\n"
     got <- uncommittedPackages productionCommandRunner repo (map (PackageKey . ("dev-util/" <>)) ["a", "b", "c", "d"])
     assertEq "modified, staged, untracked" (map (PackageKey . ("dev-util/" <>)) ["a", "b", "c"]) got
+
+-- | beads-1.3.4 serves two ceilings: four runs, each lane's native run
+-- before its prefix run, both images and probes before the first run.
+testTwoTypesOrder :: IO ()
+testTwoTypesOrder = withSystemTempDirectory "om-smoke-types" $ \tmp -> do
+  t <- newTrace
+  let beadsOnly = [i | i <- items, case i of PlannedRun r -> ebuildPackage (srEbuild r) == "beads"; _ -> False]
+  got <- runSmoke noopMetrics 1 [Native, Prefix] (fakeOps t (\_ -> pure RunPass)) noopSmokeProgress defFor tmp beadsOnly
+  assertEq "summary" (Right (SmokeSummary 4 0 0)) got
+  events <- readIORef (tEvents t)
+  assertEq
+    "order"
+    ["sweep", "image native", "image prefix", "snapshot", "release", "probe native", "probe prefix", "compile cache", "run 1.3.4", "run 1.3.4 prefix", "run 1.3.4", "run 1.3.4 prefix", "snapshot removed"]
+    events
+  outLines <- readIORef (tLines t)
+  assertEq
+    "lines"
+    [ "dev-util/beads-1.3.4 [native] (dev-lang/go amd64): pass",
+      "dev-util/beads-1.3.4 [prefix] (dev-lang/go amd64): pass",
+      "dev-util/beads-1.3.4 [native] (dev-lang/go ~amd64): pass",
+      "dev-util/beads-1.3.4 [prefix] (dev-lang/go ~amd64): pass"
+    ]
+    outLines
+  assertEq
+    "expansion pairs each item with both types"
+    [(ty, i) | i <- beadsOnly, ty <- [Native, Prefix]]
+    (expandTypes [Native, Prefix] beadsOnly)
+
+testNativeFailureKeepsPrefix :: IO ()
+testNativeFailureKeepsPrefix = withSystemTempDirectory "om-smoke-native-fail" $ \tmp -> do
+  t <- newTrace
+  let deno = [i | i@(PlannedRun r) <- items, ebuildPackage (srEbuild r) == "deno-bin"]
+      ops =
+        (fakeOps t (\_ -> pure RunPass))
+          { soRun = \_ _ ty run _ _ -> do
+              note t ("run " <> ebuildVersion (srEbuild run) <> runSuffix ty)
+              pure . (`RunOutcome` Nothing) $ case ty of
+                Native -> RunFail FailBuild "boom" "/logs/build.log"
+                Prefix -> RunPass
+          }
+  got <- runSmoke noopMetrics 1 [Native, Prefix] ops noopSmokeProgress defFor tmp deno
+  assertEq "one fail one pass" (Right (SmokeSummary 1 1 0)) got
+  outLines <- readIORef (tLines t)
+  assertEq
+    "both lines"
+    ["dev-lang/deno-bin-2.9.8 [native]: fail: build", "dev-lang/deno-bin-2.9.8 [prefix]: pass"]
+    outLines
+
+testSkipsPerType :: IO ()
+testSkipsPerType = withSystemTempDirectory "om-smoke-skip-types" $ \tmp -> do
+  t <- newTrace
+  let planned = [PlannedSkip (eb "dev-util" "kiro-cli-bin" "3.3.0") "KEYWORDS has neither amd64 nor ~amd64", PlannedFail (eb "dev-util" "beads" "1.0.0") "no ceiling"]
+  got <- runSmoke noopMetrics 1 [Native, Prefix] (fakeOps t (\_ -> pure RunPass)) noopSmokeProgress defFor tmp planned
+  assertEq "summary" (Right (SmokeSummary 0 2 2)) got
+  outLines <- readIORef (tLines t)
+  assertEq
+    "skip and plan failure per type"
+    [ "dev-util/kiro-cli-bin-3.3.0 [native]: skip: KEYWORDS has neither amd64 nor ~amd64",
+      "dev-util/kiro-cli-bin-3.3.0 [prefix]: skip: KEYWORDS has neither amd64 nor ~amd64",
+      "dev-util/beads-1.0.0 [native]: fail: plan",
+      "dev-util/beads-1.0.0 [prefix]: fail: plan"
+    ]
+    outLines
+
+testLabels :: IO ()
+testLabels = do
+  let qlot = PlannedRun (SmokeRun (mkPackageKey "dev-lisp" "qlot") (eb "dev-lisp" "qlot" "1.8.4") (parseEbuildVersion "1.8.4") "amd64" Nothing Nothing)
+  assertEq "failed check named" "dev-lisp/qlot-1.8.4 [prefix]: fail: check version" (resultLine Prefix qlot (Failed "check version" "x" Nothing))
+  assertEq "single type label" "dev-lisp/qlot-1.8.4 [native]: pass" (resultLine Native qlot Passed)
+
+testPrefixUnsupported :: IO ()
+testPrefixUnsupported = withSystemTempDirectory "om-smoke-unsupported" $ \tmp -> do
+  t <- newTrace
+  let deno = [i | i@(PlannedRun r) <- items, ebuildPackage (srEbuild r) == "deno-bin"]
+      unsupported k = prefixUnsupported "hardcodes /opt" (defFor k)
+  got <- runSmoke noopMetrics 1 [Native, Prefix] (fakeOps t (\_ -> pure RunPass)) noopSmokeProgress unsupported tmp deno
+  assertEq "native pass, prefix skip" (Right (SmokeSummary 1 0 1)) got
+  outLines <- readIORef (tLines t)
+  assertEq
+    "lines"
+    ["dev-lang/deno-bin-2.9.8 [native]: pass", "dev-lang/deno-bin-2.9.8 [prefix]: skip: prefix unsupported: hardcodes /opt"]
+    outLines
+  events <- readIORef (tEvents t)
+  assertEq "only the native run used a container" ["run 2.9.8"] (filter ("run " `T.isPrefixOf`) events)

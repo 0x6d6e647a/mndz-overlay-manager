@@ -1,0 +1,5 @@
+# Platform manifest digests of the official centos:7 image (frozen), from
+# Docker Hub's manifest list for library/centos:7. <uname -m> <digest>
+x86_64 sha256:dead07b4d8ed7e29e98de0f4504d87e8880d4347859d839686a31da35a3b532f
+aarch64 sha256:73f11afcbb50d8bc70eab9f0850b3fa30e61a419bc48cf426e63527d14a8373b
+ppc64le sha256:b98bfc4a7094a98ed52d49f9558bb15a4cee9854f182d30085d459d4a55d2e03

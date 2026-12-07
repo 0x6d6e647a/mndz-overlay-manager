@@ -53,6 +53,15 @@ build-type:         Simple
 -- Extra doc files to be distributed with the package, such as a CHANGELOG or a README.
 extra-doc-files:    CHANGELOG.md
 
+-- Prefix bootstrap pins, patches, and mirrors, embedded at compile time.
+extra-source-files:
+    data/prefix/bootstrap.pin
+    data/prefix/ccache.pin
+    data/prefix/centos7.digests
+    data/prefix/mirrors
+    data/prefix/RPM-GPG-KEY-EPEL-7
+    data/prefix/patches/*.patch
+
 common warnings
     ghc-options:
         -Wall
@@ -97,9 +106,13 @@ library
       , Smoke.Image
       , Smoke.Plan
       , Smoke.Preflight
+      , Smoke.Prefix.Data
+      , Smoke.Prefix.Image
+      , Smoke.Prefix.Recipe
       , Smoke.Recipe
       , Smoke.Run
       , Smoke.Tree
+      , Smoke.Type
       , Update.Apply
       , Update.Apply.Errors
       , Update.Apply.TestSupport
@@ -170,6 +183,7 @@ library
         Build.GitRev
       , Paths_mndz_overlay_manager
       , Portage.MakeOpts
+      , Smoke.Prefix.Embed
       , Update.Adequacy
       , Update.AtomClosure
       , Update.Apply.Commit
@@ -337,6 +351,7 @@ test-suite mndz-overlay-manager-test
         Test.SmokeDefinitions
         Test.SmokeImage
         Test.SmokePlan
+        Test.SmokePrefix
         Test.SmokeRun
         Test.Ssh
         Test.Support

@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# Bump the pinned gentoo/prefix bootstrap-prefix.sh used by the prefix smoke image.
+#
+# Usage (from anywhere):
+#   scripts/bump-prefix-bootstrap [--check-patches] [--drop-cache] [COMMIT]
+#
+# COMMIT is a gentoo/prefix commit (full or abbreviated); without it the newest
+# upstream commit touching scripts/bootstrap-prefix.sh is used.
+#
+# Steps:
+#   1. fetch scripts/bootstrap-prefix.sh at COMMIT and compute its sha256;
+#   2. report each local patch (data/prefix/patches, in order) as "applies",
+#      "already merged" (it reverse-applies), or "conflicts";
+#   3. rewrite data/prefix/bootstrap.pin (commit and sha256);
+#   4. run a validation bootstrap in a throwaway centos:7 container, with the
+#      static ccache and a persistent compile cache volume (caches on);
+#   5. verify the prefix: a C++ hello world, its interpreter under EPREFIX, the
+#      prefix glibc version, and the installed package count;
+#   6. print the stage timings and remove the container and its work volume.
+#
+# --check-patches stops after step 2 (no pin rewrite, no Docker): the dry mode.
+# --drop-cache removes the persistent compile cache volume at the end.
+#
+# A conflicting patch stops the bump before the pin is rewritten. An "already
+# merged" patch must be deleted from data/prefix/patches in the same change.
+# Each bump is its own OpenSpec change; see CONTRIBUTING.md.
+#
+# Requires: curl, sha256sum, patch, python3 (commit lookup), docker (steps 4-6).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DATA="${ROOT}/data/prefix"
+PIN="${DATA}/bootstrap.pin"
+CACHE_VOLUME="mndz-prefix-bump-ccache"
+EPREFIX=/home/prefix/gentoo
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+ts() { date -u +%FT%TZ; }
+
+check_only=0
+drop_cache=0
+commit=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check-patches) check_only=1 ;;
+    --drop-cache) drop_cache=1 ;;
+    -h | --help)
+      sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed -e '$d' -e 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    -*) die "unknown option $1" ;;
+    *)
+      [[ -z ${commit} ]] || die "only one COMMIT"
+      commit=$1
+      ;;
+  esac
+  shift
+done
+
+pin_field() { sed -n "s/^$1=//p" "$2"; }
+url_template=$(pin_field url "${PIN}")
+[[ -n ${url_template} ]] || die "${PIN} has no url"
+
+if [[ -z ${commit} ]]; then
+  commit=$(curl -fsSL "https://api.github.com/repos/gentoo/prefix/commits?path=scripts/bootstrap-prefix.sh&per_page=1" |
+    python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["sha"])') || die "could not look up the newest upstream commit"
+elif [[ ${#commit} -lt 40 ]]; then
+  commit=$(curl -fsSL "https://api.github.com/repos/gentoo/prefix/commits/${commit}" |
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])') || die "unknown commit ${commit}"
+fi
+[[ ${commit} =~ ^[0-9a-f]{40}$ ]] || die "not a full commit: ${commit}"
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/mndz-prefix-bump.XXXXXX")
+trap 'rm -rf "${work}"' EXIT
+mkdir -p "${work}/tree/scripts"
+script="${work}/tree/scripts/bootstrap-prefix.sh"
+curl -fsSL -o "${script}" "${url_template//\{commit\}/${commit}}" || die "could not fetch bootstrap-prefix.sh at ${commit}"
+sha=$(sha256sum "${script}" | cut -d' ' -f1)
+echo "upstream: ${commit} sha256 ${sha}"
+echo "pinned:   $(pin_field commit "${PIN}") sha256 $(pin_field sha256 "${PIN}")"
+
+# Each patch is checked against the script with the earlier patches applied.
+conflicts=0
+for p in "${DATA}"/patches/*.patch; do
+  name=${p##*/}
+  if patch -d "${work}/tree" -p1 --dry-run --no-backup-if-mismatch -s <"${p}" >/dev/null 2>&1; then
+    patch -d "${work}/tree" -p1 --no-backup-if-mismatch -s <"${p}" >/dev/null
+    echo "  ${name}: applies"
+  elif patch -d "${work}/tree" -p1 -R --dry-run --no-backup-if-mismatch -s <"${p}" >/dev/null 2>&1; then
+    echo "  ${name}: already merged"
+  else
+    echo "  ${name}: conflicts"
+    conflicts=$((conflicts + 1))
+  fi
+done
+echo "patched sha256: $(sha256sum "${script}" | cut -d' ' -f1)"
+[[ ${conflicts} -eq 0 ]] || die "${conflicts} patch(es) conflict; refresh them against ${commit} before bumping"
+[[ ${check_only} -eq 0 ]] || exit 0
+
+command -v docker >/dev/null || die "docker is needed for the validation bootstrap"
+tmp_pin="${PIN}.tmp"
+sed -e "s/^commit=.*/commit=${commit}/" -e "s/^sha256=.*/sha256=${sha}/" "${PIN}" >"${tmp_pin}"
+mv "${tmp_pin}" "${PIN}"
+echo "rewrote ${PIN#"${ROOT}/"}"
+
+# Validation bootstrap: the pinned base, the program's mirrors and ccache pin.
+uname_m=$(uname -m)
+digest=$(awk -v a="${uname_m}" '$1 == a { print $2 }' "${DATA}/centos7.digests")
+[[ -n ${digest} ]] || die "no centos:7 digest for ${uname_m}"
+ccache_version=$(pin_field version "${DATA}/ccache.pin")
+ccache_sha=$(pin_field sha256 "${DATA}/ccache.pin")
+ccache_url=$(pin_field url "${DATA}/ccache.pin")
+ccache_url=${ccache_url//\{version\}/${ccache_version}}
+{
+  for repo in os updates extras epel; do
+    family=centos
+    sub=${repo}
+    key=RPM-GPG-KEY-CentOS-7
+    if [[ ${repo} == epel ]]; then
+      family=epel
+      sub=""
+      key=RPM-GPG-KEY-EPEL-7
+    fi
+    echo "[mndz-${repo}]"
+    echo "name=${repo}"
+    first=1
+    while read -r fam arches url; do
+      [[ ${fam} == "${family}" ]] || continue
+      [[ ${arches} == "*" || ",${arches}," == *",${uname_m},"* ]] || continue
+      url=${url//\$\{repo\}/${sub}}
+      if [[ ${first} -eq 1 ]]; then echo "baseurl=${url}"; else echo "        ${url}"; fi
+      first=0
+    done < <(grep -v '^#' "${DATA}/mirrors")
+    echo "gpgcheck=1"
+    echo "gpgkey=file:///etc/pki/rpm-gpg/${key}"
+    echo
+  done
+} >"${work}/mndz-prefix.repo"
+cp "${DATA}/RPM-GPG-KEY-EPEL-7" "${work}/"
+cp "${script}" "${work}/bootstrap-prefix.sh"
+
+name="mndz-prefix-bump-$$"
+volume="${name}-work"
+cleanup() {
+  docker rm -f "${name}" >/dev/null 2>&1 || true
+  docker volume rm "${volume}" >/dev/null 2>&1 || true
+  [[ ${drop_cache} -eq 0 ]] || docker volume rm "${CACHE_VOLUME}" >/dev/null 2>&1 || true
+  rm -rf "${work}"
+}
+trap cleanup EXIT
+docker volume create "${CACHE_VOLUME}" >/dev/null
+docker run -d --name "${name}" --label mndz.overlay-manager.bump=1 \
+  -v "${volume}:/home" -v "${CACHE_VOLUME}:/ccache" -v "${work}:/in:ro" \
+  "centos:7@${digest}" sleep infinity >/dev/null
+inside() { docker exec "${name}" bash -c "$1"; }
+
+echo "[$(ts)] host setup"
+inside "set -e
+  rm -f /etc/yum.repos.d/*.repo
+  cp /in/mndz-prefix.repo /etc/yum.repos.d/ && cp /in/RPM-GPG-KEY-EPEL-7 /etc/pki/rpm-gpg/
+  yum -y -q install gcc gcc-c++ make patch which file diffutils bzip2 xz tar wget curl perl findutils procps-ng glibc-static >/dev/null
+  curl -fsSL -o /tmp/ccache.tar.xz '${ccache_url}'
+  echo '${ccache_sha}  /tmp/ccache.tar.xz' | sha256sum -c - >/dev/null
+  mkdir -p /tmp/cc && tar -xJf /tmp/ccache.tar.xz -C /tmp/cc
+  cd /tmp/cc/ccache-${ccache_version} && ./configure -q --with-bundled-zlib LDFLAGS=-static >/dev/null && make -s -j\$(nproc) >/dev/null 2>&1
+  install -D -m 0755 ccache /opt/ccache/bin/ccache
+  file /opt/ccache/bin/ccache | grep -q 'statically linked'
+  for c in gcc g++ c++; do
+    mv /usr/bin/\$c /usr/bin/\$c.real
+    printf '#!/bin/sh\nexec /opt/ccache/bin/ccache /usr/bin/%s.real \"\$@\"\n' \$c > /usr/bin/\$c && chmod 755 /usr/bin/\$c
+  done
+  useradd -m prefix
+  cpu=\$(uname -m | sed s/ppc64le/powerpc64le/)
+  for root in ${EPREFIX}/stage2-\${cpu}-rap-linux-centos7 ${EPREFIX}; do
+    mkdir -p \$root/usr/lib/ccache/bin
+    for c in gcc g++ cc c++; do ln -s /opt/ccache/bin/ccache \$root/usr/lib/ccache/bin/\$c; done
+  done
+  chown -R prefix: /home/prefix && chown prefix: /ccache
+  install -o prefix -m 0755 /in/bootstrap-prefix.sh /home/prefix/bootstrap-prefix.sh"
+start=$(date +%s)
+echo "[$(ts)] bootstrap start (several hours)"
+if ! inside "su - prefix -c 'export FEATURES=ccache CCACHE_DIR=/ccache CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=4G CCACHE_UMASK=002 && cd ~ && USE_CPU_CORES=\$(nproc) ./bootstrap-prefix.sh ${EPREFIX} noninteractive' >/home/bootstrap.log 2>&1"; then
+  inside "tail -n 60 /home/bootstrap.log" || true
+  die "the validation bootstrap failed"
+fi
+echo "[$(ts)] bootstrap finished"
+
+echo "stage timings:"
+for stage in 1 2 3; do
+  at=$(inside "stat -c %Y ${EPREFIX}/.stage${stage}-finished" 2>/dev/null || echo "")
+  if [[ -n ${at} ]]; then
+    printf '  stage %s finished after %dh%02dm\n' "${stage}" $(((at - start) / 3600)) $((((at - start) % 3600) / 60))
+  fi
+done
+total=$(($(date +%s) - start))
+printf '  total %dh%02dm\n' $((total / 3600)) $(((total % 3600) / 60))
+
+echo "verify:"
+inside "su - prefix -c '
+  export PATH=${EPREFIX}/usr/bin:${EPREFIX}/bin:${EPREFIX}/usr/sbin:${EPREFIX}/sbin
+  cd /tmp && printf \"#include <iostream>\\n#include <gnu/libc-version.h>\\nint main(){std::cout<<\\\"hello from prefix, glibc \\\"<<gnu_get_libc_version()<<std::endl;}\\n\" > t.cc
+  g++ -O2 t.cc -o t && ./t
+  readelf -l t | grep -q \"interpreter: ${EPREFIX}/\" && echo \"interpreter under EPREFIX\"
+'" || die "the prefix failed verification"
+inside "echo \"glibc: \$(ls ${EPREFIX}/var/db/pkg/sys-libs | grep '^glibc-')\"; echo \"packages: \$(ls -d ${EPREFIX}/var/db/pkg/*/* | wc -l)\""
+echo "ok: ${commit} validated; review the pin and patch changes and open the bump change"

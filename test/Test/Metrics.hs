@@ -148,6 +148,7 @@ import Smoke.Container
     withSmokeContainer,
   )
 import Smoke.Plan (SmokeRun (..))
+import Smoke.Type (SmokeType (..))
 import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory, removeFile)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
@@ -745,7 +746,7 @@ testInvocationFor = do
     Invocation {invRefresh = Just True, invTargets = ["dev-util/foo"], invExcludes = []}
     (invocationFor (Cmd.Update True ["dev-util/foo"] [] False))
   assertEq "eclean has no refresh" Nothing (invRefresh (invocationFor Cmd.Eclean))
-  assertEq "smoke has no refresh" Nothing (invRefresh (invocationFor (Cmd.Smoke [] [] False False)))
+  assertEq "smoke has no refresh" Nothing (invRefresh (invocationFor (Cmd.Smoke [] [] False False [minBound .. maxBound] False)))
 
 -- | The @counts@ event attributes for @args@ on a host with @cpus@ processors
 -- and the given config count settings.
@@ -795,7 +796,7 @@ testCountsEvent = do
           "make_jobs" .= countEntry 16 "default"
         ]
     )
-    (countsFrom 64 (Cmd.Smoke [] [] False False) noCountSettings ["--jobs", "4", "smoke"])
+    (countsFrom 64 (Cmd.Smoke [] [] False False [minBound .. maxBound] False) noCountSettings ["--jobs", "4", "smoke"])
   assertEq
     "gencache records jobs only"
     (object ["jobs" .= countEntry 8 "default"])
@@ -1625,7 +1626,9 @@ smokeCfg timeDir =
       sccJobs = 4,
       sccOverlayNames = ["dev-util/crush"],
       sccCache = CacheOff,
-      sccPriority = defaultEffectivePriority
+      sccPriority = defaultEffectivePriority,
+      sccType = Native,
+      sccPrefixToolchain = ""
     }
 
 smokeRun :: SmokeRun
@@ -2105,7 +2108,7 @@ testCompileCacheCleanup = do
   let plan =
         CleanupPlan
           { cpRemoved = [("dev-util/old", RemovedNotInInventory), ("dev-util/beads", RemovedOverBudget)],
-            cpApply = Apply ["dev-util/old", "dev-util/beads"] [] [] True,
+            cpApply = Apply [(Native, "dev-util/old"), (Native, "dev-util/beads")] [] [] True,
             cpBudget = 300,
             cpSizeBefore = 400,
             cpSizeAfter = 250,
@@ -2131,7 +2134,8 @@ testCompileCacheOptOut =
         prepareCompileCache
           PrepareCfg
             { pcRun = run,
-              pcHelper = HelperCfg "mndz-overlay-manager/smoke:local" "r1" "4242",
+              pcTypes = [Native],
+              pcHelper = HelperCfg "mndz-overlay-manager/smoke:local" 1000 "r1" "4242",
               pcLockPath = tmp </> "compile-cache.lock",
               pcNow = pure 0,
               pcMaxSize = 1,

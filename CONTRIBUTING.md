@@ -277,6 +277,31 @@ Product behavior is specified under OpenSpec:
 - When implementing a change: follow that change’s `tasks.md`; keep artifacts updated if design shifts.
 - **Documentation sync** (`project-docs`): when a change alters the operator CLI/config surface, quality pipeline/bootstrap, or agent process, update the relevant of `README.md` / `CONTRIBUTING.md` / `AGENTS.md` **in the same change**. Policy: `openspec/specs/project-docs/`.
 
+### Bumping the prefix bootstrap pin
+
+The [prefix smoke image](README.md#prefix-smoke-image) runs Gentoo's `bootstrap-prefix.sh` from a pinned upstream commit with local patches. Everything that defines the bootstrap lives under `data/prefix/` and is embedded at compile time:
+
+- `bootstrap.pin`: the upstream commit, the script's sha256, and the raw URL template;
+- `patches/NNNN-*.patch`: the local patch series, applied in order; each patch starts with a header naming the fix and its **root cause**;
+- `ccache.pin`: the static ccache tarball used only while bootstrapping;
+- `centos7.digests`, `mirrors`, `RPM-GPG-KEY-EPEL-7`: the pinned `centos:7` digests and the archive mirrors.
+
+Changing any of them changes the bootstrap identity, so every operator's next prefix ensure re-runs the multi-hour bootstrap. A bump is therefore deliberate, and **each bump is its own OpenSpec change**:
+
+1. Run the patch check (dry mode, no pin rewrite, no Docker) against the target commit, the newest upstream commit by default:
+
+   ```bash
+   scripts/bump-prefix-bootstrap --check-patches            # newest upstream commit
+   scripts/bump-prefix-bootstrap --check-patches f27d934    # a given commit
+   ```
+
+   It reports each patch as `applies`, `already merged` (it reverse-applies: delete the patch in the same change), or `conflicts` (refresh the patch against the new script; a conflict stops the bump).
+2. Review upstream's diff (`git log -p <pinned>..<target> -- scripts/bootstrap-prefix.sh` in a gentoo/prefix clone) against each patch's stated root cause: whether upstream fixed the cause, moved it, or made a patch wrong while it still applies. Record the outcome per patch in the change's design.
+3. Run the harness without `--check-patches`. It rewrites `bootstrap.pin`, runs one validation bootstrap in a throwaway `centos:7` container with the static ccache and a persistent compile cache volume (`mndz-prefix-bump-ccache`; `--drop-cache` removes it afterwards), then verifies the prefix (C++ hello world, program interpreter under `EPREFIX`, glibc version, package count), prints the stage timings, and removes the container. The validation run and its verification must pass; record the timings in the change.
+4. Update the test fixtures (`test/fixtures/prefix/bootstrap-prefix-<commit>.sh`) and the pinned hashes the tests assert, then pass `just check`.
+
+The stale-pin warning operators see (see the README) only reports that upstream moved on; it never bumps anything.
+
 ### Project layout (short)
 
 ```
@@ -288,6 +313,8 @@ justfile             contributor recipes (just 1.55+)
 scripts/with-flavor  Cabal flavor flags and build directories
 scripts/install-dev-tools
 scripts/coverage     HPC coverage entrypoint (coverage-dev by default)
+scripts/bump-prefix-bootstrap  prefix bootstrap pin bump harness
+data/prefix/         prefix bootstrap pin, patches, mirrors (embedded at compile time)
 coverage/            generated reports (gitignored)
 .config/hk.pkl       hook configuration
 .config/weeder.toml  weeder roots

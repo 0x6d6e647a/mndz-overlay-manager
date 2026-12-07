@@ -3,6 +3,7 @@
 -- | Unit coverage for the per-package smoke definitions with a fake exec.
 module Test.SmokeDefinitions (tests) where
 
+import Control.Monad (forM_)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
@@ -16,11 +17,13 @@ import Smoke.Check
     CheckResult (..),
     Command (..),
     Outcome (..),
+    PrefixSupport (..),
     SmokeDef (..),
+    Step (..),
     failedCheckNames,
     runChecks,
   )
-import Smoke.Definitions (craftApps, smokeDefinitions)
+import Smoke.Definitions (craftApps, definitionErrors, smokeDefinitions)
 import Test.Assert (assertEq, assertTrue)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
@@ -47,6 +50,13 @@ tests =
           "networked"
           [PackageKey "dev-util/cargo-outdated"]
           [k | (k, d) <- Map.toList smokeDefinitions, any ckNetwork (sdChecks d)],
+      testCase "every prefix-unsupported declaration has a reason" $ do
+        assertEq "no invalid definitions" [] definitionErrors
+        assertEq
+          "unsupported without a reason"
+          []
+          [k | (k, d) <- Map.toList smokeDefinitions, PrefixUnsupported r <- [sdPrefix d], T.null (T.strip r)],
+      testCase "shell snippets resolve absolute paths through EPREFIX" testEprefixAudit,
       testCase "craft app: both commands run offline" testCraftApp,
       testCase "qlot: status 255 is accepted" testQlot,
       testCase "cargo-outdated: network check expects libc" testCargoOutdated,
@@ -69,7 +79,7 @@ def k = case Map.lookup (PackageKey k) smokeDefinitions of
   Nothing -> error ("no definition for " <> T.unpack k)
 
 ctxFor :: Text -> Text -> CheckCtx
-ctxFor k pv = CheckCtx {ccKey = PackageKey k, ccVersion = parseEbuildVersion pv, ccPv = pv}
+ctxFor k pv = CheckCtx {ccKey = PackageKey k, ccVersion = parseEbuildVersion pv, ccPv = pv, ccEprefix = ""}
 
 -- | Run a definition against a fake exec; returns results, commands with
 -- limits, and network events.
@@ -222,6 +232,13 @@ testUseAndGroups = do
   assertTrue "craft apps" (all (\(c, n) -> "x11-libs/libxkbcommon X" `elem` uses (c <> "/" <> n)) craftApps)
   assertTrue "grok-bot pulseaudio" ("media-plugins/alsa-plugins pulseaudio" `elem` uses "dev-util/grok-bot-bin")
   assertTrue "kiro-ide pulseaudio" ("media-libs/libpulse X" `elem` uses "dev-util/kiro-ide-bin")
+  -- Flags the prefix needs when it builds from source what native takes
+  -- from Gentoo's binary packages.
+  assertTrue "craft apps xmlto" (all (\(c, n) -> "app-text/xmlto text" `elem` uses (c <> "/" <> n)) craftApps)
+  let gtkStack = ["app-crypt/gcr:0 gtk", "x11-libs/cairo X", "media-libs/libglvnd X", "media-libs/freetype harfbuzz"]
+  forM_ ["dev-util/cargo-outdated", "dev-util/cargo-update", "dev-util/grok-bot-bin", "dev-util/kiro-ide-bin"] $ \k ->
+    assertTrue (T.unpack k <> " GTK stack") (all (`elem` uses k) gtkStack)
+  assertTrue "grok-bot xmlto" ("app-text/xmlto text" `elem` uses "dev-util/grok-bot-bin")
   assertEq "autolith" ["dev-lisp/sbcl source"] (uses "dev-util/autolith")
   assertTrue "claude-code CPU flags" (any ("cpu_flags_x86_avx2" `T.isInfixOf`) (uses "dev-util/claude-agent-acp"))
   assertEq "warden group" ["witen-warden"] (sdCheckGroups (def "net-analyzer/witen-warden-bin"))
@@ -299,3 +316,39 @@ testSccacheMiss = do
   assertEq "server stop runs on a pass" 1 (length (stops cmds''))
   (rs3, _, _) <- runDef "dev-util/sccache" "0.20.1" (sccacheRespond "no statistics here\n")
   assertEq "missing hit lines fail" ["cache"] (failedCheckNames rs3)
+
+-- | Absolute paths in shell text are not resolved by the prefix run, so they
+-- must go through @$EPREFIX@ (empty natively). Paths of the container's own
+-- system, the check user's home, and scratch locations are allowed.
+testEprefixAudit :: IO ()
+testEprefixAudit = do
+  assertEq "detects a system path" ["/usr/lib*/autolith/libexec/installed-check"] (unresolvedPaths "for check in /usr/lib*/autolith/libexec/installed-check; do")
+  assertEq "accepts EPREFIX" [] (unresolvedPaths "for check in \"${EPREFIX}\"/usr/lib*/x; do ls $EPREFIX/opt/y")
+  assertEq "accepts the check user's home and scratch" [] (unresolvedPaths "cd /home/smoke/usr/x && ls /tmp/a /dev/null")
+  assertEq
+    "unresolved absolute paths in shell snippets"
+    []
+    [ (k, ckName c, path)
+    | (PackageKey k, d) <- Map.toList smokeDefinitions,
+      c <- NE.toList (sdChecks d),
+      s <- NE.toList (ckSteps c),
+      script <- shellText (cmdArgv (stCommand s (ctxFor k "1.0.0"))),
+      path <- unresolvedPaths script
+    ]
+  where
+    shellText = \case
+      prog : "-c" : script : _ | prog `elem` ["sh", "bash"] -> [script]
+      _ -> []
+
+-- | Absolute system paths in shell text that are not under @$EPREFIX@.
+unresolvedPaths :: Text -> [Text]
+unresolvedPaths script =
+  [ T.takeWhile (\ch -> ch /= ' ' && ch /= '"' && ch /= '\'' && ch /= ';') rest
+  | (before, rest) <- T.breakOnAll "/" script,
+    any (`T.isPrefixOf` rest) systemRoots,
+    not (any (`T.isSuffixOf` before) ["${EPREFIX}", "$EPREFIX", "${EPREFIX}\"", "$EPREFIX\""]),
+    -- A path inside a longer path (/home/smoke/usr/...) is not a root.
+    T.null before || T.last before `elem` (" \t\n\"'=:(" :: String)
+  ]
+  where
+    systemRoots = ["/usr/", "/opt/", "/etc/", "/lib", "/bin/", "/sbin/", "/var/lib/"]

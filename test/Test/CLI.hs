@@ -101,6 +101,7 @@ import Overlay.Version
     parseEbuildVersion,
     prettyVersion,
   )
+import Smoke.Type (SmokeType (..))
 import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..), exitFailure)
@@ -999,22 +1000,48 @@ testParserSmoke = do
         _ -> do
           hPutStrLn stderr ("expected help for " <> unwords args)
           exitFailure
-  assertEq "no targets" (Just (CLI.Smoke [] [] False False)) (cmdOf ["smoke"])
+  let both = [Native, Prefix]
+  assertEq "no targets" (Just (CLI.Smoke [] [] False False both False)) (cmdOf ["smoke"])
   assertEq
     "compile cache flags"
-    (Just (CLI.Smoke ["crush"] [] True True))
+    (Just (CLI.Smoke ["crush"] [] True True both False))
     (cmdOf ["smoke", "--no-compile-cache", "--reset-compile-cache", "crush"])
   assertEq
     "targets and exclude"
-    (Just (CLI.Smoke ["crush", "deno-bin"] ["dev-util/codex", "dev-util/hk"] False False))
+    (Just (CLI.Smoke ["crush", "deno-bin"] ["dev-util/codex", "dev-util/hk"] False False both False))
     (cmdOf ["smoke", "crush", "deno-bin", "--exclude", "dev-util/codex dev-util/hk"])
+  assertEq "type native" (Just [Native]) (CLI.smokeTypes <$> cmdOf ["smoke", "--type", "native"])
+  assertEq "type prefix" (Just [Prefix]) (CLI.smokeTypes <$> cmdOf ["smoke", "--type", "prefix"])
+  assertEq "type all" (Just both) (CLI.smokeTypes <$> cmdOf ["smoke", "--type", "all"])
+  assertEq "invalid type" Nothing (cmdOf ["smoke", "--type", "chroot"])
+  assertEq
+    "type and reset with a target"
+    (Just (CLI.Smoke ["crush"] [] False False [Prefix] True))
+    (cmdOf ["smoke", "--type", "prefix", "--reset-prefix-image", "crush"])
+  let pure' args = fst <$> getParseResult (V.parseOptionsPure args)
+      pureFailure args = case V.parseOptionsPure args of
+        Failure failure -> Just (renderFailure failure "mndz-overlay-manager")
+        _ -> Nothing
+  assertEq "reset with all" (Just True) (fmap CLI.smokeResetPrefixImage . optCommand =<< pure' ["smoke", "--reset-prefix-image"])
+  case pureFailure ["smoke", "--type", "native", "--reset-prefix-image"] of
+    Just (msg, code) -> do
+      assertEq "native reset exits 1" (ExitFailure 1) code
+      assertTrue "native reset names the flag" ("--reset-prefix-image" `isInfixOf` msg)
+    Nothing -> do
+      hPutStrLn stderr "expected --type native --reset-prefix-image to fail"
+      exitFailure
+  case pureFailure ["smoke", "--type", "chroot"] of
+    Just (_, code) -> assertEq "invalid type exits 1" (ExitFailure 1) code
+    Nothing -> do
+      hPutStrLn stderr "expected --type chroot to fail"
+      exitFailure
   assertEq "refresh rejected" Nothing (cmdOf ["smoke", "--refresh"])
   assertEq "jobs is global" (Just (Just 8)) (optJobs <$> getParseResult (parse ["--jobs", "8", "smoke", "crush"]))
   (msg, code) <- helpOf ["smoke", "--help"]
   assertEq "smoke help exits 0 without config" ExitSuccess code
   mapM_
     (\needle -> assertTrue ("smoke help mentions " <> needle) (needle `isInfixOf` unwords (words msg)))
-    ["PACKAGE...", "test all discovered packages", "--exclude", "whitespace-separated", "--jobs", "build", "--make-jobs", "sequentially", "fresh", "containerd image store", "accepted before the subcommand", "--no-compile-cache", "--reset-compile-cache", "mndz-smoke-compile-cache"]
+    ["PACKAGE...", "test all discovered packages", "--exclude", "whitespace-separated", "--jobs", "build", "--make-jobs", "sequentially", "fresh", "containerd image store", "accepted before the subcommand", "--no-compile-cache", "--reset-compile-cache", "mndz-smoke-compile-cache", "--type native|prefix|all", "default: all", "Gentoo stage3", "Gentoo Prefix on CentOS 7", "several hours", "--reset-prefix-image", "fresh prefix bootstrap"]
   assertTrue "smoke help has no --refresh" (not ("--refresh" `isInfixOf` msg))
   (topMsg, topCode) <- helpOf ["--help"]
   assertEq "top help exits 0" ExitSuccess topCode
@@ -1041,7 +1068,7 @@ testParserUpdateGate = do
   let flat = unwords (words msg)
   mapM_
     (\needle -> assertTrue ("update help mentions " <> needle) (needle `isInfixOf` flat))
-    ["smoke-tested", "before anything about it is published or committed", "overlay is pushed", "--no-compile-cache", "without the per-package compile cache"]
+    ["smoke-tested", "before anything about it is published or committed", "overlay is pushed", "--no-compile-cache", "without the per-package compile cache", "both smoke types, native and prefix"]
 
 -- | Top-level and @eclean --help@ catalog manager distfiles surfaces.
 testHelpCatalogDistfiles :: IO ()

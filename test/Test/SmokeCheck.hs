@@ -17,9 +17,13 @@ import Smoke.Check
     CheckResult (..),
     Command (..),
     Outcome (..),
+    PrefixSupport (..),
+    SmokeDef (..),
+    Step (..),
     allOf,
     argv,
     check,
+    definitionError,
     exitsWith,
     failedCheckNames,
     filesExist,
@@ -29,8 +33,12 @@ import Smoke.Check
     outputContains,
     outputContainsPv,
     outputLacks,
+    prefixUnsupported,
+    resolveCommand,
+    resolvePath,
     runChecks,
     shell,
+    smokeDef,
     step,
     timeoutAfter,
     versionCheck,
@@ -45,6 +53,15 @@ tests =
   testGroup
     "SmokeCheck"
     [ testGroup
+        "prefix paths"
+        [ testCase "absolute program resolves under EPREFIX" testResolveArgv0,
+          testCase "EPREFIX is exported, other env kept" testResolveEnv,
+          testCase "native commands are unchanged" testResolveNative,
+          testCase "files resolve under EPREFIX" testResolveFiles,
+          testCase "the interpreter runs resolved commands" testResolveInterpreter,
+          testCase "prefix-unsupported needs a reason" testPrefixUnsupportedReason
+        ],
+      testGroup
         "combinators"
         [ testCase "exitsWith" $ do
             assertEq "pass" (Right ()) (exitsWith 0 ctx134 (out 0 ""))
@@ -100,7 +117,7 @@ tests =
     ]
 
 ctxFor :: Text -> CheckCtx
-ctxFor pv = CheckCtx {ccKey = mkPackageKey "dev-util" "beads", ccVersion = parseEbuildVersion pv, ccPv = pv}
+ctxFor pv = CheckCtx {ccKey = mkPackageKey "dev-util" "beads", ccVersion = parseEbuildVersion pv, ccPv = pv, ccEprefix = ""}
 
 ctx134, ctx104 :: CheckCtx
 ctx134 = ctxFor "1.3.4"
@@ -219,3 +236,50 @@ testStdinEnv = do
   (rs, cmds) <- runCapture (c :| []) (\_ -> out 0 "missing helper /var/tmp/portage/autolith/bin")
   assertEq "fails on portage path" ["start"] (failedCheckNames rs)
   assertEq "env passed" [[("HOME", "/home/smoke")]] (map cmdEnv cmds)
+
+prefixCtx :: CheckCtx
+prefixCtx = (ctxFor "1.3.4") {ccEprefix = "/home/prefix/gentoo"}
+
+testResolveArgv0 :: IO ()
+testResolveArgv0 = do
+  assertEq "absolute" ["/home/prefix/gentoo/usr/bin/codex-as-mcp", "--help"] (cmdArgv (resolveCommand prefixCtx (argv ["/usr/bin/codex-as-mcp", "--help"])))
+  assertEq "program name from PATH" ["crush", "--version"] (cmdArgv (resolveCommand prefixCtx (argv ["crush", "--version"])))
+  assertEq "only argv[0]" ["sh", "-c", "ls /usr/bin"] (cmdArgv (resolveCommand prefixCtx (shell "ls /usr/bin")))
+
+testResolveEnv :: IO ()
+testResolveEnv = do
+  let cmd = (shell "echo \"$EPREFIX\"") {cmdEnv = [("HOME", "/home/smoke"), ("EPREFIX", "stale")]}
+  assertEq "exported once" [("EPREFIX", "/home/prefix/gentoo"), ("HOME", "/home/smoke")] (cmdEnv (resolveCommand prefixCtx cmd))
+
+testResolveNative :: IO ()
+testResolveNative = do
+  let cmd = (argv ["/usr/bin/codex-as-mcp"]) {cmdEnv = [("HOME", "/home/smoke")]}
+  assertEq "unchanged" cmd (resolveCommand (ctxFor "1.3.4") cmd)
+  assertEq "path unchanged" "/usr/share/x" (resolvePath (ctxFor "1.3.4") "/usr/share/x")
+
+testResolveFiles :: IO ()
+testResolveFiles = do
+  let c = filesExist ["/usr/share/craft-fonts/fonts", "relative/path"]
+      stepCmd = case ckSteps c of
+        s :| _ -> stCommand s prefixCtx
+  assertEq "paths" ["/home/prefix/gentoo/usr/share/craft-fonts/fonts", "relative/path"] (drop 4 (cmdArgv stepCmd))
+
+testResolveInterpreter :: IO ()
+testResolveInterpreter = do
+  seen <- newIORef []
+  let cio =
+        CheckIO
+          { cioExec = \_ cmd -> modifyIORef' seen (++ [cmd]) >> pure (Outcome 0 "" ""),
+            cioNetwork = \_ -> pure (Right ())
+          }
+  _ <- runChecks cio prefixCtx (helpCheck "/usr/bin/codex-as-mcp" :| [])
+  cmds <- readIORef seen
+  assertEq "resolved before exec" [["/home/prefix/gentoo/usr/bin/codex-as-mcp", "--help"]] (map cmdArgv cmds)
+  assertTrue "EPREFIX exported" (all (elem ("EPREFIX", "/home/prefix/gentoo") . cmdEnv) cmds)
+
+testPrefixUnsupportedReason :: IO ()
+testPrefixUnsupportedReason = do
+  let base = smokeDef (helpCheck "x") []
+  assertEq "default supported" PrefixSupported (sdPrefix base)
+  assertEq "with a reason" Nothing (definitionError (prefixUnsupported "hardcodes /opt" base))
+  assertTrue "empty reason rejected" (isJust (definitionError (prefixUnsupported "  " base)))

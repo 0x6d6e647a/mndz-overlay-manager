@@ -10,15 +10,18 @@ module Smoke.Preflight
     checkDockerVersion,
     checkImageStore,
     smokePreflight,
+    gatePrerequisites,
   )
 where
 
+import Control.Monad (void)
 import Data.Text (Text)
 import Data.Text qualified as T
 import System.Exit (ExitCode (..))
 import Text.Read (readMaybe)
 import Update.Git (isGitWorkTree)
 import Update.Materialize.ImageLayout (DockerInfoFacts (..), parseDockerInfoJson)
+import Update.Materialize.Recipe (lookupRecipeArch)
 import Update.Preflight (checkToolsOnPath)
 import Update.Process
   ( CommandRunner,
@@ -27,6 +30,20 @@ import Update.Process
     ProcessRequest (..),
     ProcessResult (..),
   )
+
+-- | The smoke prerequisites @update@ checks when work exists, before any
+-- mutation, in order: valid smoke definitions, the host preflight
+-- (@preflight@), a stage3 flavor for the host, and the prefix type's
+-- architecture support (@prefixArch@, the prefix image's check).
+gatePrerequisites :: String -> [Text] -> Either Text () -> Either Text a -> Either Text ()
+gatePrerequisites uname definitionErrors preflight prefixArch
+  | not (null definitionErrors) = Left ("invalid smoke definitions: " <> T.intercalate "; " definitionErrors)
+  | otherwise = do
+      preflight
+      case lookupRecipeArch uname of
+        Nothing -> Left ("no official gentoo/stage3 OpenRC flavor for host architecture " <> T.pack uname)
+        Just _ -> pure ()
+      void prefixArch
 
 smokeRequiredTools :: [String]
 smokeRequiredTools = ["git", "gpg", "docker"]

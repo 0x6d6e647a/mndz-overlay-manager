@@ -1,0 +1,78 @@
+Change: write and reuse binary packages only in stage 3's final @system
+and @world passes.
+Root cause (local policy, not an upstream bug): upstream enables buildpkg
+for all of stage 3 when STOP_BOOTSTRAP_AFTER=stage3, which would store
+packages built by the stage-2 toolchain. By the final @system pass, stage 3
+has installed the final toolchain, and on a fresh prefix that pass builds
+nearly everything (the @world pass after it is then a no-op).
+mndz-overlay-manager keeps binpkgs per final toolchain
+(glibc-<ver>-gcc<major>) under MNDZ_BINPKG_ROOT; both passes are unchanged
+when MNDZ_BINPKG_ROOT is unset.
+
+--- a/scripts/bootstrap-prefix.sh
++++ b/scripts/bootstrap-prefix.sh
+@@ -2382,9 +2382,10 @@
+ 		fi
+ 	fi
+ 
+-	# build binpkgs for generic cpu if this is our final stop
++	# build binpkgs for generic cpu if this is our final stop; binpkgs
++	# themselves are only built in the final @system and @world passes
++	# below, once the final toolchain is installed
+ 	if [[ ${STOP_BOOTSTRAP_AFTER} == stage3 ]] ; then
+-		export FEATURES="${FEATURES} buildpkg"
+ 		# this only works on x86_64
+ 		if [[ ${CHOST} == x86_64-* ]] ; then
+ 			export CFLAGS="-O2 -pipe -march=x86-64 -mtune=generic"
+@@ -2737,11 +2738,41 @@
+ 		emerge --color n --sync || emerge-webrsync --no-pgp-verify || return 1
+ 	fi
+ 
++	# with MNDZ_BINPKG_ROOT set, the final @system and @world passes write
++	# and reuse binpkgs in a store keyed by the final toolchain
++	# (glibc-<ver>-gcc<major>): everything emerged before them was built by
++	# an earlier stage's toolchain
++	local pkgdir=
++	if [[ -n ${MNDZ_BINPKG_ROOT} ]] ; then
++		local glibcv gccv
++		glibcv=$(cd "${STAGE3_ROOT}"/var/db/pkg/sys-libs 2>/dev/null \
++			&& ls -d glibc-[0-9]* | sed -e 's/^glibc-//' -e 's/-r[0-9]*$//' \
++			| sort -V | tail -n1)
++		gccv=$(cd "${STAGE3_ROOT}"/var/db/pkg/sys-devel 2>/dev/null \
++			&& ls -d gcc-[0-9]* | sed -e 's/^gcc-//' -e 's/[._].*$//' \
++			| sort -n | tail -n1)
++		if [[ -z ${glibcv} || -z ${gccv} ]] ; then
++			eerror "cannot determine the final toolchain for binpkgs"
++			return 1
++		fi
++		pkgdir=${MNDZ_BINPKG_ROOT}/glibc-${glibcv}-gcc${gccv}
++		mkdir -p "${pkgdir}" || return 1
++		einfo "binpkgs for the final @system and @world passes in ${pkgdir}"
++	fi
++	final_emerge() {
++		if [[ -n ${pkgdir} ]] ; then
++			PKGDIR="${pkgdir}" FEATURES="${FEATURES} buildpkg" \
++			emerge --color n -v --usepkg "$@"
++		else
++			emerge --color n -v "$@"
++		fi
++	}
++
+ 	# Portage should figure out itself what it needs to do, if anything.
+ 	local eflags=( "--deep" "--update" "--changed-use" "@system" )
+ 	einfo "running emerge ${eflags[*]}"
+ 	estatus "emerge ${eflags[*]}"
+-	emerge --color n -v "${eflags[@]}" || return 1
++	final_emerge "${eflags[@]}" || return 1
+ 
+ 	# gcc no longer depends on sys-devel/binutils which means it is to
+ 	# be depcleaned at this point, quite strange, but to prevent this
+@@ -2752,7 +2783,7 @@
+ 	eflags=( "--deep" "--changed-use" "@world" )
+ 	einfo "running emerge ${eflags[*]}"
+ 	estatus "emerge ${eflags[*]}"
+-	emerge --color n -v "${eflags[@]}" || return 1
++	final_emerge "${eflags[@]}" || return 1
+ 
+ 	# Remove anything that we don't need (compilers most likely)
+ 	einfo "running emerge --depclean"

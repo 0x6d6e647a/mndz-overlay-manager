@@ -1,0 +1,27 @@
+Fix: link the host dynamic linker into STAGE2_ROOT.
+Root cause: toolchain.eclass prefixifies the dynamic linker to the stage's
+EPREFIX, but stage-2 programs run on the host libc, so their interpreter
+path must resolve to the host's ld.so there.
+
+--- a/scripts/bootstrap-prefix.sh
++++ b/scripts/bootstrap-prefix.sh
+@@ -2230,6 +2230,19 @@
+ 	EOS
+ 	chmod 755 "${STAGE2_ROOT}/usr/local/bin/my"{gcc,g++}
+ 
++	# toolchain.eclass prefixifies the dynamic linker to ${EPREFIX}, but
++	# stage2 runs on the host libc (glibc arrives in stage3), so programs
++	# linked by the stage2 compiler need the host's dynamic linker there
++	if is-rap ; then
++		local dl
++		for dl in /lib64/ld-linux-x86-64.so.2 /lib/ld-linux-aarch64.so.1 \
++			/lib64/ld64.so.2 /lib/ld-linux.so.2 ; do
++			[[ -e ${dl} && ! -e ${STAGE2_ROOT}${dl} ]] || continue
++			mkdir -p "${STAGE2_ROOT}${dl%/*}"
++			ln -s "${dl}" "${STAGE2_ROOT}${dl}"
++		done
++	fi
++
+ 	for pkg in ${compiler_stage1} ; do
+ 		# <glibc-2.5 does not understand .gnu.hash, use
+ 		# --hash-style=both to produce also sysv hash.

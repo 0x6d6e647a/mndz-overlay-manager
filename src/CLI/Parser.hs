@@ -34,6 +34,7 @@ import Process.Priority
     parseIoClass,
     priorityRequest,
   )
+import Smoke.Type (SmokeType (..), parseSmokeTypes)
 import System.Environment (getArgs, getProgName, lookupEnv)
 import System.Exit (ExitCode (..), exitWith)
 import Text.Read (readMaybe)
@@ -76,7 +77,11 @@ data Command
         -- | @--no-compile-cache@.
         smokeNoCompileCache :: Bool,
         -- | @--reset-compile-cache@.
-        smokeResetCompileCache :: Bool
+        smokeResetCompileCache :: Bool,
+        -- | @--type@: selected smoke types, in run order.
+        smokeTypes :: [SmokeType],
+        -- | @--reset-prefix-image@.
+        smokeResetPrefixImage :: Bool
       }
   | Eclean
   | GitHubToken
@@ -429,9 +434,10 @@ updateInfo =
             \packages that need work (outdated non-Go packages and Go packages \
             \with tree-lane gaps). Uses the shared check cache when valid; \
             \--refresh forces live fetch/plan and a Gentoo tree sync. \
-            \Every update is smoke-tested in a clean container (one run per \
-            \lane ceiling, the checks of smoke) before anything about it is \
-            \published or committed; a unit that fails is held under the cache \
+            \Every update is smoke-tested in both smoke types, native and \
+            \prefix, in clean containers (per lane ceiling a native run, then \
+            \a prefix run once it passed, with the checks of smoke) before \
+            \anything about it is published or committed; a unit that fails is held under the cache \
             \and rolled back. Each successful update is committed and the \
             \overlay is pushed to its upstream; the overlay and assets branches \
             \must be in sync with their upstreams first. --no-compile-cache runs \
@@ -488,6 +494,22 @@ smokeParser =
             "Delete the selected packages' compile caches before their runs \
             \(other packages' caches are kept)"
       )
+    <*> option
+      (eitherReader parseSmokeTypes)
+      ( long "type"
+          <> metavar "native|prefix|all"
+          <> value [Native, Prefix]
+          <> showDefaultWith (const "all")
+          <> help
+            "Smoke types to run: native (a current Gentoo stage3 container), \
+            \prefix (a Gentoo Prefix on CentOS 7), or all (both, native first)"
+      )
+    <*> switch
+      ( long "reset-prefix-image"
+          <> help
+            "Force a fresh prefix bootstrap before the first prefix run (takes \
+            \several hours; not allowed with --type native)"
+      )
 
 smokeInfo :: ParserInfo Command
 smokeInfo =
@@ -503,8 +525,16 @@ smokeInfo =
             \(default host CPUs divided by jobs, at least one). PACKAGE may be category/package or an unambiguous package \
             \name. With no PACKAGE arguments, test all discovered packages. \
             \Prints one result line per run and exits 1 when any run fails. \
+            \--type selects the smoke types (default all): native runs in a \
+            \current Gentoo stage3 container, prefix in a Gentoo Prefix on \
+            \CentOS 7, and each run of a version and lane is repeated per \
+            \type, native first, with result lines labelled [native] or \
+            \[prefix]. The first prefix image build bootstraps the prefix and \
+            \can take several hours; --reset-prefix-image forces a fresh \
+            \prefix bootstrap. \
             \Builds reuse the package's compile cache (ccache, Go, configure, \
-            \and Zig results) in the Docker volume mndz-smoke-compile-cache; \
+            \and Zig results) in the Docker volumes mndz-smoke-compile-cache \
+            \and mndz-smoke-prefix-compile-cache; \
             \--no-compile-cache runs without it and --reset-compile-cache \
             \empties it for the selected packages first. \
             \Needs Docker Engine 28.0 or newer with the containerd image store. "
@@ -605,7 +635,7 @@ parserInfo =
 parseOptionsPure :: [String] -> ParserResult (Options, PriorityRequest)
 parseOptionsPure args =
   execParserPure defaultPrefs parserInfo args >>= \opts ->
-    case validateCounts opts >> priorityRequest FromCommandLine (optNice opts) (optIoniceClass opts) (optIoniceLevel opts) of
+    case validateCounts opts >> validateSmoke opts >> priorityRequest FromCommandLine (optNice opts) (optIoniceClass opts) (optIoniceLevel opts) of
       Right request -> pure (opts, request)
       Left err -> Failure (parserFailure defaultPrefs parserInfo (ErrorMsg err) mempty)
 
@@ -644,6 +674,14 @@ validateCounts Options {..} = do
   check "--net-jobs" optNetJobs (applyNetJobs applies)
   check "--make-jobs" optMakeJobs (applyMakeJobs applies)
   check "--xz-threads" optXzThreads (applyXzThreads applies)
+
+-- | @--reset-prefix-image@ needs the prefix type.
+validateSmoke :: Options -> Either String ()
+validateSmoke opts = case optCommand opts of
+  Just Smoke {smokeTypes, smokeResetPrefixImage}
+    | smokeResetPrefixImage && Prefix `notElem` smokeTypes ->
+        Left "--reset-prefix-image requires the prefix type (--type prefix or all)"
+  _ -> pure ()
 
 -- | Which counts a command uses. An option for another count is a usage
 -- error; a config key for one is ignored.

@@ -1,0 +1,19 @@
+Fix: carry 99host (the host PATH) into stage 3's env.d.
+Root cause: after the stage split stage 2 is no longer the final prefix,
+so the baselayout 99host it carries never reaches stage 3 and stage 3 loses
+the host PATH.
+
+--- a/scripts/bootstrap-prefix.sh	2026-12-02 00:56:38.485818453 -0800
++++ b/scripts/bootstrap-prefix.sh	2026-12-02 00:56:38.519975155 -0800
+@@ -2341,6 +2341,11 @@
+ 	cat > "${STAGE3_ROOT}"/etc/env.d/98stage2 <<-EOF
+ 		PATH="${STAGE2_ROOT}/usr/bin:${STAGE1_ROOT}/usr/bin"
+ 	EOF
++	# stage2 no longer is the final Prefix, so the host PATH (99host,
++	# from baselayout) it carries must be brought along explicitly
++	[[ -e ${STAGE3_ROOT}/etc/env.d/99host ]] \
++		|| cp "${STAGE2_ROOT}"/etc/env.d/99host "${STAGE3_ROOT}"/etc/env.d/ \
++		|| return 1
+ 	EPREFIX="${STAGE3_ROOT}" \
+ 	"${STAGE1_ROOT}"/usr/lib/portage/bin/env-update
+ 

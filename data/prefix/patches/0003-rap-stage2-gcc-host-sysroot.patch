@@ -1,0 +1,18 @@
+Fix: build the RAP stage-2 gcc with the host as its sysroot.
+Root cause: stage 2 has no libc headers of its own (glibc arrives in
+stage 3), so a RAP stage-2 gcc without a sysroot cannot find <stdio.h>.
+Refined by 0006.
+
+--- a/scripts/bootstrap-prefix.sh
++++ b/scripts/bootstrap-prefix.sh
+@@ -2236,7 +2236,9 @@
+ 		# GCC apparently drops CPPFLAGS at some point, which makes it
+ 		# not find things like gmp which we just installed, so force it
+ 		# to find our prefix
+-		EXTRA_ECONF="$(rapx --with-linker-hash-style=both) --with-local-prefix=${ROOT}" \
++		# stage2 has no libc headers of its own (glibc arrives in stage3),
++		# so a RAP stage2 compiler must use the host as its sysroot
++		EXTRA_ECONF="$(rapx "--with-linker-hash-style=both --with-sysroot=/ --with-build-sysroot=/") --with-local-prefix=${ROOT}" \
+ 		MYCMAKEARGS="-DCMAKE_USE_SYSTEM_LIBRARY_LIBUV=OFF" \
+ 		GCC_MAKE_TARGET=all \
+ 		OVERRIDE_CFLAGS="${CPPFLAGS} ${OVERRIDE_CFLAGS}" \

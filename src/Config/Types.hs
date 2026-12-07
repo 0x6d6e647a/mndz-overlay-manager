@@ -8,6 +8,7 @@ module Config.Types
     defaultGentooTreeMaxAge,
     defaultMaterializeBaseCheckInterval,
     defaultSmokeCompileCacheMaxSize,
+    defaultSmokeImageRefreshInterval,
     parseByteSizeFor,
     CountSettings (..),
     noCountSettings,
@@ -58,6 +59,10 @@ defaultGentooTreeMaxAge = 6 * 60 * 60
 -- | Default when @materialize-base-check-interval@ is omitted: three days.
 defaultMaterializeBaseCheckInterval :: NominalDiffTime
 defaultMaterializeBaseCheckInterval = 3 * 24 * 60 * 60
+
+-- | Default when @smoke-image-refresh-interval@ is omitted: seven days.
+defaultSmokeImageRefreshInterval :: NominalDiffTime
+defaultSmokeImageRefreshInterval = 7 * 24 * 60 * 60
 
 -- | Default when @smoke-compile-cache-max-size@ is omitted: 24 GiB.
 defaultSmokeCompileCacheMaxSize :: Integer
@@ -155,8 +160,12 @@ data OverlayConfig = OverlayConfig
     gentooTreeMaxAge :: NominalDiffTime,
     -- | Materialize stage3 base check interval (default 3d).
     materializeBaseCheckInterval :: NominalDiffTime,
-    -- | Smoke compile cache size budget in bytes (default 3 GiB).
+    -- | Smoke compile cache size budget in bytes (default 24 GiB).
     smokeCompileCacheMaxSize :: Integer,
+    -- | Longest use of a smoke image before it is refreshed against the
+    -- current tree (default 7d): the native smoke image and the prefix
+    -- image's refresh layer.
+    smokeImageRefreshInterval :: NominalDiffTime,
     -- | @nice@, @ionice-class@ and @ionice-level@ (each optional).
     configPriority :: PriorityRequest,
     -- | @jobs@, @net-jobs@, @make-jobs@ and @xz-threads@ (each optional).
@@ -192,6 +201,7 @@ instance FromValue OverlayConfig where
         <*> ( fromMaybe defaultSmokeCompileCacheMaxSize
                 <$> optKeyOf "smoke-compile-cache-max-size" (fromValue >=> either fail pure . parseByteSizeFor "smoke-compile-cache-max-size")
             )
+        <*> durationKey "smoke-image-refresh-interval" defaultSmokeImageRefreshInterval
         <*> priorityKeys
         <*> countKeys
     where

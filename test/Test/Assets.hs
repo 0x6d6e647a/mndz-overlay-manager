@@ -39,7 +39,7 @@ import Config.TokenEnvelope
     testEnvelopeParams,
     wrapTokenWith,
   )
-import Config.Types (CheckCacheTtl (..), OverlayConfig (..), defaultCheckCacheTtl, defaultGentooTreeMaxAge, defaultMaterializeBaseCheckInterval, defaultSmokeCompileCacheMaxSize, noCountSettings)
+import Config.Types (CheckCacheTtl (..), OverlayConfig (..), defaultCheckCacheTtl, defaultGentooTreeMaxAge, defaultMaterializeBaseCheckInterval, defaultSmokeCompileCacheMaxSize, defaultSmokeImageRefreshInterval, noCountSettings)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (mapConcurrently, race)
 import Control.Concurrent.MVar (MVar, newMVar)
@@ -420,6 +420,7 @@ testTokenResolverIO = do
             gentooTreeMaxAge = defaultGentooTreeMaxAge,
             materializeBaseCheckInterval = defaultMaterializeBaseCheckInterval,
             smokeCompileCacheMaxSize = defaultSmokeCompileCacheMaxSize,
+            smokeImageRefreshInterval = defaultSmokeImageRefreshInterval,
             configPriority = noPriorityRequest,
             configCounts = noCountSettings
           }
@@ -442,6 +443,7 @@ testTokenResolverIO = do
             gentooTreeMaxAge = defaultGentooTreeMaxAge,
             materializeBaseCheckInterval = defaultMaterializeBaseCheckInterval,
             smokeCompileCacheMaxSize = defaultSmokeCompileCacheMaxSize,
+            smokeImageRefreshInterval = defaultSmokeImageRefreshInterval,
             configPriority = noPriorityRequest,
             configCounts = noCountSettings
           }
@@ -1039,6 +1041,7 @@ testGitHubTokenExistingKey = do
             gentooTreeMaxAge = defaultGentooTreeMaxAge,
             materializeBaseCheckInterval = defaultMaterializeBaseCheckInterval,
             smokeCompileCacheMaxSize = defaultSmokeCompileCacheMaxSize,
+            smokeImageRefreshInterval = defaultSmokeImageRefreshInterval,
             configPriority = noPriorityRequest,
             configCounts = noCountSettings
           }

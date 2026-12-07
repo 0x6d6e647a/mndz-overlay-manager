@@ -39,7 +39,7 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
-import Data.Time (NominalDiffTime, UTCTime)
+import Data.Time (NominalDiffTime, UTCTime, diffUTCTime)
 import Data.Time.Format.ISO8601 (iso8601ParseM, iso8601Show)
 import Overlay.Discovery (parseEbuildFileName)
 import Overlay.Version (parseEbuildVersion, renderPV)
@@ -176,6 +176,9 @@ data SmokeImageConfig = SmokeImageConfig
     sicStage3Digest :: Text -> IO (Either Text Text),
     -- | @materialize-base-check-interval@ (shared with the materialize image).
     sicBaseCheckInterval :: NominalDiffTime,
+    -- | @smoke-image-refresh-interval@: rebuild once the recorded build
+    -- time is older.
+    sicRefreshInterval :: NominalDiffTime,
     sicWarn :: Text -> IO ()
   }
 
@@ -194,8 +197,9 @@ failed = Left . ("failed to ensure smoke image: " <>)
 -- | Reuse the recorded image, or build it when none is recorded, the
 -- recorded id is gone, the generator differs, the stage3 digest moved, or
 -- the @dev-util/sccache@ version at overlay @HEAD@ differs from the
--- recorded one. A moved managed tree or any other overlay commit alone
--- does not build.
+-- recorded one, or the recorded build time is older than the refresh
+-- interval. A moved managed tree or any other overlay commit alone does
+-- not build.
 ensureSmokeImage :: SmokeImageConfig -> IO (Either Text SmokeImageOutcome)
 ensureSmokeImage cfg = do
   eVer <- overlaySccacheVersion (sicRun cfg) (sicOverlay cfg)
@@ -208,6 +212,7 @@ ensureWith cfg sccacheVer = do
   let dir = sicCacheDir cfg
   eId <- inspectImageId (sicRun cfg) smokeImageTag
   mSide <- readSidecar dir
+  now <- sicNow cfg
   base <-
     checkBaseFreshness
       BaseCheckEnv
@@ -225,6 +230,7 @@ ensureWith cfg sccacheVer = do
       | T.unpack (ssId side) == iid,
         ssGenerator side == smokeGeneratorId,
         ssSccacheOverlayVersion side == sccacheVer,
+        diffUTCTime now (ssBuiltAt side) < sicRefreshInterval cfg,
         not (baseMoved base) -> do
           case base of
             BaseSame _ at -> writeSidecar dir side {ssLastBaseCheck = Just at}

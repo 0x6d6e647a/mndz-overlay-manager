@@ -39,6 +39,7 @@ import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Aeson ((.=))
 import Data.Bifunctor (first)
 import Data.Containers.ListUtils (nubOrd)
+import Data.Either (fromRight)
 import Data.Foldable (for_)
 import Data.IORef (newIORef)
 import Data.Set qualified as Set
@@ -88,11 +89,12 @@ import Smoke.Container
     RunOutcome (..),
     RunResult (..),
     SmokeContainerCfg (..),
+    checkUidFor,
     performRun,
     runSandboxProbe,
     withSmokeContainer,
   )
-import Smoke.Definitions (lookupSmokeDef)
+import Smoke.Definitions (definitionErrors, lookupSmokeDef)
 import Smoke.Image
   ( SmokeImageConfig (..),
     defaultSmokeCacheDir,
@@ -100,7 +102,8 @@ import Smoke.Image
     smokeImageTag,
   )
 import Smoke.Plan (PackageInput (..), PlannedItem (..), SmokeRun (..), laneRuntimeFor, planSmokeRuns, runAtom)
-import Smoke.Preflight (smokePreflight)
+import Smoke.Prefix.Image (PrefixImageConfig (..), ensurePrefixImage, githubUpstreamBootstrapHead, prefixArchFor, prefixImageTag, readPrefixToolchain)
+import Smoke.Preflight (gatePrerequisites, smokePreflight)
 import Smoke.Run
   ( ItemOutcome (..),
     SmokeOps (..),
@@ -114,6 +117,7 @@ import Smoke.Run
     uncommittedPackages,
   )
 import Smoke.Tree (SnapshotCfg (..), dockerSafe, snapshotTag, sweepStaleSnapshots, withSnapshot)
+import Smoke.Type (SmokeType (..), allSmokeTypes, smokeTypeLabel)
 import System.Directory (createDirectoryIfMissing, findExecutable, makeAbsolute, removeDirectoryRecursive)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..), exitWith)
@@ -327,7 +331,7 @@ runCommand rt cmd =
       runUpdate rt refresh pkgs excludeArgs noCompileCache
     Cmd.Gencache targets force excludeArgs ->
       runGencache rt targets force excludeArgs
-    Cmd.Smoke pkgs excludeArgs noCache resetCache -> runSmokeCommand rt pkgs excludeArgs noCache resetCache
+    Cmd.Smoke pkgs excludeArgs noCache resetCache types resetPrefix -> runSmokeCommand rt pkgs excludeArgs noCache resetCache types resetPrefix
     Cmd.Eclean -> runEclean rt
     Cmd.GitHubToken force -> runGitHubToken rt force
 
@@ -578,7 +582,7 @@ runUpdate rt0 refresh pkgArgs excludeArgs noCompileCache = do
     ensureCfg <- liftIO (productionEnsureConfig rt cfg run overlayPath tree)
     heldRoot <- liftIO defaultHeldRoot
     overlayAbs <- liftIO (makeAbsolute overlayPath)
-    senv <- liftIO (mkSmokeEnv rt cfg run overlayAbs tree ebuilds priority)
+    senv <- liftIO (mkSmokeEnv rt cfg run overlayAbs tree ebuilds priority (Just latch) token False)
     uname <- liftIO hostMachineArch
     let hostArch = maybe "" raKeywords (lookupRecipeArch uname)
     spineResult <-
@@ -658,11 +662,8 @@ runUpdate rt0 refresh pkgArgs excludeArgs noCompileCache = do
                           usdWithGate = productionGateSession rt senv run overlayAbs tree hostArch noCompileCache,
                           usdGatePrereqs = do
                             pre <- smokePreflight findExecutable run overlayAbs
-                            pure $ case (pre, lookupRecipeArch uname) of
-                              (Left err, _) -> Left err
-                              (Right (), Nothing) ->
-                                Left ("no official gentoo/stage3 OpenRC flavor for host architecture " <> T.pack uname)
-                              (Right (), Just _) -> Right (),
+                            prefixArch <- prefixArchFor (gentooTreePath tree) uname
+                            pure (gatePrerequisites uname definitionErrors pre prefixArch),
                           usdHeldRoot = heldRoot,
                           usdGitRunner = run,
                           usdPrepareSigning =
@@ -825,8 +826,12 @@ runSmokeCommand ::
   Bool ->
   -- | @--reset-compile-cache@
   Bool ->
+  -- | @--type@
+  [SmokeType] ->
+  -- | @--reset-prefix-image@
+  Bool ->
   m ()
-runSmokeCommand rt0 pkgArgs excludeArgs noCompileCache resetCompileCache = do
+runSmokeCommand rt0 pkgArgs excludeArgs noCompileCache resetCompileCache types resetPrefixImage = do
   enterPhase rt0 "config"
   (rt, cfg, overlayPath', ebuilds, priority) <- loadValidatedEbuildsFull rt0
   let m = rtMetrics rt
@@ -837,6 +842,9 @@ runSmokeCommand rt0 pkgArgs excludeArgs noCompileCache resetCompileCache = do
   either (dieError . T.unpack) pure preflight
   enterPhase rt "select"
   keys <- resolveCommandSelection (groupNewest ebuilds) (map T.pack pkgArgs) (map T.pack excludeArgs)
+  case definitionErrors of
+    [] -> pure ()
+    errs -> dieError . T.unpack $ "invalid smoke definitions: " <> T.intercalate "; " errs
   case missingDefinitions lookupSmokeDef keys of
     [] -> pure ()
     missing ->
@@ -863,12 +871,16 @@ runSmokeCommand rt0 pkgArgs excludeArgs noCompileCache resetCompileCache = do
   eCeilings <- liftIO (loadHostCeilings arch (gentooTreePath tree) overlay runtimes)
   ceilings <- either (dieError . T.unpack) pure eCeilings
   let items = planSmokeRuns arch ceilings inputs
+  when (Prefix `elem` types) $ do
+    supported <- liftIO (prefixArchFor (gentooTreePath tree) uname)
+    either (dieError . T.unpack) (const (pure ())) supported
   liftIO (setCount m "packages.selected" (length keys))
   enterPhase rt "smoke"
-  senv <- liftIO (mkSmokeEnv rt cfg run overlay tree ebuilds priority)
+  senv <- liftIO (mkSmokeEnv rt cfg run overlay tree ebuilds priority Nothing Nothing resetPrefixImage)
   let prepareCfg =
         smokePrepareCfg
           senv
+          types
           (nubOrd [packageKeyText (srKey r) | PlannedRun r <- items])
           (if resetCompileCache then map packageKeyText keys else [])
           (not noCompileCache)
@@ -878,10 +890,11 @@ runSmokeCommand rt0 pkgArgs excludeArgs noCompileCache resetCompileCache = do
         Nothing -> error "selected key without a definition"
   result <-
     liftIO $
-      withSmokeProgress (rtProgress rt) (length items) emitSmokeLine $ \mh emit ->
+      withSmokeProgress (rtProgress rt) (length items * length types) emitSmokeLine $ \mh emit ->
         runSmoke
           m
           (rtJobs rt)
+          types
           (smokeOpsFor rt senv prepareCfg (releaseGentooTree tree) (WorktreeMount overlay)) {soEmit = emit}
           SmokeProgress
             { smokeStarted = \key -> mhStart mh key >> mhStatus mh key "starting",
@@ -910,6 +923,7 @@ runSmokeCommand rt0 pkgArgs excludeArgs noCompileCache resetCompileCache = do
 data SmokeEnv = SmokeEnv
   { seContainer :: SmokeContainerCfg,
     seImage :: SmokeImageConfig,
+    sePrefixImage :: PrefixImageConfig,
     seSnapshot :: SnapshotCfg,
     seLogsDir :: FilePath,
     seCacheDir :: FilePath,
@@ -918,8 +932,22 @@ data SmokeEnv = SmokeEnv
     seGoChecks :: GoChecks
   }
 
-mkSmokeEnv :: CountedRuntime -> OverlayConfig -> CommandRunner -> FilePath -> GentooTree -> [Ebuild] -> EffectivePriority -> IO SmokeEnv
-mkSmokeEnv rt cfg run overlay tree ebuilds priority = do
+-- | @latch@ and @token@ are the command's GitHub latch and token (@update@);
+-- @smoke@ passes neither, so its stale-pin check is unauthenticated.
+mkSmokeEnv ::
+  CountedRuntime ->
+  OverlayConfig ->
+  CommandRunner ->
+  FilePath ->
+  GentooTree ->
+  [Ebuild] ->
+  EffectivePriority ->
+  Maybe GitHubLatch ->
+  Maybe T.Text ->
+  -- | @--reset-prefix-image@
+  Bool ->
+  IO SmokeEnv
+mkSmokeEnv rt cfg run overlay tree ebuilds priority mLatch token resetPrefix = do
   let m = rtMetrics rt
   cacheDir <- defaultSmokeCacheDir
   let logsRoot = smokeLogsRoot cacheDir
@@ -929,6 +957,7 @@ mkSmokeEnv rt cfg run overlay tree ebuilds priority = do
   pid <- getProcessID
   uname <- hostMachineArch
   goChecks <- newGoChecks
+  latch <- maybe newGitHubLatch pure mLatch
   let say f = usingLoggerT (rtLogger rt) . f
   pure
     SmokeEnv
@@ -944,7 +973,9 @@ mkSmokeEnv rt cfg run overlay tree ebuilds priority = do
               sccJobs = rtMakeJobs rt,
               sccOverlayNames = nubOrd [ebuildCategory e <> "/" <> ebuildPackage e | e <- ebuilds],
               sccCache = CacheOff,
-              sccPriority = priority
+              sccPriority = priority,
+              sccType = Native,
+              sccPrefixToolchain = ""
             },
         seImage =
           SmokeImageConfig
@@ -958,7 +989,26 @@ mkSmokeEnv rt cfg run overlay tree ebuilds priority = do
               sicNow = getCurrentTime,
               sicStage3Digest = stage3DigestWith (httpLbsEither mgr),
               sicBaseCheckInterval = materializeBaseCheckInterval cfg,
+              sicRefreshInterval = smokeImageRefreshInterval cfg,
               sicWarn = say logWarning
+            },
+        sePrefixImage =
+          PrefixImageConfig
+            { picRun = run,
+              picProbe = productionDiskSpaceProbe,
+              picCacheDir = cacheDir,
+              picUname = uname,
+              picGentooTree = gentooTreePath tree,
+              picGentooCommit = gentooTreeCommit tree,
+              picOverlay = overlay,
+              picOwnerUid = checkUidFor (fromIntegral uid),
+              picNow = getCurrentTime,
+              picRefreshInterval = smokeImageRefreshInterval cfg,
+              picPinCheckInterval = materializeBaseCheckInterval cfg,
+              picUpstreamHead = githubUpstreamBootstrapHead latch (httpLbsEither mgr) token,
+              picReset = resetPrefix,
+              picWarn = say logWarning,
+              picProgress = say logInfo . ("prefix image: " <>)
             },
         seSnapshot =
           SnapshotCfg
@@ -969,17 +1019,20 @@ mkSmokeEnv rt cfg run overlay tree ebuilds priority = do
             },
         seLogsDir = logsRoot </> dockerSafe (rtRunId rt),
         seCacheDir = cacheDir,
-        seHelper = HelperCfg {hcImage = smokeImageTag, hcRunId = rtRunId rt, hcCliPid = show pid},
+        seHelper = HelperCfg {hcImage = smokeImageTag, hcPrefixUid = checkUidFor (fromIntegral uid), hcRunId = rtRunId rt, hcCliPid = show pid},
         seMaxCacheSize = smokeCompileCacheMaxSize cfg,
         seGoChecks = goChecks
       }
 
--- | Compile cache preparation for these selected packages.
-smokePrepareCfg :: SmokeEnv -> [T.Text] -> [T.Text] -> Bool -> PrepareCfg
-smokePrepareCfg senv selected reset enabled =
+-- | Compile cache preparation for these selected packages and smoke types.
+-- The helper runs in the native smoke image, or the prefix image when the
+-- command runs no native type.
+smokePrepareCfg :: SmokeEnv -> [SmokeType] -> [T.Text] -> [T.Text] -> Bool -> PrepareCfg
+smokePrepareCfg senv types selected reset enabled =
   PrepareCfg
     { pcRun = sicRun (seImage senv),
-      pcHelper = seHelper senv,
+      pcTypes = types,
+      pcHelper = (seHelper senv) {hcImage = if Native `elem` types then smokeImageTag else prefixImageTag},
       pcLockPath = compileCacheLockPath (seCacheDir senv),
       pcNow = floor <$> getPOSIXTime,
       pcMaxSize = seMaxCacheSize senv,
@@ -1003,11 +1056,14 @@ smokeOpsFor rt senv prepareCfg releaseTree mount =
     { soSweep = do
         sweepStaleMaterializeSessions run isLiveOverlayManagerPid
         sweepStaleSnapshots run isLiveOverlayManagerPid,
-      soEnsureImage =
-        withSpan m "smoke.image" [] (void <$> ensureSmokeImage (seImage senv)),
+      soEnsureImage = \case
+        Native -> withSpan m "smoke.image" [] (void <$> ensureSmokeImage (seImage senv))
+        Prefix -> withSpan m "smoke.prefix-image" [] (void <$> ensurePrefixImage (sePrefixImage senv)),
       soWithSnapshot = withSpan m "smoke.snapshot" [] . withSnapshot run (seSnapshot senv) . const,
       soReleaseTree = releaseTree,
-      soProbe = withSpan m "smoke.probe" [] (runSandboxProbe run (seContainer senv)),
+      soProbe = \case
+        Native -> withSpan m "smoke.probe" [] (runSandboxProbe run (seContainer senv))
+        Prefix -> withSpan m "smoke.prefix-probe" [] (runSandboxProbe run ((seContainer senv) {sccType = Prefix, sccImage = prefixImageTag})),
       soPrepareCache = withSpan m "smoke.compile-cache" [] $ do
         prepared <- prepareCompileCache prepareCfg
         mapM_ (say logWarning) (prWarnings prepared)
@@ -1027,24 +1083,40 @@ smokeOpsFor rt senv prepareCfg releaseTree mount =
 emitSmokeLine :: T.Text -> IO ()
 emitSmokeLine line = T.putStrLn line >> hFlush stdout
 
--- | One run in a fresh container with @mount@ as its overlay.
+-- | One run of one smoke type in a fresh container with @mount@ as its
+-- overlay.
 smokeRunIn ::
   CountedRuntime ->
   SmokeEnv ->
   OverlayMount ->
   (T.Text -> T.Text -> IO ()) ->
   CacheUse ->
+  SmokeType ->
   SmokeRun ->
   SmokeDef ->
   FilePath ->
   IO RunOutcome
-smokeRunIn rt senv mount progress cache smokeRun def dir =
-  withSpan m "smoke.run" ["atom" .= runAtom smokeRun] $ do
-    let runCfg = (seContainer senv) {sccCache = cache, sccOverlay = mount}
-    r <-
-      withPackageCache (usingLoggerT (rtLogger rt) . logInfo) (seCacheDir senv) cache (srKey smokeRun) $
-        withSmokeContainer m productionCgroupRoots run runCfg smokeRun $ \session ->
-          performRun session runCfg (seGoChecks senv) (srKey smokeRun) def smokeRun dir (progress (runAtom smokeRun))
+smokeRunIn rt senv mount progress cache ty smokeRun def dir =
+  withSpan m "smoke.run" ["atom" .= runAtom smokeRun, "type" .= smokeTypeLabel ty] $ do
+    toolchain <- case ty of
+      Native -> pure (Right "")
+      Prefix -> readPrefixToolchain (seCacheDir senv)
+    let runCfg =
+          (seContainer senv)
+            { sccCache = cache,
+              sccOverlay = mount,
+              sccType = ty,
+              sccImage = case ty of
+                Native -> smokeImageTag
+                Prefix -> prefixImageTag,
+              sccPrefixToolchain = fromRight "" toolchain
+            }
+    r <- case toolchain of
+      Left err -> pure (Left err)
+      Right _ ->
+        withPackageCache (usingLoggerT (rtLogger rt) . logInfo) (seCacheDir senv) cache ty (srKey smokeRun) $
+          withSmokeContainer m productionCgroupRoots run runCfg smokeRun $ \session ->
+            performRun session runCfg (seGoChecks senv) (srKey smokeRun) def smokeRun dir (progress (runAtom smokeRun))
     case r of
       Right res -> do
         for_ (roCache res) (recordCacheReport m (runAtom smokeRun))
@@ -1076,7 +1148,7 @@ productionGateSession ::
 productionGateSession rt senv run overlay tree arch noCompileCache withImageSlot keys k = do
   gateRoot <- rrPath <$> openRunRootWith (rtRunId rt <> "-gate")
   let workDir = gateRoot </> "gate"
-  let prepareCfg = smokePrepareCfg senv (map packageKeyText keys) [] (not noCompileCache)
+  let prepareCfg = smokePrepareCfg senv allSmokeTypes (map packageKeyText keys) [] (not noCompileCache)
       ops = smokeOpsFor rt senv prepareCfg (pure ()) (WorktreeMount overlay)
       unitCfg =
         UnitGateCfg
@@ -1093,7 +1165,7 @@ productionGateSession rt senv run overlay tree arch noCompileCache withImageSlot
           }
   withGateSession
     GateSessionCfg
-      { gscSmokeOps = ops {soEnsureImage = withImageSlot (soEnsureImage ops)},
+      { gscSmokeOps = ops {soEnsureImage = withImageSlot . soEnsureImage ops},
         gscRunUnit = runUnitGate unitCfg ops,
         gscObservable = unitObservable unitCfg,
         gscDependencies = \req -> case grIdentity req of

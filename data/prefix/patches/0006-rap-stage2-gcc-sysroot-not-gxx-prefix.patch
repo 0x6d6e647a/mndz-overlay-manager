@@ -1,0 +1,30 @@
+Fix: spell the stage-2 gcc sysroot as <dir>/.. instead of /.
+Root cause: gcc's configure strips a sysroot that prefixes (as a regex) the
+g++ include dir and re-roots it under stage 3's --sysroot; with "/" every
+path matches, so the final g++ loses <iostream>. Amends 0003.
+
+--- a/scripts/bootstrap-prefix.sh	2026-12-02 01:19:57.202691408 -0800
++++ b/scripts/bootstrap-prefix.sh	2026-12-02 01:19:48.934996942 -0800
+@@ -2243,6 +2243,8 @@
+ 		done
+ 	fi
+ 
++	local hostroot=/usr/..
++	[[ ${ROOT} == /usr* ]] && hostroot=/etc/..
+ 	for pkg in ${compiler_stage1} ; do
+ 		# <glibc-2.5 does not understand .gnu.hash, use
+ 		# --hash-style=both to produce also sysv hash.
+@@ -2250,8 +2252,11 @@
+ 		# not find things like gmp which we just installed, so force it
+ 		# to find our prefix
+ 		# stage2 has no libc headers of its own (glibc arrives in stage3),
+-		# so a RAP stage2 compiler must use the host as its sysroot
+-		EXTRA_ECONF="$(rapx "--with-linker-hash-style=both --with-sysroot=/ --with-build-sysroot=/") --with-local-prefix=${ROOT}" \
++		# so a RAP stage2 compiler must use the host as its sysroot.  Spell
++		# "/" as "<dir>/.." with a dir ${ROOT} does not start with: gcc's
++		# configure strips a sysroot that (as regex) prefixes the g++ header
++		# dir and re-roots it under stage3's --sysroot, losing <iostream>
++		EXTRA_ECONF="$(rapx "--with-linker-hash-style=both --with-sysroot=${hostroot} --with-build-sysroot=/") --with-local-prefix=${ROOT}" \
+ 		MYCMAKEARGS="-DCMAKE_USE_SYSTEM_LIBRARY_LIBUV=OFF" \
+ 		GCC_MAKE_TARGET=all \
+ 		OVERRIDE_CFLAGS="${CPPFLAGS} ${OVERRIDE_CFLAGS}" \

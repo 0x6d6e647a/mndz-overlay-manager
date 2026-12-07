@@ -7,10 +7,10 @@ module Test.SmokeContainer (tests) where
 import Control.Exception (ErrorCall (..), throwIO, try)
 import Control.Monad (forM_)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
-import Data.List (isInfixOf, isPrefixOf)
+import Data.List (isInfixOf, isPrefixOf, isSuffixOf)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isNothing)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -21,10 +21,12 @@ import Overlay.Version (parseEbuildVersion)
 import Process.Priority (EffectivePriority (..), IoPriority (..), defaultEffectivePriority)
 import Smoke.Check
   ( Check (..),
+    Command (..),
     SmokeDef (..),
     argv,
     check,
     exitsWith,
+    filesExist,
     networked,
     shell,
     smokeDef,
@@ -36,6 +38,7 @@ import Smoke.CompileCache
     TrimCheck (..),
     configureCacheNote,
     goTrimCheckScript,
+    nativeCacheLayout,
     newGoChecks,
     portageBashrc,
     reportScript,
@@ -63,6 +66,7 @@ import Smoke.Container
     smokeContainerName,
     smokeCreateArgs,
     smokeDistDir,
+    smokeExecArgs,
     withSmokeContainer,
   )
 import Smoke.Plan (LaneRuntime (..), RuntimeCap (..), SmokeRun (..))
@@ -74,6 +78,7 @@ import Smoke.Tree
     sweepStaleSnapshots,
     withSnapshot,
   )
+import Smoke.Type (SmokeType (..))
 import System.Directory (createDirectoryIfMissing, doesFileExist, getPermissions, removeFile)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
@@ -82,7 +87,7 @@ import System.Process (readProcessWithExitCode)
 import Test.Assert (assertEq, assertLeft, assertTrue)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
-import Update.Process (ProcessMode (..), ProcessRequest (..), ProcessResult (..))
+import Update.Process (Measure (..), ProcessMode (..), ProcessRequest (..), ProcessResult (..))
 import Update.Runtime.Ceilings (KeywordTier (..))
 import Update.Types (PackageKey, mkPackageKey)
 
@@ -128,6 +133,17 @@ tests =
           testCase "check user, timeout wrapper, failed check named" testCheckExec,
           testCase "check groups joined after the installs, before checks" testCheckGroups,
           testCase "check group failure runs no check" testCheckGroupsFail
+        ],
+      testGroup
+        "prefix"
+        [ testCase "create argv: prefix image and volumes, same privileges" testPrefixCreateArgs,
+          testCase "setup: configuration in the prefix, sandboxes on" testPrefixSetupScript,
+          testCase "setup: compile cache of the prefix layout" testPrefixSetupCache,
+          testCase "emerges run as the owner in a child user namespace" testPrefixEmergeAsOwner,
+          testCase "checks run as the check user in the prefix env" testPrefixChecks,
+          testCase "check groups are created on the host system" testPrefixGroups,
+          testCase "probe as the owner names the prefix type" testPrefixProbe,
+          testCase "staged fetch writes the prefix make.conf" testPrefixShim
         ],
       testGroup
         "compile cache"
@@ -274,7 +290,9 @@ cfg =
       sccJobs = 8,
       sccOverlayNames = ["dev-util/crush", "dev-lang/bun-bin"],
       sccCache = CacheOff,
-      sccPriority = defaultEffectivePriority
+      sccPriority = defaultEffectivePriority,
+      sccType = Native,
+      sccPrefixToolchain = ""
     }
 
 mkRun :: Text -> Text -> Text -> Maybe RuntimeCap -> Maybe Text -> SmokeRun
@@ -925,7 +943,7 @@ testCacheSetupPlain = do
     ]
   assertTrue "no CCACHE_SIZE (Portage would rewrite the config)" (not ("CCACHE_SIZE" `T.isInfixOf` T.replace "MNDZ_SCCACHE_SIZE" "" script))
   mapM_
-    (\needle -> assertTrue ("bashrc has " <> T.unpack needle) (needle `T.isInfixOf` portageBashrc))
+    (\needle -> assertTrue ("bashrc has " <> T.unpack needle) (needle `T.isInfixOf` portageBashrc nativeCacheLayout))
     [ "pre_src_compile() { mndz_cache_hook; mndz_sccache_hook; }",
       "post_src_compile() { mndz_sccache_stats; }",
       "pre_src_test() { mndz_cache_hook; }",
@@ -938,7 +956,7 @@ testCacheSetupPlain = do
       "--cache-file=${T}/mndz-confcache/\\${ABI:-default}",
       "ac_cv_env_|ac_cv_lib_|ac_cv_path_install"
     ]
-  assertTrue "no top-level conditionals: every if is inside a function" (not (any ("if " `T.isPrefixOf`) (T.lines portageBashrc)))
+  assertTrue "no top-level conditionals: every if is inside a function" (not (any ("if " `T.isPrefixOf`) (T.lines (portageBashrc nativeCacheLayout))))
 
 testCacheSetupLanes :: IO ()
 testCacheSetupLanes = do
@@ -1060,3 +1078,156 @@ testReportCollected =
     reqs <- offSeen
     assertTrue "no statistics collected" (null [() | (_, ProcessRequest {prMode = ExecCmd "sh" ["-c", s]}) <- reqs, s == T.unpack reportScript])
     assertTrue "no go version probe" (null [() | (_, ProcessRequest {prMode = ExecCmd "sh" ["-c", s]}) <- reqs, "GOVERSION" `isInfixOf` s])
+
+------------------------------------------------------------------------
+-- Prefix runs
+
+prefixCfg :: SmokeContainerCfg
+prefixCfg = cfg {sccType = Prefix, sccImage = "mndz-overlay-manager/smoke-prefix:local", sccPrefixToolchain = "glibc-2.43-gcc16"}
+
+testPrefixCreateArgs :: IO ()
+testPrefixCreateArgs = do
+  let args = smokeCreateArgs prefixCfg crushTilde
+      native = smokeCreateArgs cfg crushTilde
+  assertTrue "prefix image" ("mndz-overlay-manager/smoke-prefix:local" `elem` args)
+  assertTrue "name carries the type" (any ("-prefix" `isSuffixOf`) [a | (n, a) <- zip args (drop 1 args), n == "--name"])
+  assertTrue "only SYS_ADMIN" (isSub ["--cap-add", "SYS_ADMIN"] args && "--privileged" `notElem` args)
+  assertTrue "no seccomp option" (not (any ("seccomp" `isInfixOf`) args))
+  assertTrue "prefix binpkgs volume" (isSub ["--mount", "type=volume,src=mndz-smoke-prefix-binpkgs,dst=/var/cache/mndz-prefix-binpkgs"] args)
+  assertTrue "no native binpkgs volume" (not (any ("src=mndz-smoke-binpkgs," `isInfixOf`) args))
+  assertTrue "shared distfiles" (isSub ["--mount", "type=volume,src=mndz-smoke-distfiles,dst=/var/cache/distfiles"] args)
+  assertTrue "tree at the same path" (isSub ["--mount", "type=image,source=mndz-overlay-manager/smoke-tree:r1,target=/var/db/repos/gentoo"] args)
+  assertTrue "overlay at the same path" (any ("dst=/var/db/repos/mndz,readonly" `isInfixOf`) args)
+  assertTrue "native has no prefix volume" (not (any ("mndz-smoke-prefix-binpkgs" `isInfixOf`) native))
+  let cached = smokeCreateArgs prefixCfg {sccCache = CacheOn gib} crushTilde
+  assertTrue "prefix compile cache volume" (isSub ["--mount", "type=volume,src=mndz-smoke-prefix-compile-cache,dst=/var/cache/mndz-compile,volume-subpath=dev-util/crush"] cached)
+
+testPrefixSetupScript :: IO ()
+testPrefixSetupScript = do
+  let script = runSetupScript prefixCfg defOneCheck crushTilde
+  mapM_
+    (\needle -> assertTrue ("prefix setup has " <> T.unpack needle) (needle `T.isInfixOf` script))
+    [ "/home/prefix/gentoo/etc/portage/repos.conf/mndz.conf",
+      "/home/prefix/gentoo/etc/portage/package.accept_keywords/smoke",
+      "location = /var/db/repos/mndz",
+      "conf='/home/prefix/gentoo/etc/portage/make.conf'",
+      "conf=\"$conf/9000-mndz-smoke.conf\"",
+      "FEATURES=\"${FEATURES} buildpkg sandbox network-sandbox ipc-sandbox pid-sandbox\"",
+      "PKGDIR=\"/var/cache/mndz-prefix-binpkgs/glibc-2.43-gcc16\"",
+      "DISTDIR=\"/var/cache/distfiles\"",
+      "MAKEOPTS=\"-j8 -l9\"",
+      "{ grep -vx \"$pkgdir\" || true; } | tail -n +2",
+      "chmod 0777 /var/cache/distfiles",
+      "find /var/cache/distfiles -maxdepth 1 -type f -name '.*' -exec chown prefix: {} +",
+      "install -d -o prefix -g prefix /var/tmp/smoke-distfiles",
+      "useradd --create-home --uid 1001 --user-group smoke"
+    ]
+  assertTrue "no write to the host's portage config" (not ("> /etc/portage/" `T.isInfixOf` script))
+  let tokens = T.words (T.map (\c -> if c `elem` ("\"'" :: String) then ' ' else c) script)
+  assertTrue "no sandbox opt-out" (not (any (`elem` tokens) ["-sandbox", "-network-sandbox", "-ipc-sandbox", "-pid-sandbox"]))
+  withSystemTempDirectory "om-prefix-setup" $ \tmp -> do
+    let file = tmp </> "setup.sh"
+    TIO.writeFile file script
+    (code, _, err) <- readProcessWithExitCode "sh" ["-n", file] ""
+    assertEq ("sh -n: " <> err) ExitSuccess code
+
+testPrefixSetupCache :: IO ()
+testPrefixSetupCache = do
+  let script = runSetupScript prefixCfg {sccCache = CacheOn gib} defOneCheck crushTilde
+  mapM_
+    (\needle -> assertTrue ("prefix cache setup has " <> T.unpack needle) (needle `T.isInfixOf` script))
+    [ "buildpkg sandbox network-sandbox ipc-sandbox pid-sandbox ccache",
+      "CCACHE_BASEDIR=\"/home/prefix/gentoo/var/tmp/portage\"",
+      "/home/prefix/gentoo/etc/portage/bashrc",
+      "/home/prefix/gentoo/opt/mndz-compile/bin/mndz-rustc-wrapper",
+      "install -d -m 2775 -o root -g prefix /var/tmp/mndz-confcache-used"
+    ]
+  assertTrue "ccache config not chowned under /etc" (not ("chown -R prefix: '/etc'" `T.isInfixOf` script))
+
+testPrefixEmergeAsOwner :: IO ()
+testPrefixEmergeAsOwner =
+  withSystemTempDirectory "om-prefix-run" $ \tmp -> do
+    (session, seen) <- scriptedSession (const Nothing)
+    r <- runPlain session prefixCfg (srKey crushTilde) defOneCheck crushTilde tmp (\_ -> pure ())
+    assertEq "pass" RunPass r
+    reqs <- seen
+    let emerges = [(u, as) | (u, ProcessRequest {prMode = ExecCmd "/usr/local/bin/mndz-prefix-env" as}) <- reqs, "emerge" `elem` as]
+    assertEq "two emerge steps" 2 (length emerges)
+    assertTrue "never as root" (all ((== AsPrefixOwner) . fst) emerges)
+    assertTrue "no emerge as root" (null [() | (AsRoot, ProcessRequest {prMode = ExecCmd "emerge" _}) <- reqs])
+    forM_ emerges $ \(_, as) ->
+      assertTrue "child user namespace" (isSub ["unshare", "--user", "--map-current-user", "--keep-caps", "--", "emerge"] as)
+    case [as | (_, as) <- emerges, "--usepkg=n" `elem` as] of
+      [pkg] -> assertTrue "empty DISTDIR through the wrapper" ("DISTDIR=/var/tmp/smoke-distfiles" `elem` pkg)
+      other -> assertFailure ("expected one package step, got " <> show other)
+    assertEq "owner exec user" ["--user", "prefix", "--workdir", "/home/prefix"] (take 4 (drop 1 (smokeExecArgs Prefix defaultEffectivePriority "c" AsPrefixOwner Nothing (ProcessRequest (ExecCmd "true" []) Nothing Nothing "" Timed))))
+    -- A measured prefix check: time runs as root (it writes into the
+    -- operator's metrics directory) and drops to the check user.
+    let req = ProcessRequest (ExecCmd "deno" ["--version"]) Nothing Nothing "" Timed
+        measured ty = smokeExecArgs ty defaultEffectivePriority "c" AsCheckUser (Just "/m/t.json") req
+        prefixArgs = measured Prefix
+    assertTrue "no --user on a measured prefix check" ("--user" `notElem` prefixArgs)
+    assertTrue "check user's workdir" (["--workdir", "/home/smoke"] `isInfixOf` prefixArgs)
+    assertTrue "time wraps runuser, which runs the check" (["--", "runuser", "-u", "smoke", "--", "deno", "--version"] `isInfixOf` prefixArgs)
+    assertTrue "native measured check keeps --user" (["--user", "smoke"] `isInfixOf` measured Native)
+    assertTrue "native has no runuser" ("runuser" `notElem` measured Native)
+    assertTrue "unmeasured prefix check keeps --user" (["--user", "smoke"] `isInfixOf` smokeExecArgs Prefix defaultEffectivePriority "c" AsCheckUser Nothing req)
+
+testPrefixChecks :: IO ()
+testPrefixChecks =
+  withSystemTempDirectory "om-prefix-run" $ \tmp -> do
+    (session, seen) <- scriptedSession (const Nothing)
+    let def =
+          smokeDef
+            (check "version" (step (const ((argv ["crush", "--version"]) {cmdEnv = [("HOME", "/home/smoke")]})) (exitsWith 0)) [])
+            [filesExist ["/usr/share/craft-fonts/fonts"], check "bootstrap" (step (const (argv ["/usr/share/autolith/script/bootstrap"])) (exitsWith 0)) []]
+    _ <- runPlain session prefixCfg (srKey crushTilde) def crushTilde tmp (\_ -> pure ())
+    reqs <- seen
+    let checks = [(u, req) | (u, req@ProcessRequest {prMode = ExecCmd "timeout" _}) <- reqs]
+    assertTrue "check user" (all ((== AsCheckUser) . fst) checks)
+    case [as | (_, ProcessRequest {prMode = ExecCmd "timeout" as}) <- checks] of
+      [version, files, boot] -> do
+        assertEq "prefix env, env as assignments" ["--kill-after=5", "60", "/usr/local/bin/mndz-prefix-env", "EPREFIX=/home/prefix/gentoo", "HOME=/home/smoke", "crush", "--version"] version
+        assertTrue "file under EPREFIX" ("/home/prefix/gentoo/usr/share/craft-fonts/fonts" `elem` files)
+        assertTrue "absolute program under EPREFIX" ("/home/prefix/gentoo/usr/share/autolith/script/bootstrap" `elem` boot)
+      other -> assertFailure ("expected three checks, got " <> show (length other))
+    assertTrue "no docker env for checks" (all (\(_, req) -> isNothing (prEnv req)) checks)
+
+testPrefixGroups :: IO ()
+testPrefixGroups =
+  withSystemTempDirectory "om-prefix-run" $ \tmp -> do
+    (session, seen) <- scriptedSession (const Nothing)
+    r <- runPlain session prefixCfg (srKey crushTilde) groupsDef crushTilde tmp (\_ -> pure ())
+    assertEq "pass" RunPass r
+    reqs <- seen
+    case [as | (AsRoot, ProcessRequest {prMode = ExecCmd "sh" ("-c" : as)}) <- reqs, any ("groupadd" `isInfixOf`) as] of
+      [script : "sh" : groups] -> do
+        assertEq "the definition's groups" ["witen-warden"] groups
+        assertTrue "created when missing" ("getent group \"$g\" >/dev/null || groupadd \"$g\"" `isInfixOf` script)
+        assertTrue "check user joins" ("usermod --append --groups" `isInfixOf` script && "smoke" `isSuffixOf` script)
+      other -> assertFailure ("expected one groups step, got " <> show other)
+
+testPrefixProbe :: IO ()
+testPrefixProbe = do
+  fake <- newFake $ \case
+    "docker" : "run" : _ -> Just (failWith 1 "unshare: unshare failed: Operation not permitted")
+    _ -> Nothing
+  got <- runSandboxProbe (runFake fake) prefixCfg
+  err <- assertLeft "probe fails" got
+  assertTrue "names the prefix type" ("prefix smoke type" `T.isInfixOf` err)
+  assertTrue "names the sandbox requirement" ("sandboxes cannot be enforced" `T.isInfixOf` err)
+  calls <- dockerCalls fake
+  case calls of
+    [args] -> do
+      assertTrue "same capability" (isSub ["--cap-add", "SYS_ADMIN"] args && "--privileged" `notElem` args)
+      assertTrue "as the owner" (isSub ["--user", "prefix", "mndz-overlay-manager/smoke-prefix:local"] args)
+      assertTrue "in the emerges' user namespace" (isSub ["unshare", "--user", "--map-current-user", "--keep-caps", "--", "sh", "-c"] args)
+      assertTrue "probes three namespaces" (any ("unshare --pid --fork true" `isInfixOf`) args)
+    other -> assertFailure ("expected one probe call, got " <> show other)
+
+testPrefixShim :: IO ()
+testPrefixShim = do
+  let staged = prefixCfg {sccOverlay = SnapshotMount "/snap" (Just (StagedFetch "/staged" assetsPrefix publishTags))}
+      script = runSetupScript staged defOneCheck crushTilde
+  assertTrue "stock command from the prefix's portageq" ("/usr/local/bin/mndz-prefix-env portageq envvar FETCHCOMMAND" `T.isInfixOf` script)
+  assertTrue "shim lines in the prefix make.conf" ("FETCHCOMMAND=" `T.isInfixOf` script && ">> \"$conf\"" `T.isInfixOf` last (filter ("FETCHCOMMAND" `T.isInfixOf`) (T.lines script)))

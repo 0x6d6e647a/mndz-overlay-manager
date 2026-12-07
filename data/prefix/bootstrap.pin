@@ -1,0 +1,4 @@
+# Pinned gentoo/prefix bootstrap-prefix.sh. Rewritten by scripts/bump-prefix-bootstrap.
+commit=ef64407c55c036b31006e725b247da0b4a99291c
+sha256=06875ba79bb124f27bc69210397d1b9b0163fe3903b71540a97f4c228b444163
+url=https://raw.githubusercontent.com/gentoo/prefix/{commit}/scripts/bootstrap-prefix.sh

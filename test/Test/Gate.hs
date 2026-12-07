@@ -23,12 +23,13 @@ import Metrics.Core (noopMetrics, withSpan)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (parseEbuildVersion)
 import Process.Priority (defaultEffectivePriority)
-import Smoke.Check (argv, check, exitsWith, smokeDef, step)
+import Smoke.Check (argv, check, exitsWith, prefixUnsupported, smokeDef, step)
 import Smoke.CompileCache (CacheUse (..), newGoChecks)
-import Smoke.Container (ExecUser (..), FetchShimPaths (..), OverlayMount (..), RunOutcome (..), RunResult (..), SmokeContainerCfg (..), SmokeSession (..), StagedFetch (..), fetchShimScript, performRun, smokeCreateArgs)
+import Smoke.Container (ExecUser (..), FailStage (..), FetchShimPaths (..), OverlayMount (..), RunOutcome (..), RunResult (..), SmokeContainerCfg (..), SmokeSession (..), StagedFetch (..), fetchShimScript, performRun, smokeCreateArgs)
 import Smoke.Definitions (lookupSmokeDef)
-import Smoke.Plan (HostCeilings (..), LaneRuntime (..), SmokeRun (..))
+import Smoke.Plan (HostCeilings (..), LaneRuntime (..), SmokeRun (..), runLabel)
 import Smoke.Run (SmokeOps (..))
+import Smoke.Type (SmokeType (..))
 import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory, renameFile)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, takeFileName, (</>))
@@ -102,6 +103,15 @@ tests =
           testCase "held detail preserves terminal fetch and check causes" testHeldDiagnostic,
           testCase "host keyword skip fails the gate" testUnitGateArchSkip,
           testCase "gated run span nests under the package span" testGateRunSpan
+        ],
+      testGroup
+        "both smoke types"
+        [ testCase "native failure: no prefix run, gate fails" testGateNativeFails,
+          testCase "prefix failure fails the gate" testGatePrefixFails,
+          testCase "prefix-unsupported skip passes" testGatePrefixUnsupported,
+          testCase "two ceilings: four runs, native before prefix" testGateTwoCeilings,
+          testCase "prune gate runs both types" testGatePruneBothTypes,
+          testCase "both images and probes before the first gated run" testGateSessionBothTypes
         ]
     ]
 
@@ -221,7 +231,9 @@ testStaging =
               sccJobs = 4,
               sccOverlayNames = [],
               sccCache = CacheOff,
-              sccPriority = defaultEffectivePriority
+              sccPriority = defaultEffectivePriority,
+              sccType = Native,
+              sccPrefixToolchain = ""
             }
         args = smokeCreateArgs cfg run
     assertTrue "staging mounted" (any (("src=" <> staging <> ",") `isInfixOf`) args)
@@ -539,7 +551,7 @@ unitCfg tmp repo arch seen =
       ugDefinition = lookupSmokeDef,
       ugLogsDir = tmp </> "logs",
       ugMetrics = noopMetrics,
-      ugRun = \mount _ cache _ _ _ -> do
+      ugRun = \mount _ cache _ _ _ _ -> do
         modifyIORef' seen (++ [(mount, cache)])
         pure (RunOutcome RunPass Nothing)
     }
@@ -548,12 +560,12 @@ noOps :: SmokeOps
 noOps =
   SmokeOps
     { soSweep = pure (),
-      soEnsureImage = pure (Right ()),
+      soEnsureImage = \_ -> pure (Right ()),
       soWithSnapshot = fmap Right,
       soReleaseTree = pure (),
-      soProbe = pure (Right ()),
+      soProbe = \_ -> pure (Right ()),
       soPrepareCache = pure CacheOff,
-      soRun = \_ _ _ _ _ -> error "replaced by ugRun",
+      soRun = \_ _ _ _ _ _ -> error "replaced by ugRun",
       soEmit = \_ -> pure (),
       soLogFailure = \_ -> pure (),
       soLogWarning = \_ -> pure (),
@@ -578,10 +590,11 @@ testUnitGateRuns = withDenoOverlay $ \tmp repo -> do
       [mkPackageKey "dev-lang" "deno-bin"]
       (\gate _ -> ghGate gate request)
   case got of
-    GatePassed runs _ -> assertEq "one run" 1 (length runs)
+    GatePassed runs _ -> assertEq "a native and a prefix run" 2 (length runs)
     other -> assertTrue ("expected a pass, got " <> show other) False
   calls <- readIORef seen
-  case calls of
+  assertEq "both on the same snapshot" 2 (length calls)
+  case take 1 calls of
     [(SnapshotMount dir (Just staged), cache)] -> do
       assertEq "no compile cache" CacheOff cache
       assertTrue "snapshot, not the worktree" (dir /= repo)
@@ -597,11 +610,11 @@ testRegateFromRelease = withDenoOverlay $ \tmp repo -> do
   let request = (req (mkPackageKey "dev-lang" "deno-bin")) {grIdentity = GatePV "2.9.3", grStaged = [], grPublishTags = []}
   got <- runUnitGate (unitCfg tmp repo "amd64" seen) noOps CacheOff request
   case got of
-    GatePassed runs _ -> assertEq "one run" 1 (length runs)
+    GatePassed runs _ -> assertEq "a native and a prefix run" 2 (length runs)
     other -> assertFailure ("expected a pass, got " <> show other)
   calls <- readIORef seen
   case calls of
-    [(SnapshotMount _ Nothing, _)] -> pure ()
+    [(SnapshotMount _ Nothing, _), (SnapshotMount _ Nothing, _)] -> pure ()
     other -> assertFailure ("expected a snapshot without a fetch shim, got " <> show other)
 
 testPruneGate :: IO ()
@@ -610,11 +623,11 @@ testPruneGate = withDenoOverlay $ \tmp repo -> do
   let request = (req (mkPackageKey "dev-lang" "deno-bin")) {grIdentity = GatePrune, grStaged = [tmp </> "missing"], grPublishTags = ["ignored"]}
   got <- runUnitGate (unitCfg tmp repo "amd64" seen) noOps CacheOff request
   case got of
-    GatePassed runs _ -> assertEq "retained version ran" 1 (length runs)
+    GatePassed runs _ -> assertEq "retained version ran in both types" 2 (length runs)
     other -> assertFailure ("expected a pass, got " <> show other)
   calls <- readIORef seen
   case calls of
-    [(SnapshotMount _ Nothing, _)] -> pure ()
+    [(SnapshotMount _ Nothing, _), (SnapshotMount _ Nothing, _)] -> pure ()
     other -> assertFailure ("expected a snapshot without assets, got " <> show other)
 
 -- | A committed Go package with the given ebuild bodies (PV, KEYWORDS, extra lines).
@@ -655,10 +668,10 @@ testPruneLanes distinct =
     let ceilings = HostCeilings (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion (if distinct then "1.27.4" else "1.26.11")))
     got <- runUnitGate (goPruneCfg tmp repo ceilings seen) noOps CacheOff beadsReq
     -- The older retained PV serves no lane, so it gets one fallback run; the
-    -- newer serves each distinct ceiling.
+    -- newer serves each distinct ceiling. Each run is native, then prefix.
     assertEq
       "runs per retained PV"
-      (if distinct then [("1", True, "pass"), ("2", True, "pass"), ("2", True, "pass")] else [("1", True, "pass"), ("2", True, "pass")])
+      (concatMap (\r -> [r, r]) (if distinct then [("1", True, "pass"), ("2", True, "pass"), ("2", True, "pass")] else [("1", True, "pass"), ("2", True, "pass")]))
       (pruneRuns got)
 
 testPruneKeywordSkip :: IO ()
@@ -670,7 +683,10 @@ testPruneKeywordSkip =
     case got of
       GatePassed {} -> pure ()
       other -> assertFailure ("expected a pass, got " <> show other)
-    assertEq "one run, one recorded skip" [("1", True, "pass"), ("2", False, "skip: KEYWORDS has neither amd64 nor ~amd64")] (pruneRuns got)
+    assertEq
+      "one run, one recorded skip, per type"
+      [("1", True, "pass"), ("1", True, "pass"), ("2", False, "skip: KEYWORDS has neither amd64 nor ~amd64"), ("2", True, "skip: KEYWORDS has neither amd64 nor ~amd64")]
+      (pruneRuns got)
 
 testPruneFloorFails :: IO ()
 testPruneFloorFails =
@@ -693,7 +709,7 @@ testPruneGateNoRunnable = withDenoOverlay $ \tmp repo -> do
   case got of
     GateFailed failure -> do
       assertTrue "names keyword" ("arm64" `T.isInfixOf` gfMessage failure)
-      assertEq "records skipped version" 1 (length (gfRuns failure))
+      assertEq "records the skipped version per type" 2 (length (gfRuns failure))
     other -> assertFailure ("expected failure, got " <> show other)
 
 testHeldDiagnostic :: IO ()
@@ -727,8 +743,8 @@ testHeldDiagnostic =
     let config =
           (unitCfg tmp repo "amd64" seen)
             { ugDefinition = const (Just (smokeDef (check "registry" (step (const (argv ["autolith", "registry"])) (exitsWith 0)) []) [])),
-              ugRun = \mount progress cache run def dir ->
-                let container = SmokeContainerCfg "fixture" "1" "image" "snapshot" mount Nothing 1000 1 [] cache defaultEffectivePriority
+              ugRun = \mount progress cache _ run def dir ->
+                let container = SmokeContainerCfg "fixture" "1" "image" "snapshot" mount Nothing 1000 1 [] cache defaultEffectivePriority Native ""
                  in performRun session container goChecks key def run dir (progress "deno")
             }
     result <- runUnitGate config noOps CacheOff (req key) {grIdentity = GatePV "2.9.3"}
@@ -789,11 +805,132 @@ testGateRunSpan = withDenoOverlay $ \tmp repo -> do
   assertTrue "passed" (case got of GatePassed {} -> True; _ -> False)
   pkg <- firstId "package" evs
   case [a | (_, Just p, "gate.run", a) <- spanStarts evs, p == pkg] of
-    [a] -> do
-      assertEq "package" (Just (String "dev-lang/deno-bin")) (KM.lookup "package" a)
-      assertEq "pv" (Just (String "2.9.3")) (KM.lookup "pv" a)
-    other -> assertTrue ("expected one gate.run under the package, got " <> show (length other)) False
+    [native, prefix] -> do
+      assertEq "package" (Just (String "dev-lang/deno-bin")) (KM.lookup "package" native)
+      assertEq "pv" (Just (String "2.9.3")) (KM.lookup "pv" native)
+      assertEq "native first" (Just (String "native")) (KM.lookup "type" native)
+      assertEq "then prefix" (Just (String "prefix")) (KM.lookup "type" prefix)
+    other -> assertTrue ("expected two gate.run spans under the package, got " <> show (length other)) False
   let endAttrs = [a | e <- evs, evKind e == "span_end", Just (Object a) <- [field "attrs" e]]
   assertTrue
     "gate outcome and stage recorded"
     (any (\a -> KM.lookup "gate_outcome" a == Just (String "pass") && KM.lookup "stage" a == Just (String "checks")) endAttrs)
+
+------------------------------------------------------------------------
+-- Both smoke types
+
+-- | A unit gate config whose runs record their type and lane, answered by
+-- @result@.
+typedCfg ::
+  FilePath ->
+  FilePath ->
+  IORef [(SmokeType, Maybe T.Text)] ->
+  (SmokeType -> RunResult) ->
+  UnitGateCfg
+typedCfg tmp repo seen result =
+  (unitCfg tmp repo "amd64" (error "unused"))
+    { ugRun = \_ _ _ ty run _ _ -> do
+        modifyIORef' seen (++ [(ty, runLabel run)])
+        pure (RunOutcome (result ty) Nothing)
+    }
+
+testGateNativeFails :: IO ()
+testGateNativeFails = withDenoOverlay $ \tmp repo -> do
+  seen <- newIORef []
+  let cfg' = typedCfg tmp repo seen (\case Native -> RunFail FailBuild "boom" "/l/build.log"; Prefix -> RunPass)
+  got <- runUnitGate cfg' noOps CacheOff ((req (mkPackageKey "dev-lang" "deno-bin")) {grIdentity = GatePV "2.9.3"})
+  case got of
+    GateFailed failure -> assertTrue "names the native run" ("[native]: fail: build" `T.isInfixOf` gfMessage failure)
+    other -> assertFailure ("expected a failure, got " <> show other)
+  assertEq "no prefix run" [Native] . map fst =<< readIORef seen
+
+testGatePrefixFails :: IO ()
+testGatePrefixFails = withDenoOverlay $ \tmp repo -> do
+  seen <- newIORef []
+  let cfg' = typedCfg tmp repo seen (\case Native -> RunPass; Prefix -> RunFail (FailCheck ["version"]) "no" "/l/check-version.log")
+  got <- runUnitGate cfg' noOps CacheOff ((req (mkPackageKey "dev-lang" "deno-bin")) {grIdentity = GatePV "2.9.3"})
+  case got of
+    GateFailed failure -> do
+      assertTrue "names the prefix check" ("[prefix]: fail: check version" `T.isInfixOf` gfMessage failure)
+      assertEq "both runs recorded" [GateRunRecord Nothing "pass", GateRunRecord (Just "[prefix]") "fail: check version"] (gfRuns failure)
+    other -> assertFailure ("expected a failure, got " <> show other)
+  assertEq "native then prefix" [Native, Prefix] . map fst =<< readIORef seen
+
+testGatePrefixUnsupported :: IO ()
+testGatePrefixUnsupported = withDenoOverlay $ \tmp repo -> do
+  seen <- newIORef []
+  let unsupported k = prefixUnsupported "hardcodes /opt" <$> lookupSmokeDef k
+      cfg' = (typedCfg tmp repo seen (const RunPass)) {ugDefinition = unsupported}
+  got <- runUnitGate cfg' noOps CacheOff ((req (mkPackageKey "dev-lang" "deno-bin")) {grIdentity = GatePV "2.9.3"})
+  case got of
+    GatePassed runs _ -> assertEq "skip recorded" [GateRunRecord Nothing "pass", GateRunRecord (Just "[prefix]") "skip: prefix unsupported: hardcodes /opt"] runs
+    other -> assertFailure ("expected a pass, got " <> show other)
+  assertEq "no prefix container" [Native] . map fst =<< readIORef seen
+
+testGateTwoCeilings :: IO ()
+testGateTwoCeilings =
+  withGoPackage [("2", "~amd64", "")] $ \tmp repo -> do
+    seen <- newIORef []
+    let ceilings = HostCeilings (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion "1.27.4"))
+        cfg' =
+          (typedCfg tmp repo seen (const RunPass))
+            { ugTechnique = const (Just (DepsAndAssets (Go Nothing))),
+              ugCeilings = \_ _ -> pure (Right (Map.singleton RuntimeGo ceilings))
+            }
+    got <- runUnitGate cfg' noOps CacheOff (beadsReq {grIdentity = GatePV "2"})
+    case got of
+      GatePassed runs _ -> assertEq "four runs" 4 (length runs)
+      other -> assertFailure ("expected a pass, got " <> show other)
+    assertEq
+      "each ceiling's native run, then its prefix run"
+      [ (Native, Just "(dev-lang/go amd64)"),
+        (Prefix, Just "(dev-lang/go amd64)"),
+        (Native, Just "(dev-lang/go ~amd64)"),
+        (Prefix, Just "(dev-lang/go ~amd64)")
+      ]
+      =<< readIORef seen
+
+testGatePruneBothTypes :: IO ()
+testGatePruneBothTypes = withDenoOverlay $ \tmp repo -> do
+  seen <- newIORef []
+  got <- runUnitGate (typedCfg tmp repo seen (const RunPass)) noOps CacheOff ((req (mkPackageKey "dev-lang" "deno-bin")) {grIdentity = GatePrune})
+  case got of
+    GatePassed {} -> pure ()
+    other -> assertFailure ("expected a pass, got " <> show other)
+  assertEq "native then prefix" [Native, Prefix] . map fst =<< readIORef seen
+
+-- | A cold prefix image is built, and each type probed, before the first
+-- gated run; a failed prefix image fails the gate.
+testGateSessionBothTypes :: IO ()
+testGateSessionBothTypes = do
+  forM_ [True, False] $ \prefixOk -> do
+    events <- newIORef []
+    let note e = modifyIORef' events (++ [e])
+        ops =
+          noOps
+            { soEnsureImage = \ty -> do
+                note ("image " <> show ty)
+                pure (if ty == Prefix && not prefixOk then Left "the prefix bootstrap failed" else Right ()),
+              soProbe = \ty -> note ("probe " <> show ty) >> pure (Right ())
+            }
+    got <-
+      withGateSession
+        GateSessionCfg
+          { gscSmokeOps = ops,
+            gscRunUnit = \_ _ -> note "gated run" >> pure (GatePassed [] []),
+            gscObservable = \_ _ -> pure ObserveAll,
+            gscDependencies = \_ -> pure (Right []),
+            gscAroundWait = \_ _ act -> act
+          }
+        [mkPackageKey "dev-lang" "deno-bin"]
+        (\gate _ -> ghGate gate ((req (mkPackageKey "dev-lang" "deno-bin")) {grIdentity = GatePV "2.9.3"}))
+    seen <- readIORef events
+    if prefixOk
+      then do
+        assertEq "images and probes first" ["image Native", "image Prefix", "probe Native", "probe Prefix", "gated run"] seen
+        assertTrue "passed" (case got of GatePassed {} -> True; _ -> False)
+      else do
+        assertTrue "no gated run" ("gated run" `notElem` seen)
+        case got of
+          GateFailed failure -> assertTrue "names the bootstrap" ("prefix bootstrap failed" `T.isInfixOf` gfMessage failure)
+          other -> assertFailure ("expected a failure, got " <> show other)

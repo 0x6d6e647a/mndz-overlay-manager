@@ -38,7 +38,7 @@ import Config.Loader
     loadConfig,
     loadConfigAllowPlaintextToken,
   )
-import Config.Types (CheckCacheTtl (..), CountSettings (..), OverlayConfig (..), defaultCheckCacheTtl, defaultGentooTreeMaxAge, defaultMaterializeBaseCheckInterval, defaultSmokeCompileCacheMaxSize, noCountSettings, parseByteSizeFor, parseCheckCacheTtl)
+import Config.Types (CheckCacheTtl (..), CountSettings (..), OverlayConfig (..), defaultCheckCacheTtl, defaultGentooTreeMaxAge, defaultMaterializeBaseCheckInterval, defaultSmokeCompileCacheMaxSize, defaultSmokeImageRefreshInterval, noCountSettings, parseByteSizeFor, parseCheckCacheTtl)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (mapConcurrently, race)
 import Control.Concurrent.MVar (MVar, newMVar)
@@ -502,6 +502,8 @@ testConfigDurationKeysDefault =
     assertEq "default constant" defaultGentooTreeMaxAge (gentooTreeMaxAge cfg)
     assertEq "materialize-base-check-interval default 3d" (3 * 24 * 60 * 60) (materializeBaseCheckInterval cfg)
     assertEq "default constant" defaultMaterializeBaseCheckInterval (materializeBaseCheckInterval cfg)
+    assertEq "smoke-image-refresh-interval default 7d" (7 * 24 * 60 * 60) (smokeImageRefreshInterval cfg)
+    assertEq "default constant" defaultSmokeImageRefreshInterval (smokeImageRefreshInterval cfg)
 
 testConfigDurationKeysValid :: IO ()
 testConfigDurationKeysValid =
@@ -511,8 +513,10 @@ testConfigDurationKeysValid =
       "overlay-path = \"/tmp/ov\"\n"
         <> "gentoo-tree-max-age = \"30m\"\n"
         <> "materialize-base-check-interval = \"7d\"\n"
+        <> "smoke-image-refresh-interval = \"2d\"\n"
     chmodConfig600 path
     cfg <- assertRight "valid durations" =<< loadConfig (Just path)
+    assertEq "smoke-image-refresh-interval 2d" (2 * 24 * 60 * 60) (smokeImageRefreshInterval cfg)
     assertEq "gentoo-tree-max-age 30m" (30 * 60) (gentooTreeMaxAge cfg)
     assertEq "materialize-base-check-interval 7d" (7 * 24 * 60 * 60) (materializeBaseCheckInterval cfg)
     let zeroPath = tmp </> "z.toml"
@@ -540,6 +544,7 @@ testConfigDurationKeysInvalid =
     check "gentoo-tree-max-age" "1h30m"
     check "materialize-base-check-interval" "3w"
     check "materialize-base-check-interval" ""
+    check "smoke-image-refresh-interval" "soon"
 
 testParseByteSize :: IO ()
 testParseByteSize = do
