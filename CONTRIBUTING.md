@@ -123,7 +123,7 @@ just init
 just check
 ```
 
-All steps must pass before you commit (pre-commit runs the same gates, with ormolu allowed to fix already-staged files and restage them; unstaged hunks are stashed first so they are not pulled into the commit).
+All steps must pass before you commit. Pre-commit runs the same gates check-only. It does not format or restage files, so run `just format` and stage the result before you commit. It stashes unstaged hunks first, so it checks exactly what is being committed, and restores them afterwards without staging them. A commit made right after a green `just check` reuses that run's results (see [Reused results](#reused-results)).
 
 ### Building and running the program
 
@@ -138,7 +138,7 @@ Same order as `.config/hk.pkl` / pre-commit:
 | # | Step | Role / command |
 |---|------|----------------|
 | 0 | Preflight | `.tools/bin/{ormolu,hlint,stan,weeder}` must be executable |
-| 1 | Format | `.tools/bin/ormolu --mode check` / `--mode inplace` |
+| 1 | Format | `.tools/bin/ormolu --mode check` (verification only; `--mode inplace` runs only from `just format`) |
 | 2 | Build (HIE) | `scripts/with-flavor release -- build all` — non-coverage release flavor (`dist/release`). Collects HIE into `dist/release/hie/{lib,exe,test}/` |
 | 3 | Coverage tests + reports | `./scripts/coverage` — debug coverage flavor `coverage-dev` (Overall, then Unit, then Integration) and HPC reports |
 | 4 | Lint | `.tools/bin/hlint` on `*.hs` |
@@ -158,6 +158,26 @@ Every test is bounded by a **60 s per-test timeout** by default, so a test that 
 `+RTS -xc` is not a default runtime flag. It needs the debug info and stack-provenance options coverage-dev already sets. Gate HPC percentages are from this unoptimized build; numeric floors are not enforced, and `just coverage-release` regenerates an optimized report when you want one.
 
 **Phase 1:** the coverage step fails only if instrumented tests fail or required reports cannot be produced. **Numeric coverage floors / ratchet baselines are not enforced yet** (measure first; floors are a follow-up once summary numbers exist).
+
+#### Reused results
+
+Every step except the preflight uses hk's step result cache. A step whose inputs are byte-identical to a run where it passed shows `(passed before, unchanged)` and doesn't rerun. This applies to `just check` and pre-commit alike, so a commit made right after a green `just check` takes seconds. A step that failed always reruns, and the preflight runs every time.
+
+| Steps | Inputs (cache key) |
+|-------|--------------------|
+| ormolu, hlint | every `**/*.hs` file, plus the tool pins `scripts/install-dev-tools` and `cabal.project` |
+| build, coverage, stan, weeder | every file under `app/`, `src/`, `test/`, `cbits/`, `data/`, `scripts/`, `.config/`, plus `*.cabal` and `cabal.project` |
+
+Edits under `openspec/`, top-level Markdown, and the `justfile` don't invalidate anything. Git-ignored files (`.tools/`, `dist/`, build outputs) are never inputs. When you add a top-level source directory, add it to `workspaceCacheInputs` in `.config/hk.pkl` too, or changes there can reuse a stale pass.
+
+Nothing outside tracked files is keyed, including the GHC version and the `.tools/bin` binaries themselves. After a GHC or system library upgrade, or whenever you suspect a stale pass, force a full run:
+
+```bash
+hk cache clear && just check   # rerun every step and record the fresh passes
+HK_CACHE=0 just check          # rerun every step without reading or recording results
+```
+
+`hk cache clear` deletes hk's whole cache directory, so other repositories using hk also lose their stored passes. An `HK_CACHE=0` run records nothing, so the next `just check` or commit runs the full gate again. Use `hk cache clear` when you plan to commit next.
 
 #### Stan baseline
 
@@ -193,6 +213,7 @@ just coverage              # coverage-dev reports (the gate's coverage step)
 just coverage Overlay      # one pattern on the coverage-dev binary
 just coverage-release      # optimized coverage reports; not the gate
 hk run pre-commit          # exercise the pre-commit hook without committing
+hk cache clear && just check  # forced full run (see Reused results)
 
 # After editing pin versions:
 ./scripts/install-dev-tools
@@ -259,6 +280,8 @@ Generated coverage output is **gitignored** — do not commit HTML, `.tix`, or s
 |---------|------------|
 | `missing project tool: .tools/bin/...` | Run `./scripts/install-dev-tools` (or `just init` if hooks are also missing). `just check` does not install tools |
 | ormolu wants a reformat | `just format` or `.tools/bin/ormolu --mode inplace path/to/File.hs` (`just format` does not stage) |
+| pre-commit fails on ormolu | Pre-commit only checks. Run `just format`, `git add` the reformatted files, and commit again |
+| a reused pass looks stale (`(passed before, unchanged)` after a toolchain change) | `hk cache clear && just check` reruns every step and records the result. See [Reused results](#reused-results) |
 | tests / build fail | Fix compile/test errors; `just test` or `just coverage` locally |
 | coverage gate fails | The binary is coverage-dev. Rerun `just coverage <pattern>`. For a stack dump, see the `+RTS -xc` example above. A `Timed out after 60s` failure names the hung test: rerun it with `just coverage <pattern>`, and use `TASTY_TIMEOUT=<value>` to change the 60 s default for that run |
 | coverage report missing / script error | Ensure `hpc` is on PATH (ships with GHC); inspect `scripts/coverage` output; confirm `.tix` under `dist/coverage-dev/.../hpc/vanilla/tix/` |

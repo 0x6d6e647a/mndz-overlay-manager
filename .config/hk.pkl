@@ -9,6 +9,26 @@ local weeder = "\(toolsBin)/weeder"
 
 local hsGlob = List("**/*.hs")
 
+// Step result cache inputs. hk skips a `cache = true` step whose key (command,
+// env, and the contents of these files) matches a previous pass. Ignored files
+// (.tools/, dist/, coverage/, ...) never count, so tool binaries are keyed by
+// their pin files instead. Force a full run with `hk cache clear && just check`
+// (HK_CACHE=0 also runs everything but records no passes).
+local toolPins = List("scripts/install-dev-tools", "cabal.project")
+// ormolu/hlint: every Haskell source, so check and pre-commit share results
+// regardless of which files each selected.
+local hsCacheInputs = List("**/*.hs") + toolPins
+// Workspace steps (build, coverage, stan, weeder) share one list so stan and
+// weeder rerun whenever the build does. Keep the top-level directories in step
+// with the .cabal file's hs-source-dirs, c-sources, and data/ usage; a source
+// directory missing here can reuse a stale pass. openspec/, top-level Markdown,
+// and the justfile are deliberately left out.
+local workspaceCacheInputs = List(
+  "{app,src,test,cbits,data,scripts,.config}/**",
+  "*.cabal",
+  "cabal.project"
+)
+
 local linters = new Mapping<String, Step> {
   ["tools-preflight"] {
     exclusive = true
@@ -28,12 +48,16 @@ local linters = new Mapping<String, Step> {
     """#
   }
   ["ormolu"] {
+    cache = true
+    cache_inputs = hsCacheInputs
     glob = hsGlob
     batch = true
     check = "\(ormolu) --mode check {{files}}"
     fix = "\(ormolu) --mode inplace {{files}}"
   }
   ["cabal-build"] {
+    cache = true
+    cache_inputs = workspaceCacheInputs
     exclusive = true
     workspace_indicator = "mndz-overlay-manager.cabal"
     // Non-coverage release build. scripts/with-flavor collects HIE into
@@ -41,6 +65,8 @@ local linters = new Mapping<String, Step> {
     check = "scripts/with-flavor release -- build all"
   }
   ["coverage"] {
+    cache = true
+    cache_inputs = workspaceCacheInputs
     exclusive = true
     workspace_indicator = "mndz-overlay-manager.cabal"
     // Debug coverage flavor (coverage-dev) + Overall/Unit/Integration reports.
@@ -48,17 +74,23 @@ local linters = new Mapping<String, Step> {
     check = "./scripts/coverage"
   }
   ["hlint"] {
+    cache = true
+    cache_inputs = hsCacheInputs
     glob = hsGlob
     batch = true
     check = "\(hlint) {{files}}"
   }
   ["stan"] {
+    cache = true
+    cache_inputs = workspaceCacheInputs
     exclusive = true
     workspace_indicator = "mndz-overlay-manager.cabal"
     // Library HIE only (stan analyzes package sources; exe/test are thin Mains).
     check = "\(stan) --config-file=.config/stan.toml --hiedir=dist/release/hie/lib"
   }
   ["weeder"] {
+    cache = true
+    cache_inputs = workspaceCacheInputs
     exclusive = true
     workspace_indicator = "mndz-overlay-manager.cabal"
     // Separate component dirs so app and test Main.hie do not clobber each other.
@@ -68,7 +100,10 @@ local linters = new Mapping<String, Step> {
 
 hooks {
   ["pre-commit"] {
-    fix = true
+    // Check-only: hk consults the step result cache only for check-mode jobs,
+    // so a fix-mode pre-commit would rerun every step. Unformatted staged
+    // Haskell fails the commit; run `just format` and restage.
+    fix = false
     stash = "git"
     steps = linters
   }
@@ -77,8 +112,8 @@ hooks {
   }
   ["fix"] {
     fix = true
-    // Format the worktree only; do not git add. Pre-commit still restages
-    // already-staged files it formats (default stage = true + stash = "git").
+    // Format the worktree only; do not git add. Pre-commit never formats or
+    // restages (it runs check-only).
     stage = false
     steps {
       ["tools-preflight"] = linters["tools-preflight"]
