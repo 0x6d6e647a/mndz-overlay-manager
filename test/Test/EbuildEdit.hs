@@ -323,6 +323,7 @@ tests =
       testCase "Cargo Provenance Coherence" testCargoProvenanceCoherence,
       testCase "cargo-llvm-cov GitHub source and GIT_CRATES" testCargoLlvmCovSrcUri,
       testCase "cargo-llvm-cov donor body survives rewrite" testCargoLlvmCovDonorPreservation,
+      testCase "cargo-llvm-cov donor body survives dropped GIT_CRATES" testCargoLlvmCovDroppedGitCrates,
       testCase "cargo-update donor body survives rewrite" testCargoUpdateDonorPreservation,
       testCase "cargo-outdated donor body survives rewrite" testCargoOutdatedDonorPreservation,
       testCase "sccache donor body survives rewrite" testSccacheDonorPreservation,
@@ -1753,6 +1754,76 @@ testCargoLlvmCovDonorPreservation = do
     ( "github.com/taiki-e/cargo-llvm-cov/archive/refs/tags/v${PV}.tar.gz"
         `T.isInfixOf` rewritten
     )
+
+-- | A 0.9.2-r1-shaped body after pycargoebuild wrote no @GIT_CRATES@, as for
+-- 0.9.4, whose lock has no git packages. The guard in @src_prepare@ names
+-- @GIT_CRATES@, so the rewrite must not mistake it for a declaration.
+testCargoLlvmCovDroppedGitCrates :: IO ()
+testCargoLlvmCovDroppedGitCrates = do
+  let phases =
+        T.unlines
+          [ "src_prepare() {",
+            "\tdefault",
+            "",
+            "\tcp \"${FILESDIR}/cargo-llvm-cov\" \"${T}/cargo-llvm-cov\" || die",
+            "\thprefixify \"${T}/cargo-llvm-cov\"",
+            "",
+            "\tif [[ -v GIT_CRATES[test-helper] ]]; then",
+            "\t\tlocal uri commit dir",
+            "\t\tIFS=';' read -r uri commit dir <<< \"${GIT_CRATES[test-helper]}\"",
+            "\t\t[[ -n ${commit} ]] || die \"test-helper GIT_CRATES entry has no commit\"",
+            "\t\tsed -i -e \"s|${needle}|path = \\\"${path}\\\"|\" Cargo.toml || die",
+            "\tfi",
+            "}",
+            "",
+            "src_test() {",
+            "\t. \"${T}/cargo-llvm-cov\" || die",
+            "\tcargo_llvm_cov_lookup || die",
+            "\tlocal CARGO_SKIP_TESTS=( trybuild ui_test )",
+            "\tcargo_src_test",
+            "}",
+            "",
+            "src_install() {",
+            "\texeinto /usr/libexec/cargo-llvm-cov",
+            "\tnewexe \"$(cargo_target_dir)/cargo-llvm-cov\" cargo-llvm-cov",
+            "\tdobin \"${T}/cargo-llvm-cov\"",
+            "}"
+          ]
+      generated =
+        T.unlines
+          [ "EAPI=8",
+            "",
+            "RUST_MIN_VER=\"1.87.0\"",
+            "",
+            "CRATES=\"\"",
+            "",
+            "inherit cargo prefix",
+            "",
+            "DESCRIPTION=\"Cargo subcommand for LLVM source-based code coverage\"",
+            "HOMEPAGE=\"https://github.com/taiki-e/cargo-llvm-cov\"",
+            "SRC_URI=\"https://github.com/taiki-e/cargo-llvm-cov/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz\"",
+            "SRC_URI+=\" https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/cargo-llvm-cov-${PV}/cargo-llvm-cov-${PV}-crates.tar.xz\"",
+            "SRC_URI+=\" ${CARGO_CRATE_URIS}\"",
+            "",
+            "LICENSE=\"|| ( Apache-2.0 MIT )\"",
+            "SLOT=\"0\"",
+            "KEYWORDS=\"~amd64\"",
+            ""
+          ]
+          <> phases
+      rewritten0 =
+        setKeywords
+          ["~amd64", "~arm64"]
+          ( ensureCargoAssetsSrcUriFor
+              CargoGitTagGenerateLock
+              "cargo-llvm-cov"
+              (ensureEmptyCrates generated)
+          )
+  rewritten <- assertRight "rust min" (ensureRustMinVer "1.88" rewritten0)
+  let (header, rewrittenPhases) = T.breakOn "src_prepare() {" rewritten
+  assertTrue "no GIT_CRATES declaration" (not ("GIT_CRATES" `T.isInfixOf` header))
+  assertTrue "prefix eclass survives" ("inherit cargo prefix\n" `T.isInfixOf` header)
+  assertEq "src_prepare, src_test and src_install are unchanged" phases rewrittenPhases
 
 -- | A 22.1.0-shaped cargo-update donor rewritten the way Cargo apply does
 -- for PV 22.1.1. pycargoebuild replaces the crate-license block; the manager

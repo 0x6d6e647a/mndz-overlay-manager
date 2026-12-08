@@ -262,6 +262,10 @@ opencodeSearchWorkload =
       "opencode api --standalone get \"/api/fs/find?query=needle&location%5Bdirectory%5D=$d\""
     ]
 
+-- | Version, a coverage run with Gentoo's Rust, and one with a simulated
+-- compiler that bundles its own LLVM tools. The matching Gentoo slot is
+-- installed too, so a wrapper that ignores the bundled tools still measures
+-- the crate; only the markers the bundled tools leave show which ones ran.
 cargoLlvmCovDef :: SmokeDef
 cargoLlvmCovDef =
   smokeDef
@@ -273,7 +277,52 @@ cargoLlvmCovDef =
           [ step
               (const (shell "cd demo && env -u LLVM_COV -u LLVM_PROFDATA cargo llvm-cov"))
               (exitsWith 0)
+          ],
+      timeoutAfter 600 $
+        check
+          "bundled-tools"
+          (step (const (shell cargoLlvmCovBundledWorkload)) (exitsWith 0))
+          [ step
+              (const (argv ["ls", cargoLlvmCovBundledDir <> "/markers"]))
+              (allOf [exitsWith 0, outputContains "llvm-cov", outputContains "llvm-profdata"])
           ]
+    ]
+
+cargoLlvmCovBundledDir :: Text
+cargoLlvmCovBundledDir = "/home/smoke/llvm-cov-bundled"
+
+-- | The simulated @rustc@ answers only @--print target-libdir@ itself.
+cargoLlvmCovBundledWorkload :: Text
+cargoLlvmCovBundledWorkload =
+  T.unlines
+    [ "set -e",
+      "d=" <> cargoLlvmCovBundledDir,
+      "rm -rf \"$d\"",
+      "mkdir -p \"$d/rustlib/lib\" \"$d/rustlib/bin\" \"$d/markers\"",
+      "rustc=$(command -v rustc)",
+      "major=$(\"$rustc\" -vV | sed -n 's/^LLVM version: \\([0-9]*\\).*/\\1/p')",
+      "cat > \"$d/rustc\" <<EOF",
+      "#!/bin/sh",
+      "if [ \"\\$*\" = '--print target-libdir' ]; then",
+      "  echo '$d/rustlib/lib'",
+      "else",
+      "  exec '$rustc' \"\\$@\"",
+      "fi",
+      "EOF",
+      "for tool in llvm-cov llvm-profdata; do",
+      "  real=\"${EPREFIX}/usr/lib/llvm/$major/bin/$tool\"",
+      "  test -x \"$real\"",
+      "  cat > \"$d/rustlib/bin/$tool\" <<EOF",
+      "#!/bin/sh",
+      ": > '$d/markers/$tool'",
+      "exec '$real' \"\\$@\"",
+      "EOF",
+      "done",
+      "chmod +x \"$d/rustc\" \"$d/rustlib/bin/llvm-cov\" \"$d/rustlib/bin/llvm-profdata\"",
+      "cd \"$d\"",
+      "cargo new --lib --vcs none demo",
+      "cd demo",
+      "env -u LLVM_COV -u LLVM_PROFDATA RUSTC=\"$d/rustc\" cargo llvm-cov"
     ]
 
 cargoOutdatedDef :: SmokeDef

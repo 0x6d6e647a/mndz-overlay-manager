@@ -59,6 +59,7 @@ tests =
       testCase "shell snippets resolve absolute paths through EPREFIX" testEprefixAudit,
       testCase "craft app: both commands run offline" testCraftApp,
       testCase "qlot: status 255 is accepted" testQlot,
+      testCase "cargo-llvm-cov: bundled LLVM tools must run" testCargoLlvmCov,
       testCase "cargo-outdated: network check expects libc" testCargoOutdated,
       testCase "caddy-analyzer: JSON request count" testCaddyAnalyzer,
       testCase "autolith: independent offline installed checks" testAutolith,
@@ -118,6 +119,29 @@ testQlot = do
   assertEq "255 accepted" [] (failedCheckNames rs)
   (rs', _, _) <- runDef "dev-lisp/qlot" "1.8.4" (\_ -> Outcome 1 "Qlot 1.8.4\n" "")
   assertEq "1 rejected" ["version"] (failedCheckNames rs')
+
+testCargoLlvmCov :: IO ()
+testCargoLlvmCov = do
+  let respond measured markers cmd = case cmdArgv cmd of
+        ["cargo", "llvm-cov", "--version"] -> ok "cargo-llvm-cov 0.9.2"
+        "ls" : _ -> ok markers
+        args
+          | any ("llvm-cov-bundled" `T.isInfixOf`) args -> measured
+          | otherwise -> ok ""
+      run measured markers = runDef "dev-util/cargo-llvm-cov" "0.9.2" (respond measured markers)
+      both = "llvm-cov\nllvm-profdata\n"
+  (rs, cmds, net) <- run (ok "") both
+  assertEq "passes" [] (failedCheckNames rs)
+  assertEq "three checks" ["version", "coverage", "bundled-tools"] (map crName rs)
+  assertTrue "offline" ("attach" `notElem` net)
+  assertTrue
+    "measures with the simulated compiler and both variables unset"
+    (any (any ("env -u LLVM_COV -u LLVM_PROFDATA RUSTC=\"$d/rustc\" cargo llvm-cov" `T.isInfixOf`) . snd) cmds)
+  (failed, _, _) <- run (Outcome 1 "" "error: failed to find llvm-tools-preview") both
+  assertEq "failed measurement fails only bundled-tools" ["bundled-tools"] (failedCheckNames failed)
+  forM_ ["", "llvm-cov\n", "llvm-profdata\n"] $ \markers -> do
+    (missing, _, _) <- run (ok "") markers
+    assertEq "missing marker fails only bundled-tools" ["bundled-tools"] (failedCheckNames missing)
 
 testCargoOutdated :: IO ()
 testCargoOutdated = do
