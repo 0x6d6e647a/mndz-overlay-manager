@@ -15,6 +15,7 @@ import CLI.Parser qualified as Cmd
 import CLI.Progress
   ( MultiHandle (..),
     ProgressConfig (..),
+    mhStatus,
     mkProgressConfig,
     pauseActivePanel,
     progressEnabled,

@@ -27,6 +27,7 @@ import CLI.Progress
   ( MultiHandle (..),
     ProgressConfig (..),
     instrumentMultiHandle,
+    mhStatus,
     mkProgressConfig,
     noopMultiHandle,
     pauseActivePanel,

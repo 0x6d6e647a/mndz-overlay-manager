@@ -66,8 +66,9 @@ data GateRequest = GateRequest
     grStageCopy :: FilePath -> FilePath -> IO (Either Text ()),
     -- | Assets repository release download prefix (the shim's prefix).
     grAssetsPrefix :: Text,
-    -- | Show a status on the unit's package row.
-    grStatus :: Text -> IO (),
+    -- | Show a status on the unit's package row, naming the exact ebuild
+    -- version it is for; 'Nothing' stands for the unit's own identity.
+    grStatus :: Maybe Text -> Text -> IO (),
     -- | Publish completed outcomes and available logs to interruption recovery.
     grRecordProgress :: [GateRunRecord] -> [FilePath] -> IO ()
   }
@@ -176,7 +177,7 @@ newGateScheduler cfg = do
             Left failure -> pure (Left failure)
             Right prepared -> do
               ready <- gcReady cfg
-              grStatus req "waiting for an execution slot"
+              grStatus req Nothing "waiting for an execution slot"
               pure $ case ready of
                 Left err -> Left (GateFailed (GateFailure HeldGate ("smoke gate prerequisites are not ready: " <> err) [] []))
                 Right () -> Right prepared
@@ -225,7 +226,7 @@ awaitDependencies cfg st notify req deps = do
     Just (Left cycle') -> pure (Just (cycleFailure cycle'))
     Just (Right open) -> do
       let waitOn = Set.toAscList open
-      grStatus req (waitingForDependency (head' waitOn))
+      grStatus req Nothing (waitingForDependency (head' waitOn))
       outcome <-
         bracket_ (notify key open) (notify key Set.empty) $
           gcAroundWait cfg key (WaitDependency (head' waitOn)) $

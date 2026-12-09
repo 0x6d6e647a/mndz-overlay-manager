@@ -37,6 +37,7 @@ import CLI.Jobs (mapConcurrentlyKind)
 import CLI.Progress
   ( MultiHandle (..),
     ProgressConfig,
+    mhStatus,
     withMultiProgress,
   )
 import Data.Containers.ListUtils (nubOrd)

@@ -6,7 +6,7 @@
 module Test.SmokeRun (tests) where
 
 import CLI.Parser (ColorMode (ColorOff))
-import CLI.Progress (MultiHandle (..), MultiState (..), multiHandle, renderMulti)
+import CLI.Progress (MultiHandle (..), MultiState (..), mhStatus, multiHandle, renderMulti)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
 import Control.Monad (forM_, when)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
@@ -171,7 +171,7 @@ testParallelPackages = withSystemTempDirectory "om-smoke-parallel" $ \tmp -> do
   denoStarted <- newEmptyMVar
   beadsFinished <- newEmptyMVar
   beadsOrder <- newIORef []
-  progressState <- newIORef (MultiState "Smoke items" 6 0 Map.empty)
+  progressState <- newIORef (MultiState "Smoke items" 6 0 Map.empty Map.empty)
   overlap <- newIORef ""
   let handle = multiHandle progressState
       frame = renderMulti ColorOff Nothing 0 fst <$> readIORef progressState
@@ -228,7 +228,7 @@ testParallelPackages = withSystemTempDirectory "om-smoke-parallel" $ \tmp -> do
   result <- timeout 5000000 (runSmoke noopMetrics 2 [Native] ops progress defFor tmp planned)
   assertEq "both packages ran concurrently" (Just (Right (SmokeSummary 3 2 1))) result
   active <- T.pack <$> readIORef overlap
-  assertTrue "second item has its own stage and lane" ("beads-1.3.4 [native] (dev-lang/go amd64) building" `T.isInfixOf` active)
+  assertTrue "second item has its own stage and lane" ("beads-1.3.4 [native] (dev-lang/go amd64)  building" `T.isInfixOf` active)
   -- The group aligns its key column, so the shorter key is padded before its stage.
   assertTrue "first item still shows its stage" (any (\row -> "deno-bin-2.9.8 [native]" `T.isInfixOf` row && " installing dependencies" `T.isInfixOf` row) (T.lines active))
   finished <- T.pack <$> frame

@@ -1725,7 +1725,7 @@ countingLiveBunOps overlay vers = do
 recordingListStatuses :: IORef [T.Text] -> MultiHandle PackageKey
 recordingListStatuses events =
   noopMultiHandle
-    { mhStatus = \_ name ->
+    { mhStatusAt = \_ _ name ->
         atomicModifyIORef' events (\es -> (name : es, ()))
     }
 

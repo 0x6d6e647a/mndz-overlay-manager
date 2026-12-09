@@ -18,7 +18,7 @@ module Update.Apply.Commit
   )
 where
 
-import CLI.Progress (MultiHandle (..))
+import CLI.Progress (MultiHandle (..), mhStatus)
 import Control.Concurrent.Async (wait, withAsync)
 import Control.Exception (mask)
 import Control.Monad.Trans.Except (ExceptT (..), runExceptT)

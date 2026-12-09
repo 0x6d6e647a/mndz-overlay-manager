@@ -200,17 +200,20 @@ Global options apply **before** the subcommand (for example `mndz-overlay-manage
 Interactive progress appears on stderr. The aggregate counts finished packages, including skips and failures. A running row shows the current action before its step counter. The step counter advances after a step succeeds. Waiting rows name the provider or prerequisite. Skips and failures stay visible until the panel clears, and the header adds an outcome summary.
 
 ```text
-Updating packages 5/7 [#######---]
+Updating packages 5/9 [#####-----]
 2 succeeded 2 skipped 1 failed
-⠋ RUNNING dev-lang/bun-bin regenerating Manifest [##--------] 1/4
-⠋ RUNNING dev-util/beads   building              [#######---] 3/4
-WAITING dev-util/ralph-tui waiting on dev-lang/bun-bin
-FAILED dev-util/crush build failed
-SKIPPED app-misc/foo unsupported
-SKIPPED dev-util/hk  already at latest upstream version
+⠋ RUNNING  dev-lang/bun-bin-1.3.5  regenerating Manifest [##--------] 1/4
+⠋ RUNNING  dev-util/beads-1.3.4    building              [#######---] 3/4
+⠋ RUNNING  dev-util/hk-1.2.0       prefix smoke testing: dependencies (dev-lang/rust|rust-bin amd64)
+WAITING  dev-util/ralph-tui  waiting on dev-lang/bun-bin
+FAILED  dev-util/crush  build failed
+SKIPPED  app-misc/foo   unsupported
+SKIPPED  dev-util/mise  already at latest upstream version
 ```
 
-Within each state group the package column is padded to the group's widest package, so action or reason text starts at one column. Rows that show a step bar also pad the action, so the bars and counters line up. Groups align independently. Widths follow the rows currently in the group and are recomputed every frame, so they narrow when the widest row finishes. When padding would make a row wrap that otherwise fits on one line, that group falls back to single-space separation.
+In `update`, the package column names the exact ebuild version (`category/package-version`) while the row's current step or wait belongs to that one version: materialize, its waits for disk space, an execution slot, or a gate dependency, the smoke gate, and publication. Package-wide work, such as planning, fetching, or pruning, shows the package alone. A prune gate's row names the retained version each of its runs tests. The version is only a label: each package keeps one row and counts once. A gated smoke run's action reads `<type> smoke testing`, then `: <stage>` once the run reports one, then the run's lane label when it has one, for example `prefix smoke testing: dependencies (dev-lang/rust|rust-bin amd64)`. Gate failure diagnostics still name the full atom.
+
+Within each state group the package column is padded to the group's widest package, and at least two spaces separate the state, package, and action or reason columns, so action or reason text starts at one column. Rows that show a step bar also pad the action, so the bars and counters line up; a bar and its counter keep single spaces. Groups align independently. Widths follow the rows currently in the group and are recomputed every frame, so they narrow when the widest row finishes. When the padding or the two-space gaps would make a row wrap that otherwise fits on one line, that group falls back to single-space separation.
 
 When space runs short, the panel wraps long descriptions and folds rows, starting with skips. The footer counts hidden items by state. A very small viewport abbreviates these counts as `r=` (running), `w=` (waiting), `f=` (failed), and `s=` (skipped). After the panel clears, package reasons appear in the diagnostic logs on stderr. Smoke skip reasons appear in the stdout result lines and smoke failure reasons in the stderr diagnostics.
 
@@ -474,8 +477,8 @@ just run smoke --type prefix --reset-prefix-image crush
 
 ```text
 Smoke items 1/4 [##--------]
-⠋ RUNNING dev-lang/deno-bin-2.9.8 [native]                  installing dependencies
-⠋ RUNNING dev-util/beads-1.3.4 [native] (dev-lang/go amd64) building
+⠋ RUNNING  dev-lang/deno-bin-2.9.8 [native]                   installing dependencies
+⠋ RUNNING  dev-util/beads-1.3.4 [native] (dev-lang/go amd64)  building
 ```
 
 **Output.** Each run prints one line to stdout with the atom, the type label `[native]` or `[prefix]`, and the lane when it has one, for example `dev-util/beads-1.3.4 [native] (dev-lang/go ~amd64): pass`, `…: skip: <reason>`, or `…: fail: <stage>`, where the stage is `plan`, `dependencies`, `build`, or `check` followed by the failed check names. A failed run does not stop the command. The summary logs the counts, the log directory, and every package tested with uncommitted changes. The exit status is `1` when any run failed and `0` otherwise (skips do not fail).

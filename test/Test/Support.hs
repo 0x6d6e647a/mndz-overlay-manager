@@ -336,7 +336,7 @@ mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLo
         aeSbclDepsOps = productionSbclDepsOps compressSlot,
         aeUvDepsOps = productionUvDepsOps compressSlot,
         aePdmDepsOps = productionPdmDepsOps compressSlot,
-        aeSeedDistfiles = \_ _ -> pure (Right ()),
+        aeSeedDistfiles = \_ _ _ -> pure (Right ()),
         aeReleaseOps = releaseOps,
         aeAssetsRoot = assetsRoot,
         aeGitHubToken = Just "tok",
@@ -361,9 +361,9 @@ mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLo
         aeHold = \_ -> pure (Right "/held/test-entry"),
         aePublish = publish,
         aeDiskAdmission = Nothing,
-        aeStageCopy = const copyStagingFile,
-        aeReserveDistFetch = \_ _ -> pure (Right ()),
-        aeWithDiskUnit = \_ action -> Right <$> action,
+        aeStageCopy = \_ _ -> copyStagingFile,
+        aeReserveDistFetch = \_ _ _ -> pure (Right ()),
+        aeWithDiskUnit = \_ _ action -> Right <$> action,
         aeInFlight = inFlight
       }
 

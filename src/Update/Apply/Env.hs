@@ -8,6 +8,7 @@ module Update.Apply.Env
     productionEbuildRunner,
     mkEbuildRunner,
     ApplyEnv (..),
+    atUnitVersion,
     HoldRequest (..),
     PublishControl (..),
     newPublishControl,
@@ -15,7 +16,7 @@ module Update.Apply.Env
 where
 
 import CLI.Jobs (PackSlot)
-import CLI.Progress (MultiHandle)
+import CLI.Progress (MultiHandle, atVersion)
 import Control.Concurrent.MVar (MVar, withMVar)
 import Data.IORef (IORef, newIORef, readIORef)
 import Data.Map.Strict (Map)
@@ -101,7 +102,8 @@ data ApplyEnv = ApplyEnv
     -- | Copy a full-path unit's built distfiles into the manager @DISTDIR@
     -- before its Manifest is generated. Production wiring reserves the copy
     -- and ends the reservation however the copy ends.
-    aeSeedDistfiles :: PackageKey -> [FilePath] -> IO (Either Text ()),
+    -- The status callback reports a wait for disk space on the unit's row.
+    aeSeedDistfiles :: PackageKey -> (Text -> IO ()) -> [FilePath] -> IO (Either Text ()),
     aeEgencacheRunner :: EgencacheRunner,
     aeVendorOps :: VendorOps,
     aeNpmCacheOps :: NpmCacheOps,
@@ -158,12 +160,19 @@ data ApplyEnv = ApplyEnv
     -- | Units past their gate's start and not yet finished, with the action
     -- that holds each as interrupted.
     aeDiskAdmission :: Maybe DiskAdmission,
-    aeStageCopy :: PackageKey -> FilePath -> FilePath -> IO (Either Text ()),
+    -- | Copy one staged distfile. The status callback reports a wait for
+    -- disk space on the unit's row (as for the two fields below).
+    aeStageCopy :: PackageKey -> (Text -> IO ()) -> FilePath -> FilePath -> IO (Either Text ()),
     -- | Reserve the manifest run's write of a reuse unit's downloaded assets.
-    aeReserveDistFetch :: PackageKey -> [FilePath] -> IO (Either Text ()),
-    aeWithDiskUnit :: forall a. PackageKey -> IO a -> IO (Either Text a),
+    aeReserveDistFetch :: PackageKey -> (Text -> IO ()) -> [FilePath] -> IO (Either Text ()),
+    aeWithDiskUnit :: forall a. PackageKey -> (Text -> IO ()) -> IO a -> IO (Either Text a),
     aeInFlight :: IORef (Map PackageKey (IO ApplyOutcome))
   }
+
+-- | The environment of work on one exact ebuild version: package rows
+-- name that version for status updates and waits without their own.
+atUnitVersion :: Maybe Text -> ApplyEnv -> ApplyEnv
+atUnitVersion version env = env {aeMulti = atVersion version (aeMulti env)}
 
 -- | A unit to hold: what @held.json@ records beyond the run's own context.
 data HoldRequest = HoldRequest

@@ -5,7 +5,7 @@
 module Test.Materialize (unitTests, integrationTests) where
 
 import CLI.Jobs (newWorkBudget)
-import CLI.Progress (MultiHandle (..))
+import CLI.Progress (MultiHandle (..), noopMultiHandle)
 import Control.Concurrent.MVar (modifyMVar_, newMVar)
 import Control.Monad (forM_, void, when)
 import Data.ByteString qualified as BS
@@ -407,8 +407,10 @@ recordingMulti events =
   let logEv e = atomicModifyIORef' events (\es -> (e : es, ()))
    in MultiHandle
         { mhStart = \_ -> pure (),
-          mhWait = \_ _ -> pure (),
-          mhStatus = \_ name -> logEv ("status:" <> name),
+          mhWaitAt = \_ _ _ -> pure (),
+          mhStatusAt = \_ version name -> do
+            logEv ("at:" <> fromMaybe "-" version <> ":" <> name)
+            logEv ("status:" <> name),
           mhSteps = \_ n -> logEv ("steps:" <> T.pack (show n)),
           mhComplete = \_ name -> logEv ("step:" <> name),
           mhSuccess = \_ -> pure (),
@@ -945,7 +947,9 @@ testNpmFullPathProgressSequence =
         fakeCargoSuccessOps
         unusedVendorOps
         (Just (recordingMulti events))
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    -- The unit's disk wait reports on the row it would hold.
+    let env' = env {aeWithDiskUnit = \_ status action -> status "waiting for disk space" >> Right <$> action}
+    outcomes <- applyPackagePhase1 env' overlayRoot entry
     expectSuccess "npm progress" outcomes
     evs <- reverse <$> readIORef events
     let statuses = [e | e <- evs, "status:" `T.isPrefixOf` e]
@@ -977,6 +981,13 @@ testNpmFullPathProgressSequence =
       (any ("probing release asset" `T.isInfixOf`) statuses)
     assertEq "npm full-path materialize steps" expectedMat matSteps
     assertEq "nine materialize steps" fullPathMaterializeSteps (length matSteps)
+    -- Planning spans the package; materialize through publication writes 2.0.0.
+    let labelled = [T.breakOn ":" (T.drop 3 e) | e <- evs, "at:" `T.isPrefixOf` e]
+        (planning, unit) = break ((== ":waiting for disk space") . snd) labelled
+    assertTrue "planning statuses name no version" (not (null planning) && all ((== "-") . fst) planning)
+    assertTrue "unit statuses name the written version" (not (null unit) && all ((== "2.0.0") . fst) unit)
+    assertTrue "unit disk wait names the version" (take 1 unit == [("2.0.0", ":waiting for disk space")])
+    assertTrue "unit publication names the version" (("2.0.0", ":verifying published asset") `elem` unit)
 
 ------------------------------------------------------------------------
 -- bun
@@ -2394,6 +2405,7 @@ testMaterializePruneGate mode =
       TIO.writeFile (overlayRoot </> stagedRel) "staged\n"
       callProcess "git" ["-C", overlayRoot, "add", stagedRel]
       gates <- newIORef []
+      rowStatuses <- newIORef []
       pushed <- newIORef []
       held <- newIORef []
       let readGit args = T.strip . T.pack <$> readProcess "git" (["-C", overlayRoot] <> args) ""
@@ -2429,6 +2441,8 @@ testMaterializePruneGate mode =
               modifyIORef' gates (++ [(GatePV "", [], [])])
               pure (GatePassed [] [])
             GatePrune -> do
+              grStatus request Nothing "waiting for an execution slot"
+              grStatus request (Just "2.0.0") "native smoke testing"
               tree <- maybe (assertFailure "prune gate has a candidate tree") pure (grCandidateTree request)
               files <- treeFiles tree
               modifyIORef' gates (++ [(GatePrune, files, grPublishTags request)])
@@ -2448,11 +2462,29 @@ testMaterializePruneGate mode =
                 aePublish = publish,
                 aeFetcher = const (pure (Right (parseEbuildVersion "1.1"))),
                 aeGate = passThroughGate {ghGate = gate},
-                aeHold = \req -> modifyIORef' held (++ [req]) >> pure (Right "/held/openspec/prune")
+                aeHold = \req -> modifyIORef' held (++ [req]) >> pure (Right "/held/openspec/prune"),
+                aeMulti = noopMultiHandle {mhStatusAt = \_ v status -> modifyIORef' rowStatuses (++ [(v, status)])}
               }
       parentBefore <- readGit ["rev-parse", "HEAD"]
       outcomes <- applyPackagePhase1 appliedEnv overlayRoot entry
       recorded <- readIORef gates
+      when (mode == PruneGatePasses) $ do
+        -- The PV unit names its version; the prune unit is package-wide
+        -- except for each retained-version run.
+        labelled <- readIORef rowStatuses
+        assertEq
+          "PV unit publication names its version"
+          [(Just "2.0.0", "committing"), (Just "2.0.0", "pushing overlay")]
+          [l | l@(_, st) <- takeWhile ((/= Nothing) . fst) (dropWhile ((/= Just "2.0.0") . fst) labelled), st `elem` ["committing", "pushing overlay"]]
+        assertEq
+          "prune unit rows"
+          [ (Nothing, "smoke testing"),
+            (Nothing, "waiting for an execution slot"),
+            (Just "2.0.0", "native smoke testing"),
+            (Nothing, "committing"),
+            (Nothing, "pushing overlay")
+          ]
+          (drop (length labelled - 5) labelled)
       case [(files, tags) | (GatePrune, files, tags) <- recorded] of
         (files, tags) : rest -> do
           assertEq "prune gates" (if mode == PruneHeadStale then 2 else 1) (1 + length rest)

@@ -16,7 +16,7 @@ import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (isInfixOf)
+import Data.List (isInfixOf, nub)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Set qualified as Set
@@ -510,7 +510,7 @@ testRegateStatus = withGitMv [deno, kiroCli] $ \root entries -> do
             { aePublish = (aePublish env0) {pcPushOverlay = \_ _ _ -> pure (Right ())},
               aeGitOps = gitOps,
               aeGate = passThroughGate {ghGate = passCandidate observed (`advance` root) calls},
-              aeMulti = noopMultiHandle {mhStatus = \_ s -> modifyIORef' statuses (<> [s])}
+              aeMulti = noopMultiHandle {mhStatusAt = \_ _ s -> modifyIORef' statuses (<> [s])}
             }
     _ <- concat <$> mapM (applyPackagePhase1 env root) (take 1 entries)
     got <- readIORef statuses
@@ -657,7 +657,7 @@ withFullPath k =
     writeMatchingCachesForPackage overlayRoot "app-misc" "crush" pkgDir
     k overlayRoot assetsRoot entry $ \ev gateFn releaseOps -> do
       env <- gatedEnv ev overlayRoot assetsRoot ebuildRun releaseOps vendorOps gateFn
-      pure env {aeSeedDistfiles = const (seedManagerDistfiles distDir)}
+      pure env {aeSeedDistfiles = \_ _ -> seedManagerDistfiles distDir}
 
 -- | The manager @DISTDIR@ of a 'withFullPath' fixture.
 fullPathDistDir :: FilePath -> FilePath
@@ -941,7 +941,7 @@ testFullPathCopyHandoff = withFullPath $ \overlayRoot _ entry mkEnv -> do
   env0 <- mkEnv ev passGate (recordingRelease ev)
   let manifest = aeEbuildRunner env0 a
       seed paths = do
-        seeded <- aeSeedDistfiles env0 a paths
+        seeded <- aeSeedDistfiles env0 a quiet paths
         written <- sum <$> mapM getFileSize paths
         modifyIORef' free (subtract written)
         pure seeded
@@ -955,7 +955,7 @@ testFullPathCopyHandoff = withFullPath $ \overlayRoot _ entry mkEnv -> do
       env =
         env0
           { aeDiskAdmission = Just admission,
-            aeSeedDistfiles = \key -> seedWithDiskAdmission admission key quiet id seed,
+            aeSeedDistfiles = \key status -> seedWithDiskAdmission admission key status id seed,
             aeEbuildRunner = const waitThenManifest
           }
   outcome <- withDiskUnit admission a quiet id (runFullPath env overlayRoot entry)
@@ -1225,10 +1225,14 @@ testGitMvStatuses = withGitMv [deno] $ \overlayRoot entries -> do
   ev <- newIORef []
   statuses <- newIORef []
   env0 <- gatedEnv ev overlayRoot (overlayRoot </> "assets") (manifestWriter overlayRoot) unusedReleaseOps unusedVendorOps passGate
-  let env = env0 {aeMulti = noopMultiHandle {mhStatus = \_ s -> modifyIORef' statuses (++ [s])}}
+  let env = env0 {aeMulti = noopMultiHandle {mhStatusAt = \_ v s -> modifyIORef' statuses (++ [(v, s)])}}
   _ <- concat <$> mapM (applyPackagePhase1 env overlayRoot) entries
-  got <- readIORef statuses
+  labelled <- readIORef statuses
+  let got = map snd labelled
   assertEq
     "status order after the Manifest"
     ["smoke testing", "committing", "pushing overlay"]
     (drop 1 (dropWhile (not . ("manifest" `T.isInfixOf`) . T.toLower) got))
+  -- Fetching precedes the chosen version; every later step writes 1.1.
+  assertEq "fetching names no version" [(Nothing, "fetching")] (take 1 labelled)
+  assertEq "version-scoped steps name 1.1" [Just "1.1"] (nub (map fst (drop 1 labelled)))

@@ -27,7 +27,7 @@ module Update.Check
 where
 
 import CLI.Jobs (mapConcurrentlyKind)
-import CLI.Progress (MultiHandle (..))
+import CLI.Progress (MultiHandle (..), mhStatus)
 import Data.List (sortBy, sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust, isNothing)

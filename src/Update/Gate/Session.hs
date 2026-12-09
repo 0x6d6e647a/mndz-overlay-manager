@@ -202,6 +202,15 @@ candidateDependencies cfg req = case (grCandidateTree req, ugTechnique cfg (grKe
           Left err -> Left ("cannot read prune dependency cache " <> T.pack path <> ": " <> T.pack (show err))
           Right content -> Right (md5CacheDependencies content)
 
+-- | A gated run's action on its package row: @\<type\> smoke testing@, the
+-- stage once known, and the run's lane label when it has one.
+gateAction :: SmokeType -> Maybe Text -> Maybe Text -> Text
+gateAction ty lane stage =
+  smokeTypeLabel ty
+    <> " smoke testing"
+    <> maybe "" (": " <>) stage
+    <> maybe "" (" " <>) lane
+
 -- | The unit's PV, run once per lane ceiling as @smoke@ would plan it,
 -- against @HEAD@ plus the unit's own changes, in every smoke type: each
 -- ceiling's native run, then its prefix run. The first failed or skipped
@@ -255,8 +264,10 @@ runUnitGate cfg ops cache req = do
           failed done ("no runnable retained PV for host keyword " <> ugArch cfg)
       | otherwise = pure (GatePassed (map fst done) [d | (_, Just d) <- done])
     runItems mount def ((ty, item) : rest) done = do
-      grStatus req ("smoke testing " <> typedAtom ty item)
-      let progress atom stage = grStatus req ("smoke testing " <> atom <> " [" <> smokeTypeLabel ty <> "]: " <> stage)
+      -- The row names the run's ebuild version; a prune gate moves through
+      -- its retained versions.
+      let status = grStatus req (Just (ebuildVersion (itemEbuild item))) . gateAction ty runLane
+          progress _ stage = status (Just stage)
           ops' = ops {soRun = const (ugRun cfg mount progress)}
           runLane = case item of
             PlannedRun run -> runLabel run
@@ -271,6 +282,7 @@ runUnitGate cfg ops cache req = do
           logDir = case item of
             PlannedRun run -> Just (runLogDir (ugLogsDir cfg) ty run)
             _ -> Nothing
+      status Nothing
       grRecordProgress req (map fst done) ([d | (_, Just d) <- done] <> maybeToList logDir)
       outcome <-
         withSpanResult

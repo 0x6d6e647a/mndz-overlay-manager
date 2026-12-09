@@ -1804,8 +1804,8 @@ testFullPathApplyProgressSequence =
         mh =
           MultiHandle
             { mhStart = \_ -> pure (),
-              mhWait = \_ _ -> pure (),
-              mhStatus = \_ name -> logEv ("status:" <> name),
+              mhWaitAt = \_ _ _ -> pure (),
+              mhStatusAt = \_ _ name -> logEv ("status:" <> name),
               mhSteps = \_ n -> logEv ("steps:" <> T.pack (show n)),
               mhComplete = \_ name -> logEv ("step:" <> name),
               mhSuccess = \_ -> pure (),
@@ -1982,8 +1982,8 @@ testReusePathApplyProgressSequence =
         mh =
           MultiHandle
             { mhStart = \_ -> pure (),
-              mhWait = \_ _ -> pure (),
-              mhStatus = \_ name -> logEv ("status:" <> name),
+              mhWaitAt = \_ _ _ -> pure (),
+              mhStatusAt = \_ _ name -> logEv ("status:" <> name),
               mhSteps = \_ n -> logEv ("steps:" <> T.pack (show n)),
               mhComplete = \_ name -> logEv ("step:" <> name),
               mhSuccess = \_ -> pure (),
@@ -3162,7 +3162,7 @@ testAtomClosureUnversionedNoWait =
             }
         mh =
           noopMultiHandle
-            { mhWait = \k reason ->
+            { mhWaitAt = \k _ reason ->
                 atomicModifyIORef' waits (\xs -> ((k, reason) : xs, ()))
             }
     env <- mkClosureEnv gitOps mh 2 overlayLock

@@ -21,9 +21,12 @@ import CLI.Progress
     ProgressConfig (..),
     StepHandle (..),
     TerminalSize (..),
+    atVersion,
     clearBytes,
     defaultPanelIO,
     frameBytes,
+    mhStatus,
+    mhWait,
     mkProgressConfig,
     multiHandle,
     noopMultiHandle,
@@ -48,9 +51,9 @@ import Data.Aeson (eitherDecodeStrict')
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString qualified as BS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (isInfixOf, isPrefixOf, nub, sort, sortBy, tails)
+import Data.List (isInfixOf, isPrefixOf, isSuffixOf, nub, sort, sortBy, tails)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isNothing)
+import Data.Maybe (isJust, isNothing)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
@@ -302,6 +305,7 @@ unitTests =
       testCase "Rows fit the viewport and restore on growth" testViewport,
       testCase "Rows align their columns within a state group" testColumnAlignment,
       testCase "Alignment yields to single-line fit" testAlignmentFallback,
+      testCase "Rows name the version of their current work" testVersionLabels,
       testCase "Multi Progress Draw Throw No Hang" testMultiProgressDrawThrowNoHang,
       testCase "Multi Progress Body Throw No Hang" testMultiProgressBodyThrowNoHang,
       testCase "Multi Progress Panel Fail Success" testMultiProgressPanelFailSuccess,
@@ -333,7 +337,8 @@ testMultiProgressState = do
         { msLabel = "Checking packages",
           msTotal = 2,
           msSucceeded = 0,
-          msJobs = Map.empty
+          msJobs = Map.empty,
+          msVersions = Map.empty
         }
   let mh = multiHandle stateRef
       k1 = mkPackageKey "app-misc" "foo"
@@ -396,7 +401,8 @@ testMultiProgressSkipVsFail = do
         { msLabel = "Updating packages",
           msTotal = 3,
           msSucceeded = 0,
-          msJobs = Map.empty
+          msJobs = Map.empty,
+          msVersions = Map.empty
         }
   let mh = multiHandle stateRef
       kSkip = mkPackageKey "app-misc" "skipped"
@@ -448,7 +454,8 @@ testWaitingNotHardFail = do
         { msLabel = "Updating packages",
           msTotal = 2,
           msSucceeded = 0,
-          msJobs = Map.empty
+          msJobs = Map.empty,
+          msVersions = Map.empty
         }
   let mh = multiHandle stateRef
       bun = mkPackageKey "dev-lang" "bun-bin"
@@ -484,7 +491,8 @@ testWaitingOnEnsureNotHardFail = do
         { msLabel = "Updating packages",
           msTotal = 2,
           msSucceeded = 0,
-          msJobs = Map.empty
+          msJobs = Map.empty,
+          msVersions = Map.empty
         }
   let mh = multiHandle stateRef
       bun = mkPackageKey "dev-lang" "bun-bin"
@@ -518,7 +526,8 @@ testRalphWaitsThroughManifestAndCommit = do
         { msLabel = "Updating packages",
           msTotal = 2,
           msSucceeded = 0,
-          msJobs = Map.empty
+          msJobs = Map.empty,
+          msVersions = Map.empty
         }
   let mh = multiHandle stateRef
       bun = mkPackageKey "dev-lang" "bun-bin"
@@ -552,7 +561,8 @@ testQlotManifestVisibleAutolithNotWaiting = do
         { msLabel = "Updating packages",
           msTotal = 2,
           msSucceeded = 0,
-          msJobs = Map.empty
+          msJobs = Map.empty,
+          msVersions = Map.empty
         }
   let mh = multiHandle stateRef
       qlot = mkPackageKey "dev-lisp" "qlot"
@@ -587,7 +597,8 @@ testNodeGypManifestVisibleOpencodeNotWaiting = do
         { msLabel = "Updating packages",
           msTotal = 2,
           msSucceeded = 0,
-          msJobs = Map.empty
+          msJobs = Map.empty,
+          msVersions = Map.empty
         }
   let mh = multiHandle stateRef
       nodeGyp = mkPackageKey "dev-build" "node-gyp"
@@ -623,7 +634,8 @@ testHkWaitingOnUsageMiseNot = do
         { msLabel = "Updating packages",
           msTotal = 4,
           msSucceeded = 0,
-          msJobs = Map.empty
+          msJobs = Map.empty,
+          msVersions = Map.empty
         }
   let mh = multiHandle stateRef
       bun = mkPackageKey "dev-lang" "bun-bin"
@@ -679,8 +691,8 @@ testApplyProgressSoftSkipHandle = do
         mh =
           MultiHandle
             { mhStart = \_ -> logTerm "start",
-              mhWait = \_ _ -> pure (),
-              mhStatus = \_ _ -> pure (),
+              mhWaitAt = \_ _ _ -> pure (),
+              mhStatusAt = \_ _ _ -> pure (),
               mhSteps = \_ _ -> pure (),
               mhComplete = \_ _ -> pure (),
               mhSuccess = \_ -> logTerm "success",
@@ -1078,7 +1090,8 @@ testViewport = do
                   ("dev-util/界界é-provider", JobWaiting "waiting on dev-lang/a-very-long-provider"),
                   ("dev-util/failure", JobFailed "full failure reason"),
                   ("dev-util/skip", JobSkipped "full skip reason")
-                ]
+                ],
+            msVersions = Map.empty
           }
       at height width = lines (renderMulti ColorOff (Just (TerminalSize height width)) 0 id st)
       wide = at 10 82
@@ -1090,13 +1103,13 @@ testViewport = do
     [header, summary, first, second, waiting, failed, skipped] -> do
       assertTrue "aggregate count" ("Checking packages 4/7" `isInfixOf` header)
       assertEq "outcome counts" "2 succeeded 1 skipped 1 failed" summary
-      assertTrue "running rows sort alphabetically" ("RUNNING dev-util/a-first checking" `isInfixOf` first)
-      assertTrue "running row includes spinner" (first /= "RUNNING dev-util/a-first checking")
+      assertTrue "widest row keeps both two-space gaps" ("RUNNING  dev-util/a-first  checking" `isInfixOf` first)
+      assertTrue "running row includes spinner" (first /= "RUNNING  dev-util/a-first  checking")
       assertTrue "single step omits its fraction" (not ("0/1" `isInfixOf` first))
       assertTrue "action precedes step counter" ("building [##--------] 1/4" `isInfixOf` second)
-      assertTrue "waiting names the full provider" ("WAITING dev-util/界界é-provider waiting on dev-lang/a-very-long-provider" `isInfixOf` waiting)
-      assertTrue "failure state" ("FAILED dev-util/failure" `isInfixOf` failed)
-      assertTrue "skip state" ("SKIPPED dev-util/skip" `isInfixOf` skipped)
+      assertTrue "waiting names the full provider" ("WAITING  dev-util/界界é-provider  waiting on dev-lang/a-very-long-provider" `isInfixOf` waiting)
+      assertTrue "failure state" ("FAILED  dev-util/failure" `isInfixOf` failed)
+      assertTrue "skip state" ("SKIPPED  dev-util/skip" `isInfixOf` skipped)
     _ -> fail ("unexpected wide frame " <> show wide)
   assertEq "height budget" 5 (length short)
   assertTrue "hidden states counted by item" (any (isInfixOf "1 waiting 1 failed 1 skipped") short)
@@ -1135,7 +1148,7 @@ testColumnAlignment = do
               (Just (TerminalSize height width))
               0
               id
-              (MultiState "Checking" 9 1 (Map.fromList jobs))
+              (MultiState "Checking" 9 1 (Map.fromList jobs) Map.empty)
           )
       frame = frameAt 30
       running name = (name, JobActive (ActiveJob 4 1 "building"))
@@ -1149,7 +1162,7 @@ testColumnAlignment = do
   assertEq "action column" (columnOf "building" long) (columnOf "building" short)
   assertEq "bar column" (columnOf "[" long) (columnOf "[" short)
   assertEq "bar width" (columnOf "]" long) (columnOf "]" short)
-  assertEq "exact aligned row" "\10240 RUNNING a/bb            building [##--------] 1/4" (map spinnerFree short)
+  assertEq "exact aligned row" "\10240 RUNNING  a/bb             building [##--------] 1/4" (map spinnerFree short)
   -- Different actions pad so bars share a column; a bar-less row neither pads nor widens.
   let mixed =
         frame
@@ -1174,16 +1187,16 @@ testColumnAlignment = do
           ]
       skippedShort = rowWith "a/s" grouped
       skippedLong = rowWith "dev-util/failure" grouped
-  assertEq "skipped keys start after the state word" (Just 8) (columnOf "a/s" skippedShort)
-  assertEq "short skipped reason lines up" (Just 25) (columnOf "r" skippedShort)
-  assertEq "skipped reason column" (Just 25) (columnOf "full skip reason" skippedLong)
+  assertEq "skipped keys start two cells after the state word" (Just 9) (columnOf "a/s" skippedShort)
+  assertEq "short skipped reason lines up" (Just 27) (columnOf "r" skippedShort)
+  assertEq "skipped reason column" (Just 27) (columnOf "full skip reason" skippedLong)
   -- The widest row finishing narrows the next frame.
   let before = frame 80 [running "a/bb", running "dev-util/z-last"]
       after = frame 80 [running "a/bb"]
   assertTrue "finished widest row narrows the group" (columnOf "building" (rowWith "a/bb" before) > columnOf "building" (rowWith "a/bb" after))
   -- Folded rows keep the widths of the whole group.
   let folded = frameAt 4 80 [("a/s", JobSkipped "r"), ("dev-util/failure", JobSkipped "full skip reason")]
-  assertEq "folded group keeps the full key width" (Just 25) (columnOf "r" (rowWith "a/s" folded))
+  assertEq "folded group keeps the full key width" (Just 27) (columnOf "r" (rowWith "a/s" folded))
   -- Wide and combining characters align by display cells.
   let wideKeys = frame 80 [running "a/界界", running "a/e\x0301\&e", running "a/eeee"]
       actionColumn name = columnOf "building" (rowWith name wideKeys)
@@ -1207,7 +1220,7 @@ testAlignmentFallback = do
               (Just (TerminalSize 30 width))
               0
               id
-              (MultiState "Checking" 9 1 jobs)
+              (MultiState "Checking" 9 1 jobs Map.empty)
           )
       barColumns rows = [columnOf "[" row | row <- rows, "/4" `isInfixOf` row]
   -- Roomy terminal: aligned rows, one line each, bars in one column.
@@ -1219,6 +1232,63 @@ testAlignmentFallback = do
   assertEq "tight rows stay on one line" 3 (length tight)
   assertTrue "tight group drops its padding" (any (isInfixOf "a/b building distfiles [") tight)
   assertTrue "tight bars no longer share a column" (length (nub (barColumns tight)) == 2)
+  -- Boundary: both two-space gaps plus a 2-cell bar fill 74 cells exactly; one
+  -- cell less falls back to single spaces.
+  let boundary = render 74
+      widest = filter (isInfixOf "a-quite-long") boundary
+  assertTrue "boundary rows fit one line" (all ((<= 74) . displayWidth) boundary)
+  assertTrue "boundary keeps the gaps" (any (isInfixOf "RUNNING  dev-util/a-quite-long-package-name  b") widest)
+  assertTrue "boundary keeps the minimum bar" (any (isInfixOf "  b                  [--] 1/4") widest)
+  assertTrue "boundary bars share a column" (length (nub (barColumns boundary)) == 1)
+  let fallback = render 73
+  assertEq "fallback rows stay on one line" 3 (length fallback)
+  assertTrue "fallback uses single spaces" (any (isInfixOf "RUNNING a/b building distfiles [") fallback)
+  assertTrue "fallback keeps single-space bar and fraction" (any (isInfixOf "] 2/4") fallback && any (isInfixOf "] 1/4") fallback)
+
+testVersionLabels :: IO ()
+testVersionLabels = do
+  stateRef <- newIORef (MultiState "Updating packages" 2 0 Map.empty Map.empty)
+  let mh = multiHandle stateRef
+      pkg = mkPackageKey "dev-util" "b"
+      -- Sorts after "dev-util/b" by key but before "dev-util/b-z" by label.
+      other = mkPackageKey "dev-util" "b-a"
+      frame = lines . renderMulti ColorOff Nothing 0 packageKeyText <$> readIORef stateRef
+      -- The row whose label is exactly @label@ and whose action is @action@.
+      rowOf label action rows = case [row | row <- rows, label `elem` words row, action `isSuffixOf` row] of
+        row : _ -> Just row
+        [] -> Nothing
+  mhStart mh pkg
+  mhStart mh other
+  mhStatus mh pkg "fetching"
+  assertTrue "package-wide work is unversioned" . isJust . rowOf "dev-util/b" "fetching" =<< frame
+  -- A version-scoped view labels its statuses and waits.
+  let unit = atVersion (Just "z") mh
+  mhStatus unit pkg "applying"
+  rows <- frame
+  assertTrue "versioned label" (isJust (rowOf "dev-util/b-z" "applying" rows))
+  assertEq "rows keep key order" ["dev-util/b-z", "dev-util/b-a"] [k | row <- rows, k <- words row, "dev-util/" `isPrefixOf` k]
+  mhWait unit pkg "waiting for disk space"
+  assertTrue "versioned wait" . isJust . rowOf "dev-util/b-z" "waiting for disk space" =<< frame
+  -- An explicit version wins over the view's; a new version replaces the old.
+  mhStatusAt unit pkg (Just "y") "smoke testing"
+  assertTrue "explicit version" . isJust . rowOf "dev-util/b-y" "smoke testing" =<< frame
+  mhStatus mh pkg "pruning"
+  rows' <- frame
+  assertTrue "package-wide work clears the version" (isJust (rowOf "dev-util/b" "pruning" rows'))
+  assertTrue "no stale version" (isNothing (rowOf "dev-util/b-y" "pruning" rows'))
+  -- Terminal outcomes drop the version and count the package once.
+  mhStatus unit pkg "committing"
+  mhSuccess mh pkg
+  mhStatus unit other "applying"
+  mhFail mh other "boom"
+  s <- readIORef stateRef
+  assertEq "one completion" 1 (msSucceeded s)
+  assertEq "one row left" [other] (Map.keys (msJobs s))
+  assertEq "no versions left" Map.empty (msVersions s)
+  assertTrue "failed row is unversioned" . isJust . rowOf "dev-util/b-a" "boom" =<< frame
+  -- Updating a finished row cannot attach a version to it.
+  mhStatus unit pkg "late"
+  assertEq "finished rows stay unversioned" Map.empty . msVersions =<< readIORef stateRef
 
 testMultiProgressDrawThrowNoHang :: IO ()
 testMultiProgressDrawThrowNoHang = do

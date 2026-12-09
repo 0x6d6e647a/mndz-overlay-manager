@@ -18,7 +18,7 @@ module Update.Apply.Materialize
   )
 where
 
-import CLI.Progress (MultiHandle (..))
+import CLI.Progress (MultiHandle (..), mhStatus)
 import Control.Applicative ((<|>))
 import Control.Monad (unless, when)
 import Data.Containers.ListUtils (nubOrd)
@@ -58,7 +58,7 @@ import Update.Adequacy
     requiredAssetBasenames,
   )
 import Update.Apply.Commit (egencacheUnitPaths, pruneCommitMessage)
-import Update.Apply.Env (ApplyEnv (..), PublishControl (..))
+import Update.Apply.Env (ApplyEnv (..), PublishControl (..), atUnitVersion)
 import Update.Apply.Errors
   ( ApplyUnitError (..),
     applyUnitErrorMessage,
@@ -749,10 +749,12 @@ materializeDepsPlan env overlayRoot entry src eco plan localPVs contentFix force
   where
     materializeUntilFail _ [] = pure []
     materializeUntilFail stepsDoneRef remaining@(pe : rest) = do
+      -- Everything from the unit's disk wait to its publication writes one version.
+      let unitEnv = atUnitVersion (Just (renderPV (plannedWriteVersion localPVs pe))) env
       admitted <-
-        aeWithDiskUnit env (peKey entry) $
+        aeWithDiskUnit unitEnv (peKey entry) (mhStatus (aeMulti unitEnv) (peKey entry)) $
           materializeOneDeps
-            env
+            unitEnv
             overlayRoot
             entry
             src
@@ -843,10 +845,8 @@ materializeOneDeps ::
   Int ->
   IO ApplyOutcome
 materializeOneDeps env overlayRoot entry src eco localPVs plan forceFull pe stepsDoneRef remainingPVs = do
-  let targetVer = case pePV pe of
-        Numeric comps _ -> Numeric comps Nothing
-        Raw t -> Raw t
-      writeVer = writeVersionForPlannedPV targetVer localPVs
+  let targetVer = plannedTargetVersion pe
+      writeVer = plannedWriteVersion localPVs pe
       forced = any (samePV targetVer) forceFull
       lines_ =
         filter
@@ -865,6 +865,16 @@ materializeOneDeps env overlayRoot entry src eco localPVs plan forceFull pe step
     writeVer
     stepsDoneRef
     remainingPVs
+
+-- | A planned unit's version without its revision.
+plannedTargetVersion :: PlannedEbuild -> EbuildVersion
+plannedTargetVersion pe = case pePV pe of
+  Numeric comps _ -> Numeric comps Nothing
+  Raw t -> Raw t
+
+-- | The exact version of the ebuild a planned unit writes.
+plannedWriteVersion :: [EbuildVersion] -> PlannedEbuild -> EbuildVersion
+plannedWriteVersion localPVs pe = writeVersionForPlannedPV (plannedTargetVersion pe) localPVs
 
 pruneExtras ::
   ApplyEnv ->
@@ -1383,7 +1393,7 @@ fullDepsPublishAndOverlay
                 -- seeded into DISTDIR since nothing is published yet.
                 distDigests <- mapM (\p -> (takeFileName p,) <$> hashFile p) staged
                 mhStatus mh key "regenerating manifest"
-                seeded <- aeSeedDistfiles env key staged
+                seeded <- aeSeedDistfiles env key (mhStatus mh key) staged
                 outcome <- case seeded of
                   Left err -> pure (ApplyHardFail key err False False)
                   Right () ->
@@ -2028,7 +2038,7 @@ reuseDepsReleaseAsset
             False
             True
       Right localPaths ->
-        aeReserveDistFetch env key localPaths >>= \case
+        aeReserveDistFetch env key (mhStatus (aeMulti env) key) localPaths >>= \case
           Left err -> pure (ApplyHardFail key (retainUnitError unit err) False True)
           Right () -> do
             distDigests <- mapM (\p -> (takeFileName p,) <$> hashFile p) localPaths

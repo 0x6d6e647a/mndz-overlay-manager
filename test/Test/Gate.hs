@@ -27,7 +27,7 @@ import Smoke.Check (argv, check, exitsWith, prefixUnsupported, smokeDef, step)
 import Smoke.CompileCache (CacheUse (..), newGoChecks)
 import Smoke.Container (ExecUser (..), FailStage (..), FetchShimPaths (..), OverlayMount (..), RunOutcome (..), RunResult (..), SmokeContainerCfg (..), SmokeSession (..), StagedFetch (..), fetchShimScript, performRun, smokeCreateArgs)
 import Smoke.Definitions (lookupSmokeDef)
-import Smoke.Plan (HostCeilings (..), LaneRuntime (..), SmokeRun (..), runLabel)
+import Smoke.Plan (HostCeilings (..), LaneRuntime (..), SmokeRun (..), runAtom, runLabel)
 import Smoke.Run (SmokeOps (..))
 import Smoke.Type (SmokeType (..))
 import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory, renameFile)
@@ -111,6 +111,9 @@ tests =
           testCase "prefix-unsupported skip passes" testGatePrefixUnsupported,
           testCase "two ceilings: four runs, native before prefix" testGateTwoCeilings,
           testCase "prune gate runs both types" testGatePruneBothTypes,
+          testCase "gate actions name type, stage, and lane" testGateActionLanes,
+          testCase "gate actions omit an absent lane" testGateActionNoLane,
+          testCase "prune gate rows follow each retained version" testGateActionPruneVersions,
           testCase "both images and probes before the first gated run" testGateSessionBothTypes
         ]
     ]
@@ -248,7 +251,7 @@ acpKey = mkPackageKey "dev-util" "codex-acp"
 hkKey = mkPackageKey "dev-util" "hk"
 
 req :: PackageKey -> GateRequest
-req k = GateRequest {grKey = k, grIdentity = GatePV "1.0", grCandidateTree = Nothing, grRefreshCandidate = pure (Right Nothing), grStaged = [], grPublishTags = [], grStageCopy = copyStagingFile, grAssetsPrefix = "https://github.com/o/a/releases/download/", grStatus = \_ -> pure (), grRecordProgress = \_ _ -> pure ()}
+req k = GateRequest {grKey = k, grIdentity = GatePV "1.0", grCandidateTree = Nothing, grRefreshCandidate = pure (Right Nothing), grStaged = [], grPublishTags = [], grStageCopy = copyStagingFile, grAssetsPrefix = "https://github.com/o/a/releases/download/", grStatus = \_ _ -> pure (), grRecordProgress = \_ _ -> pure ()}
 
 baseCfg :: [PackageKey] -> (PackageKey -> [PackageKey]) -> (GateRequest -> IO GateResult) -> GateConfig
 baseCfg selected deps run =
@@ -781,7 +784,7 @@ testWaitStatuses = do
   waiting <- newEmptyMVar
   let statusReq k =
         (req k)
-          { grStatus = \s -> do
+          { grStatus = \_ s -> do
               modifyIORef' seen (++ [(k, s)])
               when (s == "waiting at gate for dev-util/codex") (void (tryPutMVar waiting ()))
           }
@@ -898,6 +901,85 @@ testGatePruneBothTypes = withDenoOverlay $ \tmp repo -> do
     GatePassed {} -> pure ()
     other -> assertFailure ("expected a pass, got " <> show other)
   assertEq "native then prefix" [Native, Prefix] . map fst =<< readIORef seen
+
+-- | A unit gate config whose runs report the @dependencies@ stage and are
+-- answered by @result@.
+stagedCfg :: FilePath -> FilePath -> (SmokeType -> RunResult) -> UnitGateCfg
+stagedCfg tmp repo result =
+  (unitCfg tmp repo "amd64" (error "unused"))
+    { ugRun = \_ progress _ ty run _ _ -> do
+        progress (runAtom run) "dependencies"
+        pure (RunOutcome (result ty) Nothing)
+    }
+
+-- | A request whose row statuses are recorded with their versions.
+recordingReq :: IORef [(Maybe Text, Text)] -> GateRequest -> GateRequest
+recordingReq statuses r = r {grStatus = \v s -> modifyIORef' statuses (++ [(v, s)])}
+
+testGateActionLanes :: IO ()
+testGateActionLanes =
+  withGoPackage [("2", "~amd64", "")] $ \tmp repo -> do
+    statuses <- newIORef []
+    let ceilings = HostCeilings (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion "1.27.4"))
+        cfg' =
+          (stagedCfg tmp repo (\case Prefix -> RunFail FailBuild "boom" "/l/build.log"; Native -> RunPass))
+            { ugTechnique = const (Just (DepsAndAssets (Go Nothing))),
+              ugCeilings = \_ _ -> pure (Right (Map.singleton RuntimeGo ceilings))
+            }
+    got <- runUnitGate cfg' noOps CacheOff (recordingReq statuses beadsReq {grIdentity = GatePV "2"})
+    assertEq
+      "native then prefix actions on the first lane, at the unit's version"
+      [ (Just "2", "native smoke testing (dev-lang/go amd64)"),
+        (Just "2", "native smoke testing: dependencies (dev-lang/go amd64)"),
+        (Just "2", "prefix smoke testing (dev-lang/go amd64)"),
+        (Just "2", "prefix smoke testing: dependencies (dev-lang/go amd64)")
+      ]
+      =<< readIORef statuses
+    -- Diagnostics keep the full atom.
+    case got of
+      GateFailed failure ->
+        assertTrue "failure names the full atom" ("dev-util/beads-2 [prefix] (dev-lang/go amd64): fail: build" `T.isPrefixOf` gfMessage failure)
+      other -> assertFailure ("expected a failure, got " <> show other)
+
+testGateActionNoLane :: IO ()
+testGateActionNoLane = withDenoOverlay $ \tmp repo -> do
+  statuses <- newIORef []
+  got <- runUnitGate (stagedCfg tmp repo (const RunPass)) noOps CacheOff (recordingReq statuses (req (mkPackageKey "dev-lang" "deno-bin")) {grIdentity = GatePV "2.9.3"})
+  case got of
+    GatePassed {} -> pure ()
+    other -> assertFailure ("expected a pass, got " <> show other)
+  assertEq
+    "no lane label"
+    [ (Just "2.9.3", "native smoke testing"),
+      (Just "2.9.3", "native smoke testing: dependencies"),
+      (Just "2.9.3", "prefix smoke testing"),
+      (Just "2.9.3", "prefix smoke testing: dependencies")
+    ]
+    =<< readIORef statuses
+
+testGateActionPruneVersions :: IO ()
+testGateActionPruneVersions =
+  withGoPackage [("1", "~amd64", ""), ("2", "~amd64", "")] $ \tmp repo -> do
+    statuses <- newIORef []
+    let ceilings = HostCeilings (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion "1.26.11"))
+        cfg' =
+          (stagedCfg tmp repo (const RunPass))
+            { ugTechnique = const (Just (DepsAndAssets (Go Nothing))),
+              ugCeilings = \_ _ -> pure (Right (Map.singleton RuntimeGo ceilings))
+            }
+    got <- runUnitGate cfg' noOps CacheOff (recordingReq statuses beadsReq)
+    case got of
+      GatePassed {} -> pure ()
+      other -> assertFailure ("expected a pass, got " <> show other)
+    seen <- readIORef statuses
+    assertEq
+      "each run names its retained version"
+      [Just "1", Just "1", Just "1", Just "1", Just "2", Just "2", Just "2", Just "2"]
+      (map fst seen)
+    assertEq
+      "prefix follows native for each version"
+      ["native smoke testing", "native smoke testing: dependencies", "prefix smoke testing", "prefix smoke testing: dependencies"]
+      (map (T.stripEnd . T.takeWhile (/= '(') . snd) (take 4 seen))
 
 -- | A cold prefix image is built, and each type probed, before the first
 -- gated run; a failed prefix image fails the gate.

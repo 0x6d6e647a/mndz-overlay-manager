@@ -32,6 +32,8 @@ import CLI.Jobs (ReadyPool, StepPriority (..), mapConcurrentlyN, releaseReadySte
 import CLI.Progress
   ( MultiHandle (..),
     ProgressConfig,
+    mhStatus,
+    mhWait,
     withMultiProgress,
   )
 import Control.Concurrent.Async (concurrently_, mapConcurrently_)
@@ -51,9 +53,9 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Metrics.Core (captureSpanContext)
-import Overlay.Version (renderPV)
+import Overlay.Version (renderPV, renderPVNoRev)
 import System.IO (hPutStrLn, stderr)
-import Update.Apply.Env (ApplyEnv (..), EbuildRunner, HoldRequest (..), ManifestRun, PublishControl (..), mkEbuildRunner, newPublishControl, productionEbuildRunner)
+import Update.Apply.Env (ApplyEnv (..), EbuildRunner, HoldRequest (..), ManifestRun, PublishControl (..), atUnitVersion, mkEbuildRunner, newPublishControl, productionEbuildRunner)
 import Update.Apply.GitMv
   ( PendingGitMvCommit,
     applyGitMv,
@@ -446,23 +448,23 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
           blockOn edges = for_ (aeDiskAdmission baseEnv) (`diskBlockedOn` edges)
           env =
             baseEnv
-              { aeStageCopy = \key ->
+              { aeStageCopy = \key status ->
                   case aeDiskAdmission baseEnv of
                     Nothing -> copyStagingFile
-                    Just admission -> copyWithDiskAdmission admission key (mhStatus mh key) outsideSlot copyStagingFile,
-                aeSeedDistfiles = \key paths ->
+                    Just admission -> copyWithDiskAdmission admission key status outsideSlot copyStagingFile,
+                aeSeedDistfiles = \key status paths ->
                   case aeDiskAdmission baseEnv of
-                    Nothing -> aeSeedDistfiles baseEnv key paths
+                    Nothing -> aeSeedDistfiles baseEnv key status paths
                     Just admission ->
-                      seedWithDiskAdmission admission key (mhStatus mh key) outsideSlot (aeSeedDistfiles baseEnv key) paths,
-                aeReserveDistFetch = \key paths ->
+                      seedWithDiskAdmission admission key status outsideSlot (aeSeedDistfiles baseEnv key status) paths,
+                aeReserveDistFetch = \key status paths ->
                   case aeDiskAdmission baseEnv of
                     Nothing -> pure (Right ())
-                    Just admission -> reserveDistFetch admission key (mhStatus mh key) outsideSlot paths,
-                aeWithDiskUnit = \key action ->
+                    Just admission -> reserveDistFetch admission key status outsideSlot paths,
+                aeWithDiskUnit = \key status action ->
                   case aeDiskAdmission baseEnv of
                     Nothing -> Right <$> action
-                    Just admission -> withDiskUnit admission key (mhStatus mh key) outsideSlot action,
+                    Just admission -> withDiskUnit admission key status outsideSlot action,
                 -- Every manifest run ends the unit's fetch reservation, however
                 -- the run ends; its bytes are then in live free space.
                 aeEbuildRunner = \key pkgDir name ->
@@ -636,7 +638,8 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
                     started <-
                       startStep key $
                         do
-                          files <- aeWithDiskUnit env key (runDelayedGitMvFiles env overlayRoot entry work)
+                          let unitEnv = atUnitVersion (workVersion work) env
+                          files <- aeWithDiskUnit unitEnv key (mhStatus (aeMulti unitEnv) key) (runDelayedGitMvFiles unitEnv overlayRoot entry work)
                           case either (Left . (\err -> ApplyHardFail key err False False)) id files of
                             Left outcome -> pure (Left outcome)
                             Right pending -> do
@@ -731,6 +734,12 @@ runDelayedGitMvFiles env overlayRoot entry work = do
         Left $
           ApplyHardFail key "internal: delayed commit is GitMv-only" False False
 
+-- | The one ebuild version that planned work writes, when it writes one.
+workVersion :: PlannedWork -> Maybe Text
+workVersion = \case
+  PlannedGitMv remote -> Just (renderPVNoRev remote)
+  PlannedDeps {} -> Nothing
+
 presentApplyChrome :: MultiHandle PackageKey -> PackageKey -> [ApplyOutcome] -> IO ()
 presentApplyChrome mh key outcomes =
   case outcomes of
@@ -803,9 +812,10 @@ applyNeedsWork env overlayRoot entry = \case
   PlannedGitMv remote ->
     case lookupPolicy key of
       Just policy -> do
+        let unitEnv = atUnitVersion (workVersion (PlannedGitMv remote)) env
         result <-
-          aeWithDiskUnit env key $
-            applyGitMvWithRemote env overlayRoot entry (policySource policy) remote
+          aeWithDiskUnit unitEnv key (mhStatus (aeMulti unitEnv) key) $
+            applyGitMvWithRemote unitEnv overlayRoot entry (policySource policy) remote
         pure [either (\err -> ApplyHardFail key err False False) id result]
       Nothing ->
         pure [ApplySoftSkip key "no hardcoded policy for package"]

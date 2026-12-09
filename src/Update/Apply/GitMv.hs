@@ -13,7 +13,7 @@ module Update.Apply.GitMv
   )
 where
 
-import CLI.Progress (MultiHandle (..))
+import CLI.Progress (mhStatus)
 import Control.Monad (when)
 import Data.Set (Set)
 import Data.Set qualified as Set
@@ -26,7 +26,7 @@ import Update.Apply.Commit
   ( egencacheUnitPaths,
     unitCommitMessage,
   )
-import Update.Apply.Env (ApplyEnv (..))
+import Update.Apply.Env (ApplyEnv (..), atUnitVersion)
 import Update.Apply.Errors
   ( ApplyUnitError (..),
     applyUnitHardFail,
@@ -192,12 +192,13 @@ applyGitMvFilesWithRemote env overlayRoot entry src remote = do
       oldPath = pePath entry
       pkgDir = takeDirectory oldPath
       pn = pePN entry
-      mh = aeMulti env
       cache = aeCheckCache env
   case comparePV local remote of
     Just LT -> do
-      mhStatus mh key "applying"
-      result <- gitMvFiles env key local remote oldPath pkgDir pn overlayRoot src
+      -- The rename, Manifest, and their waits all write the remote version.
+      let unitEnv = atUnitVersion (Just (renderPVNoRev remote)) env
+      mhStatus (aeMulti unitEnv) key "applying"
+      result <- gitMvFiles unitEnv key local remote oldPath pkgDir pn overlayRoot src
       case result of
         Right pending -> do
           eFp' <-

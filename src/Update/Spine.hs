@@ -10,8 +10,8 @@ where
 
 import CLI.Jobs (StepPriority (..), mapConcurrentlyKind, newPackSlot, newReadyPool, packSlotWithMetrics, withReadyStep)
 import CLI.Progress
-  ( MultiHandle (..),
-    ProgressConfig (..),
+  ( ProgressConfig (..),
+    mhStatus,
     noopMultiHandle,
     runProgressStep,
     withStepProgress,
@@ -774,7 +774,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                                   aeHttpLbs = httpLbsEither httpMgr,
                                   aeGitOps = usdGitOps deps,
                                   aeEbuildRunner = usdEbuildRunner deps,
-                                  aeSeedDistfiles = const (seedManagerDistfiles distDir),
+                                  aeSeedDistfiles = \_ _ -> seedManagerDistfiles distDir,
                                   aeEgencacheRunner = usdEgencacheRunner deps,
                                   aeVendorOps = mkVendorOps (usdXzThreads deps) compressSlot closedRun,
                                   aeNpmCacheOps = mkNpmCacheOps (usdXzThreads deps) compressSlot closedRun,
@@ -810,9 +810,9 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                                   aeHold = mkHold (usdGitRunner deps) treeLock overlayRoot (usdHeldRoot deps) (T.pack (rrRunId tempRun)),
                                   aePublish = publishControl,
                                   aeDiskAdmission = Just admission,
-                                  aeStageCopy = const copyStagingFile,
-                                  aeReserveDistFetch = \_ _ -> pure (Right ()),
-                                  aeWithDiskUnit = \_ action -> Right <$> action,
+                                  aeStageCopy = \_ _ -> copyStagingFile,
+                                  aeReserveDistFetch = \_ _ _ -> pure (Right ()),
+                                  aeWithDiskUnit = \_ _ action -> Right <$> action,
                                   aeInFlight = inFlight
                                 }
                             overlapReady =

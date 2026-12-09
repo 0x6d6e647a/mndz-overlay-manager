@@ -22,7 +22,7 @@ module Update.Apply.Publish
   )
 where
 
-import CLI.Progress (MultiHandle (..))
+import CLI.Progress (MultiHandle (..), mhStatus)
 import Control.Concurrent.MVar (withMVar)
 import Control.Exception (IOException, try)
 import Control.Monad (filterM, void)
@@ -40,7 +40,7 @@ import Overlay.Version (parseEbuildVersion)
 import System.Directory (doesDirectoryExist, doesFileExist, listDirectory, removePathForcibly, renamePath)
 import System.FilePath ((</>))
 import Update.Apply.Commit (CommitOutcome (..), GatedCheck (..), SmokedCandidate (..), checkGatedCandidate, commitAndPushOverlay, prepareOverlayCandidate, refreshOverlayCandidate, rejectOverlayCandidate)
-import Update.Apply.Env (ApplyEnv (..), HoldRequest (..), PublishControl (..))
+import Update.Apply.Env (ApplyEnv (..), HoldRequest (..), PublishControl (..), atUnitVersion)
 import Update.Apply.Errors (ApplyUnitError (..), applyUnitErrorMessage)
 import Update.Assets.Verify (assetsDownloadPrefix)
 import Update.AtomClosure (ObservableSet (..))
@@ -131,6 +131,17 @@ data UnitCtx = UnitCtx
     ucTail :: UnitTail
   }
 
+-- | The exact ebuild version a unit's own work belongs to; a prune unit
+-- spans the package's retained versions.
+unitVersion :: UnitCtx -> Maybe Text
+unitVersion ctx = case ucIdentity ctx of
+  GatePV pv -> Just pv
+  GatePrune -> Nothing
+
+-- | The environment of the unit's own work.
+unitEnv :: ApplyEnv -> UnitCtx -> ApplyEnv
+unitEnv env ctx = atUnitVersion (unitVersion ctx) env
+
 -- | A unit whose gate passed.
 data GatedUnit = GatedUnit
   { guRuns :: [GateRunRecord],
@@ -183,7 +194,8 @@ runPreparedGate env root ctx candidate mode = do
       unitTail = ucTail ctx
       -- A unit with published assets is gated against its release.
       fromRelease = isJust first && published
-  mhStatus (aeMulti env) key (maybe smokeTestingStatus (const smokeTestingAgainStatus) first)
+      rows = aeMulti (unitEnv env ctx)
+  mhStatus rows key (maybe smokeTestingStatus (const smokeTestingAgainStatus) first)
   registerInFlight env ctx
   for_ (aeDiskAdmission env) (`diskUnitStaged` key)
   gate <-
@@ -196,9 +208,9 @@ runPreparedGate env root ctx candidate mode = do
           grRefreshCandidate = refreshOverlayCandidate env root candidate,
           grStaged = if fromRelease then [] else utStaged unitTail,
           grPublishTags = if fromRelease then [] else utPublishTags unitTail,
-          grStageCopy = aeStageCopy env key,
+          grStageCopy = aeStageCopy env key (mhStatus rows key),
           grAssetsPrefix = assetsDownloadPrefix (aeAssetsOwner env) (aeAssetsRepo env),
-          grStatus = mhStatus (aeMulti env) key,
+          grStatus = mhStatusAt rows key,
           grRecordProgress = registerGated
         }
   case gate of
@@ -306,8 +318,9 @@ publishAndCommit env overlayRoot ctx = attempt False
                 Left (StopHalted cause records) ->
                   holdWithRecords HeldHalted before records (applyUnitErrorMessage (ApplyPublishingHalted cause))
                 Right () -> do
-                  mhStatus (aeMulti env) key committingOverlayStatus
-                  committed <- commitAndPushOverlay env overlayRoot key (ucPaths ctx) smoked (ucMessage ctx)
+                  let envU = unitEnv env ctx
+                  mhStatus (aeMulti envU) key committingOverlayStatus
+                  committed <- commitAndPushOverlay envU overlayRoot key (ucPaths ctx) smoked (ucMessage ctx)
                   case committed of
                     Committed -> do
                       dropFirstGateLogs gated

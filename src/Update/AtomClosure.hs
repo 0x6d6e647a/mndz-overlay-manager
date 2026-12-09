@@ -53,7 +53,7 @@ module Update.AtomClosure
   )
 where
 
-import CLI.Progress (MultiHandle (..))
+import CLI.Progress (MultiHandle (..), mhWait)
 import Control.Concurrent.MVar
   ( MVar,
     modifyMVar,

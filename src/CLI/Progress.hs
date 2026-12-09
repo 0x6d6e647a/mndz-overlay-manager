@@ -5,6 +5,9 @@
 module CLI.Progress
   ( ProgressConfig (..),
     MultiHandle (..),
+    mhStatus,
+    mhWait,
+    atVersion,
     StepHandle (..),
     mkProgressConfig,
     progressEnabled,
@@ -41,6 +44,7 @@ where
 
 import CLI.Parser (ColorMode (..))
 import Colog (LogAction, Message)
+import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, cancel, race, waitCatch, withAsync)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, tryPutMVar, tryTakeMVar, withMVar)
@@ -103,12 +107,16 @@ data PanelController = PanelController
   }
 
 -- | Handle for multi-progress package rows.
+--
+-- Status and wait updates carry the exact version their work belongs to
+-- (@Nothing@ for package-wide work). The version is display data: the row
+-- stays keyed, sorted, and counted by @key@.
 data MultiHandle key = MultiHandle
   { mhStart :: key -> IO (),
     -- | Waiting (not in-flight, not skip, not hard-fail). Reason names the provider.
-    mhWait :: key -> Text -> IO (),
+    mhWaitAt :: key -> Maybe Text -> Text -> IO (),
     -- | Set current step/phase name without advancing the step counter.
-    mhStatus :: key -> Text -> IO (),
+    mhStatusAt :: key -> Maybe Text -> Text -> IO (),
     -- | Set or revise the per-package step total (keeps done, clamped to total).
     mhSteps :: key -> Int -> IO (),
     -- | Complete one step. The label identifies the completed work for observers.
@@ -127,12 +135,30 @@ data StepHandle = StepHandle
     shFinish :: Outcome -> IO ()
   }
 
+-- | Set the current step/phase name of work that belongs to no one version.
+mhStatus :: MultiHandle key -> key -> Text -> IO ()
+mhStatus mh key = mhStatusAt mh key Nothing
+
+-- | Wait on behalf of work that belongs to no one version.
+mhWait :: MultiHandle key -> key -> Text -> IO ()
+mhWait mh key = mhWaitAt mh key Nothing
+
+-- | A view for work on one version: updates without their own version
+-- report this one.
+atVersion :: Maybe Text -> MultiHandle key -> MultiHandle key
+atVersion Nothing mh = mh
+atVersion version mh =
+  mh
+    { mhStatusAt = \key v -> mhStatusAt mh key (v <|> version),
+      mhWaitAt = \key v -> mhWaitAt mh key (v <|> version)
+    }
+
 noopMultiHandle :: MultiHandle key
 noopMultiHandle =
   MultiHandle
     { mhStart = \_ -> pure (),
-      mhWait = \_ _ -> pure (),
-      mhStatus = \_ _ -> pure (),
+      mhWaitAt = \_ _ _ -> pure (),
+      mhStatusAt = \_ _ _ -> pure (),
       mhSteps = \_ _ -> pure (),
       mhComplete = \_ _ -> pure (),
       mhSuccess = \_ -> pure (),
@@ -293,7 +319,9 @@ data MultiState key = MultiState
   { msLabel :: Text,
     msTotal :: Int,
     msSucceeded :: Int,
-    msJobs :: Map key JobRow
+    msJobs :: Map key JobRow,
+    -- | Exact version of each row's current work, shown after its key.
+    msVersions :: Map key Text
   }
   deriving (Eq, Show)
 
@@ -353,7 +381,8 @@ withMultiProgressRaw pio cfg displayKey label total afterClear action
             { msLabel = label,
               msTotal = total,
               msSucceeded = 0,
-              msJobs = Map.empty
+              msJobs = Map.empty,
+              msVersions = Map.empty
             }
       stopVar <- newEmptyMVar
       drawLock <- newMVar ()
@@ -393,30 +422,44 @@ multiHandle stateRef =
                             ajName = ""
                           }
                     )
-                    (msJobs s)
+                    (msJobs s),
+                msVersions = Map.delete key (msVersions s)
               },
             ()
           ),
-      mhWait = \key reason ->
-        atomicModifyIORef' stateRef $ \s ->
-          ( s {msJobs = Map.insert key (JobWaiting reason) (msJobs s)},
-            ()
-          ),
-      mhStatus = \key phase ->
+      mhWaitAt = \key version reason ->
         atomicModifyIORef' stateRef $ \s ->
           ( s
-              { msJobs =
-                  Map.adjust
-                    ( \case
-                        JobActive aj -> JobActive aj {ajName = phase}
-                        JobWaiting _ -> JobWaiting phase
-                        other -> other
-                    )
-                    key
-                    (msJobs s)
+              { msJobs = Map.insert key (JobWaiting reason) (msJobs s),
+                msVersions = Map.alter (const version) key (msVersions s)
               },
             ()
           ),
+      mhStatusAt = \key version phase ->
+        atomicModifyIORef' stateRef $ \s ->
+          let jobs = msJobs s
+              current = Map.lookup key jobs
+              live = case current of
+                Just (JobActive _) -> True
+                Just (JobWaiting _) -> True
+                _ -> False
+           in ( s
+                  { msJobs =
+                      Map.adjust
+                        ( \case
+                            JobActive aj -> JobActive aj {ajName = phase}
+                            JobWaiting _ -> JobWaiting phase
+                            other -> other
+                        )
+                        key
+                        jobs,
+                    msVersions =
+                      if live
+                        then Map.alter (const version) key (msVersions s)
+                        else msVersions s
+                  },
+                ()
+              ),
       mhSteps = \key total ->
         atomicModifyIORef' stateRef $ \s ->
           ( s
@@ -463,21 +506,28 @@ multiHandle stateRef =
         atomicModifyIORef' stateRef $ \s ->
           let jobs' = Map.delete key (msJobs s)
               succ' = msSucceeded s + 1
-           in (s {msJobs = jobs', msSucceeded = succ'}, ()),
+           in (s {msJobs = jobs', msSucceeded = succ', msVersions = Map.delete key (msVersions s)}, ()),
       mhSkip = \key reason ->
         atomicModifyIORef' stateRef $ \s ->
-          ( s {msJobs = Map.insert key (JobSkipped reason) (msJobs s)},
+          ( s
+              { msJobs = Map.insert key (JobSkipped reason) (msJobs s),
+                msVersions = Map.delete key (msVersions s)
+              },
             ()
           ),
       mhFail = \key reason ->
         atomicModifyIORef' stateRef $ \s ->
-          ( s {msJobs = Map.insert key (JobFailed reason) (msJobs s)},
+          ( s
+              { msJobs = Map.insert key (JobFailed reason) (msJobs s),
+                msVersions = Map.delete key (msVersions s)
+              },
             ()
           ),
       mhMetrics = noopMetrics
     }
 
 multiPanelLoop ::
+  (Ord key) =>
   PanelIO ->
   Handle ->
   ColorMode ->
@@ -509,7 +559,7 @@ multiPanelLoop pio h color displayKey stateRef stopVar drawLock pausedRef footpr
   tickLoop 0 `finally` cleanup
 
 -- | Render one snapshot. Each job group occupies whole physical rows.
-renderMulti :: ColorMode -> Maybe TerminalSize -> Int -> (key -> Text) -> MultiState key -> String
+renderMulti :: (Ord key) => ColorMode -> Maybe TerminalSize -> Int -> (key -> Text) -> MultiState key -> String
 renderMulti color dimensions tick displayKey MultiState {..} =
   unlines $ map renderLine $ fitRows height width phaseCount header jobs
   where
@@ -525,7 +575,8 @@ renderMulti color dimensions tick displayKey MultiState {..} =
     header =
       [(ColorBrightCyan, barLines width 0 title done msTotal)]
         <> [(ColorBrightCyan, wrap width 0 outcomes) | skipped + failed > 0]
-    rows = [(jobState job, rowText tick (displayKey key) job) | (key, job) <- ordered]
+    rowKey key = displayKey key <> maybe "" ("-" <>) (Map.lookup key msVersions)
+    rows = [(jobState job, rowText tick (rowKey key) job) | (key, job) <- ordered]
     -- Widths come from every row of the group, before the viewport folds any.
     layouts = Map.map (groupLayout width) (Map.fromListWith (flip (<>)) [(st, [r]) | (st, r) <- rows])
     jobs = [(st, renderRow (Map.findWithDefault Unaligned st layouts) width r) | (st, r) <- rows]
@@ -579,14 +630,18 @@ unalignedLabel RowText {..} = cleanText (unwords [rtMarker, rtKey, rtAction])
 padCells :: Int -> String -> String
 padCells n s = s <> replicate (n - cells s) ' '
 
+-- | Space between aligned text columns.
+columnGap :: String
+columnGap = "  "
+
 -- | Padded label of a row; only bar rows pad the action column.
 alignedLabel :: Int -> Int -> RowText -> String
 alignedLabel keyWidth actionWidth RowText {..} =
   case rtBar of
-    Just _ -> unwords [rtMarker, padCells keyWidth rtKey, padCells actionWidth rtAction]
+    Just _ -> intercalate columnGap [rtMarker, padCells keyWidth rtKey, padCells actionWidth rtAction]
     Nothing
-      | null rtAction -> unwords [rtMarker, rtKey]
-      | otherwise -> unwords [rtMarker, padCells keyWidth rtKey, rtAction]
+      | null rtAction -> intercalate columnGap [rtMarker, rtKey]
+      | otherwise -> intercalate columnGap [rtMarker, padCells keyWidth rtKey, rtAction]
 
 -- | Aligned columns when no row that fits one line unaligned would newly wrap;
 -- otherwise the unaligned layout.
@@ -601,7 +656,7 @@ groupLayout width rows
     actionWidth = widest [cells (rtAction r) | (r, _, _) <- bars]
     markerWidth = widest (map (cells . rtMarker) rows)
     stepWidth = widest [cells (fraction d t) | (_, d, t) <- bars]
-    barWidth = min 10 (width - (markerWidth + keyWidth + actionWidth + 2) - (1 + stepWidth) - 3)
+    barWidth = min 10 (width - (markerWidth + keyWidth + actionWidth + 2 * length columnGap) - (1 + stepWidth) - 3)
     aligned = Aligned keyWidth actionWidth barWidth
     ok r =
       not (fitsUnaligned r) || fitsAligned r
@@ -1073,11 +1128,11 @@ instrumentMultiHandle m label inner action
                   sid <- mSpanStart m "package" (pkgAttrs key <> ["panel" .= label])
                   atomicModifyIORef' spansRef $ \mp ->
                     (Map.insert key (PackageSpans sid Nothing) mp, ()),
-                mhWait = \key reason -> do
-                  mhWait inner key reason
+                mhWaitAt = \key version reason -> do
+                  mhWaitAt inner key version reason
                   nextStep key reason ["wait" .= True],
-                mhStatus = \key name -> do
-                  mhStatus inner key name
+                mhStatusAt = \key version name -> do
+                  mhStatusAt inner key version name
                   nextStep key name [],
                 mhComplete = \key name -> do
                   mhComplete inner key name
