@@ -19,6 +19,7 @@ module Update.GitHub
     listGitHubVersionsWithHttpLbsOn,
     githubHeaders,
     fetchCommittedCargoLock,
+    fetchHasRepoFile,
     githubGetJson,
     latchedHttp,
     stripAndParse,
@@ -224,6 +225,19 @@ fetchCommittedCargoLock latch http token owner repo tag lockPath = do
     readCommit value = case parseMaybe (withObject "commit" (.: "sha")) value of
       Just commit | isGitCommit commit -> Right commit
       _ -> Left "could not parse the GitHub tag commit"
+
+-- | Whether @owner/repo@ has @path@ at @commit@. HTTP 404 means it does not.
+-- Any other failure is an error.
+fetchHasRepoFile ::
+  GitHubLatch -> HttpLbs -> Maybe Text -> Text -> Text -> Text -> FilePath -> IO (Either Text Bool)
+fetchHasRepoFile latch http token owner repo commit path = do
+  body <-
+    httpGetBody latch http (githubHeaders token) $
+      "https://api.github.com/repos/" <> T.unpack owner <> "/" <> T.unpack repo <> "/contents/" <> path <> "?ref=" <> T.unpack commit
+  pure $ case body of
+    Right _ -> Right True
+    Left (GitHubErrHttp e) | gheStatus e == 404 -> Right False
+    Left err -> Left (formatGitHubGetError err)
 
 githubHeaders :: Maybe Text -> RequestHeaders
 githubHeaders mToken =

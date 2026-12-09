@@ -10,6 +10,9 @@
 -- output is pruned to that source's packages under
 -- @cargo_home/git/<repo>-<commit8>/@. @cargo_home/git/sources.toml@ replaces
 -- each git source with its directory.
+--
+-- A package in 'repoFileTable' builds from files elsewhere in its repository.
+-- Its source keeps the repository layout, with those files beside it.
 module Update.Cargo.GitVendor
   ( GitRefKind (..),
     GitSource (..),
@@ -20,23 +23,26 @@ module Update.Cargo.GitVendor
     renderSourcesToml,
     throwawayManifest,
     duplicateReport,
+    outsideLiterals,
     vendorGitSources,
     checkVendoredOffline,
+    tarballMembers,
     checkReuseVendoredLayout,
     gitVendorLogName,
+    copyPath,
   )
 where
 
 import Control.Applicative ((<|>))
 import Control.Exception (IOException, try)
-import Control.Monad (forM, unless, when)
+import Control.Monad (filterM, forM, forM_, unless, when)
 import Data.Bifunctor (first)
 import Data.ByteString qualified as BS
-import Data.Char (chr, digitToInt, isHexDigit)
+import Data.Char (chr, digitToInt, isAlphaNum, isHexDigit)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
-import Data.List (sortOn)
+import Data.List (isPrefixOf, sortOn)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, listToMaybe)
+import Data.Maybe (catMaybes, fromMaybe, listToMaybe, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -45,9 +51,11 @@ import Data.Text.IO qualified as TIO
 import Metrics.Core (Metrics)
 import Metrics.Process (wallClockProc)
 import System.Directory
-  ( createDirectoryIfMissing,
+  ( copyFile,
+    createDirectoryIfMissing,
     doesDirectoryExist,
     doesFileExist,
+    doesPathExist,
     listDirectory,
     makeAbsolute,
     removeDirectoryRecursive,
@@ -56,7 +64,7 @@ import System.Directory
   )
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
-import System.FilePath (isRelative, normalise, takeDirectory, takeFileName, (</>))
+import System.FilePath (isRelative, normalise, splitDirectories, takeDirectory, takeFileName, (</>))
 import System.Process (readProcessWithExitCode)
 import Toml (Table, Value, forgetTableAnns, parse)
 import Toml.Pretty (prettyToml)
@@ -172,23 +180,53 @@ sourceDirName src =
     lastMaybe xs = if null xs then Nothing else Just (last xs)
 
 ------------------------------------------------------------------------
+-- Repository files
+
+-- | Files a git package builds from outside its own directory. Paths are
+-- relative to the repository root.
+data RepoFiles = RepoFiles
+  { rfPackagePath :: FilePath,
+    rfExtraPaths :: [FilePath]
+  }
+
+-- | Packages vendored in their repository's layout, by package name.
+repoFileTable :: Map.Map Text RepoFiles
+repoFileTable =
+  Map.fromList
+    [ -- Its build script compiles ../../src/harfbuzz-subset.cc.
+      ("harfbuzz-subset-sys", RepoFiles "rust/harfbuzz-subset-sys" ["src", "COPYING"])
+    ]
+
+groupRepoFiles :: SourceGroup -> Maybe RepoFiles
+groupRepoFiles group =
+  listToMaybe (mapMaybe ((`Map.lookup` repoFileTable) . gpName) (sgLocked group <> sgUnused group))
+
+-- | The source's package directory under @cargo_home/git/@: its revision
+-- directory, or the listed package's parent directory below that.
+sourcePackageDir :: SourceGroup -> FilePath
+sourcePackageDir group =
+  let base = T.unpack (sourceDirName (sgSource group))
+   in maybe base ((base </>) . takeDirectory . rfPackagePath) (groupRepoFiles group)
+
+------------------------------------------------------------------------
 -- Rendering
 
 -- | The @cargo_home/git/sources.toml@ fragment, one replacement pair per
 -- source in sorted order. Directories use the @\@ECARGO_HOME\@@ placeholder.
-renderSourcesToml :: [GitSource] -> Text
-renderSourcesToml sources =
-  T.intercalate "\n" (zipWith entry [0 :: Int ..] (Set.toAscList (Set.fromList sources)))
+renderSourcesToml :: [SourceGroup] -> Text
+renderSourcesToml groups =
+  T.intercalate "\n" (zipWith entry [0 :: Int ..] (sortOn sgSource groups))
   where
-    entry i src =
+    entry i group =
       let name = "mndz-git-" <> T.pack (show i)
+          src = sgSource group
        in T.unlines
             ( ["[source." <> name <> "]", "git = " <> tomlString (gsUrl src)]
                 <> [key <> " = " <> tomlString (gsRef src) | Just key <- [refKey (gsKind src)]]
                 <> [ "replace-with = " <> tomlString (name <> "-dir"),
                      "",
                      "[source." <> name <> "-dir]",
-                     "directory = " <> tomlString ("@ECARGO_HOME@/git/" <> sourceDirName src)
+                     "directory = " <> tomlString ("@ECARGO_HOME@/git/" <> T.pack (sourcePackageDir group))
                    ]
             )
 
@@ -356,7 +394,10 @@ vendorGitSources run lockRoot0 stageDir0 = do
               -- Stop at the first failing source.
               let loop [] = pure (Right ())
                   loop ((i, group) : rest) = do
-                    res <- vendorGroup run env transcripts paths rootPatch i group
+                    vendored <- vendorGroup run env transcripts paths rootPatch i group
+                    res <- case vendored of
+                      Left err -> pure (Left err)
+                      Right () -> completeGroup paths group
                     case res of
                       Left err -> pure (Left err)
                       Right () -> loop rest
@@ -368,7 +409,7 @@ vendorGitSources run lockRoot0 stageDir0 = do
                 Right () -> do
                   TIO.writeFile
                     (pGitOut paths </> "sources.toml")
-                    (renderSourcesToml (map sgSource groups))
+                    (renderSourcesToml groups)
                   removeIfExistsDir (pWork paths)
                   pure (Right ())
 
@@ -439,7 +480,7 @@ vendorGroup run env transcripts paths rootPatch i group = do
   let src = sgSource group
       locked = sgLocked group
       unused = sgUnused group
-      target = pGitOut paths </> T.unpack (sourceDirName src)
+      target = pGitOut paths </> sourcePackageDir group
       attempt name kind pkgs = do
         let dir = pWork paths </> ("t" <> show i <> "-" <> name)
         res <- runThrowaway run env transcripts paths rootPatch dir kind src pkgs
@@ -548,8 +589,152 @@ pruneInto vendorDir target pkgs = do
     wanted :: Set GitPackage
     wanted = Set.fromList pkgs
 
+-- | Copy a listed package's repository files, then check that every build
+-- script path outside its package is staged.
+completeGroup :: Paths -> SourceGroup -> IO (Either Text ())
+completeGroup paths group = do
+  copied <- maybe (pure (Right ())) (copyRepoFiles paths (sgSource group)) (groupRepoFiles group)
+  case copied of
+    Left err -> pure (Left err)
+    Right () -> checkBuildScripts paths group
+
+copyRepoFiles :: Paths -> GitSource -> RepoFiles -> IO (Either Text ())
+copyRepoFiles paths src files = do
+  checkouts <- concat <$> mapM commitCheckouts ["home-staged", "home-online"]
+  case checkouts of
+    [] -> failure ("no Cargo checkout of " <> gsCommit src)
+    checkout : _ -> do
+      let needed = rfPackagePath files : rfExtraPaths files
+      present <- mapM (doesPathExist . (checkout </>)) needed
+      case [path | (path, False) <- zip needed present] of
+        path : _ -> failure ("the repository has no " <> T.pack path)
+        [] -> do
+          forM_ (rfExtraPaths files) $ \path ->
+            copyPath (checkout </> path) (pGitOut paths </> T.unpack (sourceDirName src) </> path)
+          pure (Right ())
+  where
+    failure why = pure (Left ("cargo git vendor failed: " <> describeSource src <> ": " <> why))
+    -- <home>/git/checkouts/<repo>-<hash>/<abbreviated commit>/
+    commitCheckouts home = do
+      let root = pWork paths </> home </> "git" </> "checkouts"
+      repos <- listDirIfExists root
+      fmap concat . forM repos $ \repo -> do
+        names <- listDirIfExists (root </> repo)
+        pure
+          [ root </> repo </> name
+          | name <- names,
+            length name >= 7,
+            name `isPrefixOf` T.unpack (gsCommit src)
+          ]
+
+-- | Copy a file or a directory tree.
+copyPath :: FilePath -> FilePath -> IO ()
+copyPath src dst = do
+  isDir <- doesDirectoryExist src
+  if isDir
+    then do
+      createDirectoryIfMissing True dst
+      names <- listDirectory src
+      forM_ names $ \name -> copyPath (src </> name) (dst </> name)
+    else copyFile src dst
+
+-- | Fail when a build script of the group's packages names a path outside its
+-- package that the stage lacks.
+checkBuildScripts :: Paths -> SourceGroup -> IO (Either Text ())
+checkBuildScripts paths group = do
+  let rel = sourcePackageDir group
+      dir = pGitOut paths </> rel
+      wanted = Set.fromList (sgLocked group <> sgUnused group)
+  entries <- sortOn id <$> listDirectory dir
+  missing <- fmap concat . forM entries $ \entry -> do
+    mManifest <- readPackageManifest (dir </> entry </> "Cargo.toml")
+    case mManifest of
+      Just (pkg, fields) | pkg `Set.member` wanted -> do
+        scripts <- filterM (doesFileExist . ((dir </> entry) </>)) (buildScripts fields)
+        bodies <- mapM (TIO.readFile . ((dir </> entry) </>)) scripts
+        absent <- filterM (fmap not . staged dir (rel </> entry) entry) (concatMap outsideLiterals bodies)
+        pure [(pkg, path) | path <- absent]
+      _ -> pure []
+  pure $ case missing of
+    [] -> Right ()
+    (pkg, path) : _ ->
+      Left
+        ( "cargo git vendor failed: "
+            <> describeSource (sgSource group)
+            <> ": the build script of "
+            <> gpName pkg
+            <> " "
+            <> gpVersion pkg
+            <> " reads "
+            <> path
+            <> ", which the crates tarball lacks"
+        )
+  where
+    -- A path that climbs out of cargo_home/git/ is never in the tarball, even
+    -- when it exists in the unit's work directory.
+    staged dir rel entry path
+      | climbsOut (splitDirectories rel) (splitDirectories (T.unpack path)) = pure False
+      | otherwise = doesPathExist (dir </> entry </> T.unpack path)
+    climbsOut base = go (length base)
+      where
+        go :: Int -> [FilePath] -> Bool
+        go depth _ | depth < 0 = True
+        go _ [] = False
+        go depth (".." : rest) = go (depth - 1) rest
+        go depth ("." : rest) = go depth rest
+        go depth (_ : rest) = go (depth + 1) rest
+
+-- | Build script paths from a @[package]@ table. @build.rs@ is the default.
+buildScripts :: Table -> [FilePath]
+buildScripts fields = case tableLookup "build" fields of
+  Nothing -> ["build.rs"]
+  Just (Text path) -> [T.unpack path]
+  Just (Bool True) -> ["build.rs"]
+  Just (List paths) -> [T.unpack path | Text path <- paths]
+  Just _ -> []
+
+-- | String literals in Rust source that begin with @../@, without comments.
+outsideLiterals :: Text -> [Text]
+outsideLiterals = filter ("../" `T.isPrefixOf`) . map T.pack . code . T.unpack
+  where
+    code ('/' : '/' : rest) = code (dropWhile (/= '\n') rest)
+    code ('/' : '*' : rest) = comment (1 :: Int) rest
+    code ('"' : rest) = string "" rest
+    code ('r' : rest)
+      | (hashes, '"' : body) <- span (== '#') rest = raw ('"' : hashes) "" body
+    -- A character literal may hold a quote. A lifetime has no closing one.
+    code ('\'' : '\\' : _ : rest) = code (drop 1 (dropWhile (/= '\'') rest))
+    code ('\'' : _ : '\'' : rest) = code rest
+    code (c : rest)
+      -- An identifier that ends in r is not a raw string prefix.
+      | isIdent c && c /= 'b' && c /= 'c' = code (dropWhile isIdent rest)
+      | otherwise = code rest
+    code [] = []
+
+    comment 0 rest = code rest
+    comment n ('/' : '*' : rest) = comment (n + 1) rest
+    comment n ('*' : '/' : rest) = comment (n - 1) rest
+    comment n (_ : rest) = comment n rest
+    comment _ [] = []
+
+    string acc ('"' : rest) = reverse acc : code rest
+    string acc ('\\' : c : rest) = string (c : acc) rest
+    string acc (c : rest) = string (c : acc) rest
+    string _ [] = []
+
+    raw close acc body
+      | close `isPrefixOf` body = reverse acc : code (drop (length close) body)
+      | c : rest <- body = raw close (c : acc) rest
+      | otherwise = []
+
+    isIdent c = isAlphaNum c || c == '_'
+
 readPackageId :: FilePath -> IO (Maybe GitPackage)
-readPackageId path = do
+readPackageId path = fmap fst <$> readPackageManifest path
+
+-- | A manifest's package id and its @[package]@ table.
+readPackageManifest :: FilePath -> IO (Maybe (GitPackage, Table))
+readPackageManifest path = do
   exists <- doesFileExist path
   if not exists
     then pure Nothing
@@ -560,7 +745,7 @@ readPackageId path = do
           | Just (Table pkg) <- tableLookup "package" root,
             Just (Text name) <- tableLookup "name" pkg,
             Just (Text version) <- tableLookup "version" pkg ->
-              Just (GitPackage name version)
+              Just (GitPackage name version, pkg)
         _ -> Nothing
 
 failWithLog :: FilePath -> [Transcript] -> Text -> IO Text
@@ -640,11 +825,9 @@ checkVendoredOffline run lockRoot0 stageDir0 = do
 ------------------------------------------------------------------------
 -- Reuse layout check
 
--- | A reused crates tarball must carry @cargo_home/git/sources.toml@ when the
--- PV's lock records git packages. Lists members with host @tar -tJf@. A
--- release packed before vendored git sources is an error naming @release@.
-checkReuseVendoredLayout :: Metrics -> Text -> FilePath -> IO (Either Text ())
-checkReuseVendoredLayout m release tarball = do
+-- | Member names of a @.tar.xz@, from host @tar -tJf@, without a leading @./@.
+tarballMembers :: Metrics -> FilePath -> IO (Either Text [FilePath])
+tarballMembers m tarball = do
   let args = ["-tJf", tarball]
   (code, out, err) <-
     wallClockProc m "tar" args Nothing [] (\(c, _, _) -> Just c) $
@@ -652,21 +835,27 @@ checkReuseVendoredLayout m release tarball = do
   pure $ case code of
     ExitFailure _ ->
       Left ("could not list " <> T.pack tarball <> ": " <> T.strip (T.pack err))
-    ExitSuccess
-      | "cargo_home/git/sources.toml" `elem` map stripDot (lines out) -> Right ()
-      | otherwise ->
-          Left
-            ( "assets release "
-                <> release
-                <> " predates vendored git sources: "
-                <> T.pack (takeFileName tarball)
-                <> " has no cargo_home/git/sources.toml; remove the release "
-                <> release
-                <> " so the full path can republish it"
-            )
+    ExitSuccess -> Right (map stripDot (lines out))
   where
     stripDot member = fromMaybe member (stripPrefixS "./" member)
     stripPrefixS pre s = if take (length pre) s == pre then Just (drop (length pre) s) else Nothing
+
+-- | A reused crates tarball must carry @cargo_home/git/sources.toml@ when the
+-- PV's lock records git packages. Takes the tarball's member names. A release
+-- packed before vendored git sources is an error naming @release@.
+checkReuseVendoredLayout :: Text -> FilePath -> [FilePath] -> Either Text ()
+checkReuseVendoredLayout release tarball members
+  | "cargo_home/git/sources.toml" `elem` members = Right ()
+  | otherwise =
+      Left
+        ( "assets release "
+            <> release
+            <> " predates vendored git sources: "
+            <> T.pack (takeFileName tarball)
+            <> " has no cargo_home/git/sources.toml; remove the release "
+            <> release
+            <> " so the full path can republish it"
+        )
 
 ------------------------------------------------------------------------
 -- Filesystem helpers
@@ -675,6 +864,11 @@ resetDir :: FilePath -> IO ()
 resetDir dir = do
   removeIfExistsDir dir
   createDirectoryIfMissing True dir
+
+listDirIfExists :: FilePath -> IO [FilePath]
+listDirIfExists dir = do
+  exists <- doesDirectoryExist dir
+  if exists then listDirectory dir else pure []
 
 removeIfExistsDir :: FilePath -> IO ()
 removeIfExistsDir dir = do

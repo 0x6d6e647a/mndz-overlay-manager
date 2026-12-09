@@ -40,9 +40,17 @@ module Update.Cargo.Crates
     renderSourcesToml,
     throwawayManifest,
     duplicateReport,
+    outsideLiterals,
     vendorGitSources,
     checkVendoredOffline,
+    tarballMembers,
     checkReuseVendoredLayout,
+    -- Craft app language data
+    craftI18nPinFile,
+    stageLanguageData,
+    reuseLanguageLocales,
+    languageTags,
+    readLanguageTags,
   )
 where
 
@@ -74,11 +82,20 @@ import Update.Cargo.GitVendor
     checkReuseVendoredLayout,
     checkVendoredOffline,
     duplicateReport,
+    outsideLiterals,
     parseGitSourceGroups,
     renderSourcesToml,
     sourceDirName,
+    tarballMembers,
     throwawayManifest,
     vendorGitSources,
+  )
+import Update.Cargo.LanguageData
+  ( craftI18nPinFile,
+    languageTags,
+    readLanguageTags,
+    reuseLanguageLocales,
+    stageLanguageData,
   )
 import Update.Cargo.Lock
   ( GitCheckout (..),
@@ -140,7 +157,9 @@ data CargoResult = CargoResult
     -- | Ebuild body after pycargoebuild inplace update (before manager SRC_URI patches).
     crEbuildBody :: Text,
     -- | @max(Hsource, Hregistry)@ after pack; 'Nothing' if both absent.
-    crHarvestFloor :: Maybe Text
+    crHarvestFloor :: Maybe Text,
+    -- | Locales of the packed craft app catalogs; empty without language data.
+    crLocales :: [Text]
   }
 
 data CargoOps = CargoOps
@@ -370,23 +389,30 @@ buildCargoCratesTarball
                                   cgpOnVendorStart progress
                                   coVendorGit ops lockRoot stageDir
                               | otherwise = pure (Right ())
-                        packed0 <-
-                          coPackCrates
-                            ops
-                            vendorStep
-                            (cgpOnStageCrate progress)
-                            (cgpOnPackStart progress)
-                            lockRoot
-                            distDir
-                            stageDir
-                            outPath
-                        packed <- case packed0 of
-                          Right ()
-                            | craftApp -> coCheckVendored ops lockRoot stageDir
-                          _ -> pure packed0
+                        languages <-
+                          if craftApp
+                            then stageLanguageData (coClone ops) pn srcDir (workDir </> "craft-i18n") stageDir
+                            else pure (Right [])
+                        packed <- case languages of
+                          Left err -> pure (Left err)
+                          Right locales -> do
+                            packed0 <-
+                              coPackCrates
+                                ops
+                                vendorStep
+                                (cgpOnStageCrate progress)
+                                (cgpOnPackStart progress)
+                                lockRoot
+                                distDir
+                                stageDir
+                                outPath
+                            fmap (locales <$) $ case packed0 of
+                              Right ()
+                                | craftApp -> coCheckVendored ops lockRoot stageDir
+                              _ -> pure packed0
                         case packed of
                           Left err -> pure (Left err)
-                          Right () -> do
+                          Right locales -> do
                             cgpOnPackDone progress
                             hasTar <- doesFileExist outPath
                             if not hasTar
@@ -429,7 +455,8 @@ buildCargoCratesTarball
                                                   { crTarballPath = outPath,
                                                     crMsrv = msrv,
                                                     crEbuildBody = ebuildBody,
-                                                    crHarvestFloor = harvest
+                                                    crHarvestFloor = harvest,
+                                                    crLocales = locales
                                                   }
 
 -- | Keep an existing @Cargo.lock@. For 'CargoGitTagGenerateLock' only, create

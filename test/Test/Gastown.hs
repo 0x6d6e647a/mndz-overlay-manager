@@ -195,6 +195,7 @@ testNoWrite = withSystemTempDirectory "gastown-nowrite" $ \root -> do
       (Just "1.25.8")
       Nothing
       Nothing
+      []
       Nothing
       (Just (fixture "renamed"))
       reusedTail

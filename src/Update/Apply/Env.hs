@@ -111,6 +111,9 @@ data ApplyEnv = ApplyEnv
     -- | Cargo GitTag PVs whose selected lock records git packages (from
     -- the lock preflight).
     aeCargoGitLocks :: Set (PackageKey, Text),
+    -- | Storytold craft app PVs whose tag has a @craft-i18n.rev@ (from the
+    -- lock preflight).
+    aeCraftLanguagePins :: Set (PackageKey, Text),
     aeSbclDepsOps :: SbclDepsOps,
     aeUvDepsOps :: UvDepsOps,
     aePdmDepsOps :: PdmDepsOps,

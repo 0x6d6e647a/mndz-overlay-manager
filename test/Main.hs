@@ -26,6 +26,7 @@ import Test.GitVendor qualified as GitVendor
 import Test.Gpg qualified as Gpg
 import Test.Held qualified as Held
 import Test.Lanes qualified as Lanes
+import Test.LanguageData qualified as LanguageData
 import Test.Materialize qualified as Materialize
 import Test.Md5Cache qualified as Md5Cache
 import Test.Metrics qualified as Metrics
@@ -124,6 +125,7 @@ main = do
                   Assets.tests,
                   EbuildEdit.tests,
                   GitVendor.tests,
+                  LanguageData.tests,
                   Gastown.tests,
                   Ssh.tests,
                   Gpg.tests,

@@ -7,12 +7,12 @@ module Test.Materialize (unitTests, integrationTests) where
 import CLI.Jobs (newWorkBudget)
 import CLI.Progress (MultiHandle (..))
 import Control.Concurrent.MVar (modifyMVar_, newMVar)
-import Control.Monad (void, when)
+import Control.Monad (forM_, void, when)
 import Data.ByteString qualified as BS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isPrefixOf)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
@@ -135,8 +135,11 @@ integrationTests =
       testCase "cargo full-path staging crates then crates pack" testCargoFullPathStagingStatus,
       testCase "cargo reuse-path apply success" (testCargoReusePath False),
       testCase "cargo reuse rejects conflicting literal before write" (testCargoReusePath True),
-      testCase "craft reuse: release packed before vendoring hard-fails" (testCraftReuseLayout False),
-      testCase "craft reuse: vendored release is reused" (testCraftReuseLayout True),
+      testCase "craft reuse: release packed before vendoring hard-fails" (testCraftReuseLayout False Nothing),
+      testCase "craft reuse: vendored release is reused" (testCraftReuseLayout True Nothing),
+      testCase "craft reuse: pinned release without language data hard-fails" (testCraftReuseLayout True (Just [])),
+      testCase "craft reuse: pinned release writes its languages" (testCraftReuseLayout True (Just ["de", "zh-hant"])),
+      testCase "craft app without CRAFT_LANGS is not a gap" testCraftNoLangsNotAGap,
       testCase "cargo harvest above ceiling hard-fails before write" testCargoHarvestAboveCeilingNoWrite,
       testCase "npm full-path materialize progress sequence" testNpmFullPathProgressSequence,
       testCase "go residual applyDepsAndAssets full path" testGoResidualApplyDepsAndAssets,
@@ -459,6 +462,7 @@ mkMatEnv gitOps assetsRoot _overlayRoot ebuildRun releaseOps depsOps npmOps bunO
         aeCargoOps = cargoOps,
         aeCargoCommits = mempty,
         aeCargoGitLocks = mempty,
+        aeCraftLanguagePins = mempty,
         aeMulti = fromMaybe (aeMulti env0) mMh
       }
 
@@ -580,6 +584,7 @@ testMissingTemplateHardFail =
         (Just "1.26.5")
         Nothing
         Nothing
+        []
         Nothing
         Nothing
         reusedTail
@@ -1630,8 +1635,10 @@ testCargoReusePath conflict =
 -- | cargo-git-vendor "Reuse requires the vendored layout": a craft app's
 -- verified crates release must carry cargo_home/git/sources.toml when the
 -- PV's lock records git packages.
-testCraftReuseLayout :: Bool -> IO ()
-testCraftReuseLayout vendored =
+-- @pinned@ is the catalog locales in the release of a PV that has a
+-- craft-i18n.rev.
+testCraftReuseLayout :: Bool -> Maybe [T.Text] -> IO ()
+testCraftReuseLayout vendored pinned =
   withSystemTempDirectory "mndz-mat-craft-reuse-" $ \tmp -> do
     let overlayRoot = tmp </> "overlay"
         assetsRoot = tmp </> "assets"
@@ -1647,13 +1654,23 @@ testCraftReuseLayout vendored =
             }
         stage = tmp </> "stage"
         tarball = tmp </> "cadcraft-0.50.0-crates.tar.xz"
+        gentooTree = tmp </> "gentoo"
+        reused = vendored && pinned /= Just []
     -- A small crates tarball, with the vendored layout when @vendored@.
     createDirectoryIfMissing True (stage </> "cargo_home" </> "gentoo" </> "serde-1.0.200")
     TIO.writeFile (stage </> "cargo_home" </> "gentoo" </> "serde-1.0.200" </> "Cargo.toml") "[package]\n"
     when vendored $ do
       createDirectoryIfMissing True (stage </> "cargo_home" </> "git" </> "craft-libs-92d392cf" </> "craft-ui")
       TIO.writeFile (stage </> "cargo_home" </> "git" </> "sources.toml") "[source.mndz-git-0]\n"
+    forM_ (fromMaybe [] pinned) $ \locale -> do
+      let dir = stage </> "cargo_home" </> "craft-i18n" </> "locales" </> T.unpack locale
+      createDirectoryIfMissing True dir
+      TIO.writeFile (dir </> "cadcraft.tsv") "catalog"
     callProcess "tar" ["-cJf", tarball, "-C", stage, "cargo_home"]
+    createDirectoryIfMissing True (gentooTree </> "profiles" </> "desc")
+    TIO.writeFile
+      (gentooTree </> "profiles" </> "desc" </> "l10n.desc")
+      "de - German\nzh-HK - Chinese (Hong Kong)\nzh-TW - Chinese (Taiwan)\n"
     assetBytes <- BS.readFile tarball
     createDirectoryIfMissing True pkgDir
     createDirectoryIfMissing True assetsRoot
@@ -1682,7 +1699,7 @@ testCraftReuseLayout vendored =
         cleanGitOps
         assetsRoot
         overlayRoot
-        (if vendored then manifestRunner pkgDir cratesKind assetBytes else \_ _ -> fail "old-format reuse reached Manifest")
+        (if reused then manifestRunner pkgDir cratesKind assetBytes else \_ _ -> fail "old-format reuse reached Manifest")
         (releaseFound cratesKind assetBytes)
         depsOps
         fakeNpmSuccessOps
@@ -1690,7 +1707,12 @@ testCraftReuseLayout vendored =
         cargoOps
         unusedVendorOps
         Nothing
-    let env = env0 {aeCargoGitLocks = Set.singleton (key, "0.50.0")}
+    let env =
+          env0
+            { aeCargoGitLocks = Set.singleton (key, "0.50.0"),
+              aeCraftLanguagePins = Set.fromList [(key, "0.50.0") | isJust pinned],
+              aeDepsPlanOps = (aeDepsPlanOps env0) {dpoGentooTree = gentooTree}
+            }
     outcomes <- applyPackagePhase1 env overlayRoot entry
     n <- readIORef calls
     assertEq "no full-path step ran" 0 n
@@ -1701,49 +1723,63 @@ testCraftReuseLayout vendored =
         assertEq "target ebuild unwritten" False =<< doesFileExist (pkgDir </> "cadcraft-0.50.0.ebuild")
         where
           reason' = T.unpack reason
-      [ApplySuccess _ sls _] | vendored -> do
+      [ApplyHardFail _ reason False True] | not reused -> do
+        assertTrue reason' ("assets release cadcraft-0.50.0 has no language data" `T.isInfixOf` reason)
+        assertTrue reason' ("remove the release cadcraft-0.50.0" `T.isInfixOf` reason)
+        assertEq "target ebuild unwritten" False =<< doesFileExist (pkgDir </> "cadcraft-0.50.0.ebuild")
+        where
+          reason' = T.unpack reason
+      [ApplySuccess _ sls _] | reused -> do
         assertTrue "reuse marks lines" (all slAssetsReused sls)
-        assertEq "target ebuild written" True =<< doesFileExist (pkgDir </> "cadcraft-0.50.0.ebuild")
+        written <- TIO.readFile (pkgDir </> "cadcraft-0.50.0.ebuild")
+        assertEq
+          "language list"
+          ["CRAFT_LANGS=\"de zh-HK zh-TW\"" | isJust pinned]
+          (filter ("CRAFT_LANGS=" `T.isPrefixOf`) (T.lines written))
+        assertEq "language hook" (isJust pinned) ("\tmndz-cargo_language_data" `elem` T.lines written)
       other -> do
         hPutStrLn stderr ("craft reuse (vendored=" <> show vendored <> "): got " <> show other)
         exitFailure
 
 testCargoSoftSkip :: IO ()
-testCargoSoftSkip =
+testCargoSoftSkip = cargoSoftSkip "dev-util" "hk" kwTilde
+
+-- | A committed craft ebuild of a pinned PV that predates CRAFT_LANGS needs no
+-- work. @outdated@ and @update@ plan from the same assessment.
+testCraftNoLangsNotAGap :: IO ()
+testCraftNoLangsNotAGap = cargoSoftSkip "media-gfx" "cadcraft" ("-* " <> kwTilde)
+
+cargoSoftSkip :: T.Text -> T.Text -> T.Text -> IO ()
+cargoSoftSkip cat pn keywords =
   withSystemTempDirectory "mndz-mat-cargo-skip-" $ \tmp -> do
     let overlayRoot = tmp </> "overlay"
         assetsRoot = tmp </> "assets"
-        pkgDir = overlayRoot </> "dev-util" </> "hk"
-        pn = "hk" :: T.Text
+        pkgDir = overlayRoot </> T.unpack cat </> T.unpack pn
+        ebuildName = T.unpack pn <> "-0.50.0.ebuild"
         local = parseEbuildVersion "0.50.0"
         entry =
           PackageEntry
-            { peKey = mkPackageKey "dev-util" "hk",
+            { peKey = mkPackageKey cat pn,
               pePN = pn,
               peLocal = local,
-              pePath = pkgDir </> "hk-0.50.0.ebuild"
+              pePath = pkgDir </> ebuildName
             }
     createDirectoryIfMissing True pkgDir
     createDirectoryIfMissing True assetsRoot
-    TIO.writeFile (pkgDir </> "hk-0.50.0.ebuild") (cargoEbuildBody kwTilde "1.85.0")
+    TIO.writeFile (pkgDir </> ebuildName) (T.replace "hk" pn (cargoEbuildBody keywords "1.85.0"))
     TIO.writeFile
       (pkgDir </> "Manifest")
       ("DIST " <> T.pack (cratesTarballName pn "0.50.0") <> " 1 SHA512 deadbeef\n")
-    writeMatchingCachesForPackage overlayRoot "dev-util" pn pkgDir
+    writeMatchingCachesForPackage overlayRoot cat pn pkgDir
     depsOps <-
       mkDepsPlanOps
         (listFixed ["0.50.0"])
         unusedGoMod
         unusedNpm
         unusedBun
-        ( \_o _r _p _pv mSub ->
-            pure $
-              case mSub of
-                Nothing -> CargoTomlBody " [package]\nrust-version = \"1.85.0\"\n"
-                _ -> CargoTomlMissing
-        )
+        (\_ _ _ _ _ -> pure (CargoTomlBody " [package]\nrust-version = \"1.85.0\"\n"))
         (Just overlayRoot)
-    env <-
+    env0 <-
       mkMatEnv
         cleanGitOps
         assetsRoot
@@ -1756,6 +1792,7 @@ testCargoSoftSkip =
         fakeCargoSuccessOps
         unusedVendorOps
         Nothing
+    let env = env0 {aeCraftLanguagePins = Set.singleton (mkPackageKey cat pn, "0.50.0")}
     outcomes <- applyPackagePhase1 env overlayRoot entry
     expectSoftSkip "cargo skip" "already matches" outcomes
 

@@ -191,6 +191,8 @@ nonEbuildAllowlist =
     "src/Update/Cargo/Crates.hs",
     -- Throwaway projects and vendor output under the unit work directory.
     "src/Update/Cargo/GitVendor.hs",
+    -- The craft-i18n checkout and stage under the unit work directory.
+    "src/Update/Cargo/LanguageData.hs",
     "src/Update/Cargo/Msrv.hs",
     "src/Update/DiskSpace.hs",
     "src/Update/Distfiles.hs",

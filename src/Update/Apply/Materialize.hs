@@ -22,6 +22,7 @@ import CLI.Progress (MultiHandle (..))
 import Control.Applicative ((<|>))
 import Control.Monad (unless, when)
 import Data.Containers.ListUtils (nubOrd)
+import Data.Either (fromRight)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (isSuffixOf, sortOn)
 import Data.Map.Strict qualified as Map
@@ -102,6 +103,9 @@ import Update.Cargo.Crates
     mkCargoOps,
     parseV8DepsGcsLinux,
     parseV8RegistryPin,
+    readLanguageTags,
+    reuseLanguageLocales,
+    tarballMembers,
   )
 import Update.Cargo.Msrv
   ( parseRustMinVerFromEbuild,
@@ -961,19 +965,32 @@ npmPlanDonor env eco key pn pkgDir =
     Uv _ -> pure (Right Nothing)
     Pdm _ -> pure (Right Nothing)
 
--- | Template path and body. 'Left' path means the file is absent.
 -- | Reuse of a Storytold craft app's crates release needs the vendored git
--- layout when the PV's lock records git packages (design D8).
-reuseGitLayout :: ApplyEnv -> PackageKey -> Text -> Text -> [FilePath] -> IO (Either Text ())
-reuseGitLayout env key pn pvNoRev localPaths
-  | not (isStorytoldCraftApp pn) = pure (Right ())
-  | (key, pvNoRev) `Set.notMember` aeCargoGitLocks env = pure (Right ())
+-- layout when the PV's lock records git packages, and the app's catalogs when
+-- its tag has a @craft-i18n.rev@. Returns the @CRAFT_LANGS@ tags.
+reuseCraftLayout :: ApplyEnv -> PackageKey -> Text -> Text -> [FilePath] -> IO (Either Text [Text])
+reuseCraftLayout env key pn pvNoRev localPaths
+  | not (isStorytoldCraftApp pn) = pure (Right [])
+  | not (hasGit || hasPin) = pure (Right [])
   | otherwise =
       case [p | p <- localPaths, "-crates.tar.xz" `isSuffixOf` p] of
-        tarball : _ ->
-          checkReuseVendoredLayout (mhMetrics (aeMulti env)) (releaseTag pn pvNoRev) tarball
-        [] -> pure (Right ())
+        tarball : _ -> do
+          listed <- tarballMembers (mhMetrics (aeMulti env)) tarball
+          let release = releaseTag pn pvNoRev
+              checked = do
+                members <- listed
+                when hasGit (checkReuseVendoredLayout release tarball members)
+                if hasPin then reuseLanguageLocales release pn tarball members else Right []
+          either (pure . Left) (craftLanguageTags env) checked
+        [] -> pure (Right [])
+  where
+    hasGit = (key, pvNoRev) `Set.member` aeCargoGitLocks env
+    hasPin = (key, pvNoRev) `Set.member` aeCraftLanguagePins env
 
+craftLanguageTags :: ApplyEnv -> [Text] -> IO (Either Text [Text])
+craftLanguageTags env = readLanguageTags (dpoGentooTree (aeDepsPlanOps env))
+
+-- | Template path and body. 'Left' path means the file is absent.
 readDonorEbuild ::
   ApplyEnv ->
   FilePath ->
@@ -1244,7 +1261,8 @@ fullDepsPublishAndOverlay
           Left err ->
             pure $
               ApplyHardFail key (retainUnitError unit err) False False
-          Right (paths, mReqVer, mEbuildBody) -> do
+          Right (paths, mReqVer, mCargo) -> do
+            let mEbuildBody = fst <$> mCargo
             rusty <-
               prepareCodexRustyV8
                 env
@@ -1381,6 +1399,7 @@ fullDepsPublishAndOverlay
                       mReqVer
                       (lookupUvRawTag plan targetVer)
                       mEbuildBody
+                      (maybe [] snd mCargo)
                       mCodexV8
                       (gastownCheckout key (udWork unit </> "src"))
                       unitTail
@@ -1446,7 +1465,8 @@ materializeDistfiles ::
   [FilePath] ->
   IORef Int ->
   MultiHandle PackageKey ->
-  IO (Either Text ([FilePath], Maybe Text, Maybe Text))
+  -- | The last part is Cargo's ebuild body and @CRAFT_LANGS@ tags.
+  IO (Either Text ([FilePath], Maybe Text, Maybe (Text, [Text])))
 materializeDistfiles env eco src entry key plan pn pvNoRev workDir outDir assetNames stepsDoneRef mh =
   case assetNames of
     [] -> pure (Left "no required assets for materialize")
@@ -1467,12 +1487,12 @@ materializeDistfiles env eco src entry key plan pn pvNoRev workDir outDir assetN
           mh
       case primary of
         Left err -> pure (Left err)
-        Right (p, mReqVer, mEbuildBody) -> do
+        Right (p, mReqVer, mCargo) -> do
           companions <-
             materializeCompanionAssets env key pn pvNoRev outDir companionNames
           pure $ case companions of
             Left err -> Left err
-            Right extras -> Right (p : extras, mReqVer, mEbuildBody)
+            Right extras -> Right (p : extras, mReqVer, mCargo)
 
 -- | Build primary vendor/deps/crates tarball.
 materializePrimaryDistfile ::
@@ -1488,7 +1508,7 @@ materializePrimaryDistfile ::
   FilePath ->
   IORef Int ->
   MultiHandle PackageKey ->
-  IO (Either Text (FilePath, Maybe Text, Maybe Text))
+  IO (Either Text (FilePath, Maybe Text, Maybe (Text, [Text])))
 materializePrimaryDistfile env eco src entry key plan pvNoRev workDir outDir tarballName stepsDoneRef mh =
   case (eco, src) of
     (Go mSub, GitHub owner repo prefix) -> do
@@ -1610,18 +1630,21 @@ materializePrimaryDistfile env eco src entry key plan pvNoRev workDir outDir tar
               workDir
               outDir
               tarballName
-          pure $ case built of
-            Left err -> Left err
+          case built of
+            Left err -> pure (Left err)
             Right
               CargoResult
                 { crTarballPath = p,
                   crMsrv = msrv,
                   crEbuildBody = body,
-                  crHarvestFloor = harvest
+                  crHarvestFloor = harvest,
+                  crLocales = locales
                 } ->
                 case harvestVsLaneCeiling plan plannedPv' tagFloor harvest of
-                  Left err -> Left err
-                  Right () -> Right (p, Just msrv, Just body)
+                  Left err -> pure (Left err)
+                  Right () -> do
+                    tags <- craftLanguageTags env locales
+                    pure ((\langs -> (p, Just msrv, Just (body, langs))) <$> tags)
     (Sbcl, GitHub owner repo prefix) -> do
       floorResult <-
         dpoFetchSbclVersion (aeDepsPlanOps env) owner repo prefix pvNoRev
@@ -2017,6 +2040,7 @@ reuseDepsReleaseAsset
                 pure $
                   ApplyHardFail key (retainUnitError unit err) False True
               Right () -> do
+                craftLayout <- reuseCraftLayout env key pn pvNoRev localPaths
                 reqResult <- case eco of
                   Go mSub ->
                     fmap Right $ case src of
@@ -2024,10 +2048,9 @@ reuseDepsReleaseAsset
                         fetchGoModVersion env owner repo prefix pvNoRev mSub
                       _ -> pure Nothing
                   Cargo {} -> do
-                    layout <- reuseGitLayout env key pn pvNoRev localPaths
-                    eDonor <- case layout of
+                    eDonor <- case craftLayout of
                       Left err -> pure (Left err)
-                      Right () ->
+                      Right _ ->
                         readDonorEbuild
                           env
                           (takeDirectory (pePath entry))
@@ -2119,6 +2142,7 @@ reuseDepsReleaseAsset
                             mReq
                             (lookupUvRawTag plan targetVer)
                             Nothing
+                            (fromRight [] craftLayout)
                             Nothing
                             mCheckout
                             UnitTail

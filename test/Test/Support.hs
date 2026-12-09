@@ -332,6 +332,7 @@ mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLo
         aeCargoOps = productionCargoOps compressSlot,
         aeCargoCommits = mempty,
         aeCargoGitLocks = mempty,
+        aeCraftLanguagePins = mempty,
         aeSbclDepsOps = productionSbclDepsOps compressSlot,
         aeUvDepsOps = productionUvDepsOps compressSlot,
         aePdmDepsOps = productionPdmDepsOps compressSlot,

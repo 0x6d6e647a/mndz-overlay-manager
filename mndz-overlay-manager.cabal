@@ -194,6 +194,7 @@ library
       , Update.Apply.Plan
       , Update.Apply.Publish
       , Update.Cargo.GitVendor
+      , Update.Cargo.LanguageData
       , Update.Cargo.Lock
       , Update.Cargo.V8Deps
       , Update.DiskSpace.StatVfs
@@ -328,6 +329,7 @@ test-suite mndz-overlay-manager-test
         Test.Held
         Test.Git
         Test.GitVendor
+        Test.LanguageData
         Test.GitHubResilience
         Test.GentooTree
         Test.Gpg

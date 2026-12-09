@@ -45,6 +45,7 @@ import Update.EbuildEdit
     ensureBunBdependFor,
     ensureCargoAssetsSrcUriForHost,
     ensureCodexV8OverlayFor,
+    ensureCraftLanguageData,
     ensureEmptyCrates,
     ensureGoBdepend,
     ensureNodejsBdepend,
@@ -113,6 +114,8 @@ overlayAfterAssets ::
   Maybe Text ->
   -- | Optional ebuild body after full-path materialize (cargo pycargoebuild).
   Maybe Text ->
+  -- | @CRAFT_LANGS@ tags; empty without craft app language data.
+  [Text] ->
   -- | Codex rusty_v8 pin write; 'Nothing' for every other package.
   Maybe CodexV8Overlay ->
   -- | Gas Town tag checkout. Required for @dev-util/gastown@; ignored otherwise.
@@ -120,7 +123,7 @@ overlayAfterAssets ::
   -- | Gate, publish, and verification around the commit.
   UnitTail ->
   IO ApplyOutcome
-overlayAfterAssets env overlayRoot entry eco keywords lines_ targetVer distDigests mReqVer mUvTag mEbuildBody mCodexV8 mGastownSrc unitTail = do
+overlayAfterAssets env overlayRoot entry eco keywords lines_ targetVer distDigests mReqVer mUvTag mEbuildBody craftLangs mCodexV8 mGastownSrc unitTail = do
   let key = peKey entry
       oldPath = pePath entry
       pkgDir = takeDirectory oldPath
@@ -180,6 +183,7 @@ overlayAfterAssets env overlayRoot entry eco keywords lines_ targetVer distDiges
                     mReqVer
                     mUvTag
                     mEbuildBody
+                    craftLangs
                     mCodexV8
                     mGastownSrc
                     templateContent
@@ -205,6 +209,7 @@ publishPrepared ::
   Maybe Text ->
   Maybe Text ->
   Maybe Text ->
+  [Text] ->
   Maybe CodexV8Overlay ->
   Maybe FilePath ->
   Text ->
@@ -229,6 +234,7 @@ publishPrepared
   mReqVer
   mUvTag
   mEbuildBody
+  craftLangs
   mCodexV8
   mGastownSrc
   templateContent
@@ -266,6 +272,7 @@ publishPrepared
         let hookedOrErr = case eco of
               Cargo {cargoSource = CargoGitTag} ->
                 ensureStorytoldGitSourcesHook pn prepared
+                  >>= ensureCraftLanguageData pn craftLangs
               -- The craft app set is GitTag-only, so cargo-llvm-cov is
               -- returned unchanged.
               Cargo {cargoSource = CargoGitTagGenerateLock} ->

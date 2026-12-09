@@ -520,6 +520,7 @@ baseSpine overlay assets dist gitOps releaseOps jobs preflight = do
         usdProgress = pcfg,
         usdFetcher = fetchBunLatest,
         usdFetchCargoLock = \_ _ _ _ -> pure (Left "unexpected Cargo.lock fetch"),
+        usdHasRepoFile = \_ _ _ _ -> pure (Left "unexpected repository file fetch"),
         usdDepsPlanOps = depsOps,
         usdReleaseOps = releaseOps,
         usdDiskProbe = plentyDisk,
@@ -2991,15 +2992,20 @@ testCargoLockPreflight =
               usdHeldRoot = held
             }
         classified = release {roGetReleaseByTag = \_ _ _ -> pure (Left "classified after provisional lock")}
-        exercise expected resolved = do
+        exercise expected pinned resolved = do
           requests <- newIORef ([] :: [(T.Text, T.Text, T.Text, FilePath)])
-          let fetch owner repo tag path = do
+          pinRequests <- newIORef ([] :: [(T.Text, T.Text, T.Text, FilePath)])
+          let hasFile owner repo ref path = do
+                modifyIORef' pinRequests ((owner, repo, ref, path) :)
+                pure pinned
+              fetch owner repo tag path = do
                 modifyIORef' requests ((owner, repo, tag, path) :)
                 pure resolved
               -- A craft app that passes preflight stops at reuse classification.
               craftDeps =
                 deps
                   { usdFetchCargoLock = fetch,
+                    usdHasRepoFile = hasFile,
                     usdReleaseOps = classified,
                     usdMkReleaseOps = const (pure classified)
                   }
@@ -3010,13 +3016,19 @@ testCargoLockPreflight =
               assertTrue (T.unpack reason) (expected `T.isInfixOf` reason)
             other -> assertFailure ("expected one hard failure, got " <> show other)
           assertEq "selected tag and policy lock root" [("storytold", "pdfcraft", "v0.22.0", "Cargo.lock")] =<< readIORef requests
+          assertEq
+            "craft-i18n.rev is looked up once, at the resolved commit"
+            [("storytold", "pdfcraft", c, "craft-i18n.rev") | Right (c, _) <- [resolved]]
+            =<< readIORef pinRequests
           assertEq "no held entries" False =<< doesDirectoryExist held
         commit = T.replicate 40 "a"
     -- Multi-revision craft releases proceed: the lock is still fetched and
     -- parsed, but distinct commits of one crate name are not rejected.
-    exercise "classified after provisional lock" (Right (commit, conflict))
-    exercise "@v0.22.0:Cargo.lock: offline" (Left "offline")
-    exercise "@v0.22.0:Cargo.lock: invalid Cargo.lock" (Right (commit, "{"))
+    exercise "classified after provisional lock" (Right True) (Right (commit, conflict))
+    exercise "classified after provisional lock" (Right False) (Right (commit, conflict))
+    exercise "@v0.22.0:craft-i18n.rev: HTTP 500" (Left "HTTP 500") (Right (commit, conflict))
+    exercise "@v0.22.0:Cargo.lock: offline" (Right False) (Left "offline")
+    exercise "@v0.22.0:Cargo.lock: invalid Cargo.lock" (Right False) (Right (commit, "{"))
 
     -- A non-craft lock conflict still fails before clone or container admission.
     let hkDir = overlay </> "dev-util" </> "hk"

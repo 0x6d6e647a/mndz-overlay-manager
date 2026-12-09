@@ -10,6 +10,7 @@ import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (isPrefixOf, sort)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -20,7 +21,7 @@ import System.Directory
     listDirectory,
   )
 import System.Exit (ExitCode (..))
-import System.FilePath ((</>))
+import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.Tasty (TestTree, testGroup)
@@ -34,6 +35,7 @@ import Update.Cargo.Crates
     SourceGroup (..),
     checkVendoredOffline,
     duplicateReport,
+    outsideLiterals,
     packCratesTarballVendoring,
     packCratesTarballWith,
     parseGitSourceGroups,
@@ -67,6 +69,15 @@ tests =
       testCase "duplicate inside one revision's closure" testDuplicate,
       testCase "missing unused patch target is caught at pack" testOfflineCheckFailure,
       testCase "complete set passes the offline check" testOfflineCheckPasses,
+      testCase "HarfBuzz keeps its repository layout" testHarfbuzzLayout,
+      testCase "missing package path names the source" (testHarfbuzzMissing "rust/harfbuzz-subset-sys"),
+      testCase "missing src names the source" (testHarfbuzzMissing "src"),
+      testCase "missing COPYING names the source" (testHarfbuzzMissing "COPYING"),
+      testCase "unlisted build script path fails" testUnlistedBuildPath,
+      testCase "build script comment is ignored" testBuildComment,
+      testCase "custom build script name is read" testCustomBuildScript,
+      testCase "a path out of the tarball is missing" testBuildPathClimbsOut,
+      testCase "Rust literals that begin with ../" testOutsideLiterals,
       testCase "craft tarball carries git sources" testCraftTarball,
       testCase "non-craft tarball has no git sources" testNonCraftTarball
     ]
@@ -104,7 +115,7 @@ testPdfcraftGroups = do
       assertEq "short rev keeps its text" RefRev (gsKind src)
       assertEq "commit is full" 40 (T.length (gsCommit src))
     _ -> fail "expected the short-rev craft-libs source"
-  let fragment = renderSourcesToml (map sgSource groups)
+  let fragment = renderSourcesToml groups
   assertEq "18 replaced git sources" 18 (length (filter ("replace-with = " `T.isPrefixOf`) (T.lines fragment)))
   assertEq "18 directories" 18 (length (filter ("directory = \"@ECARGO_HOME@/git/" `T.isPrefixOf`) (T.lines fragment)))
   assertTrue "short rev in fragment" ("rev = \"e2dc681a3\"" `T.isInfixOf` fragment)
@@ -139,7 +150,7 @@ testBranchReference = do
     [src] -> do
       assertEq "branch kind" RefBranch (gsKind src)
       assertEq "branch text" "main" (gsRef src)
-      let fragment = renderSourcesToml [src]
+      let fragment = renderSourcesToml [bare src]
       assertTrue "declares branch" ("branch = \"main\"" `T.isInfixOf` fragment)
       assertTrue "no rev" (not ("rev = " `T.isInfixOf` fragment))
     other -> fail ("expected one source, got " <> show other)
@@ -164,7 +175,7 @@ testFragmentDeterministic :: IO ()
 testFragmentDeterministic = do
   let a = GitSource "https://github.com/storytold/craft-libs" RefRev commitA commitA
       b = GitSource "https://github.com/storytold/egui.git" RefTag "v1" commitB
-  assertEq "order-independent" (renderSourcesToml [a, b]) (renderSourcesToml [b, a])
+  assertEq "order-independent" (renderSourcesToml [bare a, bare b]) (renderSourcesToml [bare b, bare a])
   assertEq
     "exact fragment"
     ( T.unlines
@@ -185,7 +196,11 @@ testFragmentDeterministic = do
           "directory = \"@ECARGO_HOME@/git/egui-6d518fc7\""
         ]
     )
-    (renderSourcesToml [a, b])
+    (renderSourcesToml [bare a, bare b])
+
+-- | A source with no packages, for fragment tests.
+bare :: GitSource -> SourceGroup
+bare src = SourceGroup src [] []
 
 ------------------------------------------------------------------------
 -- Throwaway projects
@@ -283,8 +298,19 @@ data VendorCall = VendorCall
 -- | Fake @cargo vendor@: writes each dependency of the throwaway manifest as
 -- a vendored package, plus a registry crate that pruning must drop.
 -- @decide@ may fail a call instead. Other commands run for real.
+-- The checkout of each git source is left in the Cargo home, as Cargo does.
 fakeVendorRunner :: IORef [VendorCall] -> (VendorCall -> Maybe String) -> CommandRunner
-fakeVendorRunner calls decide req = case prMode req of
+fakeVendorRunner = fakeVendorRunnerWith harfbuzzRepo (const [])
+
+-- | 'fakeVendorRunner' with the files of every checkout, and extra files for
+-- each vendored package.
+fakeVendorRunnerWith ::
+  [(FilePath, Text)] ->
+  (Text -> [(FilePath, Text)]) ->
+  IORef [VendorCall] ->
+  (VendorCall -> Maybe String) ->
+  CommandRunner
+fakeVendorRunnerWith repoFiles packageFiles calls decide req = case prMode req of
   ExecCmd "cargo" args@("vendor" : _) -> do
     let cwd = fromMaybe "." (prCwd req)
         env = fromMaybe [] (prEnv req)
@@ -301,6 +327,11 @@ fakeVendorRunner calls decide req = case prMode req of
           createDirectoryIfMissing True dir
           TIO.writeFile (dir </> "Cargo.toml") ("[package]\nname = \"" <> name <> "\"\nversion = \"" <> version <> "\"\n")
           TIO.writeFile (dir </> ".cargo-checksum.json") "{\"files\":{},\"package\":null}"
+          writeFiles dir (packageFiles name)
+        forM_ (manifestRevs body) $ \rev ->
+          writeFiles
+            (fromMaybe cwd (vcHome call) </> "git" </> "checkouts" </> "repo-0123456789abcdef" </> T.unpack (T.take 7 rev))
+            repoFiles
         pure (ProcessResult ExitSuccess "" "")
   _ -> productionCommandRunner req
   where
@@ -311,6 +342,138 @@ fakeVendorRunner calls decide req = case prMode req of
         Just name <- [lookupText "package" dep],
         Just version <- [lookupText "version" dep]
       ]
+
+-- | Distinct @rev@ values in a throwaway manifest.
+manifestRevs :: Text -> [Text]
+manifestRevs body =
+  Set.toAscList . Set.fromList $
+    [ rev
+    | Right root <- [forgetTableAnns <$> parse body],
+      Just (MkTable deps) <- [lookupTable "dependencies" root],
+      (_, (_, Table dep)) <- Map.toAscList deps,
+      Just rev <- [lookupText "rev" dep]
+    ]
+
+writeFiles :: FilePath -> [(FilePath, Text)] -> IO ()
+writeFiles root files =
+  forM_ files $ \(path, body) -> do
+    createDirectoryIfMissing True (takeDirectory (root </> path))
+    TIO.writeFile (root </> path) body
+
+harfbuzzRepo :: [(FilePath, Text)]
+harfbuzzRepo =
+  [ ("rust/harfbuzz-subset-sys/Cargo.toml", ""),
+    ("src/harfbuzz-subset.cc", "#include \"OT/a.hh\"\n"),
+    ("src/OT/a.hh", "// a\n"),
+    ("COPYING", "Old MIT\n"),
+    ("test/large.ttf", "unused\n")
+  ]
+
+harfbuzzBuildScript :: Text -> [(FilePath, Text)]
+harfbuzzBuildScript "harfbuzz-subset-sys" =
+  [("build.rs", "fn main() { cc::Build::new().file(\"../../src/harfbuzz-subset.cc\"); }\n")]
+harfbuzzBuildScript _ = []
+
+-- | craft-libs at A with craft-ui, and harfbuzz at B.
+harfbuzzLock :: Text
+harfbuzzLock =
+  T.unlines
+    [ "version = 4",
+      "",
+      "[[package]]",
+      "name = \"craft-ui\"",
+      "version = \"0.3.0\"",
+      "source = \"git+https://github.com/storytold/craft-libs?rev=" <> commitA <> "#" <> commitA <> "\"",
+      "",
+      "[[package]]",
+      "name = \"harfbuzz-subset-sys\"",
+      "version = \"0.1.0+harfbuzz-15.0.0\"",
+      "source = \"git+https://github.com/storytold/harfbuzz.git?rev=" <> commitB <> "#" <> commitB <> "\""
+    ]
+
+testHarfbuzzLayout :: IO ()
+testHarfbuzzLayout =
+  withSystemTempDirectory "mndz-gitvendor-" $ \tmp -> do
+    unit <- newUnit tmp harfbuzzLock
+    calls <- newIORef []
+    assertRight "vendor"
+      =<< vendorGitSources (fakeVendorRunnerWith harfbuzzRepo harfbuzzBuildScript calls (const Nothing)) (uLockRoot unit) (uStage unit)
+    let gitDir = uStage unit </> "cargo_home" </> "git"
+    top <- sort <$> listDirectory (gitDir </> "harfbuzz-6d518fc7")
+    assertEq "repository layout" ["COPYING", "rust", "src"] top
+    forM_ ["rust/harfbuzz-subset-sys/Cargo.toml", "src/harfbuzz-subset.cc", "src/OT/a.hh"] $ \path -> do
+      exists <- doesFileExist (gitDir </> "harfbuzz-6d518fc7" </> path)
+      assertTrue path exists
+    craft <- listDirectory (gitDir </> "craft-libs-92d392cf")
+    assertEq "other sources stay flat" ["craft-ui"] craft
+    fragment <- TIO.readFile (gitDir </> "sources.toml")
+    assertTrue "harfbuzz directory" ("directory = \"@ECARGO_HOME@/git/harfbuzz-6d518fc7/rust\"" `T.isInfixOf` fragment)
+    assertTrue "craft-libs directory" ("directory = \"@ECARGO_HOME@/git/craft-libs-92d392cf\"" `T.isInfixOf` fragment)
+
+testHarfbuzzMissing :: FilePath -> IO ()
+testHarfbuzzMissing path =
+  withSystemTempDirectory "mndz-gitvendor-" $ \tmp -> do
+    unit <- newUnit tmp harfbuzzLock
+    calls <- newIORef []
+    let repo = [f | f <- harfbuzzRepo, not (path `isPrefixOf` fst f)]
+    msg <-
+      assertLeft "vendor"
+        =<< vendorGitSources (fakeVendorRunnerWith repo harfbuzzBuildScript calls (const Nothing)) (uLockRoot unit) (uStage unit)
+    assertTrue "prefix" ("cargo git vendor failed: " `T.isPrefixOf` msg)
+    assertTrue "names the source" ("https://github.com/storytold/harfbuzz.git" `T.isInfixOf` msg)
+    assertTrue "names the path" (("has no " <> T.pack path) `T.isInfixOf` msg)
+    hasFragment <- doesFileExist (uStage unit </> "cargo_home" </> "git" </> "sources.toml")
+    assertTrue "no fragment" (not hasFragment)
+
+-- | Vendor 'twoSourceLock' with extra files in craft-ui.
+vendorCraftUi :: [(FilePath, Text)] -> IO (Either Text ())
+vendorCraftUi files =
+  withSystemTempDirectory "mndz-gitvendor-" $ \tmp -> do
+    unit <- newUnit tmp twoSourceLock
+    calls <- newIORef []
+    let packageFiles name = if name == "craft-ui" then files else []
+    vendorGitSources (fakeVendorRunnerWith harfbuzzRepo packageFiles calls (const Nothing)) (uLockRoot unit) (uStage unit)
+
+assertNamesBuildPath :: Text -> Text -> IO ()
+assertNamesBuildPath path msg =
+  forM_ ["cargo git vendor failed: ", "craft-ui 0.3.0", "https://github.com/storytold/craft-libs", path] $ \needle ->
+    assertTrue ("names " <> T.unpack needle) (needle `T.isInfixOf` msg)
+
+testUnlistedBuildPath :: IO ()
+testUnlistedBuildPath = do
+  msg <- assertLeft "vendor" =<< vendorCraftUi [("build.rs", "fn main() { b.file(\"../../include/api.c\"); }\n")]
+  assertNamesBuildPath "../../include/api.c" msg
+
+testBuildComment :: IO ()
+testBuildComment =
+  assertRight "vendor"
+    =<< vendorCraftUi [("build.rs", "// \"../../src\"\n/* \"../../src\" */\nfn main() {}\n")]
+
+testCustomBuildScript :: IO ()
+testCustomBuildScript = do
+  let manifest = "[package]\nname = \"craft-ui\"\nversion = \"0.3.0\"\nbuild = \"tools/gen.rs\"\n"
+  msg <-
+    assertLeft "vendor"
+      =<< vendorCraftUi [("Cargo.toml", manifest), ("tools/gen.rs", "const P: &str = \"../data.bin\";\n")]
+  assertNamesBuildPath "../data.bin" msg
+
+-- | @work/src@ exists, but it is not in the tarball.
+testBuildPathClimbsOut :: IO ()
+testBuildPathClimbsOut = do
+  msg <- assertLeft "vendor" =<< vendorCraftUi [("build.rs", "const P: &str = \"../../../../../src\";\n")]
+  assertNamesBuildPath "../../../../../src" msg
+
+testOutsideLiterals :: IO ()
+testOutsideLiterals = do
+  let source =
+        T.unlines
+          [ "/* outer /* \"../nested\" */ \"../outer\" */",
+            "fn f<'a>(x: &'a str) { let q = '\"'; let e = '\\''; g(\"../one\", r#\"../two\"#); }",
+            "let url = \"https://x\"; h(br\"../three\"); // \"../line\"",
+            "let escaped = \"say \\\"../no\\\"\"; let inside = \"a/../b\";",
+            "let last = \"../four\";"
+          ]
+  assertEq "literals" ["../one", "../two", "../three", "../four"] (outsideLiterals source)
 
 testVendorPrunes :: IO ()
 testVendorPrunes =
@@ -326,7 +489,7 @@ testVendorPrunes =
     assertEq "egui locked and unused packages" ["egui", "egui_demo_lib"] egui
     fragment <- TIO.readFile (gitDir </> "sources.toml")
     groups <- assertRight "parse" (parseGitSourceGroups twoSourceLock)
-    assertEq "fragment" (renderSourcesToml (map sgSource groups)) fragment
+    assertEq "fragment" (renderSourcesToml groups) fragment
     hasLog <- doesFileExist (uDir unit </> "git-vendor.log")
     assertTrue "no log after success" (not hasLog)
     leftover <- doesDirectoryExist (uDir unit </> "work" </> "git-vendor")

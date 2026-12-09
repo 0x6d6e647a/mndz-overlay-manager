@@ -57,7 +57,7 @@ import Update.Apply.Plan
 import Update.Apply.Publish (mkHold)
 import Update.Assets.Release (ReleaseOps (..))
 import Update.Bun.Cache (mkBunCacheOps)
-import Update.Cargo.Crates (mkCargoOps)
+import Update.Cargo.Crates (craftI18nPinFile, mkCargoOps)
 import Update.Cargo.Lock (gitLockConflict, parseGitCheckouts)
 import Update.Check
   ( PackageEntry (..),
@@ -169,6 +169,8 @@ data UpdateSpineDeps = UpdateSpineDeps
     usdProgress :: ProgressConfig,
     usdFetcher :: Fetcher,
     usdFetchCargoLock :: Text -> Text -> Text -> FilePath -> IO (Either Text (Text, Text)),
+    -- | Whether a repository has a file at a commit: owner, repo, commit, path.
+    usdHasRepoFile :: Text -> Text -> Text -> FilePath -> IO (Either Text Bool),
     usdDepsPlanOps :: DepsPlanOps,
     usdReleaseOps :: ReleaseOps,
     usdDiskProbe :: DiskSpaceProbe,
@@ -337,8 +339,9 @@ runUpdatePhases deps entries allEbuilds selected = do
         mapConcurrentlyKind "net" (pcMetrics pcfg) (usdNetJobs deps) (checkCargoPlan deps) planResults
       let (plans, commits) = unzip checked
           pins = concat commits
-          gitLocks = Set.fromList [k | (k, (_, True)) <- pins]
-      runAfterPlan deps entries selected plans (Map.fromList [(k, c) | (k, (c, _)) <- pins]) gitLocks cache overlayRoot distDir jobs pcfg
+          gitLocks = Set.fromList [k | (k, pin) <- pins, cpGitLock pin]
+          languagePins = Set.fromList [k | (k, pin) <- pins, cpLanguagePin pin]
+      runAfterPlan deps entries selected plans (Map.fromList [(k, cpCommit pin) | (k, pin) <- pins]) gitLocks languagePins cache overlayRoot distDir jobs pcfg
   case result of
     Left _ ->
       usingLoggerT (pcLogger pcfg) $
@@ -349,11 +352,20 @@ runUpdatePhases deps entries allEbuilds selected = do
     Right _ -> pure ()
   pure result
 
+-- | What the Cargo preflight learned about one PV.
+data CargoPin = CargoPin
+  { cpCommit :: Text,
+    -- | The lock records git packages.
+    cpGitLock :: Bool,
+    -- | A craft app's tag has a @craft-i18n.rev@.
+    cpLanguagePin :: Bool
+  }
+
 -- | Validate all PVs that can write an ebuild before wave and asset admission.
 checkCargoPlan ::
   UpdateSpineDeps ->
   PackagePlanResult ->
-  IO (PackagePlanResult, [((PackageKey, Text), (Text, Bool))])
+  IO (PackagePlanResult, [((PackageKey, Text), CargoPin)])
 checkCargoPlan deps result = case result of
   PlanNeedsWork
     key
@@ -374,7 +386,7 @@ checkCargoPlan deps result = case result of
   where
     check key@(PackageKey pkg) owner repo prefix path pv = do
       let tag = versionTag prefix pv
-          lockError err =
+          fileError file err =
             pkg
               <> "-"
               <> pv
@@ -385,15 +397,28 @@ checkCargoPlan deps result = case result of
               <> "@"
               <> tag
               <> ":"
-              <> T.pack path
+              <> T.pack file
               <> ": "
               <> err
+          lockError = fileError path
+          craftApp = maybe False (isStorytoldCraftApp . snd) (splitPackageKey key)
       fetched <- usdFetchCargoLock deps owner repo tag path
+      hasPin <- case fetched of
+        Right (commit, _) | craftApp -> usdHasRepoFile deps owner repo commit craftI18nPinFile
+        _ -> pure (Right False)
       pure $ do
         (commit, body) <- either (Left . lockError) Right fetched
         rows <- either (Left . lockError) Right (parseGitCheckouts body)
-        let pinned = Right ((key, pv), (commit, not (null rows)))
-            craftApp = maybe False (isStorytoldCraftApp . snd) (splitPackageKey key)
+        languagePin <- either (Left . fileError craftI18nPinFile) Right hasPin
+        let pinned =
+              Right
+                ( (key, pv),
+                  CargoPin
+                    { cpCommit = commit,
+                      cpGitLock = not (null rows),
+                      cpLanguagePin = languagePin
+                    }
+                )
         -- Codex target-only entries may be dropped by its literal filter.
         -- Storytold craft apps vendor each git revision separately.
         if pkg == "dev-util/codex" || craftApp
@@ -407,13 +432,14 @@ runAfterPlan ::
   [PackagePlanResult] ->
   Map.Map (PackageKey, Text) Text ->
   Set.Set (PackageKey, Text) ->
+  Set.Set (PackageKey, Text) ->
   CheckCacheHandle ->
   FilePath ->
   FilePath ->
   Int ->
   ProgressConfig ->
   IO (Either Text UpdateSpineResult)
-runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks cache overlayRoot distDir jobs pcfg = do
+runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftLanguagePins cache overlayRoot distDir jobs pcfg = do
   let kinds = [(planResultKey r, planKind r) | r <- planResults]
       admit = classifyAdmit overlayCeilingProviderForKey kinds
       admittedKeys = asReady admit
@@ -756,6 +782,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks cache 
                                   aeCargoOps = mkCargoOps jobs (usdXzThreads deps) compressSlot closedRun,
                                   aeCargoCommits = cargoCommits,
                                   aeCargoGitLocks = cargoGitLocks,
+                                  aeCraftLanguagePins = craftLanguagePins,
                                   aeSbclDepsOps = mkSbclDepsOps (usdXzThreads deps) compressSlot closedRun,
                                   aeUvDepsOps = mkUvDepsOps (usdXzThreads deps) compressSlot closedRun,
                                   aePdmDepsOps = mkPdmDepsOps (usdXzThreads deps) compressSlot closedRun,

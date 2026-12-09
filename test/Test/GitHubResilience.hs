@@ -58,6 +58,7 @@ import Update.GitHub
   ( GitHubHttpError (..),
     fetchGitHubWithHttpLbs,
     fetchGitHubWithHttpLbsOn,
+    fetchHasRepoFile,
     formatGitHubHttpError,
     gitHubErrorIsRateLimitClass,
     gitHubErrorIsTokenRejected,
@@ -95,6 +96,7 @@ unitTests =
     [ testCase "format and classify GitHub HTTP errors" testFormatAndClassify,
       testCase "GitMv latest 403 skips tags" testLatest403SkipsTags,
       testCase "GitMv latest 404 still lists tags" testLatest404FallsBack,
+      testCase "repository file present, absent, unknown" testHasRepoFile,
       testCase "latch stops a second tags GET" testLatchStopsSecondGet,
       testCase "raw.githubusercontent.com does not trip latch" testRawDoesNotLatch,
       testCase "health remaining 0 fails" testHealthRemainingZero,
@@ -222,6 +224,20 @@ testLatest403SkipsTags = do
   seen <- readIORef urls
   assertTrue "requested latest" (any ("releases/latest" `BSC.isInfixOf`) seen)
   assertTrue "did not request tags" (not (any ("/tags" `BSC.isInfixOf`) seen))
+
+testHasRepoFile :: IO ()
+testHasRepoFile = do
+  latch <- newGitHubLatch
+  seen <- newIORef ([] :: [BSC.ByteString])
+  let has code = fetchHasRepoFile latch (http code) Nothing "storytold" "wordcraft" "abc" "craft-i18n.rev"
+      http code req = do
+        atomicModifyIORef' seen (\xs -> (xs <> [path req], ()))
+        pure (Right (fakeResponse code "{}"))
+  assertEq "200" (Right True) =<< has 200
+  assertEq "404" (Right False) =<< has 404
+  err <- assertLeft "500" =<< has 500
+  assertTrue "status in err" ("500" `T.isInfixOf` err)
+  assertEq "path" (replicate 3 "/repos/storytold/wordcraft/contents/craft-i18n.rev") =<< readIORef seen
 
 testLatest404FallsBack :: IO ()
 testLatest404FallsBack = do

@@ -164,6 +164,7 @@ import Update.Git (checkOverlaySync, checkUpstreamSync, isGitWorkTree, productio
 import Update.GitHub
   ( GitHubLatch,
     fetchCommittedCargoLock,
+    fetchHasRepoFile,
     gitRemoteOriginUrl,
     gitRemotePushUrl,
     newGitHubLatch,
@@ -613,6 +614,7 @@ runUpdate rt0 refresh pkgArgs excludeArgs noCompileCache = do
                           usdProgress = pcfg,
                           usdFetcher = fetch,
                           usdFetchCargoLock = fetchCommittedCargoLock latch (httpLbsEither cargoLockManager) token,
+                          usdHasRepoFile = fetchHasRepoFile latch (httpLbsEither cargoLockManager) token,
                           usdDepsPlanOps = depsOps,
                           usdReleaseOps = dummyReleaseOps,
                           usdDiskProbe = productionDiskSpaceProbe,

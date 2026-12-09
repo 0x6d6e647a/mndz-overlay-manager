@@ -57,6 +57,7 @@ module Update.EbuildEdit
     ensureCargoAssetsSrcUriFor,
     ensureCargoAssetsSrcUriForHost,
     ensureStorytoldGitSourcesHook,
+    ensureCraftLanguageData,
     storytoldCraftAppNames,
     isStorytoldCraftApp,
     stripWindowsOnlyGitCrates,
@@ -76,7 +77,7 @@ where
 
 import Control.Applicative ((<|>))
 import Data.Char (isAlpha, isAlphaNum, isDigit, isSpace)
-import Data.List (dropWhileEnd)
+import Data.List (dropWhileEnd, findIndex, sort)
 import Data.Maybe (fromMaybe)
 import Data.Maybe qualified as Maybe
 import Data.Text (Text)
@@ -691,7 +692,7 @@ ensureStorytoldGitSourcesHook pn content
   | not (isStorytoldCraftApp pn) = Right content
   | not (hasGitCratesDecl content || any isAnyHookCall (T.lines content)) = Right content
   | otherwise =
-      case ensureMndzCargoInherit (T.lines content) of
+      case ensureMndzCargoInherit "git-sources" (T.lines content) of
         Left err -> Left err
         Right inherited ->
           case ensureGitSourcesPrepare inherited of
@@ -703,10 +704,57 @@ ensureStorytoldGitSourcesHook pn content
                     else T.unlines prepared
                 )
 
-ensureMndzCargoInherit :: [Text] -> Either Text [Text]
-ensureMndzCargoInherit lns =
+-- | Eclass helper that selects a craft app's compiled-in languages.
+languageDataHookCall :: Text
+languageDataHookCall = "mndz-cargo_language_data"
+
+-- | Write a Storytold craft ebuild's languages: one @CRAFT_LANGS@ assignment
+-- before @inherit@, which @mndz-cargo@ reads at global scope, and a
+-- 'languageDataHookCall' after 'gitSourcesHookCall' in @src_prepare@, or after
+-- @default@ when there is none. No tags removes both. Other packages are
+-- returned unchanged. Run it after 'ensureStorytoldGitSourcesHook'.
+ensureCraftLanguageData :: Text -> [Text] -> Text -> Either Text Text
+ensureCraftLanguageData pn tags content
+  | not (isStorytoldCraftApp pn) = Right content
+  | null tags =
+      Right (finish (filter (not . isLanguageDataCall) (dropCraftLangs lns)))
+  | otherwise = do
+      inherited <- ensureMndzCargoInherit hook (dropCraftLangs lns)
+      finish <$> ensurePrepareCall hook languageDataHookCall isLanguageDataCall anchor (insertCraftLangs inherited)
+  where
+    hook = "language-data"
+    lns = T.lines content
+    finish new = if new == lns then content else T.unlines new
+    anchor body = findIndex isGitSourcesCall body <|> firstDefault body
+    isGitSourcesCall = (== [gitSourcesHookCall]) . take 1 . T.words
+    isLanguageDataCall = (== [languageDataHookCall]) . take 1 . T.words
+    insertCraftLangs body =
+      let (pre, post) = break isCargoInheritLine body
+          before = dropWhileEnd T.null pre
+       in before
+            <> ["" | not (null before)]
+            <> ["CRAFT_LANGS=\"" <> T.unwords (sort tags) <> "\"", ""]
+            <> post
+
+-- | Remove every @CRAFT_LANGS@ assignment, with the blank line after it when
+-- another one is before it.
+dropCraftLangs :: [Text] -> [Text]
+dropCraftLangs lns =
+  case break ("CRAFT_LANGS=" `T.isPrefixOf`) lns of
+    (_, []) -> lns
+    (pre, assignment : rest0) ->
+      let rest1
+            | T.count "\"" assignment == 1 = drop 1 (dropWhile (not . T.isInfixOf "\"") rest0)
+            | otherwise = rest0
+          rest2 = case (reverse pre, rest1) of
+            (prev : _, next : more) | T.null prev && T.null next -> more
+            _ -> rest1
+       in pre <> dropCraftLangs rest2
+
+ensureMndzCargoInherit :: Text -> [Text] -> Either Text [Text]
+ensureMndzCargoInherit hook lns =
   case break isCargoInheritLine lns of
-    (_, []) -> Left "cannot insert the git-sources hook: the inherit line has no cargo token"
+    (_, []) -> Left ("cannot insert the " <> hook <> " hook: the inherit line has no cargo token")
     (pre, line : post) ->
       Right (pre <> [rewriteInheritLine line] <> post)
 
@@ -732,25 +780,37 @@ insertMndzCargo toks = go (filter (/= mndzCargoEclass) toks)
       | otherwise = t : go ts
 
 ensureGitSourcesPrepare :: [Text] -> Either Text [Text]
-ensureGitSourcesPrepare lns =
+ensureGitSourcesPrepare =
+  ensurePrepareCall "git-sources" gitSourcesHookCall isAnyHookCall firstDefault
+
+-- | Put @call@ right after the line @anchor@ finds in the @src_prepare@ body,
+-- dropping the lines @isOld@ accepts. Adds the phase when it is missing.
+ensurePrepareCall ::
+  Text ->
+  Text ->
+  (Text -> Bool) ->
+  ([Text] -> Maybe Int) ->
+  [Text] ->
+  Either Text [Text]
+ensurePrepareCall hook call isOld anchor lns =
   case findSrcPrepare lns of
-    Nothing -> Right (insertPreparePhase lns)
+    Nothing -> Right (insertPreparePhase call lns)
     Just start ->
       case functionEnd lns start of
         Nothing ->
-          Left "cannot insert the git-sources hook: src_prepare is not closed"
+          Left ("cannot insert the " <> hook <> " hook: src_prepare is not closed")
         Just end ->
           let (before, rest) = splitAt (start + 1) lns
               (body, after) = splitAt (end - start - 1) rest
-           in case firstDefault body of
+           in case anchor body of
                 Nothing ->
-                  Left "cannot insert the git-sources hook: src_prepare has no default call"
+                  Left ("cannot insert the " <> hook <> " hook: src_prepare has no default call")
                 Just rel ->
                   let (upTo, beyond) = splitAt (rel + 1) body
                       body' =
-                        filter (not . isAnyHookCall) upTo
-                          <> ["\t" <> gitSourcesHookCall]
-                          <> filter (not . isAnyHookCall) beyond
+                        filter (not . isOld) upTo
+                          <> ["\t" <> call]
+                          <> filter (not . isOld) beyond
                    in Right (before <> body' <> after)
 
 findSrcPrepare :: [Text] -> Maybe Int
@@ -796,13 +856,13 @@ isAnyHookCall ln =
     call : _ -> call == gitSourcesHookCall || call == patchPinHookCall
     _ -> False
 
-insertPreparePhase :: [Text] -> [Text]
-insertPreparePhase lns =
+insertPreparePhase :: Text -> [Text] -> [Text]
+insertPreparePhase call lns =
   let (pre, post) = break isPhaseDef lns
       block =
         [ "src_prepare() {",
           "\tdefault",
-          "\t" <> gitSourcesHookCall,
+          "\t" <> call,
           "}"
         ]
       trimmed = dropWhileEnd T.null pre
