@@ -123,7 +123,7 @@ prefixBootstrapGeneratorId = "mndz-overlay-manager-smoke-prefix-bootstrap-1"
 
 -- | Identity of the refresh recipe generator.
 prefixRefreshGeneratorId :: Text
-prefixRefreshGeneratorId = "mndz-overlay-manager-smoke-prefix-refresh-4"
+prefixRefreshGeneratorId = "mndz-overlay-manager-smoke-prefix-refresh-5"
 
 -- | A file of the build context, relative to its root.
 data ContextFile = ContextFile
@@ -349,7 +349,7 @@ renderRefreshScript =
            "echo \"[$(ts)] mndz: refresh with binary packages of ${key}\"",
            "emerge_owner --oneshot sys-apps/portage",
            "emerge_owner --update --deep --newuse @world",
-           "emerge_owner --noreplace dev-util/ccache sys-process/time sys-apps/sandbox sys-apps/util-linux",
+           "emerge_owner --noreplace dev-util/ccache sys-process/time sys-apps/util-linux",
            toolchainKeySnippet,
            "mkdir -p \"/mndz-binpkgs/${key}\"",
            "touch \"/mndz-binpkgs/${key}\"",

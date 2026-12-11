@@ -137,7 +137,7 @@ tests =
       testGroup
         "prefix"
         [ testCase "create argv: prefix image and volumes, same privileges" testPrefixCreateArgs,
-          testCase "setup: configuration in the prefix, sandboxes on" testPrefixSetupScript,
+          testCase "setup: configuration in the prefix, namespace sandboxes on" testPrefixSetupScript,
           testCase "setup: compile cache of the prefix layout" testPrefixSetupCache,
           testCase "emerges run as the owner in a child user namespace" testPrefixEmergeAsOwner,
           testCase "checks run as the check user in the prefix env" testPrefixChecks,
@@ -1112,7 +1112,7 @@ testPrefixSetupScript = do
       "location = /var/db/repos/mndz",
       "conf='/home/prefix/gentoo/etc/portage/make.conf'",
       "conf=\"$conf/9000-mndz-smoke.conf\"",
-      "FEATURES=\"${FEATURES} buildpkg sandbox network-sandbox ipc-sandbox pid-sandbox\"",
+      "FEATURES=\"${FEATURES} buildpkg -sandbox network-sandbox ipc-sandbox pid-sandbox\"",
       "PKGDIR=\"/var/cache/mndz-prefix-binpkgs/glibc-2.43-gcc16\"",
       "DISTDIR=\"/var/cache/distfiles\"",
       "MAKEOPTS=\"-j8 -l9\"",
@@ -1124,7 +1124,8 @@ testPrefixSetupScript = do
     ]
   assertTrue "no write to the host's portage config" (not ("> /etc/portage/" `T.isInfixOf` script))
   let tokens = T.words (T.map (\c -> if c `elem` ("\"'" :: String) then ' ' else c) script)
-  assertTrue "no sandbox opt-out" (not (any (`elem` tokens) ["-sandbox", "-network-sandbox", "-ipc-sandbox", "-pid-sandbox"]))
+  assertTrue "sandbox off as in RAP" ("-sandbox" `elem` tokens)
+  assertTrue "no namespace sandbox opt-out" (not (any (`elem` tokens) ["-network-sandbox", "-ipc-sandbox", "-pid-sandbox"]))
   withSystemTempDirectory "om-prefix-setup" $ \tmp -> do
     let file = tmp </> "setup.sh"
     TIO.writeFile file script
@@ -1136,7 +1137,7 @@ testPrefixSetupCache = do
   let script = runSetupScript prefixCfg {sccCache = CacheOn gib} defOneCheck crushTilde
   mapM_
     (\needle -> assertTrue ("prefix cache setup has " <> T.unpack needle) (needle `T.isInfixOf` script))
-    [ "buildpkg sandbox network-sandbox ipc-sandbox pid-sandbox ccache",
+    [ "buildpkg -sandbox network-sandbox ipc-sandbox pid-sandbox ccache",
       "CCACHE_BASEDIR=\"/home/prefix/gentoo/var/tmp/portage\"",
       "/home/prefix/gentoo/etc/portage/bashrc",
       "/home/prefix/gentoo/opt/mndz-compile/bin/mndz-rustc-wrapper",

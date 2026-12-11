@@ -317,13 +317,15 @@ makeConfLines cache run =
       CacheOn budget -> cacheMakeConfLines (cacheLayoutFor Native) budget (capTier <$> srCap run)
       CacheOff -> []
 
--- | Lines of the prefix's @make.conf@ fragment: Portage's sandboxes back on
--- (the bootstrap turns @sandbox@ off for RAP), binary packages under the
+-- | Lines of the prefix's @make.conf@ fragment: Portage's @sandbox@ off, as
+-- in a stock RAP prefix (its bare-name @LD_PRELOAD@ breaks host programs),
+-- written explicitly so it does not depend on the image's own @make.conf@;
+-- the network, IPC and PID sandboxes on; binary packages under the
 -- toolchain's directory, the shared distfiles, and the compile cache
 -- settings when on.
 prefixMakeConfLines :: Text -> Int -> CacheUse -> SmokeRun -> [Text]
 prefixMakeConfLines toolchain jobs cache run =
-  [ "FEATURES=\"${FEATURES} buildpkg sandbox network-sandbox ipc-sandbox pid-sandbox" <> (case cache of CacheOn _ -> " ccache"; CacheOff -> "") <> "\"",
+  [ "FEATURES=\"${FEATURES} buildpkg -sandbox network-sandbox ipc-sandbox pid-sandbox" <> (case cache of CacheOn _ -> " ccache"; CacheOff -> "") <> "\"",
     "ACCEPT_LICENSE=\"*\"",
     "PKGDIR=\"" <> prefixBinpkgsRoot <> "/" <> toolchain <> "\"",
     "DISTDIR=\"/var/cache/distfiles\"",
