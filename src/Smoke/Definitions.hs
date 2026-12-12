@@ -77,7 +77,7 @@ smokeDefinitions =
       floorVersion "dev-util/usage" "usage" ["--version"],
       (PackageKey "media-fonts/craft-fonts", smokeDef (filesExist ["/usr/share/craft-fonts/fonts"]) []),
       -- Seed-spec smokes.
-      (PackageKey "dev-build/node-gyp", smokeDef (versionCheck "node-gyp" ["--version"]) []),
+      (PackageKey "dev-build/node-gyp", nodeGypDef),
       (PackageKey "dev-db/badger", badgerDef),
       (PackageKey "dev-lisp/qlot", qlotDef),
       (PackageKey "dev-util/biodiff", versionAndHelp "biodiff"),
@@ -323,6 +323,42 @@ cargoLlvmCovBundledWorkload =
       "cargo new --lib --vcs none demo",
       "cd demo",
       "env -u LLVM_COV -u LLVM_PROFDATA RUSTC=\"$d/rustc\" cargo llvm-cov"
+    ]
+
+-- | Version, plus an offline @configure@ of a minimal addon with the
+-- wrapper's variables unset, so its nodedir and python defaults are what
+-- node-gyp uses. With nodedir set node-gyp reads the installed headers and
+-- never downloads; a default that misses them fails here.
+nodeGypDef :: SmokeDef
+nodeGypDef =
+  smokeDef
+    (versionCheck "node-gyp" ["--version"])
+    [ timeoutAfter 300 $
+        check
+          "configure"
+          (step (const (shell nodeGypConfigureWorkload)) (exitsWith 0))
+          [ step
+              (const (argv ["ls", nodeGypConfigureDir <> "/build"]))
+              (allOf [exitsWith 0, outputContains "config.gypi"])
+          ]
+    ]
+
+nodeGypConfigureDir :: Text
+nodeGypConfigureDir = "/home/smoke/node-gyp-configure"
+
+nodeGypConfigureWorkload :: Text
+nodeGypConfigureWorkload =
+  T.unlines
+    [ "set -e",
+      "d=" <> nodeGypConfigureDir,
+      "rm -rf \"$d\"",
+      "mkdir -p \"$d\"",
+      "cd \"$d\"",
+      ": > addon.cc",
+      "cat > binding.gyp <<'EOF'",
+      "{ \"targets\": [ { \"target_name\": \"addon\", \"sources\": [ \"addon.cc\" ] } ] }",
+      "EOF",
+      "env -u npm_config_nodedir -u npm_config_python -u PYTHON node-gyp configure"
     ]
 
 cargoOutdatedDef :: SmokeDef

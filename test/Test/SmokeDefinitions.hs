@@ -60,6 +60,7 @@ tests =
       testCase "craft app: both commands run offline" testCraftApp,
       testCase "qlot: status 255 is accepted" testQlot,
       testCase "cargo-llvm-cov: bundled LLVM tools must run" testCargoLlvmCov,
+      testCase "node-gyp: offline configure with the wrapper defaults" testNodeGyp,
       testCase "cargo-outdated: network check expects libc" testCargoOutdated,
       testCase "caddy-analyzer: JSON request count" testCaddyAnalyzer,
       testCase "autolith: independent offline installed checks" testAutolith,
@@ -142,6 +143,31 @@ testCargoLlvmCov = do
   forM_ ["", "llvm-cov\n", "llvm-profdata\n"] $ \markers -> do
     (missing, _, _) <- run (ok "") markers
     assertEq "missing marker fails only bundled-tools" ["bundled-tools"] (failedCheckNames missing)
+
+testNodeGyp :: IO ()
+testNodeGyp = do
+  let respond configured listing cmd = case cmdArgv cmd of
+        ["node-gyp", "--version"] -> ok "v13.1.0"
+        "ls" : _ -> listing
+        args
+          | any ("node-gyp configure" `T.isInfixOf`) args -> configured
+          | otherwise -> ok ""
+      run configured listing = runDef "dev-build/node-gyp" "13.1.0" (respond configured listing)
+      generated = ok "Makefile\naddon.target.mk\nbinding.Makefile\nconfig.gypi\n"
+  (rs, cmds, net) <- run (ok "gyp info ok") generated
+  assertEq "passes" [] (failedCheckNames rs)
+  assertEq "two checks" ["version", "configure"] (map crName rs)
+  assertTrue "offline" ("attach" `notElem` net)
+  assertTrue "not networked" (not (any ckNetwork (sdChecks (def "dev-build/node-gyp"))))
+  assertTrue
+    "configures with the wrapper's variables unset"
+    (any (any ("env -u npm_config_nodedir -u npm_config_python -u PYTHON node-gyp configure" `T.isInfixOf`) . snd) cmds)
+  assertTrue "configure runs under a 300 s limit" ((300, ["ls", "/home/smoke/node-gyp-configure/build"]) `elem` cmds)
+  (failed, _, _) <- run (Outcome 1 "" "gyp ERR! configure error") generated
+  assertEq "failed configure fails only configure" ["configure"] (failedCheckNames failed)
+  forM_ [ok "Makefile\n", Outcome 2 "" "ls: cannot access"] $ \listing -> do
+    (missing, _, _) <- run (ok "gyp info ok") listing
+    assertEq "missing config.gypi fails only configure" ["configure"] (failedCheckNames missing)
 
 testCargoOutdated :: IO ()
 testCargoOutdated = do
