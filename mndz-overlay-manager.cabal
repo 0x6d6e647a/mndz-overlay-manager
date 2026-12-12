@@ -184,6 +184,7 @@ library
       , Paths_mndz_overlay_manager
       , Portage.MakeOpts
       , Smoke.Prefix.Embed
+      , Smoke.Runtime
       , Update.Adequacy
       , Update.AtomClosure
       , Update.Apply.Commit

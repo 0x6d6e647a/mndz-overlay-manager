@@ -21,6 +21,8 @@ module Update.Runtime.Ceilings
     isLiveRuntimeVersion,
     parseRuntimeEbuildMeta,
     discoverArches,
+    runtimeOrder,
+    discoverRustProviders,
     computeCeilings,
     emptyCeilings,
     ceilingFor,
@@ -237,10 +239,8 @@ keywordsHasTildeOrBare arch toks =
 
 -- | Live / unversioned ebuilds are ignored for ceilings.
 isLiveRuntimeVersion :: EbuildVersion -> Bool
-isLiveRuntimeVersion (Numeric [9999] _) = True
-isLiveRuntimeVersion (Numeric comps _)
-  | comps == [9999] = True
-  | otherwise = False
+isLiveRuntimeVersion (Numeric [n] _) = n == 9999 || n == 99999999
+isLiveRuntimeVersion Numeric {} = False
 isLiveRuntimeVersion (Raw t) =
   T.strip t == "9999" || "9999" `T.isPrefixOf` t
 
@@ -314,14 +314,25 @@ ceilingsForArch arch metas =
       acTilde = maxPV [remPV m | m <- metas, keywordsHasTildeOrBare arch (remKeywords m)]
     }
 
+runtimeOrder :: EbuildVersion -> EbuildVersion -> Ordering
+runtimeOrder a b = case comparePV a b of
+  Just EQ -> compare (revision a) (revision b)
+  Just o -> o
+  Nothing -> compare a b
+  where
+    revision (Numeric _ (Just r)) = r
+    revision _ = 0
+
+-- Structural Ord puts Raw after Numeric. An unparsed old patch release
+-- (e.g. rust-1.92.0_p1-r1) must not displace a comparable ceiling.
+higherCeiling :: EbuildVersion -> EbuildVersion -> EbuildVersion
+higherCeiling (Raw _) b@Numeric {} = b
+higherCeiling a@Numeric {} (Raw _) = a
+higherCeiling a b = if runtimeOrder a b == LT then b else a
+
 maxPV :: [EbuildVersion] -> Maybe EbuildVersion
 maxPV [] = Nothing
-maxPV (x : xs) = Just (foldl' maxOne x xs)
-  where
-    maxOne a b =
-      case comparePV a b of
-        Just LT -> b
-        _ -> a
+maxPV (x : xs) = Just (foldl' higherCeiling x xs)
 
 -- | Scan a package directory of @*.ebuild@ files for parsed non-live metadata.
 discoverRuntimeMetasInDir ::
@@ -475,7 +486,11 @@ discoverSbclCeilingsWith gentooRoot =
 -- | Discover cargo ceilings: U1 max of gentoo @dev-lang/rust@ ∪ @dev-lang/rust-bin@.
 -- Missing side is ignored; both missing is an error.
 discoverRustUnionCeilingsWith :: FilePath -> IO (Either Text RuntimeCeilings)
-discoverRustUnionCeilingsWith gentooRoot = do
+discoverRustUnionCeilingsWith root =
+  fmap (fmap (uncurry (mergeCeilingsMax rustUnionRuntimeAtom))) (discoverRustProviders root)
+
+discoverRustProviders :: FilePath -> IO (Either Text (RuntimeCeilings, RuntimeCeilings))
+discoverRustProviders gentooRoot = do
   rustExists <- doesDirectoryExist (rustPackageDir gentooRoot)
   binExists <- doesDirectoryExist (rustBinPackageDir gentooRoot)
   if not rustExists && not binExists
@@ -510,7 +525,7 @@ discoverRustUnionCeilingsWith gentooRoot = do
         (Left err, _) -> Left err
         (_, Left err) -> Left err
         (Right a, Right b) ->
-          Right (mergeCeilingsMax rustUnionRuntimeAtom a b)
+          Right (a, b)
 
 -- | Per arch×tier ceiling = max of the two inputs (U1).
 mergeCeilingsMax :: Text -> RuntimeCeilings -> RuntimeCeilings -> RuntimeCeilings
@@ -532,8 +547,4 @@ mergeCeilingsMax atom a b =
         }
     maxMaybe Nothing o = o
     maxMaybe o Nothing = o
-    maxMaybe (Just x) (Just y) =
-      Just $
-        case comparePV x y of
-          Just LT -> y
-          _ -> x
+    maxMaybe (Just x) (Just y) = Just (higherCeiling x y)

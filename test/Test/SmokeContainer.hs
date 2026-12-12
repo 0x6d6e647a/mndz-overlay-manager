@@ -5,7 +5,7 @@
 module Test.SmokeContainer (tests) where
 
 import Control.Exception (ErrorCall (..), throwIO, try)
-import Control.Monad (forM_)
+import Control.Monad (forM_, when)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.List (isInfixOf, isPrefixOf, isSuffixOf)
 import Data.List.NonEmpty (NonEmpty (..))
@@ -111,11 +111,15 @@ tests =
           testCase "fetch shim under sh: staged, unstaged assets, other URL" testShimUnderSh,
           testCase "fetch make.conf lines call the shim" testShimMakeConf,
           testCase "container removed in every outcome" testRemovedAlways,
+          testCase "runtime keywords and confirmation" testRuntimeKeywords,
+          testCase "installed runtime gate" testRuntimeGate,
+          testCase "stable and testing slots" testSlotProbe,
+          testCase "Cargo provider selection" testProviders,
           testCase "portage files: plain-lane run" testConfigPlain,
           testCase "portage files: tilde-lane run" testConfigTilde,
           testCase "portage files: Cargo caps both rust packages" testConfigCargo,
           testCase "portage files: Bun run" testConfigBun,
-          testCase "portage files: Uv run accepts its slot" testConfigUv,
+          testCase "portage files: Uv defers slot acceptance" testConfigUv,
           testCase "portage files: unlabeled run" testConfigUnlabeled,
           testCase "portage files: definition USE lines" testConfigUse,
           testCase "setup script: make.conf and check user" testSetupScript,
@@ -307,10 +311,10 @@ mkRun cat pn ver cap slot =
     }
 
 crushTilde :: SmokeRun
-crushTilde = mkRun "dev-util" "crush" "0.101.0" (Just (RuntimeCap RuntimeGo Tilde (parseEbuildVersion "1.27.4"))) Nothing
+crushTilde = mkRun "dev-util" "crush" "0.101.0" (Just (RuntimeCap ["=dev-lang/go-1.27.4"] RuntimeGo Tilde (parseEbuildVersion "1.27.4"))) Nothing
 
 crushPlain :: SmokeRun
-crushPlain = mkRun "dev-util" "crush" "0.101.0" (Just (RuntimeCap RuntimeGo Plain (parseEbuildVersion "1.27.3"))) Nothing
+crushPlain = mkRun "dev-util" "crush" "0.101.0" (Just (RuntimeCap ["=dev-lang/go-1.27.3"] RuntimeGo Plain (parseEbuildVersion "1.27.3"))) Nothing
 
 testCreateArgs :: IO ()
 testCreateArgs = do
@@ -486,8 +490,10 @@ testConfigPlain :: IO ()
 testConfigPlain = do
   assertEq
     "accepts"
-    (Just "*/*::mndz ~amd64\n<=dev-lang/go-1.27.3 ~amd64\n")
+    (Just "*/*::mndz ~amd64\n")
     (configText crushPlain [] "/etc/portage/package.accept_keywords/smoke")
+  let revised = nodeRun {srCap = Just (RuntimeCap ["=net-libs/nodejs-26.13.1-r1"] RuntimeNodejs Plain (parseEbuildVersion "26.13.1-r1"))}
+  assertEq "revision survives" (Just ">net-libs/nodejs-26.13.1-r1\n") (configText revised [] "/etc/portage/package.mask/smoke")
   assertEq "mask" (Just ">dev-lang/go-1.27.3\n") (configText crushPlain [] "/etc/portage/package.mask/smoke")
   assertEq
     "repos.conf"
@@ -498,16 +504,16 @@ testConfigTilde :: IO ()
 testConfigTilde = do
   assertEq
     "accepts"
-    (Just "*/*::mndz ~amd64\n<=dev-lang/go-1.27.4 ~amd64\n")
+    (Just "*/*::mndz ~amd64\n=dev-lang/go-1.27.4 ~amd64\n")
     (configText crushTilde [] "/etc/portage/package.accept_keywords/smoke")
   assertEq "mask" (Just ">dev-lang/go-1.27.4\n") (configText crushTilde [] "/etc/portage/package.mask/smoke")
 
 testConfigCargo :: IO ()
 testConfigCargo = do
-  let run = mkRun "dev-util" "mise" "2026.11.8" (Just (RuntimeCap RuntimeRust Plain (parseEbuildVersion "1.95.0"))) Nothing
+  let run = mkRun "dev-util" "mise" "2026.11.8" (Just (RuntimeCap ["=dev-lang/rust-bin-1.95.0"] RuntimeRust Plain (parseEbuildVersion "1.95.0"))) Nothing
   assertEq
     "accepts"
-    (Just "*/*::mndz ~amd64\n<=dev-lang/rust-1.95.0 ~amd64\n<=dev-lang/rust-bin-1.95.0 ~amd64\n")
+    (Just "*/*::mndz ~amd64\n")
     (configText run [] "/etc/portage/package.accept_keywords/smoke")
   assertEq
     "masks"
@@ -516,10 +522,10 @@ testConfigCargo = do
 
 testConfigBun :: IO ()
 testConfigBun = do
-  let run = mkRun "dev-util" "opencode" "2.3.0" (Just (RuntimeCap RuntimeBun Tilde (parseEbuildVersion "1.4.4"))) Nothing
+  let run = mkRun "dev-util" "opencode" "2.3.0" (Just (RuntimeCap ["=dev-lang/bun-bin-1.4.4"] RuntimeBun Tilde (parseEbuildVersion "1.4.4"))) Nothing
   assertEq
     "accepts"
-    (Just "*/*::mndz ~amd64\n<=dev-lang/bun-bin-1.4.4 ~amd64\n")
+    (Just "*/*::mndz ~amd64\n")
     (configText run [] "/etc/portage/package.accept_keywords/smoke")
   assertEq "mask" (Just ">dev-lang/bun-bin-1.4.4\n") (configText run [] "/etc/portage/package.mask/smoke")
 
@@ -528,7 +534,7 @@ testConfigUv = do
   let run = mkRun "dev-util" "codex-as-mcp" "2026.6.29.1" Nothing (Just "3.13")
   assertEq
     "accepts"
-    (Just "*/*::mndz ~amd64\ndev-lang/python:3.13 ~amd64\n")
+    (Just "*/*::mndz ~amd64\n")
     (configText run [] "/etc/portage/package.accept_keywords/smoke")
   assertEq "no mask" Nothing (configText run [] "/etc/portage/package.mask/smoke")
 
@@ -652,7 +658,7 @@ scriptedSession respond = do
 
 isEmerge :: ProcessRequest -> Bool
 isEmerge req = case prMode req of
-  ExecCmd "emerge" _ -> True
+  ExecCmd "emerge" as -> "--pretend" `notElem` as
   _ -> False
 
 testSetupPriorityCheck :: IO ()
@@ -819,7 +825,7 @@ testNetworkOrder =
         interesting =
           [ describe c
           | c <- calls,
-            take 1 c == ["network"] || (take 1 c == ["exec"] && ("emerge" `elem` c || "tool" `elem` c))
+            take 1 c == ["network"] || (take 1 c == ["exec"] && "--pretend" `notElem` c && ("emerge" `elem` c || "tool" `elem` c))
           ]
         describe c
           | take 1 c == ["network"] = unwords (take 2 c ++ drop 3 c)
@@ -1153,7 +1159,7 @@ testPrefixEmergeAsOwner =
     assertEq "pass" RunPass r
     reqs <- seen
     let emerges = [(u, as) | (u, ProcessRequest {prMode = ExecCmd "/usr/local/bin/mndz-prefix-env" as}) <- reqs, "emerge" `elem` as]
-    assertEq "two emerge steps" 2 (length emerges)
+    assertEq "two probes and two installs" 4 (length emerges)
     assertTrue "never as root" (all ((== AsPrefixOwner) . fst) emerges)
     assertTrue "no emerge as root" (null [() | (AsRoot, ProcessRequest {prMode = ExecCmd "emerge" _}) <- reqs])
     forM_ emerges $ \(_, as) ->
@@ -1232,3 +1238,115 @@ testPrefixShim = do
       script = runSetupScript staged defOneCheck crushTilde
   assertTrue "stock command from the prefix's portageq" ("/usr/local/bin/mndz-prefix-env portageq envvar FETCHCOMMAND" `T.isInfixOf` script)
   assertTrue "shim lines in the prefix make.conf" ("FETCHCOMMAND=" `T.isInfixOf` script && ">> \"$conf\"" `T.isInfixOf` last (filter ("FETCHCOMMAND" `T.isInfixOf`) (T.lines script)))
+
+runtimeFixture :: SmokeContainerCfg -> SmokeRun -> ([String] -> Maybe ProcessResult) -> IO (RunResult, [[String]], Text)
+runtimeFixture config run respond = withSystemTempDirectory "runtime" $ \tmp -> do
+  let args req = case prMode req of
+        ExecCmd c as -> c : as
+        _ -> []
+  (session, seen) <- scriptedSession (respond . args . snd)
+  result <- runPlain session config (srKey run) defOneCheck run tmp (const (pure ()))
+  calls <- seen
+  evidence <- TIO.readFile (tmp </> "runtime.log")
+  let commands = [(u, args req) | (u, req) <- calls]
+  forM_ commands $ \(user, cmd) -> when ("python3" `elem` cmd || "--pretend" `elem` cmd) $
+    case sccType config of
+      Native -> assertEq "native probe" AsRoot user
+      Prefix -> do
+        assertEq "prefix probe" AsPrefixOwner user
+        assertTrue "prefix wrapper" ("/usr/local/bin/mndz-prefix-env" `elem` cmd)
+  pure (result, map snd commands, evidence)
+
+assertStopped :: RunResult -> [[String]] -> IO ()
+assertStopped result calls = case result of
+  RunFail FailDependencies _ _ -> assertTrue "no build" (not (any ("--usepkg=n" `elem`) calls))
+  other -> assertFailure (show other)
+
+nodeRun :: SmokeRun
+nodeRun = mkRun "dev-build" "node-gyp" "13.1.0-r1" (Just (RuntimeCap ["=net-libs/nodejs-26.15.0"] RuntimeNodejs Tilde (parseEbuildVersion "26.15.0"))) Nothing
+
+testRuntimeKeywords :: IO ()
+testRuntimeKeywords = do
+  let readProposal name = T.unpack <$> TIO.readFile ("test" </> "fixtures" </> "smoke-runtime" </> name)
+  native <- readProposal "nodejs-keywords.txt"
+  prefix <- readProposal "nodejs-prefix-keywords.txt"
+  let libs = ["=dev-libs/simdjson-5.4.1", "=net-libs/nghttp2-1.71.0", "=net-libs/nghttp3-1.19.0", "=net-libs/ngtcp2-1.26.0"]
+      proposal = native <> "=dev-libs/simdjson-5.4.1 ~amd64\n"
+      reply code body cmd
+        | "--autounmask=y" `elem` cmd = Just (ProcessResult (ExitFailure code) "Calculating dependencies... done\n" body)
+        | otherwise = Nothing
+      writes calls = [s | cmd <- calls, s <- cmd, "smoke-runtime" `isInfixOf` s]
+  forM_ [(cfg, proposal), (prefixCfg, prefix)] $ \(config, transcript) -> do
+    (result, calls, evidence) <- runtimeFixture config nodeRun (reply 1 transcript)
+    assertEq "passes" RunPass result
+    assertTrue "probe timing" ("duration_us=" `T.isInfixOf` evidence)
+    case writes calls of
+      [body] -> do
+        forM_ libs $ \lib -> assertEq lib 1 (T.count (T.pack lib) (T.pack body))
+        assertTrue "unrelated dependency stays stable" (not ("dev-libs/unrelated" `isInfixOf` body))
+      other -> assertFailure (show other)
+    case filter ("--autounmask=y" `elem`) calls of
+      [cmd] -> forM_ ["--pretend", "--autounmask-write=n", "--autounmask-keep-masks=y", "--autounmask-use=n", "--autounmask-license=n", "=net-libs/nodejs-26.15.0"] $ \flag -> assertTrue flag (flag `elem` cmd)
+      other -> assertFailure (show other)
+  forM_ [(2, proposal), (1, "error"), (1, proposal <> "=cat/a-1 ~arm64"), (1, proposal <> ">=cat/a-1 ~amd64"), (1, proposal <> "The following USE changes are necessary to proceed:")] $ \(code, body) -> do
+    (result, calls, _) <- runtimeFixture cfg nodeRun (reply code body)
+    assertStopped result calls
+    assertEq "no partial writes" [] (writes calls)
+  (unrelated, commands, _) <- runtimeFixture cfg nodeRun $ \cmd ->
+    if "--onlydeps" `elem` cmd then Just (failWith 1 "!!! dev-libs/unrelated requires ~amd64") else reply 1 proposal cmd
+  assertStopped unrelated commands
+  assertTrue "package-wide failure cannot expand accepts" (not (any ("unrelated" `isInfixOf`) (writes commands)))
+  (failed, requests, _) <- runtimeFixture cfg nodeRun $ \cmd -> if "--autounmask=n" `elem` cmd then Just (ProcessResult (ExitFailure 1) "" "") else reply 1 proposal cmd
+  assertStopped failed requests
+  assertTrue "no install" (not (any ("--onlydeps" `elem`) requests))
+
+testRuntimeGate :: IO ()
+testRuntimeGate = do
+  forM_ [cfg, prefixCfg] $ \config -> do
+    forM_ [(3, "net-libs/nodejs-26.13.1-r1"), (3, "absent"), (1, "query failed")] $ \(code, body) -> do
+      (result, calls, _) <- runtimeFixture config nodeRun $ \cmd -> if "python3" `elem` cmd then Just (ProcessResult (ExitFailure code) body "") else Nothing
+      assertStopped result calls
+      case result of
+        RunFail _ why file -> forM_ ["~amd64", "26.15.0", T.pack body, "runtime.log"] $ \part -> assertTrue (T.unpack part) (part `T.isInfixOf` (why <> T.pack file))
+        _ -> assertFailure (show result)
+    (result, calls, _) <- runtimeFixture config crushPlain (const Nothing)
+    assertEq "plain" RunPass result
+    assertTrue "no discovery" (not (any ("--pretend" `elem`) calls))
+  forM_ ["~dev-lang/bun-bin-1.4.4", "=dev-lang/bun-bin-1.4.4-r1"] $ \pin -> do
+    let run = mkRun "dev-util" "opencode" "2" (Just (RuntimeCap [pin] RuntimeBun Tilde (parseEbuildVersion "1.4.5"))) Nothing
+    (result, calls, evidence) <- runtimeFixture cfg run $ \cmd -> if "python3" `elem` cmd then Just (ok "dev-lang/bun-bin-1.4.5 dev-lang/bun-bin-1.4.4-r1") else Nothing
+    assertEq "coinstalled pin" RunPass result
+    assertTrue "observations" ("1.4.4-r1" `T.isInfixOf` evidence)
+    assertTrue "pin queried" (any (\cmd -> "python3" `elem` cmd && T.unpack pin `elem` cmd) calls)
+
+testSlotProbe :: IO ()
+testSlotProbe = forM_ ["stable", "testing", "missing"] $ \status -> do
+  let run = mkRun "dev-util" "example" "1" Nothing (Just "3.14")
+  (result, calls, _) <- runtimeFixture prefixCfg run $ \cmd -> if any ("porttree" `isInfixOf`) cmd then Just (ok status) else Nothing
+  if status == "missing" then assertStopped result calls else assertEq status RunPass result
+  assertEq "probe only testing" (status == "testing") (any ("--pretend" `elem`) calls)
+  assertEq "slot accept" (status == "testing") (any (any ("dev-lang/python:3.14 ~amd64" `isInfixOf`)) calls)
+
+testProviders :: IO ()
+testProviders = do
+  let bin = "=dev-lang/rust-bin-1.100.0"
+      src = "=dev-lang/rust-1.100.0"
+      cargo targets = mkRun "dev-util" "mise" "1" (Just (RuntimeCap targets RuntimeRust Tilde (parseEbuildVersion "1.100.0"))) Nothing
+      plan atom cmd
+        | any ("use_reduce" `isInfixOf`) cmd = Just (ok "compatible")
+        | "--onlydeps" `elem` cmd && "--pretend" `elem` cmd = Just (ok ("[binary N ] " <> T.unpack (T.drop 1 atom) <> "-1:stable::gentoo"))
+        | otherwise = Nothing
+  forM_ [([bin, src], bin), ([src], src), ([bin, src], src)] $ \(targets, selected) -> do
+    (result, calls, evidence) <- runtimeFixture cfg (cargo targets) (plan selected)
+    assertEq "provider" RunPass result
+    assertTrue "selected" (("expected " <> selected) `T.isInfixOf` evidence)
+    assertEq "discard binary accepts" (targets == [bin, src] && selected == src) (any (any ("printf '%s' ''" `isInfixOf`)) calls)
+  (fallback, requests, _) <- runtimeFixture cfg (cargo [bin, src]) $ \cmd ->
+    if any ("use_reduce" `isInfixOf`) cmd && T.unpack bin `elem` cmd then Just (ok "incompatible") else plan src cmd
+  assertEq "source-only USE" RunPass fallback
+  assertTrue "no binary probe" (not (any (\cmd -> "--pretend" `elem` cmd && T.unpack bin `elem` cmd) requests))
+  forM_ ["--autounmask=y", "--onlydeps"] $ \flag -> do
+    (result, calls, _) <- runtimeFixture cfg (cargo [bin, src]) $ \cmd ->
+      if flag `elem` cmd && (flag /= "--onlydeps" || "--pretend" `notElem` cmd) then Just (ProcessResult (ExitFailure 1) "" "error") else plan bin cmd
+    assertStopped result calls
+    assertTrue "no fallback" (not (any (T.unpack src `elem`) calls))

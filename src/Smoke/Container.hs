@@ -75,6 +75,7 @@ where
 
 import Control.Exception (finally)
 import Control.Monad (void, when)
+import Control.Monad.Trans.Except (runExceptT)
 import Data.Aeson (object, (.=))
 import Data.Aeson.Types (Pair)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
@@ -83,11 +84,12 @@ import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
+import GHC.Clock (getMonotonicTimeNSec)
 import Metrics.Container (CgroupRoots)
 import Metrics.Core (Metrics (..), trySync, withSpan)
 import Metrics.Process (timeWrapArgs)
 import Overlay.Types (Ebuild (..), ebuildAtom)
-import Overlay.Version (renderPVNoRev)
+import Overlay.Version (renderPV, renderPVNoRev)
 import Portage.MakeOpts (configureMakeOpts)
 import Process.Priority (EffectivePriority, defaultEffectivePriority, priorityToolCheck, priorityWrap)
 import Smoke.Check
@@ -125,9 +127,11 @@ import Smoke.CompileCache
 import Smoke.Plan
   ( RuntimeCap (..),
     SmokeRun (..),
+    runAtom,
     runtimeCapPackages,
   )
 import Smoke.Prefix.Recipe (prefixEnvWrapper, prefixEprefix, prefixOwner, prefixOwnerHome, pruneBinpkgKeysLine)
+import Smoke.Runtime (initialTargets, resolveRuntime, verifyRuntime)
 import Smoke.Tree (dockerSafe, shellQuote)
 import Smoke.Type (SmokeType (..), smokeTypeLabel)
 import System.Directory (createDirectoryIfMissing)
@@ -336,7 +340,7 @@ prefixMakeConfLines toolchain jobs cache run =
       CacheOff -> []
 
 -- | Files written under @/etc/portage@ for a run: the @mndz@ repository, the
--- overlay and runtime-cap keyword accepts, the Python slot and definition
+-- overlay and runtime-cap keyword accepts, definition
 -- accepts, the runtime mask above the cap, and the definition's USE lines.
 portageConfigFiles :: SmokeRun -> [Text] -> [Text] -> [(FilePath, Text)]
 portageConfigFiles run extraAccepts uses =
@@ -351,14 +355,10 @@ portageConfigFiles run extraAccepts uses =
     kw = "~" <> srArch run
     accepts =
       ["*/*::mndz " <> kw]
-        <> [ "<=" <> pkg <> "-" <> renderPVNoRev (capCeiling cap) <> " " <> kw
-           | Just cap <- [srCap run],
-             pkg <- runtimeCapPackages (capRuntime cap)
-           ]
-        <> ["dev-lang/python:" <> slot <> " " <> kw | Just slot <- [srPythonSlot run]]
+        <> [a <> " " <> kw | a <- initialTargets run]
         <> [a <> " " <> kw | a <- extraAccepts]
     masks =
-      [ ">" <> pkg <> "-" <> renderPVNoRev (capCeiling cap)
+      [ ">" <> pkg <> "-" <> renderPV (capCeiling cap)
       | Just cap <- [srCap run],
         pkg <- runtimeCapPackages (capRuntime cap)
       ]
@@ -900,40 +900,65 @@ performRun session cfg goChecks key def run logDir progress = do
           Just . parseReport (T.pack (prStdout res)) <$> readIORef trimRef
       pure (RunOutcome result report)
   where
+    runtimeLog = logDir </> "runtime.log"
+    probe args = do
+      let locale = [("LC_ALL", "C")]
+          (user, argv', env) = case sccType cfg of
+            Native -> (AsRoot, args, Just locale)
+            Prefix -> (AsPrefixOwner, prefixOwnerArgv locale args, Nothing)
+      start <- getMonotonicTimeNSec
+      res <- case argv' of
+        c : as -> ssExec session user (request (ExecCmd c as) env "")
+        [] -> pure (ProcessResult (ExitFailure 1) "" "empty probe")
+      end <- getMonotonicTimeNSec
+      TIO.appendFile runtimeLog $ T.unlines [tshow args, exitText (prExitCode res) <> " duration_us=" <> tshow ((end - start) `div` 1000), "stdout", T.pack (prStdout res), "stderr", T.pack (prStderr res)]
+      pure res
+    runtimeFailure why = RunFail FailDependencies (runAtom run <> " " <> why) runtimeLog
     afterSetup trimRef = do
-      deps <- emerge "dependencies" (dependenciesArgv (sccOverlayNames cfg) run) Nothing
-      case deps of
-        Left (why, file) -> pure (RunFail FailDependencies why file)
-        Right () -> do
-          goTrimCheck trimRef
-          progress "build"
-          pkg <- emerge "build" (packageArgv run) (Just [("DISTDIR", smokeDistDir)])
-          case pkg of
-            Left (why, file) -> pure (RunFail FailBuild why file)
+      let names = sccOverlayNames cfg
+          args = dependenciesArgv names run
+      TIO.writeFile runtimeLog (runAtom run <> "\n" <> fromMaybe "" (lookup "/etc/portage/package.accept_keywords/smoke" (portageConfigFiles run (sdAcceptKeywords def) [])))
+      resolved <- runExceptT (resolveRuntime probe args (excludeFlags names) run)
+      case resolved of
+        Left why -> pure (runtimeFailure why)
+        Right target -> do
+          mapM_ (TIO.appendFile runtimeLog . (<> "\n") . ("expected " <>)) target
+          deps <- emerge "dependencies" args Nothing
+          case deps of
+            Left (why, file) -> pure (RunFail FailDependencies why file)
             Right () -> do
-              extras <- case sdExtraAtoms def of
-                [] -> pure (Right ())
-                atoms -> do
-                  progress "extras"
-                  r <- emerge "extras" (extrasArgv atoms) Nothing
-                  pure (either (\(why, file) -> Left (FailCheck ("install" : atoms), why, file)) Right r)
-              groups <- case sdCheckGroups def of
-                [] -> pure extras
-                gs -> case extras of
-                  Left e -> pure (Left e)
-                  Right () ->
-                    either (\(why, file) -> Left (FailCheck ["groups"], why, file)) Right
-                      <$> step "groups" AsRoot (groupsMode gs) Nothing ""
-              case groups of
-                Left (stage, why, file) -> pure (RunFail stage why file)
-                Right () -> do
-                  detached <- ssNetwork session False
-                  case detached of
-                    Left err -> do
-                      let file = logDir </> "network.log"
-                      TIO.writeFile file err
-                      pure (RunFail (FailCheck ["network"]) ("could not detach the network: " <> err) file)
-                    Right () -> checks
+              verified <- runExceptT (mapM_ (verifyRuntime probe) target)
+              either (pure . runtimeFailure) (const (build trimRef)) verified
+    build trimRef = do
+      goTrimCheck trimRef
+      progress "build"
+      pkg <- emerge "build" (packageArgv run) (Just [("DISTDIR", smokeDistDir)])
+      case pkg of
+        Left (why, file) -> pure (RunFail FailBuild why file)
+        Right () -> do
+          extras <- case sdExtraAtoms def of
+            [] -> pure (Right ())
+            atoms -> do
+              progress "extras"
+              r <- emerge "extras" (extrasArgv atoms) Nothing
+              pure (either (\(why, file) -> Left (FailCheck ("install" : atoms), why, file)) Right r)
+          groups <- case sdCheckGroups def of
+            [] -> pure extras
+            gs -> case extras of
+              Left e -> pure (Left e)
+              Right () ->
+                either (\(why, file) -> Left (FailCheck ["groups"], why, file)) Right
+                  <$> step "groups" AsRoot (groupsMode gs) Nothing ""
+          case groups of
+            Left (stage, why, file) -> pure (RunFail stage why file)
+            Right () -> do
+              detached <- ssNetwork session False
+              case detached of
+                Left err -> do
+                  let file = logDir </> "network.log"
+                  TIO.writeFile file err
+                  pure (RunFail (FailCheck ["network"]) ("could not detach the network: " <> err) file)
+                Right () -> checks
     ctx =
       CheckCtx
         { ccKey = key,

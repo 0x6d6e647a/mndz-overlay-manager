@@ -970,10 +970,10 @@ testFullPathGateFailure = withFullPath $ \overlayRoot assetsRoot entry mkEnv -> 
   let logs = takeDirectory overlayRoot </> "logs"
       gate req =
         failGate req >>= \case
-          GateFailed failure -> pure (GateFailed failure {gfLogDirs = [logs]})
+          GateFailed failure -> pure (GateFailed failure {gfLogDirs = [logs], gfMessage = "expected =dev-lang/go-1.27.5, observed dev-lang/go-1.27.4", gfRuns = [GateRunRecord Nothing "fail: dependencies"]})
           passed -> pure passed
   createDirectoryIfMissing True logs
-  writeFile (logs </> "build.log") "failure"
+  writeFile (logs </> "runtime.log") "failure"
   env0 <- mkEnv ev gate (recordingRelease ev)
   hold <- realFixtureHold overlayRoot env0
   let capture req = do

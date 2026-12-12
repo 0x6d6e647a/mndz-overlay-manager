@@ -20,8 +20,10 @@ import Update.Runtime.Ceilings
     discoverBunBinCeilings,
     discoverGoCeilingsWith,
     discoverNodejsCeilingsWith,
-    discoverRustUnionCeilingsWith,
+    discoverRustProviders,
     discoverSbclCeilingsWith,
+    mergeCeilingsMax,
+    rustUnionRuntimeAtom,
   )
 
 -- | Ceilings of @runtimes@ on host arch @arch@. A runtime whose package
@@ -42,18 +44,22 @@ loadHostCeilings arch gentoo overlay runtimes = do
     one rt = do
       res <- discover rt
       pure $ case res of
-        Right c -> Right (rt, forHost c)
+        Right c -> Right (rt, c)
         Left err
-          | missingDir err -> Right (rt, HostCeilings Nothing Nothing)
+          | missingDir err -> Right (rt, HostCeilings [] Nothing Nothing)
           | otherwise -> Left ("could not read " <> runtimeLabelAtom rt <> " ceilings: " <> err)
-    discover = \case
-      RuntimeGo -> discoverGoCeilingsWith gentoo
-      RuntimeNodejs -> discoverNodejsCeilingsWith gentoo
-      RuntimeBun -> withNewTreeLock (`discoverBunBinCeilings` overlay)
-      RuntimeRust -> discoverRustUnionCeilingsWith gentoo
-      RuntimeSbcl -> discoverSbclCeilingsWith gentoo
+    discover RuntimeGo = single (discoverGoCeilingsWith gentoo)
+    discover RuntimeNodejs = single (discoverNodejsCeilingsWith gentoo)
+    discover RuntimeBun = single (withNewTreeLock (`discoverBunBinCeilings` overlay))
+    discover RuntimeSbcl = single (discoverSbclCeilingsWith gentoo)
+    discover RuntimeRust = do
+      pair <- discoverRustProviders gentoo
+      pure $ do
+        (src, bin) <- pair
+        pure (forHost (mergeCeilingsMax rustUnionRuntimeAtom src bin)) {hcProviders = [(rcAtom c, ac) | c <- [bin, src], Just ac <- [Map.lookup arch (rcByArch c)]]}
+    single = fmap (fmap forHost)
     forHost c = case Map.lookup arch (rcByArch c) of
-      Nothing -> HostCeilings Nothing Nothing
-      Just ac -> HostCeilings (acPlain ac) (acTilde ac)
+      Nothing -> HostCeilings [] Nothing Nothing
+      Just ac -> HostCeilings [] (acPlain ac) (acTilde ac)
     missingDir err =
       "directory not found:" `T.isInfixOf` err || "neither dev-lang/rust nor" `T.isPrefixOf` err

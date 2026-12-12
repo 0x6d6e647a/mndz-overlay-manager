@@ -24,33 +24,38 @@ module Smoke.Plan
 where
 
 import Control.Exception (IOException, try)
+import Data.Either (fromRight)
 import Data.List (isSuffixOf, nubBy, sort, sortBy)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isNothing)
 import Data.Ord (comparing)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Overlay.Discovery (parseEbuildFileName)
 import Overlay.Types (Ebuild (..), ebuildAtom)
-import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion, renderPVNoRev)
+import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion, renderPV)
 import Smoke.Floors (ecosystemFloor, pythonSlot)
 import System.Directory (listDirectory)
 import System.FilePath ((</>))
+import Update.AtomClosure (DepNeed (..), OverlayAtom (..), VersionOp (..), parseConsumerNeeds, prettyOverlayAtom)
 import Update.EbuildEdit (parseKeywordsLine)
 import Update.Go.Lanes (LaneId (..), laneLabelWith)
 import Update.Runtime.Ceilings
-  ( KeywordTier (..),
+  ( ArchCeilings (..),
+    KeywordTier (..),
     bunBinRuntimeAtom,
     goRuntimeAtom,
     isLiveRuntimeVersion,
     keywordsHasTildeOrBare,
     nodejsRuntimeAtom,
+    runtimeOrder,
     rustUnionRuntimeAtom,
     sbclRuntimeAtom,
   )
-import Update.Types (EcosystemSpec (..), PackageKey, UpdateTechnique (..), packageKeyText, splitPackageKey)
+import Update.Types (EcosystemSpec (..), PackageKey (..), UpdateTechnique (..), packageKeyText, splitPackageKey)
 
 -- | Runtime a lane-gated ecosystem is capped on. One per ecosystem.
 data LaneRuntime
@@ -84,7 +89,7 @@ runtimeLabelAtom = \case
   RuntimeRust -> rustUnionRuntimeAtom
   RuntimeSbcl -> sbclRuntimeAtom
 
--- | Packages masked above and accepted at or below a run's ceiling.
+-- | Packages masked above a run's ceiling.
 runtimeCapPackages :: LaneRuntime -> [Text]
 runtimeCapPackages = \case
   RuntimeRust -> ["dev-lang/rust", "dev-lang/rust-bin"]
@@ -92,14 +97,16 @@ runtimeCapPackages = \case
 
 -- | Plain and tilde ceilings of one runtime on the host architecture.
 data HostCeilings = HostCeilings
-  { hcPlain :: Maybe EbuildVersion,
+  { hcProviders :: [(Text, ArchCeilings)],
+    hcPlain :: Maybe EbuildVersion,
     hcTilde :: Maybe EbuildVersion
   }
   deriving (Eq, Show)
 
 -- | The runtime cap of one run.
 data RuntimeCap = RuntimeCap
-  { capRuntime :: LaneRuntime,
+  { capTargets :: [Text],
+    capRuntime :: LaneRuntime,
     capTier :: KeywordTier,
     capCeiling :: EbuildVersion
   }
@@ -181,12 +188,12 @@ planPackage arch ceilings pkg =
   where
     ordered =
       sortBy
-        (\(a, _) (b, _) -> versionOrder (ebuildPV a) (ebuildPV b))
+        (\(a, _) (b, _) -> runtimeOrder (ebuildPV a) (ebuildPV b))
         [e | e@(eb, _) <- piEbuilds pkg, not (isLiveRuntimeVersion (ebuildPV eb))]
     keyworded = [e | e@(_, body) <- ordered, hostKeyworded body]
     hostKeyworded = keywordsHasTildeOrBare arch . parseKeywordsLine
     mRuntime = laneRuntimeFor (piTechnique pkg)
-    host = fromMaybe (HostCeilings Nothing Nothing) (mRuntime >>= (`Map.lookup` ceilings))
+    host = fromMaybe (HostCeilings [] Nothing Nothing) (mRuntime >>= (`Map.lookup` ceilings))
     floorOf body = case piTechnique pkg of
       DepsAndAssets eco -> ecosystemFloor eco body
       _ -> Nothing
@@ -198,7 +205,7 @@ planPackage arch ceilings pkg =
           [ reverse
               [ e
               | e@(_, body) <- keyworded,
-                floorAtOrBelow (floorOf body) ceil'
+                fits body ceil'
               ]
           ]
       ]
@@ -211,12 +218,15 @@ planPackage arch ceilings pkg =
                 <> arch
           ]
       | otherwise = case mRuntime of
-          Nothing -> [PlannedRun (mkRun eb Nothing (slotFor body))]
-          Just rt -> laneItems rt eb (floorOf body)
-    slotFor body = case piTechnique pkg of
-      DepsAndAssets (Uv _) -> pythonSlot body
-      DepsAndAssets (Pdm _) -> pythonSlot body
-      _ -> Nothing
+          Nothing
+            | needsSlot && isNothing (pythonSlot body) -> [PlannedFail eb "missing Python slot"]
+            | otherwise -> [PlannedRun (mkRun eb Nothing (if needsSlot then pythonSlot body else Nothing))]
+          Just RuntimeBun | Left err <- pins body -> [PlannedFail eb err]
+          Just rt -> laneItems rt eb body
+    needsSlot = case piTechnique pkg of
+      DepsAndAssets (Uv _) -> True
+      DepsAndAssets (Pdm _) -> True
+      _ -> False
     mkRun eb cap slot =
       SmokeRun
         { srKey = piKey pkg,
@@ -226,24 +236,44 @@ planPackage arch ceilings pkg =
           srCap = cap,
           srPythonSlot = slot
         }
-    laneItems rt eb mFloor =
+    pins body
+      | mRuntime /= Just RuntimeBun = Right Nothing
+      | otherwise = do
+          needs <- parseConsumerNeeds (Set.singleton (PackageKey bunBinRuntimeAtom)) (piKey pkg) body
+          case [a | NeedAtom a <- needs, oaOp a `elem` [OpEq, OpApprox]] of
+            [] -> Right Nothing
+            a : rest | all (== a) rest -> Right (Just a)
+            _ -> Left "conflicting Bun compiler pins"
+    pin = fromRight Nothing . pins
+    fits body c =
+      floorAtOrBelow (floorOf body) c && case pin body of
+        Just OverlayAtom {oaOp = OpEq, oaVersion = Just v} -> runtimeOrder v c /= GT
+        _ -> True
+    targets rt body t c = case pin body of
+      Just atom -> [prettyOverlayAtom atom]
+      Nothing -> ["=" <> name <> "-" <> renderPV c | name <- providers]
+      where
+        providers
+          | rt == RuntimeRust = [name | (name, ac) <- hcProviders host, Just v <- [if t == Plain then acPlain ac else acTilde ac], runtimeOrder v c == EQ]
+          | otherwise = [runtimeLabelAtom rt]
+    laneItems rt eb body =
       case distinctCeilings [(t, c) | (t, c, e) <- servers, ebuildPath e == ebuildPath eb] of
-        [] -> case [(t, c) | (t, c) <- lanes, floorAtOrBelow mFloor c] of
-          (t, c) : _ -> [PlannedRun (mkRun eb (Just (RuntimeCap rt t c)) Nothing)]
-          [] -> [PlannedFail eb (noCeilingReason rt mFloor)]
+        [] -> case [(t, c) | (t, c) <- lanes, fits body c] of
+          (t, c) : _ -> [PlannedRun (mkRun eb (Just (RuntimeCap (targets rt body t c) rt t c)) Nothing)]
+          [] -> [PlannedFail eb (noCeilingReason rt (maybe (floorOf body) oaVersion (pin body)))]
         served ->
-          [PlannedRun (mkRun eb (Just (RuntimeCap rt t c)) Nothing) | (t, c) <- served]
+          [PlannedRun (mkRun eb (Just (RuntimeCap (targets rt body t c) rt t c)) Nothing) | (t, c) <- served]
     noCeilingReason rt mFloor =
       case lanes of
         [] -> "no " <> runtimeLabelAtom rt <> " ceiling for " <> arch
         _ ->
           runtimeLabelAtom rt
             <> " floor "
-            <> maybe "none" renderPVNoRev mFloor
+            <> maybe "none" renderPV mFloor
             <> " is above every "
             <> arch
             <> " ceiling ("
-            <> T.intercalate ", " [tierName t <> " " <> renderPVNoRev c | (t, c) <- lanes]
+            <> T.intercalate ", " [tierName t <> " " <> renderPV c | (t, c) <- lanes]
             <> ")"
     tierName = \case
       Plain -> "plain"
@@ -251,24 +281,12 @@ planPackage arch ceilings pkg =
 
 -- | Lanes served by one ebuild, collapsed by equal ceiling (plain kept).
 distinctCeilings :: [(KeywordTier, EbuildVersion)] -> [(KeywordTier, EbuildVersion)]
-distinctCeilings = nubBy (\(_, a) (_, b) -> versionOrder a b == EQ) . sortBy (comparing fst)
+distinctCeilings = nubBy (\(_, a) (_, b) -> runtimeOrder a b == EQ) . sortBy (comparing fst)
 
 floorAtOrBelow :: Maybe EbuildVersion -> EbuildVersion -> Bool
 floorAtOrBelow mFloor ceil' = case mFloor of
   Nothing -> True
   Just f -> comparePV f ceil' `elem` [Just LT, Just EQ]
-
--- | Numeric order with revision as tie-break; incomparable versions fall back
--- to structural order so sorting stays total.
-versionOrder :: EbuildVersion -> EbuildVersion -> Ordering
-versionOrder a b = case comparePV a b of
-  Just EQ -> comparing revision a b
-  Just o -> o
-  Nothing -> compare a b
-  where
-    revision = \case
-      Numeric _ r -> r
-      Raw _ -> Nothing
 
 ebuildPV :: Ebuild -> EbuildVersion
 ebuildPV = parseEbuildVersion . ebuildVersion

@@ -1,0 +1,17 @@
+The following keyword changes are necessary to proceed:
+ (see "package.accept_keywords" in the portage(5) man page for more details)
+# required by net-libs/nodejs-26.15.0::gentoo
+# required by =net-libs/nodejs-26.15.0 (argument)
+=dev-libs/simdjson-5.4.1 ~amd64
+# required by net-libs/nodejs-26.15.0::gentoo[ssl,system-ssl]
+# required by =net-libs/nodejs-26.15.0 (argument)
+=net-libs/ngtcp2-1.26.0 ~amd64
+# required by net-misc/curl-8.23.0-r1::gentoo
+# required by dev-build/cmake-4.3.5::gentoo
+# required by dev-libs/simdjson-5.4.1::gentoo
+# required by net-libs/nodejs-26.15.0::gentoo
+# required by =net-libs/nodejs-26.15.0 (argument)
+=net-libs/nghttp2-1.71.0 ~amd64
+# required by net-libs/nodejs-26.15.0::gentoo
+# required by =net-libs/nodejs-26.15.0 (argument)
+=net-libs/nghttp3-1.19.0 ~amd64

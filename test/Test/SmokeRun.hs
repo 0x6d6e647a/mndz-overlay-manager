@@ -85,7 +85,7 @@ items :: [PlannedItem]
 items =
   planSmokeRuns
     "amd64"
-    (Map.singleton RuntimeGo (HostCeilings (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion "1.27.4"))))
+    (Map.singleton RuntimeGo (HostCeilings [] (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion "1.27.4"))))
     [ PackageInput (mkPackageKey "dev-util" "beads") (DepsAndAssets (Go Nothing)) [(eb "dev-util" "beads" "1.3.4", "BDEPEND=\">=dev-lang/go-1.26.5:=\"\nKEYWORDS=\"~amd64\"\n")],
       PackageInput (mkPackageKey "dev-lang" "deno-bin") GitMvAndManifest [(eb "dev-lang" "deno-bin" "2.9.8", "KEYWORDS=\"-* ~amd64\"\n")],
       PackageInput (mkPackageKey "dev-util" "kiro-cli-bin") GitMvAndManifest [(eb "dev-util" "kiro-cli-bin" "3.3.0", "KEYWORDS=\"-* ~arm64\"\n")]
@@ -195,7 +195,7 @@ testParallelPackages = withSystemTempDirectory "om-smoke-parallel" $ \tmp -> do
           (mkPackageKey "dev-lang" "deno-bin")
           GitMvAndManifest
           [(eb "dev-lang" "deno-bin" "2.9.8", "KEYWORDS=\"~amd64\"\n")]
-      ceilings = Map.singleton RuntimeGo (HostCeilings (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion "1.27.4")))
+      ceilings = Map.singleton RuntimeGo (HostCeilings [] (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion "1.27.4")))
       ops =
         (fakeOps t (const (pure RunPass)))
           { soRun = \stage _ _ run _ logDir -> do

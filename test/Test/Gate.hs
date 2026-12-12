@@ -668,7 +668,7 @@ testPruneLanes :: Bool -> IO ()
 testPruneLanes distinct =
   withGoPackage [("1", "~amd64", ""), ("2", "~amd64", "")] $ \tmp repo -> do
     seen <- newIORef []
-    let ceilings = HostCeilings (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion (if distinct then "1.27.4" else "1.26.11")))
+    let ceilings = HostCeilings [] (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion (if distinct then "1.27.4" else "1.26.11")))
     got <- runUnitGate (goPruneCfg tmp repo ceilings seen) noOps CacheOff beadsReq
     -- The older retained PV serves no lane, so it gets one fallback run; the
     -- newer serves each distinct ceiling. Each run is native, then prefix.
@@ -681,7 +681,7 @@ testPruneKeywordSkip :: IO ()
 testPruneKeywordSkip =
   withGoPackage [("1", "~amd64", ""), ("2", "~arm64", "")] $ \tmp repo -> do
     seen <- newIORef []
-    let ceilings = HostCeilings (Just (parseEbuildVersion "1.26.11")) Nothing
+    let ceilings = HostCeilings [] (Just (parseEbuildVersion "1.26.11")) Nothing
     got <- runUnitGate (goPruneCfg tmp repo ceilings seen) noOps CacheOff beadsReq
     case got of
       GatePassed {} -> pure ()
@@ -695,7 +695,7 @@ testPruneFloorFails :: IO ()
 testPruneFloorFails =
   withGoPackage [("1", "~amd64", ">=dev-lang/go-1.99")] $ \tmp repo -> do
     seen <- newIORef []
-    let ceilings = HostCeilings (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion "1.27.4"))
+    let ceilings = HostCeilings [] (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion "1.27.4"))
     got <- runUnitGate (goPruneCfg tmp repo ceilings seen) noOps CacheOff beadsReq
     case got of
       GateFailed failure -> do
@@ -874,7 +874,7 @@ testGateTwoCeilings :: IO ()
 testGateTwoCeilings =
   withGoPackage [("2", "~amd64", "")] $ \tmp repo -> do
     seen <- newIORef []
-    let ceilings = HostCeilings (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion "1.27.4"))
+    let ceilings = HostCeilings [] (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion "1.27.4"))
         cfg' =
           (typedCfg tmp repo seen (const RunPass))
             { ugTechnique = const (Just (DepsAndAssets (Go Nothing))),
@@ -920,7 +920,7 @@ testGateActionLanes :: IO ()
 testGateActionLanes =
   withGoPackage [("2", "~amd64", "")] $ \tmp repo -> do
     statuses <- newIORef []
-    let ceilings = HostCeilings (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion "1.27.4"))
+    let ceilings = HostCeilings [] (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion "1.27.4"))
         cfg' =
           (stagedCfg tmp repo (\case Prefix -> RunFail FailBuild "boom" "/l/build.log"; Native -> RunPass))
             { ugTechnique = const (Just (DepsAndAssets (Go Nothing))),
@@ -961,7 +961,7 @@ testGateActionPruneVersions :: IO ()
 testGateActionPruneVersions =
   withGoPackage [("1", "~amd64", ""), ("2", "~amd64", "")] $ \tmp repo -> do
     statuses <- newIORef []
-    let ceilings = HostCeilings (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion "1.26.11"))
+    let ceilings = HostCeilings [] (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion "1.26.11"))
         cfg' =
           (stagedCfg tmp repo (const RunPass))
             { ugTechnique = const (Just (DepsAndAssets (Go Nothing))),
