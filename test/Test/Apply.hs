@@ -45,6 +45,7 @@ import Data.Aeson.Types (parseMaybe)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy qualified as LBS
+import Data.Foldable (for_)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (nub, sort, sortBy)
 import Data.Map.Strict qualified as Map
@@ -96,6 +97,7 @@ import Test.Tasty.HUnit (testCase)
 import Update.Apply
   ( ApplyEnv (..),
     EbuildRunner,
+    HoldRequest (..),
     MutateEnsure (..),
     PackagePlanResult (..),
     PlannedWork (..),
@@ -253,6 +255,7 @@ import Update.Md5Cache
     readCacheMd5Field,
   )
 import Update.Npm.Cache (productionNpmCacheOps)
+import Update.OverlayWaves (imageProviderPaths, overlayProviderCascadeMessage)
 import Update.Preflight (checkToolsOnPath, goAssetsRequiredTools, updateRequiredTools)
 import Update.Process
   ( ProcessRequest (..),
@@ -333,9 +336,18 @@ integrationTests =
       testCase "Apply Overlay Jobs1 Soft Hard Mix" testApplyOverlayJobs1SoftHardMix,
       testCase "queued overlay writer yields the only package slot" testQueuedWriter,
       testCase "one-slot disk admission starts a known provider before its consumer" testKnownProviderDiskOrder,
-      testCase "disk stall behind the image fails the gate key and its image waiters" testImageStall,
+      testCase "disk stall behind the image fails the gate key; its image waiters still run" testImageStall,
+      testCase "disk stall leaving the gate key dirty fails its image waiters" testDirtyImageStall,
       testCase "disk stall behind a delayed commit fails the gate key" testDelayedCommitStall,
-      testCase "failed gate key stops the image from blocking a disk waiter" testFailedGateKeyClearsImage,
+      testCase "clean provider failure keeps the image counted for a disk waiter" testCleanProviderFailureKeepsImage,
+      testCase "held node-gyp: Cargo, Go and Npm waiters run (one slot)" (testNodeGypCleanFailureWaitersRun 1),
+      testCase "held node-gyp: Cargo, Go and Npm waiters run (several slots)" (testNodeGypCleanFailureWaitersRun 4),
+      testCase "held qlot: the SBCL waiter runs" testQlotCleanFailureSbclWaiterRuns,
+      testCase "dirty node-gyp fails its waiters with their own message" testNodeGypDirtyFailureBlocksWaiters,
+      testCase "node-gyp bootstrap image failure settles clean" testNodeGypBootstrapFailureSettlesClean,
+      testCase "node-gyp that could not start settles through the clean check" testMissingNodeGypSettles,
+      testCase "bun-bin's gate precedes the image; its commit follows ensure" testBunGatePrecedesImage,
+      testCase "failed bun-bin gate: image ensures, withheld consumers cascade" testBunGateFailureEnsuresAndCascades,
       testCase "disk waiter behind the image wakes once another unit releases space" testImageStallRelease,
       testCase "Apply Overlay Jobs Concurrent" testApplyOverlayJobsConcurrent,
       testCase "Git Mv Residual Soft Hard Dirty" testGitMvResidualSoftHardDirty,
@@ -2664,7 +2676,7 @@ emptyMutate =
     { meFullPathKeys = [],
       meNodeGypBootstrap = Nothing,
       meImagePrerequisiteFailed = const (pure ()),
-      meImageEnsure = \_ -> pure (Right ()),
+      meImageEnsure = \_ _ -> pure (Right ()),
       meDelayCommit = Nothing,
       meGateEnsureOnFiles = [],
       meRunEnsure = False
@@ -2762,20 +2774,26 @@ runClosureApply env overlayRoot entries plans = do
 
 -- | What A waits for in 'runImageStall'.
 data ImageBlocker
-  = -- | A unit held until the shared image is ensured.
+  = -- | A unit held until the shared image is ensured. G, which the image
+    -- waits on, rolls back cleanly once refused.
     ImageWaiter
+  | -- | As 'ImageWaiter', but G leaves its package directory changed.
+    DirtyImageWaiter
   | -- | bun-bin, whose signed commit is delayed until the image is ensured.
     DelayedCommit
-  | -- | A unit held until the image is ensured, while another gate key fails
-    -- its file work, so the image will never be built. G asks for space only
-    -- once that failure is reported and before the held units are failed.
-    FailedGateKey
+  | -- | A unit held until the image is ensured. The image waits only on
+    -- another provider, which fails and rolls back cleanly. G is no image
+    -- prerequisite; it asks for space while the image is being ensured.
+    CleanProviderFailure
+  deriving (Eq)
 
 -- | A waits at its gate for B, B is held until the shared image is ensured,
--- and the image waits for G's file work. G needs more space than is free,
--- and A's staging holds it. With @withRelease@, an independent unit D also
--- holds a claim and frees enough space once G is asking.
-runImageStall :: ImageBlocker -> Bool -> IO ([ApplyOutcome], [T.Text])
+-- and the image waits for G's work. G needs more space than is free, and
+-- A's staging holds it. With @withRelease@, an independent unit D also
+-- holds a claim and frees enough space once G is asking. Returns the
+-- outcomes, the image prerequisite failures, and the failed providers each
+-- image ensure was given.
+runImageStall :: ImageBlocker -> Bool -> IO ([ApplyOutcome], [T.Text], [Set.Set PackageKey])
 runImageStall blocker withRelease = withSystemTempDirectory "mndz-image-stall" $ \tmp -> do
   let overlay = tmp </> "overlay"
       workspace = tmp </> "work"
@@ -2784,15 +2802,12 @@ runImageStall blocker withRelease = withSystemTempDirectory "mndz-image-stall" $
       aKey = hkKeyA
       failedKey = mkPackageKey "dev-util" "kiro-ide-bin"
       bKey = case blocker of
-        ImageWaiter -> usageKeyA
         DelayedCommit -> bunKeyA
-        FailedGateKey -> usageKeyA
+        _ -> usageKeyA
       dKey = mkPackageKey "dev-util" "kiro-cli-bin"
       iKey = mkPackageKey "dev-lisp" "qlot"
-      failing = case blocker of
-        FailedGateKey -> True
-        _ -> False
-      keys = [gKey, aKey, bKey, iKey] <> [dKey | withRelease] <> [failedKey | failing]
+      cleanFailure = blocker == CleanProviderFailure
+      keys = [gKey, aKey, bKey, iKey] <> [dKey | withRelease] <> [failedKey | cleanFailure]
       seed key =
         let (cat, rest) = T.breakOn "/" (unPackageKey key)
             pn = T.drop 1 rest
@@ -2805,9 +2820,15 @@ runImageStall blocker withRelease = withSystemTempDirectory "mndz-image-stall" $
   writeFile (workspace </> "dev-util" </> "hk" </> "kept") (replicate 40 'x')
   free <- newIORef (40 :: Integer)
   probed <- newEmptyMVar
+  gAsking <- newIORef False
+  gProbed <- newEmptyMVar
   let probe =
         DiskSpaceProbe
-          { dspFreeBytes = \_ -> void (tryPutMVar probed ()) >> Right <$> readIORef free,
+          { dspFreeBytes = \_ -> do
+              void (tryPutMVar probed ())
+              asking <- readIORef gAsking
+              when asking (void (tryPutMVar gProbed ()))
+              Right <$> readIORef free,
             dspDeviceId = const (pure (Right 1))
           }
       diskPlans = [unitPlan key ReusePath 0 0 | key <- [gKey, aKey] <> [dKey | withRelease]]
@@ -2816,7 +2837,8 @@ runImageStall blocker withRelease = withSystemTempDirectory "mndz-image-stall" $
   aRegistered <- newEmptyMVar
   bSettled <- newEmptyMVar
   dHolding <- newEmptyMVar
-  failureSeen <- newEmptyMVar
+  ensureStarted <- newEmptyMVar
+  gDirty <- newIORef False
   let passed = pure (GatePassed [] [])
       gate req
         | grKey req == aKey = do
@@ -2826,22 +2848,25 @@ runImageStall blocker withRelease = withSystemTempDirectory "mndz-image-stall" $
             readMVar bSettled
             notify aKey Set.empty
             -- Finishing frees the staging G is waiting for.
-            when failing (writeIORef free 60)
+            when cleanFailure (writeIORef free 60)
             passed
         | grKey req == gKey = do
             -- Ask only once A holds its claim and waits, and D holds its own.
             readMVar aRegistered
             when withRelease (readMVar dHolding)
-            when failing (readMVar failureSeen)
+            when cleanFailure (readMVar ensureStarted)
+            writeIORef gAsking True
             grStageCopy req bigFile (overlay </> "distfiles" </> "big") >>= \case
-              Left err -> pure (GateFailed (GateFailure HeldGate err [] []))
+              Left err -> do
+                when (blocker == DirtyImageWaiter) (writeIORef gDirty True)
+                pure (GateFailed (GateFailure HeldGate err [] []))
               Right () -> passed
         | withRelease && grKey req == dKey = do
             putMVar dHolding ()
             readMVar probed
             writeIORef free 60
             passed
-        | failing && grKey req == failedKey =
+        | cleanFailure && grKey req == failedKey =
             pure (GateFailed (GateFailure HeldGate "boom" [] []))
         | otherwise = passed
       fakeGate =
@@ -2851,16 +2876,19 @@ runImageStall blocker withRelease = withSystemTempDirectory "mndz-image-stall" $
             ghWireSlots = \_ _ -> pure (),
             ghWireDiskWait = writeIORef diskWait
           }
+      gPaths = imageProviderPaths gKey
       git =
         GitOps
           { goIsWorkTree = const (pure True),
-            goPathsDirty = \_ _ -> pure (Right False),
+            goPathsDirty = \_ paths ->
+              if any (`elem` gPaths) paths then Right <$> readIORef gDirty else pure (Right False),
             goAddAndCommit = \_ _ _ -> pure (Right ()),
             goPush = const (pure (Right ())),
             goRevParseHead = const (pure (Right "test-head"))
           }
       plans = [PlanNeedsWork key (PlannedGitMv (parseEbuildVersion "1.1.0")) | key <- keys]
   prerequisiteFailures <- newIORef []
+  ensures <- newIORef []
   lock <- newMVar ()
   env <- mkClosureEnv git noopMultiHandle 5 lock
   cfg <- mkDisabledProgressConfig
@@ -2868,23 +2896,20 @@ runImageStall blocker withRelease = withSystemTempDirectory "mndz-image-stall" $
   let mutate =
         emptyMutate
           { meFullPathKeys = case blocker of
-              ImageWaiter -> [bKey]
               DelayedCommit -> []
-              FailedGateKey -> [bKey],
+              _ -> [bKey],
             meDelayCommit = case blocker of
-              ImageWaiter -> Nothing
               DelayedCommit -> Just bKey
-              FailedGateKey -> Nothing,
-            meRunEnsure = case blocker of
-              ImageWaiter -> False
-              DelayedCommit -> True
-              FailedGateKey -> False,
-            meGateEnsureOnFiles = [gKey] <> [failedKey | failing],
-            -- Runs after the files result failed and before the held units
-            -- are failed. G's request is evaluated meanwhile.
-            meImagePrerequisiteFailed = \err -> do
-              modifyIORef' prerequisiteFailures (err :)
-              when failing (void (tryPutMVar failureSeen ()) >> readMVar probed)
+              _ -> Nothing,
+            meRunEnsure = blocker == DelayedCommit,
+            meGateEnsureOnFiles = if cleanFailure then [failedKey] else [gKey],
+            meImagePrerequisiteFailed = \err -> modifyIORef' prerequisiteFailures (err :),
+            -- With a clean provider failure, the image is ensured only once G
+            -- has asked for space and been evaluated.
+            meImageEnsure = \failed _ -> do
+              modifyIORef' ensures (failed :)
+              when cleanFailure (putMVar ensureStarted () >> readMVar gProbed)
+              pure (Right ())
           }
   result <-
     race
@@ -2901,14 +2926,19 @@ runImageStall blocker withRelease = withSystemTempDirectory "mndz-image-stall" $
       )
   case result of
     Left () -> fail "disk waiter was never admitted or refused"
-    Right outcomes -> (,) outcomes <$> readIORef prerequisiteFailures
+    Right outcomes -> (,,) outcomes <$> readIORef prerequisiteFailures <*> readIORef ensures
 
 hardFailOf :: PackageKey -> [ApplyOutcome] -> Maybe T.Text
 hardFailOf key outcomes = listToMaybe [msg | ApplyHardFail k msg _ _ <- outcomes, k == key]
 
+succeededKeys :: [ApplyOutcome] -> [T.Text]
+succeededKeys outcomes = sort [unPackageKey k | ApplySuccess k _ _ <- outcomes]
+
+-- | G is refused for the stall and rolled back. That is a clean provider
+-- failure: the image is ensured without G and its waiter runs.
 testImageStall :: IO ()
 testImageStall = do
-  (outcomes, prerequisite) <- runImageStall ImageWaiter False
+  (outcomes, prerequisite, ensures) <- runImageStall ImageWaiter False
   let gKey = mkPackageKey "dev-lang" "deno-bin"
   case hardFailOf gKey outcomes of
     Just msg ->
@@ -2918,14 +2948,32 @@ testImageStall = do
           "retained 40 bytes (dev-util/hk 40 bytes)"
         ]
     Nothing -> fail ("the gate key did not fail: " <> show outcomes)
-  assertTrue "the image waiter failed with the stall" (maybe False ("disk admission stalled" `T.isInfixOf`) (hardFailOf usageKeyA outcomes))
-  assertEq "image prerequisite failure carries the stall" 1 (length [() | err <- prerequisite, "disk admission stalled" `T.isInfixOf` err])
-  let succeeded = sort [unPackageKey k | ApplySuccess k _ _ <- outcomes]
-  assertEq "A and the independent package complete" (sort (map unPackageKey [hkKeyA, mkPackageKey "dev-lisp" "qlot"])) succeeded
+  assertEq "no image prerequisite failure" [] prerequisite
+  assertEq "the image is ensured without G" [Set.singleton gKey] ensures
+  assertEq
+    "the image waiter, A and the independent package complete"
+    (sort (map unPackageKey [usageKeyA, hkKeyA, mkPackageKey "dev-lisp" "qlot"]))
+    (succeededKeys outcomes)
+
+-- | G is refused for the stall and leaves its package directory changed:
+-- the image is not ensured and its waiter fails without starting.
+testDirtyImageStall :: IO ()
+testDirtyImageStall = do
+  (outcomes, prerequisite, ensures) <- runImageStall DirtyImageWaiter False
+  let gKey = mkPackageKey "dev-lang" "deno-bin"
+  assertTrue "G fails with the stall" (maybe False ("disk admission stalled" `T.isInfixOf`) (hardFailOf gKey outcomes))
+  case hardFailOf usageKeyA outcomes of
+    Just msg -> do
+      assertTrue ("waiter names G and its path: " <> T.unpack msg) ("needs dev-lang/deno-bin" `T.isInfixOf` msg && "dev-lang/deno-bin" `T.isInfixOf` msg)
+      assertTrue ("waiter does not copy the stall: " <> T.unpack msg) (not ("disk admission stalled" `T.isInfixOf` msg))
+    Nothing -> fail ("the image waiter did not fail: " <> show outcomes)
+  assertEq "one image prerequisite failure" 1 (length [() | err <- prerequisite, "needs dev-lang/deno-bin" `T.isInfixOf` err])
+  assertEq "the image is not ensured" [] ensures
+  assertEq "A and the independent package complete" (sort (map unPackageKey [hkKeyA, mkPackageKey "dev-lisp" "qlot"])) (succeededKeys outcomes)
 
 testDelayedCommitStall :: IO ()
 testDelayedCommitStall = do
-  (outcomes, prerequisite) <- runImageStall DelayedCommit False
+  (outcomes, prerequisite, ensures) <- runImageStall DelayedCommit False
   let gKey = mkPackageKey "dev-lang" "deno-bin"
   case hardFailOf gKey outcomes of
     Just msg ->
@@ -2933,35 +2981,277 @@ testDelayedCommitStall = do
         ("the chain names the delayed commit in " <> T.unpack msg)
         ("dev-lang/deno-bin needed by the materialize image, dev-lang/bun-bin, dev-util/hk" `T.isInfixOf` msg)
     Nothing -> fail ("the gate key did not fail: " <> show outcomes)
-  assertEq "image prerequisite failure carries the stall" 1 (length [() | err <- prerequisite, "disk admission stalled" `T.isInfixOf` err])
-  let succeeded = sort [unPackageKey k | ApplySuccess k _ _ <- outcomes]
+  assertEq "no image prerequisite failure" [] prerequisite
+  assertEq "the image is ensured without G" [Set.singleton gKey] ensures
   assertEq
     "the delayed commit, A and the independent package complete"
     (sort (map unPackageKey [bunKeyA, hkKeyA, mkPackageKey "dev-lisp" "qlot"]))
-    succeeded
+    (succeededKeys outcomes)
 
--- | The image will never be built, so nothing waits on it any more: G's
--- request waits for space and is admitted once A finishes, instead of being
--- refused for a chain that no longer exists.
-testFailedGateKeyClearsImage :: IO ()
-testFailedGateKeyClearsImage = do
-  (outcomes, prerequisite) <- runImageStall FailedGateKey False
-  assertEq "image prerequisite failure is the failed gate key" 1 (length [() | err <- prerequisite, "boom" `T.isInfixOf` err])
-  assertTrue "the failing gate key failed" (maybe False ("boom" `T.isInfixOf`) (hardFailOf (mkPackageKey "dev-util" "kiro-ide-bin") outcomes))
-  assertTrue "the image waiter failed" (isJust (hardFailOf usageKeyA outcomes))
+-- | A provider fails and rolls back cleanly while G waits for space. The
+-- image is still to be ensured, and it and its waiter still count as able
+-- to progress: G keeps waiting and is admitted once A finishes, instead of
+-- being refused.
+testCleanProviderFailureKeepsImage :: IO ()
+testCleanProviderFailureKeepsImage = do
+  (outcomes, prerequisite, ensures) <- runImageStall CleanProviderFailure False
+  let failedKey = mkPackageKey "dev-util" "kiro-ide-bin"
+  assertEq "no image prerequisite failure" [] prerequisite
+  assertEq "the image is ensured without the failed provider" [Set.singleton failedKey] ensures
+  assertTrue "the failing provider keeps its own outcome" (maybe False ("boom" `T.isInfixOf`) (hardFailOf failedKey outcomes))
   assertEq "G was not refused" Nothing (hardFailOf (mkPackageKey "dev-lang" "deno-bin") outcomes)
-  let succeeded = sort [unPackageKey k | ApplySuccess k _ _ <- outcomes]
   assertEq
-    "G, A and the independent package complete"
-    (sort (map unPackageKey [mkPackageKey "dev-lang" "deno-bin", hkKeyA, mkPackageKey "dev-lisp" "qlot"]))
-    succeeded
+    "G, the image waiter, A and the independent package complete"
+    (sort (map unPackageKey [mkPackageKey "dev-lang" "deno-bin", usageKeyA, hkKeyA, mkPackageKey "dev-lisp" "qlot"]))
+    (succeededKeys outcomes)
 
 testImageStallRelease :: IO ()
 testImageStallRelease = do
-  (outcomes, prerequisite) <- runImageStall ImageWaiter True
+  (outcomes, prerequisite, ensures) <- runImageStall ImageWaiter True
   assertTrue ("no hard fail: " <> show outcomes) (not (foldExitHardFail outcomes))
   assertEq "no prerequisite failure" [] prerequisite
+  assertEq "the image is ensured once" [Set.empty] ensures
   assertEq "every unit completed" 5 (length [() | ApplySuccess {} <- outcomes])
+
+-- | How the image provider's unit goes in 'runProviderSettle'.
+data ProviderGate
+  = ProviderPasses
+  | -- | Its gate fails and the hold rolls it back.
+    ProviderFailsClean
+  | -- | Its gate fails and the hold cannot save, so its changes stay.
+    ProviderFailsDirty
+  | -- | It is not admitted to run (its setup failed); its paths are clean.
+    ProviderMissing
+  | -- | Not admitted to run, and its paths differ from HEAD.
+    ProviderMissingDirty
+  deriving (Eq)
+
+data SettleCase = SettleCase
+  { scJobs :: Int,
+    scProvider :: PackageKey,
+    scGate :: ProviderGate,
+    -- | The provider is bun-bin with its commit delayed until ensure.
+    scDelayed :: Bool,
+    -- | node-gyp's bootstrap image result, when it has one.
+    scBootstrap :: Maybe (Either T.Text String),
+    -- | Full-path units waiting for the final image.
+    scWaiters :: [PackageKey],
+    -- | Bun consumers withheld on bun-bin.
+    scWithheld :: [PackageKey]
+  }
+
+settleCase :: PackageKey -> ProviderGate -> [PackageKey] -> SettleCase
+settleCase provider gate waiters = SettleCase 4 provider gate False Nothing waiters []
+
+data SettleRun = SettleRun
+  { srOutcomes :: [ApplyOutcome],
+    -- | Failed providers each image ensure was given.
+    srEnsures :: [Set.Set PackageKey],
+    srPrerequisite :: [T.Text],
+    -- | Keys a held entry was requested for.
+    srHeld :: [PackageKey],
+    -- | @gate start@, @gate end@, @ensure@ and @commit@ in order.
+    srEvents :: [T.Text]
+  }
+
+providerDiagnostic :: T.Text
+providerDiagnostic = "smoke: prefix lane failed"
+
+-- | One image provider and the units around it through the scheduler, with
+-- every other gate passing.
+runProviderSettle :: SettleCase -> IO SettleRun
+runProviderSettle sc = withSystemTempDirectory "mndz-provider-settle" $ \overlay -> do
+  let provider = scProvider sc
+      runs = scGate sc `notElem` [ProviderMissing, ProviderMissingDirty]
+      keys = [provider | runs] <> scWaiters sc <> scWithheld sc
+      seed key =
+        let (cat, rest) = T.breakOn "/" (unPackageKey key)
+            pn = T.drop 1 rest
+         in entryOf key pn "1.0.0" <$> seedPkgEbuild overlay cat pn "1.0.0" "EAPI=8\nKEYWORDS=\"~amd64\"\n"
+  entries <- mapM seed keys
+  dirty <- newIORef (scGate sc == ProviderMissingDirty)
+  held <- newIORef []
+  events <- newIORef []
+  ensures <- newIORef []
+  prerequisite <- newIORef []
+  let note event = atomicModifyIORef' events (\seen -> (seen <> [event], ()))
+      gate req
+        | grKey req == provider = do
+            note ("gate start " <> unPackageKey provider)
+            -- Long enough for an image released too early to start.
+            threadDelay 50_000
+            note ("gate end " <> unPackageKey provider)
+            case scGate sc of
+              ProviderFailsClean -> failed
+              ProviderFailsDirty -> writeIORef dirty True >> failed
+              _ -> pure (GatePassed [] [])
+        | otherwise = pure (GatePassed [] [])
+      failed = pure (GateFailed (GateFailure HeldGate providerDiagnostic [] []))
+      fakeGate =
+        GateHandle
+          { ghGate = gate,
+            ghTerminal = \_ -> pure (),
+            ghWireSlots = \_ _ -> pure (),
+            ghWireDiskWait = \_ -> pure ()
+          }
+      providerPaths = imageProviderPaths provider
+      git =
+        GitOps
+          { goIsWorkTree = const (pure True),
+            goPathsDirty = \_ paths ->
+              if any (`elem` providerPaths) paths then Right <$> readIORef dirty else pure (Right False),
+            goAddAndCommit = \_ paths _ -> note ("commit " <> T.pack (unwords paths)) >> pure (Right ()),
+            goPush = const (pure (Right ())),
+            goRevParseHead = const (pure (Right "test-head"))
+          }
+      hold req = do
+        modifyIORef' held (<> [hrKey req])
+        stuck <- readIORef dirty
+        pure $
+          if stuck
+            then Left "could not save held entry; changes remain in the overlay"
+            else Right ("/held/" <> T.unpack (unPackageKey (hrKey req)))
+      plans = [PlanNeedsWork key (PlannedGitMv (parseEbuildVersion "1.1.0")) | key <- keys]
+  lock <- newMVar ()
+  env <- mkClosureEnv git noopMultiHandle (scJobs sc) lock
+  cfg <- mkDisabledProgressConfig
+  pool <- newReadyPool noopMetrics (scJobs sc)
+  let mutate =
+        emptyMutate
+          { meFullPathKeys = scWaiters sc,
+            meDelayCommit = if scDelayed sc then Just provider else Nothing,
+            meRunEnsure = True,
+            meGateEnsureOnFiles = [provider],
+            meNodeGypBootstrap = pure <$> scBootstrap sc,
+            meImagePrerequisiteFailed = \err -> modifyIORef' prerequisite (<> [err]),
+            meImageEnsure = \failedProviders _ -> do
+              note "ensure"
+              modifyIORef' ensures (<> [failedProviders])
+              pure (Right ())
+          }
+  result <-
+    race
+      (threadDelay 10_000_000)
+      ( applyOverlayFromPlan
+          pool
+          cfg
+          env {aeGate = fakeGate, aeHold = hold}
+          overlay
+          entries
+          plans
+          (\_ _ _ -> pure [])
+          mutate
+      )
+  case result of
+    Left () -> fail "the scheduler did not finish"
+    Right outcomes ->
+      SettleRun outcomes
+        <$> readIORef ensures
+        <*> readIORef prerequisite
+        <*> readIORef held
+        <*> readIORef events
+
+nodeGypKeyA :: PackageKey
+nodeGypKeyA = mkPackageKey "dev-build" "node-gyp"
+
+qlotKeyA :: PackageKey
+qlotKeyA = mkPackageKey "dev-lisp" "qlot"
+
+-- | Cargo-only, Go and Npm units that wait for the final image.
+nodeGypWaiters :: [PackageKey]
+nodeGypWaiters = [mkPackageKey "dev-util" "cargo-update", mkPackageKey "dev-db" "dolt", mkPackageKey "dev-util" "openspec"]
+
+-- | node-gyp is held and rolled back; the image is ensured from its HEAD
+-- version and the waiters run on their own evidence.
+testNodeGypCleanFailureWaitersRun :: Int -> IO ()
+testNodeGypCleanFailureWaitersRun jobs = do
+  run <- runProviderSettle (settleCase nodeGypKeyA ProviderFailsClean nodeGypWaiters) {scJobs = jobs}
+  case hardFailOf nodeGypKeyA (srOutcomes run) of
+    Just msg -> do
+      assertTrue ("node-gyp keeps its diagnostic: " <> T.unpack msg) (providerDiagnostic `T.isInfixOf` msg)
+      assertTrue ("node-gyp keeps its held entry: " <> T.unpack msg) ("held in /held/dev-build/node-gyp" `T.isInfixOf` msg)
+    Nothing -> fail ("node-gyp did not fail: " <> show (srOutcomes run))
+  assertEq "the image is ensured once without node-gyp" [Set.singleton nodeGypKeyA] (srEnsures run)
+  assertEq "no image prerequisite failure" [] (srPrerequisite run)
+  assertEq "every waiter succeeds" (sort (map unPackageKey nodeGypWaiters)) (succeededKeys (srOutcomes run))
+  assertEq "only node-gyp is held" [nodeGypKeyA] (srHeld run)
+  assertEq
+    "the image waits for node-gyp's outcome"
+    ["gate start dev-build/node-gyp", "gate end dev-build/node-gyp", "ensure"]
+    (filter (\e -> not ("commit" `T.isPrefixOf` e)) (srEvents run))
+
+testQlotCleanFailureSbclWaiterRuns :: IO ()
+testQlotCleanFailureSbclWaiterRuns = do
+  let autolith = mkPackageKey "dev-util" "autolith"
+  run <- runProviderSettle (settleCase qlotKeyA ProviderFailsClean [autolith])
+  assertTrue "qlot fails with its own diagnostic" (maybe False (providerDiagnostic `T.isInfixOf`) (hardFailOf qlotKeyA (srOutcomes run)))
+  assertEq "the image is ensured without qlot" [Set.singleton qlotKeyA] (srEnsures run)
+  assertEq "Autolith succeeds" [unPackageKey autolith] (succeededKeys (srOutcomes run))
+
+-- | node-gyp's hold cannot save, so its changes stay: the image is not
+-- ensured, and each waiter fails on its own without a held entry.
+testNodeGypDirtyFailureBlocksWaiters :: IO ()
+testNodeGypDirtyFailureBlocksWaiters = do
+  run <- runProviderSettle (settleCase nodeGypKeyA ProviderFailsDirty nodeGypWaiters)
+  assertTrue "node-gyp fails with its own diagnostic" (maybe False (providerDiagnostic `T.isInfixOf`) (hardFailOf nodeGypKeyA (srOutcomes run)))
+  assertEq "the image is not ensured" [] (srEnsures run)
+  for_ nodeGypWaiters $ \waiter ->
+    case hardFailOf waiter (srOutcomes run) of
+      Just msg -> do
+        let has piece = piece `T.isInfixOf` msg
+        assertTrue ("names node-gyp and says not started: " <> T.unpack msg) (has "not started" && has "needs dev-build/node-gyp")
+        assertTrue ("names node-gyp's paths: " <> T.unpack msg) (all (has . T.pack) (imageProviderPaths nodeGypKeyA))
+        assertTrue ("no provider diagnostic: " <> T.unpack msg) (not (has providerDiagnostic))
+        assertTrue ("no held path: " <> T.unpack msg) (not (has "held in") && not (has "held entry"))
+      Nothing -> fail ("waiter " <> show waiter <> " did not fail: " <> show (srOutcomes run))
+  assertEq "the waiters' message is the image prerequisite failure" 1 (length (srPrerequisite run))
+  assertEq "no held entry for waiters" [nodeGypKeyA] (srHeld run)
+
+-- | node-gyp's bootstrap image fails before node-gyp changes anything.
+testNodeGypBootstrapFailureSettlesClean :: IO ()
+testNodeGypBootstrapFailureSettlesClean = do
+  run <- runProviderSettle (settleCase nodeGypKeyA ProviderPasses nodeGypWaiters) {scBootstrap = Just (Left "bootstrap image failed")}
+  assertTrue "node-gyp fails with the bootstrap error" (maybe False ("bootstrap image failed" `T.isInfixOf`) (hardFailOf nodeGypKeyA (srOutcomes run)))
+  assertEq "the image is ensured without node-gyp" [Set.singleton nodeGypKeyA] (srEnsures run)
+  assertEq "every waiter succeeds" (sort (map unPackageKey nodeGypWaiters)) (succeededKeys (srOutcomes run))
+
+-- | node-gyp could not start (its setup failed). It settles through the
+-- same check: clean lets the image proceed, dirty fails the waiters.
+testMissingNodeGypSettles :: IO ()
+testMissingNodeGypSettles = do
+  clean <- runProviderSettle (settleCase nodeGypKeyA ProviderMissing nodeGypWaiters) {scBootstrap = Just (Right "unused")}
+  assertEq "clean: the image is ensured without node-gyp" [Set.singleton nodeGypKeyA] (srEnsures clean)
+  assertEq "clean: every waiter succeeds" (sort (map unPackageKey nodeGypWaiters)) (succeededKeys (srOutcomes clean))
+  stuck <- runProviderSettle (settleCase nodeGypKeyA ProviderMissingDirty nodeGypWaiters) {scBootstrap = Just (Right "unused")}
+  assertEq "dirty: the image is not ensured" [] (srEnsures stuck)
+  for_ nodeGypWaiters $ \waiter ->
+    assertTrue
+      ("dirty: waiter names node-gyp: " <> show (srOutcomes stuck))
+      (maybe False ("needs dev-build/node-gyp" `T.isInfixOf`) (hardFailOf waiter (srOutcomes stuck)))
+
+-- | bun-bin's gate precedes the image, and its delayed commit follows ensure.
+testBunGatePrecedesImage :: IO ()
+testBunGatePrecedesImage = do
+  run <- runProviderSettle (settleCase bunKeyA ProviderPasses [hkKeyA]) {scDelayed = True}
+  let events = srEvents run
+      position event = lookup event (zip events [0 :: Int ..])
+      bunCommit = listToMaybe [i | (e, i) <- zip events [0 ..], "commit" `T.isPrefixOf` e, "dev-lang/bun-bin" `T.isInfixOf` e]
+  assertEq "the image is ensured with no failed provider" [Set.empty] (srEnsures run)
+  assertTrue ("gate ends before ensure: " <> show events) (position "gate end dev-lang/bun-bin" < position "ensure")
+  assertTrue ("commit follows ensure: " <> show events) (isJust bunCommit && position "ensure" < bunCommit)
+  assertEq "bun-bin and the waiter succeed" (sort (map unPackageKey [bunKeyA, hkKeyA])) (succeededKeys (srOutcomes run))
+
+-- | bun-bin's gate fails: the image is ensured from bun-bin at HEAD, and the
+-- consumers withheld on it still fail as for any provider failure.
+testBunGateFailureEnsuresAndCascades :: IO ()
+testBunGateFailureEnsuresAndCascades = do
+  let opencode = mkPackageKey "dev-util" "opencode"
+  run <- runProviderSettle (settleCase bunKeyA ProviderFailsClean [hkKeyA]) {scDelayed = True, scWithheld = [opencode]}
+  assertEq "the image is ensured without bun-bin" [Set.singleton bunKeyA] (srEnsures run)
+  assertTrue "bun-bin is held" (maybe False ("held in /held/dev-lang/bun-bin" `T.isInfixOf`) (hardFailOf bunKeyA (srOutcomes run)))
+  assertEq "withheld consumer cascades" (Just (overlayProviderCascadeMessage bunKeyA)) (hardFailOf opencode (srOutcomes run))
+  assertEq "the image waiter succeeds" [unPackageKey hkKeyA] (succeededKeys (srOutcomes run))
+  assertTrue "no bun-bin commit" (not (any (\e -> "commit" `T.isPrefixOf` e && "dev-lang/bun-bin" `T.isInfixOf` e) (srEvents run)))
 
 testQueuedWriter :: IO ()
 testQueuedWriter = withSystemTempDirectory "mndz-queued-write" $ \overlay -> do

@@ -38,17 +38,18 @@ import CLI.Progress
   )
 import Control.Concurrent.Async (concurrently_, mapConcurrently_)
 import Control.Concurrent.Chan (newChan, readChan, writeChan)
-import Control.Concurrent.MVar (MVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryTakeMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryTakeMVar, withMVar)
 import Control.Concurrent.STM (atomically, check, modifyTVar', newTVarIO, readTVar)
 import Control.Exception (IOException, SomeAsyncException, SomeException, bracket_, catch, finally, mask, throwIO, try)
-import Control.Monad (join, replicateM_, unless, void, when)
-import Data.Either (partitionEithers)
+import Control.Monad (filterM, join, replicateM_, unless, void, when)
+import Data.Either (fromRight, partitionEithers)
 import Data.Foldable (for_)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.List (sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, mapMaybe)
+import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -92,6 +93,8 @@ import Update.OverlayWaves
   ( AdmitSets (..),
     OverlayPlanKind (..),
     classifyAdmit,
+    imageProviderDirtyMessage,
+    imageProviderPaths,
     nodeGypPackageKey,
     overlayCeilingProviderForKey,
     overlayProviderCascadeMessage,
@@ -166,8 +169,10 @@ type WavePrepare =
   MultiHandle PackageKey ->
   IO [PackagePlanResult]
 
--- | Ensure the shared image once its file prerequisites are ready.
-type ImageEnsure = MultiHandle PackageKey -> IO (Either Text ())
+-- | Ensure the shared image once every image provider has settled. The set
+-- names the providers that failed and left the overlay clean; ensure uses
+-- their versions at @HEAD@.
+type ImageEnsure = Set PackageKey -> MultiHandle PackageKey -> IO (Either Text ())
 
 -- | Mutate-phase ensure / GitMv sequencing for bun-bin-before-docker.
 data MutateEnsure = MutateEnsure
@@ -177,8 +182,9 @@ data MutateEnsure = MutateEnsure
     meImagePrerequisiteFailed :: Text -> IO (),
     -- | GitMv key whose signed commit waits until ensure finishes.
     meDelayCommit :: Maybe PackageKey,
-    -- | Overlay keys whose file work (GitMv or DepsAndAssets rewrite /
-    -- Manifest) must finish before @docker build@.
+    -- | Image providers that must settle before @docker build@: bun-bin
+    -- when its gate passes, the others at their outcome. A failed provider
+    -- settles once its package directory and cache match @HEAD@.
     meGateEnsureOnFiles :: [PackageKey],
     -- | Run t0 ensure even when no admitted full-path package exists.
     meRunEnsure :: Bool
@@ -296,7 +302,7 @@ applyOverlayFromPlan pool pcfg env overlayRoot entries planResults prepare mutat
                   then do
                     -- Ensure-only (no admitted/withheld rows): still run t0 ensure.
                     unless (isJust (meNodeGypBootstrap mutate)) $
-                      void (withReadyStep pool Nothing UnlocksWork (meImageEnsure mutate mh))
+                      void (withReadyStep pool Nothing UnlocksWork (meImageEnsure mutate Set.empty mh))
                     pure []
                   else
                     runAdmitPool
@@ -391,6 +397,25 @@ data AdmissionWork
   | SettleConsumers PackageKey [PackageKey] Bool
   | StopWorker
 
+-- | How an image provider's unit ended, as far as the final image is
+-- concerned.
+data ProviderSettled
+  = -- | bun-bin's gate passed, or the provider reached a non-failing outcome.
+    ProviderOk
+  | -- | Failed, and its package directory and cache match @HEAD@.
+    ProviderFailedClean
+  | -- | Failed, and these pathspecs differ from @HEAD@.
+    ProviderFailedDirty [FilePath]
+  deriving (Eq, Show)
+
+-- | What the final image's providers came to once they all settled, or once
+-- the first one left changes behind.
+data ImagePrerequisites
+  = -- | Every provider settled; these failed cleanly.
+    PrerequisitesReady (Set PackageKey)
+  | -- | This provider failed and left these pathspecs changed.
+    PrerequisiteDirty PackageKey [FilePath]
+
 runAdmitPool ::
   ReadyPool PackageKey ->
   ApplyEnv ->
@@ -424,8 +449,13 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
           | k <- gateKeys,
             any (\(e, _) -> peKey e == k) readyWork
           ]
-      bootstrapMissing =
-        isJust (meNodeGypBootstrap mutate) && all ((/= nodeGypPackageKey) . peKey . fst) readyWork
+      -- Gate keys that were not admitted to run failed during setup, before
+      -- they changed anything (node-gyp's atom closure, for one).
+      missingGates =
+        [ k
+        | k <- gateKeys,
+          all ((/= k) . peKey . fst) readyWork
+        ]
   if panelCount == 0
     then pure []
     else do
@@ -512,21 +542,36 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
         ghWireDiskWait (aeGate env) (diskGateWait admission)
       remaining <- newIORef panelCount
       outcomesRef <- newIORef ([] :: [ApplyOutcome])
-      filesReady <- newEmptyMVar
+      imageReady <- newEmptyMVar
       pendingVar <- newEmptyMVar
-      -- Guards the pending set and the image's registered blockers together,
-      -- so a late write cannot leave a finished gate key blocking the image.
-      pendingGates <- newMVar (if bootstrapMissing then Set.empty else pendingGates0)
-      if bootstrapMissing
-        then putMVar filesReady (Left "node-gyp could not prepare the prerequisites for the final materialize image")
-        else when (Set.null pendingGates0) (putMVar filesReady (Right ()))
+      -- A failed provider counts as settled only when its own paths match
+      -- HEAD. Checked under the overlay lock once its unit has returned, so
+      -- no hold or commit is part way through. A failed check counts as dirty.
+      let checkProviderClean key =
+            withMVar (aeOverlayLock baseEnv) $ \() -> do
+              dirty <-
+                filterM
+                  (\path -> fromRight True <$> goPathsDirty (aeGitOps baseEnv) overlayRoot [path])
+                  (imageProviderPaths key)
+              pure (if null dirty then ProviderFailedClean else ProviderFailedDirty dirty)
+      missingSettled <- traverse (\k -> (k,) <$> checkProviderClean k) missingGates
+      let missingDirty = [(k, paths) | (k, ProviderFailedDirty paths) <- missingSettled]
+          missingClean = Set.fromList [k | (k, ProviderFailedClean) <- missingSettled]
+          pendingStart = if null missingDirty then pendingGates0 else Set.empty
+      -- Guards the pending set, the cleanly failed providers and the image's
+      -- registered blockers together, so a late write cannot leave a settled
+      -- provider blocking the image.
+      pendingGates <- newMVar (pendingStart, missingClean)
+      case missingDirty of
+        (k, paths) : _ -> putMVar imageReady (PrerequisiteDirty k paths)
+        [] -> when (Set.null pendingGates0) (putMVar imageReady (PrerequisitesReady missingClean))
       let blockImageOn gateKeysLeft = blockOn [(NodeImage, Set.map NodePackage gateKeysLeft)]
           releaseImageWaiters = blockOn [(NodePackage (peKey e), Set.empty) | (e, _) <- ensureWork]
       -- Disk admission must know what withholds each package before any
       -- worker asks for space.
       blockOn $
         [(NodePackage (peKey e), Set.singleton NodeImage) | (e, _) <- ensureWork]
-          <> [(NodeImage, Set.map NodePackage (if bootstrapMissing then Set.empty else pendingGates0))]
+          <> [(NodeImage, Set.map NodePackage pendingStart)]
           <> [(NodePackage consumer, Set.singleton (NodePackage provider)) | (consumer, provider) <- Map.toList withheld0]
       let initialReady = sortOn (priority . peKey . fst) readyWork
       initialProviders <-
@@ -579,19 +624,25 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
           delayedGitMv key work =
             delayKey == Just key && isGitMvWork work
           gatedFileWork = isFileGateWork
-          signalFiles result = void $ tryPutMVar filesReady result
-          -- A failure settles the files result for good and the image stops
-          -- waiting on every gate key; a success shrinks its blockers by one.
-          signalGateDone key = \case
-            Left err -> modifyMVar_ pendingGates $ \_ -> do
-              blockImageOn Set.empty
-              signalFiles (Left err)
-              pure Set.empty
-            Right () -> modifyMVar_ pendingGates $ \pending -> do
-              let rest = Set.delete key pending
-              blockImageOn rest
-              when (Set.null rest) $ signalFiles (Right ())
-              pure rest
+          -- A provider that left changes settles the image as failed for good,
+          -- and the image stops waiting on every provider. Any other
+          -- settlement shrinks the image's blockers by one; the image is
+          -- released when none are left. A provider settles once.
+          settleProvider key settled = modifyMVar_ pendingGates $ \(pending, failed) ->
+            if not (Set.member key pending)
+              then pure (pending, failed)
+              else case settled of
+                ProviderFailedDirty paths -> do
+                  blockImageOn Set.empty
+                  void (tryPutMVar imageReady (PrerequisiteDirty key paths))
+                  pure (Set.empty, failed)
+                _ -> do
+                  let rest = Set.delete key pending
+                      failed' = if settled == ProviderFailedClean then Set.insert key failed else failed
+                  blockImageOn rest
+                  when (Set.null rest) $ void (tryPutMVar imageReady (PrerequisitesReady failed'))
+                  pure (rest, failed')
+          settleFailedProvider key = checkProviderClean key >>= settleProvider key
           -- No unit starts once publishing halted or the gate's
           -- prerequisites failed.
           startStep :: PackageKey -> IO a -> IO (Either ApplyOutcome a)
@@ -643,27 +694,37 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
                           case either (Left . (\err -> ApplyHardFail key err False False)) id files of
                             Left outcome -> pure (Left outcome)
                             Right pending -> do
-                              -- Leave the image's blockers before waiting on it, so the
-                              -- two never wait on each other.
-                              when (key `elem` gateKeys) (signalGateDone key (Right ()))
-                              blockOn [(NodePackage key, Set.singleton NodeImage)]
-                              Right <$> gatePendingGitMv env overlayRoot pending
+                              gateOutcome <- gatePendingGitMv env overlayRoot pending
+                              for_ gateOutcome $ \_ -> do
+                                -- The image may now build from this version. Leave the
+                                -- image's blockers before the commit waits on it, so the
+                                -- two never wait on each other.
+                                when (key `elem` gateKeys) (settleProvider key ProviderOk)
+                                blockOn [(NodePackage key, Set.singleton NodeImage)]
+                              pure (Right gateOutcome)
                     case join started of
                       Left outcome -> do
                         presentApplyChrome mh key [outcome]
-                        when (key `elem` gateKeys) (signalGateDone key (Left (outcomeMessage outcome)))
+                        when (key `elem` gateKeys) (settleFailedProvider key)
                         putMVar pendingVar Nothing
                         handleDone key [outcome]
-                      Right gateResult -> putMVar pendingVar (Just gateResult)
+                      Right gateResult -> do
+                        -- A failed gate is held now and presented after ensure.
+                        case gateResult of
+                          Left _ -> do
+                            when (key `elem` gateKeys) (settleFailedProvider key)
+                            blockOn [(NodePackage key, Set.singleton NodeImage)]
+                          Right _ -> pure ()
+                        putMVar pendingVar (Just gateResult)
                   else do
                     started <- startStep key (applyWithImage entry work)
                     outs <- case started of
                       Left stopped -> presentApplyChrome mh key [stopped] >> pure [stopped]
                       Right results -> pure results
                     when (gatedFileWork key work) $
-                      signalGateDone key $ case [m | ApplyHardFail _ m _ _ <- outs] of
-                        (m : _) -> Left m
-                        [] -> Right ()
+                      if any outcomeIsHardFail outs
+                        then settleFailedProvider key
+                        else settleProvider key ProviderOk
                     handleDone key outs
                 worker
           gated = not (null gateKeys)
@@ -677,20 +738,21 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
                   presentApplyChrome mh bunKey [out]
                   handleDone bunKey [out]
           runEnsure = do
-            filesBefore <-
+            prerequisites <-
               if gated
-                then takeMVar filesReady
-                else pure (Right ())
-            case filesBefore of
-              Left err -> do
+                then takeMVar imageReady
+                else pure (PrerequisitesReady Set.empty)
+            case prerequisites of
+              PrerequisiteDirty provider paths -> do
+                let err = imageProviderDirtyMessage provider paths
                 meImagePrerequisiteFailed mutate err
                 when (meRunEnsure mutate || not (null ensureWork)) $
                   failEnsureWork err
                 finishDelayedCommit
-              Right () -> do
+              PrerequisitesReady failedProviders -> do
                 result <-
                   if meRunEnsure mutate || not (null ensureWork)
-                    then withReadyStep pool Nothing UnlocksWork (meImageEnsure mutate mh)
+                    then withReadyStep pool Nothing UnlocksWork (meImageEnsure mutate failedProviders mh)
                     else pure (Right ())
                 finishDelayedCommit
                 case result of
@@ -762,12 +824,6 @@ presentApplyChrome mh key outcomes =
   where
     isSoft ApplySoftSkip {} = True
     isSoft _ = False
-
-outcomeMessage :: ApplyOutcome -> Text
-outcomeMessage = \case
-  ApplyHardFail _ m _ _ -> m
-  ApplySoftSkip _ r -> r
-  ApplySuccess {} -> "ok"
 
 applyNeedsWorkTracked ::
   ApplyEnv ->

@@ -23,6 +23,8 @@ module Update.OverlayWaves
     overlayRefuseMessage,
     overlayFailClosedMessage,
     overlayProviderCascadeMessage,
+    imageProviderDirtyMessage,
+    imageProviderPaths,
     overlayDirtyPreflightMessage,
     overlayProviderPvMismatchMessage,
     overlayPackageRelDir,
@@ -238,6 +240,32 @@ overlayProviderCascadeMessage provider =
   "overlay ceiling provider "
     <> packageKeyText provider
     <> " hard-failed; not applying under a dirty overlay"
+
+-- | Hard-fail for a unit waiting on the final materialize image when an
+-- image provider failed and left changes in the overlay. The unit did not
+-- start; the provider's own diagnostic stays on the provider.
+imageProviderDirtyMessage :: PackageKey -> [FilePath] -> Text
+imageProviderDirtyMessage provider paths =
+  "not started: the materialize image needs "
+    <> p
+    <> ", which failed and left changes in "
+    <> T.intercalate ", " (map T.pack paths)
+    <> "; see "
+    <> p
+    <> "'s error, restore those paths and rerun"
+  where
+    p = packageKeyText provider
+
+-- | Overlay pathspecs an image provider's unit writes: its package directory
+-- and its package cache entries (a PN followed by a version).
+imageProviderPaths :: PackageKey -> [FilePath]
+imageProviderPaths key =
+  case splitPackageKey key of
+    Just (cat, pn) ->
+      [ T.unpack cat </> T.unpack pn,
+        "metadata" </> "md5-cache" </> T.unpack cat </> (T.unpack pn <> "-[0-9]*")
+      ]
+    Nothing -> []
 
 -- | Spine dirty-preflight hard-fail: names a path or package and recovery.
 overlayDirtyPreflightMessage :: PackageKey -> FilePath -> Text

@@ -4,6 +4,7 @@
 -- | Unit coverage for materialize-image floors, sidecar, recipe, and ensure IO.
 module Test.Ensure (unitTests) where
 
+import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (modifyMVar_, newMVar)
 import Data.ByteString qualified as BS
@@ -12,6 +13,7 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.List (isInfixOf)
 import Data.Maybe (isNothing)
+import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import Data.Text.IO qualified as TIO
@@ -73,6 +75,7 @@ import Update.Materialize
     firstImageLayerNeedBytes,
     firstImageNeedBytes,
     floorsSatisfy,
+    fullPathKeysFromClassify,
     imageDiskInsufficientMessage,
     imageSidecarSchemaVersion,
     imageStoreLayout,
@@ -85,7 +88,11 @@ import Update.Materialize
     overrideUnusableMessage,
     parseContainerdDump,
     parseDockerInfoJson,
+    plannedGitMvVersion,
+    plannedNewestVersion,
+    providerFallbackWarning,
     prunePreviousMaterializeImage,
+    readOverlayQlotFloor,
     renderMaterializeDockerfile,
     resolveNeededInstalls,
     resolveToolchain,
@@ -93,6 +100,7 @@ import Update.Materialize
     stage3DigestWith,
     unionFloors,
     unmappedArchMessage,
+    withoutFailedProviders,
   )
 import Update.OverlayTree (newTreeLock, withNewTreeLock)
 import Update.Process
@@ -110,6 +118,7 @@ import Update.Runtime.Ceilings (RuntimeEbuildMeta (..), discoverBunBinMetas)
 import Update.Types
   ( CargoSource (..),
     EcosystemSpec (..),
+    PackageKey,
     UpdateSource (..),
     mkPackageKey,
   )
@@ -159,6 +168,13 @@ unitTests =
       testCase "sandbox opt-out generator rebuilds once" (testGeneratorMismatchRebuilds "mndz-overlay-manager-materialize-10"),
       testCase "newer overlay qlot rebuilds despite language floors" testNewerQlotRebuilds,
       testCase "newer overlay node-gyp rebuilds despite language floors" testNewerNodeGypRebuilds,
+      testCase "recorded bun-bin above the overlay is capped on rebuild" testRecordedBunAboveOverlayCapped,
+      testCase "recorded bun-bin above the overlay still reuses" testRecordedBunAboveOverlayReuses,
+      testCase "recorded bun-bin with no overlay ebuild stays unsatisfiable" testRecordedBunMissingOverlayUnsatisfiable,
+      testCase "failed bun-bin drops the withheld consumer's hypothetical Bun floor" testFailedBunDropsHypoFloor,
+      testCase "failed qlot reads its HEAD version, not the planned one" testFailedQlotReadsHead,
+      testCase "no failed provider keeps every floor" testNoFailedProviderKeepsFloors,
+      testCase "fallback warning names the provider and both versions" testProviderFallbackWarning,
       testCase "bun recipe emerges overlay node-gyp after node" testBunRecipeEmergesNodeGypAfterNode,
       testCase "Go-only recipe omits node-gyp" testGoOnlyOmitsNodeGyp,
       testCase "Uv recipe emerges python slot then uv after rust" testUvRecipePythonAndUv,
@@ -1022,6 +1038,120 @@ cargoPlan pv mFloor laneReq =
       glpUvTags = []
     }
 
+fullUnit :: PackageKey -> T.Text -> T.Text -> EcosystemSpec -> MaterializeClass -> ClassifyPackageResult
+fullUnit key pn pv eco cls =
+  ClassifyOk
+    key
+    [ ClassifiedPvUnit
+        { cpuKey = key,
+          cpuPN = pn,
+          cpuPV = parseEbuildVersion pv,
+          cpuEco = eco,
+          cpuClass = cls,
+          cpuTempBaseline = Nothing,
+          cpuDistFetch = 0,
+          cpuFetchWarnings = []
+        }
+    ]
+
+depsWork :: PackageKey -> EcosystemSpec -> UpdateSource -> T.Text -> T.Text -> Maybe (PackageKey, T.Text) -> PackagePlanResult
+depsWork key eco src pv req hypo =
+  PlanNeedsWork
+    key
+    PlannedDeps
+      { pdEco = eco,
+        pdSource = src,
+        pdPlan = goPlan [(parseEbuildVersion pv, req)],
+        pdLocalPVs = [],
+        pdContentFix = [],
+        pdForceFull = [],
+        pdHypoProvider = fmap parseEbuildVersion <$> hypo
+      }
+
+bunKey, opencodeKey, doltKey, qlotKey, autolithKey :: PackageKey
+bunKey = mkPackageKey "dev-lang" "bun-bin"
+opencodeKey = mkPackageKey "dev-util" "opencode"
+doltKey = mkPackageKey "dev-db" "dolt"
+qlotKey = mkPackageKey "dev-lisp" "qlot"
+autolithKey = mkPackageKey "dev-util" "autolith"
+
+-- | bun-bin moves to 1.4.6; opencode, withheld on it, plans against a
+-- hypothetical Bun 1.4.6; dolt is an unrelated Go unit.
+bunFixture :: ([(PackageKey, PackageKey)], [ClassifyPackageResult], [PackagePlanResult])
+bunFixture =
+  ( [(opencodeKey, bunKey)],
+    [ fullUnit opencodeKey "opencode" "1.0.0" Bun FullNpmBun,
+      fullUnit doltKey "dolt" "1.0.0" (Go Nothing) FullGo
+    ],
+    [ PlanNeedsWork bunKey (PlannedGitMv (parseEbuildVersion "1.4.6")),
+      depsWork opencodeKey Bun (GitHub "anomalyco" "opencode" "v") "1.0.0" "1.4.6" (Just (bunKey, "1.4.6")),
+      depsWork doltKey (Go Nothing) (GitHub "dolthub" "dolt" "v") "1.0.0" "1.24.0" Nothing
+    ]
+  )
+
+-- | Floors as the spine reads them: a planned GitMv provider version, else
+-- the overlay version.
+floorsAsSpine :: [ClassifyPackageResult] -> [PackagePlanResult] -> Maybe T.Text -> Maybe T.Text -> NeededFloors
+floorsAsSpine classify plans overlayBun overlayQlot =
+  neededFloorsFromClassified
+    classify
+    plans
+    (plannedGitMvVersion bunKey plans <|> overlayBun)
+    (plannedGitMvVersion qlotKey plans <|> overlayQlot)
+    Nothing
+
+testFailedBunDropsHypoFloor :: IO ()
+testFailedBunDropsHypoFloor = do
+  let (withheld, classify, plans) = bunFixture
+      before = floorsAsSpine classify plans (Just "1.4.5") Nothing
+      (classify', plans') = withoutFailedProviders withheld (Set.singleton bunKey) classify plans
+      after = floorsAsSpine classify' plans' (Just "1.4.5") Nothing
+  assertEq "before: Bun floor is the hypothetical 1.4.6" (Just "1.4.6") (nfBun before)
+  assertEq "bun-bin's planned version no longer counts" Nothing (plannedGitMvVersion bunKey plans')
+  assertEq "opencode's results are dropped" [doltKey] (fullPathKeysFromClassify classify')
+  assertTrue "no Bun floor of 1.4.6" (nfBun after /= Just "1.4.6")
+  assertEq "dolt's Go floor stays" (Just "1.24.0") (nfGo after)
+
+testFailedQlotReadsHead :: IO ()
+testFailedQlotReadsHead =
+  withSystemTempDirectory "om-floors-qlot" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        classify = [fullUnit autolithKey "autolith" "0.18.0" Sbcl FullSbcl]
+        plans =
+          [ PlanNeedsWork qlotKey (PlannedGitMv (parseEbuildVersion "1.8.5")),
+            depsWork autolithKey Sbcl (GitHub "luciusmagn" "autolith" "v") "0.18.0" "2.6.4" Nothing
+          ]
+    -- qlot was held and rolled back: the overlay has 1.8.4 at HEAD.
+    writeRuntimeEbuild (overlay </> "dev-lisp" </> "qlot") "qlot" "1.8.4" "~amd64"
+    scanned <- assertRight "overlay qlot" =<< withNewTreeLock (`readOverlayQlotFloor` overlay)
+    let (classify', plans') = withoutFailedProviders [] (Set.singleton qlotKey) classify plans
+        before = floorsAsSpine classify plans Nothing scanned
+        after = floorsAsSpine classify' plans' Nothing scanned
+    assertEq "before: qlot is the planned 1.8.5" (Just "1.8.5") (nfQlot before)
+    assertEq "after: qlot is 1.8.4 from the overlay" (Just "1.8.4") (nfQlot after)
+    assertEq "Autolith's SBCL floor stays" (Just "2.6.4") (nfSbcl after)
+
+testNoFailedProviderKeepsFloors :: IO ()
+testNoFailedProviderKeepsFloors = do
+  let (withheld, classify, plans) = bunFixture
+      kept@(classify', plans') = withoutFailedProviders withheld Set.empty classify plans
+  assertEq "every result is kept" (classify, plans) kept
+  assertEq
+    "floors are unchanged"
+    (floorsAsSpine classify plans (Just "1.4.5") Nothing)
+    (floorsAsSpine classify' plans' (Just "1.4.5") Nothing)
+
+testProviderFallbackWarning :: IO ()
+testProviderFallbackWarning = do
+  let nodeGyp = mkPackageKey "dev-build" "node-gyp"
+      plans = [depsWork nodeGyp NpmEco (Npm "node-gyp") "13.2.0" "22.0.0" Nothing]
+      planned = plannedNewestVersion nodeGyp plans
+  assertEq "planned version" (Just "13.2.0") planned
+  assertEq
+    "warning"
+    "materialize image: dev-build/node-gyp 13.2.0 failed; ensuring with 13.1.0-r1 from HEAD"
+    (providerFallbackWarning nodeGyp planned (Just "13.1.0-r1"))
+
 goPlan :: [(EbuildVersion, T.Text)] -> RuntimeLanePlan
 goPlan rows =
   RuntimeLanePlan
@@ -1675,6 +1805,101 @@ testNewerNodeGypRebuilds =
     assertTrue
       "recipe emerges overlay node-gyp"
       (">=dev-build/node-gyp-13.0.1::mndz" `T.isInfixOf` df)
+
+-- | Sidecar with @satisfies@, a stage3 digest, and a last base check.
+writeSidecarSatisfies :: FilePath -> String -> NeededFloors -> T.Text -> UTCTime -> IO ()
+writeSidecarSatisfies dir iid satisfies digest lastCheck = do
+  createDirectoryIfMissing True dir
+  let side =
+        ImageSidecar
+          { isVersion = imageSidecarSchemaVersion,
+            isId = T.pack iid,
+            isTag = T.pack defaultMaterializeImage,
+            isSatisfies = satisfies,
+            isGenerator = materializeGeneratorId,
+            isBuiltAt = epoch,
+            isTreeCommit = Nothing,
+            isStage3Digest = Just digest,
+            isLastBaseCheck = Just lastCheck
+          }
+  BS.writeFile (sidecarImageJsonPath dir) (LBS.toStrict (encodeImageSidecar side))
+
+testRecordedBunAboveOverlayCapped :: IO ()
+testRecordedBunAboveOverlayCapped =
+  withSystemTempDirectory "om-ensure-bun-cap" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        sidecar = tmp </> "side"
+        iid = "sha256:bun-146"
+    seedGoAmd64 (tmp </> "gentoo")
+    seedBunOverlay overlay "1.4.5" "~amd64"
+    writeSidecarSatisfies
+      sidecar
+      iid
+      emptyFloors {nfGo = Just "1.26.5", nfBun = Just "1.4.6"}
+      "sha256:older"
+      fourDaysBefore
+    builds <- mkLogRef
+    fake <- mkFakeDocker True iid builds
+    cfg <- mkCfg overlay sidecar fake plentyDisk Nothing
+    got <- ensureImage cfg emptyFloors {nfBun = Just "1.4.5"}
+    assertEq "rebuilt for the moved stage3" (Right EnsureBuilt) got
+    df <- decodeUtf8 <$> BS.readFile (sidecar </> "Dockerfile")
+    assertTrue
+      "recipe emerges the overlay's bun-bin"
+      (">=dev-lang/bun-bin-1.4.5:0::mndz" `T.isInfixOf` df)
+    assertTrue "recipe does not ask for 1.4.6" (not ("bun-bin-1.4.6" `T.isInfixOf` df))
+    side <- readSide sidecar
+    assertEq "records the capped bun" (Just "1.4.5") (nfBun (isSatisfies side))
+    assertEq "keeps prior Go" (Just "1.26.5") (nfGo (isSatisfies side))
+
+testRecordedBunAboveOverlayReuses :: IO ()
+testRecordedBunAboveOverlayReuses =
+  withSystemTempDirectory "om-ensure-bun-reuse" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        sidecar = tmp </> "side"
+        iid = "sha256:bun-146"
+    seedBunOverlay overlay "1.4.5" "~amd64"
+    writeSidecarSatisfies
+      sidecar
+      iid
+      emptyFloors {nfBun = Just "1.4.6"}
+      testStage3Digest
+      epoch
+    builds <- mkLogRef
+    fake <- mkFakeDocker True iid builds
+    cfg <- mkCfg overlay sidecar fake plentyDisk Nothing
+    got <- ensureImage cfg emptyFloors {nfBun = Just "1.4.5"}
+    assertEq "reused" (Right EnsureSkipped) got
+    assertEq "no docker build" [] =<< readIORef builds
+    side <- readSide sidecar
+    assertEq "record unchanged" (Just "1.4.6") (nfBun (isSatisfies side))
+
+testRecordedBunMissingOverlayUnsatisfiable :: IO ()
+testRecordedBunMissingOverlayUnsatisfiable =
+  withSystemTempDirectory "om-ensure-bun-missing" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        sidecar = tmp </> "side"
+        iid = "sha256:bun-146"
+    createDirectoryIfMissing True overlay
+    seedGoAmd64 (tmp </> "gentoo")
+    writeSidecarSatisfies
+      sidecar
+      iid
+      emptyFloors {nfGo = Just "1.26.5", nfBun = Just "1.4.6"}
+      "sha256:older"
+      fourDaysBefore
+    builds <- mkLogRef
+    fake <- mkFakeDocker True iid builds
+    cfg <- mkCfg overlay sidecar fake plentyDisk Nothing
+    got <- ensureImage cfg neededGo
+    case got of
+      Left err ->
+        assertTrue
+          ("unsatisfiable at the recorded bun: " <> T.unpack err)
+          ("dev-lang/bun-bin" `T.isInfixOf` err && "meets floor 1.4.6" `T.isInfixOf` err)
+      Right other -> assertFailure ("expected an unsatisfiable ensure, got " <> show other)
+    calls <- readIORef builds
+    assertTrue "no docker build" (not (any ("-t" `elem`) calls))
 
 testBunRecipeEmergesNodeGypAfterNode :: IO ()
 testBunRecipeEmergesNodeGypAfterNode = do

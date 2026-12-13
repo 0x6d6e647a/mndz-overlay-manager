@@ -12,15 +12,21 @@ module Update.Materialize.Floors
     neededFloorsFromClassified,
     fullPathKeysFromClassify,
     overlayBunFloorFromMetas,
+    capOverlayAtoms,
+    withoutFailedProviders,
+    plannedGitMvVersion,
+    plannedNewestVersion,
   )
 where
 
 import Data.Aeson (FromJSON (..), ToJSON (..), object, withObject, (.!=), (.:?), (.=))
 import Data.Containers.ListUtils (nubOrd)
 import Data.List (sort)
-import Data.Maybe (catMaybes, isJust)
+import Data.Maybe (catMaybes, isJust, listToMaybe)
+import Data.Set (Set)
+import Data.Set qualified as Set
 import Data.Text (Text)
-import Overlay.Version (EbuildVersion, comparePV, renderPV, samePV)
+import Overlay.Version (EbuildVersion, comparePV, parseEbuildVersion, renderPV, samePV)
 import Update.Apply.Plan
   ( ClassifiedPvUnit (..),
     ClassifyPackageResult (..),
@@ -209,6 +215,55 @@ neededFloorsFromClassified classifyResults planResults mOverlayBun mOverlayQlot 
     bunFull (ClassifyOk _ us) = any (ecosystemIsBun . cpuEco) (filter isFull us)
     bunFull _ = False
 
+-- | Classify and plan results that can still use the image once these image
+-- providers have failed: the providers' own results and those of consumers
+-- withheld on them are dropped. An empty set keeps every result.
+withoutFailedProviders ::
+  -- | Withheld consumer and the provider it waits on.
+  [(PackageKey, PackageKey)] ->
+  Set PackageKey ->
+  [ClassifyPackageResult] ->
+  [PackagePlanResult] ->
+  ([ClassifyPackageResult], [PackagePlanResult])
+withoutFailedProviders withheld failed classifyResults planResults =
+  ( [r | r <- classifyResults, usable (classifyKey r)],
+    [r | r <- planResults, usable (planResultKey r)]
+  )
+  where
+    usable k =
+      not (Set.member k failed || maybe False (`Set.member` failed) (lookup k withheld))
+    classifyKey = \case
+      ClassifyOk k _ -> k
+      ClassifyHardFail k _ -> k
+
+-- | The version a planned GitMv moves this package to, if it has one.
+plannedGitMvVersion :: PackageKey -> [PackagePlanResult] -> Maybe Text
+plannedGitMvVersion key planResults =
+  listToMaybe
+    [ renderPV remote
+    | PlanNeedsWork k (PlannedGitMv remote) <- planResults,
+      k == key
+    ]
+
+-- | The newest version this package's plan writes, if it needs work.
+plannedNewestVersion :: PackageKey -> [PackagePlanResult] -> Maybe Text
+plannedNewestVersion key planResults =
+  listToMaybe
+    [ v
+    | PlanNeedsWork k work <- planResults,
+      k == key,
+      Just v <- [newest work]
+    ]
+  where
+    newest = \case
+      PlannedGitMv remote -> Just (renderPV remote)
+      PlannedDeps {pdPlan = plan} -> case glpUniquePVs plan of
+        [] -> Nothing
+        (p : ps) -> Just (renderPV (foldl' newer p ps))
+    newer a b = case comparePV a b of
+      Just LT -> b
+      _ -> a
+
 fullPathKeysFromClassify :: [ClassifyPackageResult] -> [PackageKey]
 fullPathKeysFromClassify =
   concatMap $ \case
@@ -291,3 +346,29 @@ overlayBunFloorFromMetas metas =
     maxPV a b = case comparePV a b of
       Just LT -> b
       _ -> a
+
+-- | Cap recorded overlay bun-bin, qlot and node-gyp versions at the newest
+-- non-live version of each atom in the overlay, so a version that was rolled
+-- back cannot make a rebuild unsatisfiable. An atom the overlay has no
+-- version of keeps its recorded value.
+capOverlayAtoms ::
+  -- | Overlay bun-bin metas.
+  [RuntimeEbuildMeta] ->
+  -- | Overlay qlot metas.
+  [RuntimeEbuildMeta] ->
+  -- | Overlay node-gyp metas.
+  [RuntimeEbuildMeta] ->
+  NeededFloors ->
+  NeededFloors
+capOverlayAtoms bunMetas qlotMetas nodeGypMetas f =
+  f
+    { nfBun = capAt bunMetas (nfBun f),
+      nfQlot = capAt qlotMetas (nfQlot f),
+      nfNodeGyp = capAt nodeGypMetas (nfNodeGyp f)
+    }
+  where
+    capAt metas recorded =
+      case (recorded, overlayBunFloorFromMetas metas) of
+        (Just r, Just newest)
+          | comparePV (parseEbuildVersion r) (parseEbuildVersion newest) == Just GT -> Just newest
+        _ -> recorded

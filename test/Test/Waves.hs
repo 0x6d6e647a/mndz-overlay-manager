@@ -5,8 +5,8 @@ module Test.Waves (integrationTests) where
 
 import CLI.Jobs (newWorkBudget)
 import CLI.Parser (ColorMode (..))
-import CLI.Progress (ProgressConfig (pcMetrics), mkProgressConfig)
-import Colog (LogAction (..))
+import CLI.Progress (ProgressConfig (pcLogger, pcMetrics), mkProgressConfig)
+import Colog (LogAction (..), Msg (..))
 import Config.Types (CheckCacheTtl (..))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (cancel, poll, race, wait, withAsync)
@@ -23,7 +23,7 @@ import Control.Concurrent.MVar
   )
 import Control.Exception (IOException, finally, try)
 import Control.Monad (forM_, void, when)
-import Data.Aeson ((.=))
+import Data.Aeson (Value (..), (.=))
 import Data.ByteString qualified as BS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (elemIndex, isInfixOf, sort)
@@ -103,6 +103,7 @@ import Update.Held (HeldReason (..))
 import Update.Materialize (EnsureOutcome (..), NeededFloors (..))
 import Update.Md5Cache (EgencacheRequest (erAtoms, erJobs))
 import Update.OverlayTree (TreeLock, withNewTreeLock)
+import Update.OverlayWaves (imageProviderPaths)
 import Update.Preflight (AssetsPreflight (..))
 import Update.Process
   ( CommandRunner,
@@ -257,6 +258,9 @@ integrationTests =
         "qlot-only GitMv never calls image ensure"
         testQlotOnlyNeverEnsure,
       testCase
+        "image counter records failed, built and reused ensures"
+        testImageCounter,
+      testCase
         "ensure waits for qlot Manifest; qlot commit is not delayed"
         testEnsureWaitsForQlotManifestCommitNotDelayed,
       testCase
@@ -267,6 +271,7 @@ integrationTests =
         (testNodeGypImageStages 2 EnsureSkipped),
       testCase "node-gyp disk admission with ample space" (testBootstrapDiskAdmission BootstrapAmple),
       testCase "node-gyp disk admission stalls on the image dependency chain" (testBootstrapDiskAdmission BootstrapStall),
+      testCase "node-gyp stall leaving its cache dirty fails the image waiter" (testBootstrapDiskAdmission BootstrapStallDirty),
       testCase "node-gyp disk admission recovers after independent cleanup" (testBootstrapDiskAdmission BootstrapRecovery),
       testCase
         "leftover node-gyp dirt fails ralph without ensure"
@@ -2082,6 +2087,50 @@ testT0EnsureHypoBunFloor =
           Just floors ->
             assertEq "hypo bun floor is remote 1.4.0" (Just "1.4.0") (nfBun floors)
 
+-- | Capture every run counter a spine run sets.
+counterCapture :: IO (Metrics, IORef [(T.Text, Value)])
+counterCapture = do
+  counters <- newIORef []
+  pure (noopMetrics {mSetCounter = \name value -> modifyIORef' counters (<> [(name, value)])}, counters)
+
+lastCounter :: T.Text -> IORef [(T.Text, Value)] -> IO (Maybe Value)
+lastCounter name ref = lookup name . reverse <$> readIORef ref
+
+-- | The image counter a bun-bin and ralph-tui run records when the final
+-- ensure returns @ensureResult@.
+imageCounterFor :: Either T.Text EnsureOutcome -> IO (Maybe Value)
+imageCounterFor ensureResult =
+  withSystemTempDirectory "om-wave-image-counter" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        assets = tmp </> "assets"
+        dist = tmp </> "dist"
+    bunPath <- seedBunBin overlay "1.3.14"
+    ralphPath <- seedRalph overlay
+    initGitDir assets
+    createDirectoryIfMissing True dist
+    (metrics, counters) <- counterCapture
+    let ebuilds =
+          [ Ebuild "dev-lang" "bun-bin" "1.3.14" bunPath,
+            Ebuild "dev-util" "ralph-tui" "1.0.0" ralphPath
+          ]
+        entries = groupNewest ebuilds
+    deps0 <- baseSpine overlay assets dist cleanGit releaseMissing 2 preflightOk
+    let deps =
+          deps0
+            { usdProgress = (usdProgress deps0) {pcMetrics = metrics},
+              usdEnsureImage = \_ _ -> pure ensureResult
+            }
+    result <- runUpdatePhases deps entries ebuilds entries
+    case result of
+      Left err -> assertFailure ("spine failed: " <> T.unpack err)
+      Right _ -> lastCounter "image" counters
+
+testImageCounter :: IO ()
+testImageCounter = do
+  assertEq "a failed ensure" (Just (String "failed")) =<< imageCounterFor (Left "docker build failed")
+  assertEq "a built image" (Just (String "built")) =<< imageCounterFor (Right EnsureBuilt)
+  assertEq "a reused image" (Just (String "reused")) =<< imageCounterFor (Right EnsureSkipped)
+
 testSafetyAssertMismatch :: IO ()
 testSafetyAssertMismatch =
   withSystemTempDirectory "om-wave-safety-assert" $ \tmp -> do
@@ -2290,6 +2339,7 @@ testQlotOnlyNeverEnsure =
     initGitDir assets
     createDirectoryIfMissing True dist
     nEnsure <- newIORef (0 :: Int)
+    (metrics, counters) <- counterCapture
     let ebuilds = [Ebuild "dev-lisp" "qlot" "1.8.4" qlotPath]
         entries = groupNewest ebuilds
     deps0 <-
@@ -2297,7 +2347,8 @@ testQlotOnlyNeverEnsure =
     let deps =
           deps0
             { usdEnsureImage = countingEnsure nEnsure,
-              usdFetcher = fetchAutolithAndQlot
+              usdFetcher = fetchAutolithAndQlot,
+              usdProgress = (usdProgress deps0) {pcMetrics = metrics}
             }
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
@@ -2316,6 +2367,7 @@ testQlotOnlyNeverEnsure =
           )
         n <- readIORef nEnsure
         assertEq "qlot-only GitMv never ensures" 0 n
+        assertEq "image counter" (Just (String "not-needed")) =<< lastCounter "image" counters
 
 testEnsureWaitsForQlotManifestCommitNotDelayed :: IO ()
 testEnsureWaitsForQlotManifestCommitNotDelayed =
@@ -2473,7 +2525,7 @@ testNodeGypImageStages jobs finalImage = withSystemTempDirectory "om-node-gyp-bo
     ["bootstrap", "materialize", "publish", "final"]
     =<< readIORef events
 
-data BootstrapDiskCase = BootstrapAmple | BootstrapStall | BootstrapRecovery
+data BootstrapDiskCase = BootstrapAmple | BootstrapStall | BootstrapStallDirty | BootstrapRecovery
   deriving (Eq)
 
 testBootstrapDiskAdmission :: BootstrapDiskCase -> IO ()
@@ -2496,7 +2548,11 @@ testBootstrapDiskAdmission scenario = withSystemTempDirectory "om-bootstrap-disk
       demand = estimateNeedBytes FullNpmBun Nothing
       shortage = demand - 1
       recovery = scenario == BootstrapRecovery
-      stalled = scenario == BootstrapStall
+      stalled = scenario `elem` [BootstrapStall, BootstrapStallDirty]
+      -- node-gyp's package cache differs from HEAD once it has failed.
+      dirty = scenario == BootstrapStallDirty
+      -- A refused node-gyp falls back to its version at HEAD.
+      finalNodeGyp = if stalled then old else new
       archiveBytes = BS.pack [253, 55, 122, 88, 90, 0]
       archiveSize = fromIntegral (BS.length archiveBytes)
       reuseTag pn = pn <> "-" <> new
@@ -2529,6 +2585,8 @@ testBootstrapDiskAdmission scenario = withSystemTempDirectory "om-bootstrap-disk
   armed <- newIORef False
   samples <- newIORef []
   events <- newIORef ([] :: [String])
+  warnings <- newIORef ([] :: [T.Text])
+  counters <- newIORef ([] :: [(T.Text, Value)])
   let note event = atomicModifyIORef' events (\seen -> (seen <> [event], ()))
       result out = pure ProcessResult {prExitCode = ExitSuccess, prStdout = out, prStderr = ""}
       docker request = case prMode request of
@@ -2583,6 +2641,7 @@ testBootstrapDiskAdmission scenario = withSystemTempDirectory "om-bootstrap-disk
       metrics =
         noopMetrics
           { mEnabled = True,
+            mSetCounter = \name value -> modifyIORef' counters (<> [(name, value)]),
             mSpanStart = \name attrs -> do
               when
                 (name == "slot.wait" && ("kind" .= ("disk" :: T.Text)) `elem` attrs && ("package" .= unPackageKey nodeGyp) `elem` attrs)
@@ -2629,14 +2688,20 @@ testBootstrapDiskAdmission scenario = withSystemTempDirectory "om-bootstrap-disk
                 when (not recovery && key == independent) $
                   void (tryPutMVar independentReady ())
             }
-  deps <- baseSpine overlay assets dist cleanGit release 3 preflightOk
+  let cachePathspecs = drop 1 (imageProviderPaths nodeGyp)
+      git = cleanGit {goPathsDirty = \_ paths -> pure (Right (dirty && any (`elem` cachePathspecs) paths))}
+  deps <- baseSpine overlay assets dist git release 3 preflightOk
   let plan = usdDepsPlanOps deps
       ceilings = (dualArchGoCeilings (Just "22.12.0") (Just "23.1.0")) {rcAtom = "net-libs/nodejs"}
   modifyMVar_ (dpoNodeCeilingsCache plan) (const (pure (Just ceilings)))
   let settings =
         deps
           { usdRunId = runId,
-            usdProgress = (usdProgress deps) {pcMetrics = metrics},
+            usdProgress =
+              (usdProgress deps)
+                { pcMetrics = metrics,
+                  pcLogger = LogAction (\m -> modifyIORef' warnings (<> [msgText m]))
+                },
             usdDiskProbe = disk,
             usdFetcher = \_ -> pure (Right (parseEbuildVersion new)),
             usdDepsPlanOps =
@@ -2661,8 +2726,8 @@ testBootstrapDiskAdmission scenario = withSystemTempDirectory "om-bootstrap-disk
               writeIORef armed True
               pure (Right "ci/bootstrap:node"),
             usdEnsureImage = \_ floors -> do
-              assertEq "final ensure sees the updated node-gyp version" (Just new) (nfNodeGyp floors)
-              assertTrue "final ensure sees the updated node-gyp cache" =<< (cachePath nodeGyp new >>= doesFileExist)
+              assertEq "final ensure sees node-gyp's version" (Just finalNodeGyp) (nfNodeGyp floors)
+              assertTrue "final ensure sees node-gyp's cache" =<< (cachePath nodeGyp finalNodeGyp >>= doesFileExist)
               note "final ensure"
               pure (Right EnsureSkipped),
             usdEbuildRunner = \_ dir _ -> do
@@ -2683,6 +2748,11 @@ testBootstrapDiskAdmission scenario = withSystemTempDirectory "om-bootstrap-disk
   let successful = sort [key | ApplySuccess key _ _ <- outcomes]
       failures key = [msg | ApplyHardFail failed msg _ _ <- outcomes, key == failed]
   seenSamples <- reverse <$> readIORef samples
+  seenWarnings <- readIORef warnings
+  imageCounter <- lastCounter "image" counters
+  let fallback = "materialize image: dev-build/node-gyp " <> new <> " failed; ensuring with " <> old <> " from HEAD"
+  assertEq "image counter" (Just (String (if dirty then "failed" else "reused"))) imageCounter
+  assertEq "fallback warning" (stalled && not dirty) (fallback `elem` seenWarnings)
   assertEq "preflight uses ample space" [(False, ample)] (take 1 seenSamples)
   assertEq
     "first temp probe after the bootstrap handshake"
@@ -2693,7 +2763,15 @@ testBootstrapDiskAdmission scenario = withSystemTempDirectory "om-bootstrap-disk
       assertEq "holder and independent package succeed" (sort [holder, independent]) successful
       case (failures nodeGyp, failures consumer) of
         ([diagnostic], [consumerFailure]) -> do
-          assertTrue "consumer receives the disk stall" ("disk admission stalled" `T.isInfixOf` consumerFailure)
+          if dirty
+            then do
+              assertTrue ("consumer names node-gyp: " <> T.unpack consumerFailure) ("not started: the materialize image needs dev-build/node-gyp" `T.isInfixOf` consumerFailure)
+              assertTrue ("consumer does not copy the stall: " <> T.unpack consumerFailure) (not ("disk admission stalled" `T.isInfixOf` consumerFailure))
+            else
+              -- The image is ensured; the consumer then reports its own stall.
+              assertTrue
+                ("consumer reports its own stall: " <> T.unpack consumerFailure)
+                ("disk admission stalled for dev-util/rulesync needed by dev-util/openspec" `T.isInfixOf` consumerFailure)
           let ordered = ["dev-build/node-gyp", "materialize image", "dev-util/rulesync", "dev-util/openspec"]
               remaining = foldl (\rest piece -> rest >>= after piece) (Just diagnostic) ordered
               after piece msg =
@@ -2712,7 +2790,9 @@ testBootstrapDiskAdmission scenario = withSystemTempDirectory "om-bootstrap-disk
             ]
             (\piece -> assertTrue (T.unpack diagnostic) (piece `T.isInfixOf` diagnostic))
         _ -> fail ("expected node-gyp and consumer failures: " <> show outcomes)
-      assertEq "stall prevents materialization and final ensure" ["holder waits for consumer", "bootstrap returns"]
+      assertEq
+        "stall prevents node-gyp's materialization; a clean failure still ensures the image"
+        (["holder waits for consumer", "bootstrap returns"] <> ["final ensure" | not dirty])
         =<< readIORef events
     else do
       assertEq ("all four packages succeed: " <> show outcomes) (sort [holder, consumer, independent, nodeGyp]) successful

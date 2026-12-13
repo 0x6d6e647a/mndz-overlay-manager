@@ -402,12 +402,13 @@ Update SHALL reserve a unit's estimated manifest fetch, without the safety margi
 
 ### Requirement: Blocked packages cannot release capacity
 
-When deciding whether a waiting request can ever be satisfied, update SHALL NOT count a package as able to release capacity while a prerequisite it needs cannot progress. Prerequisites are the shared materialize image, the file work that image waits on, an overlay provider's signed commit that withholds a consumer, and bun-bin's signed commit when it is delayed until the image is ensured. A package held by none of these that is not itself waiting for space SHALL count as eligible.
+When deciding whether a waiting request can ever be satisfied, update SHALL NOT count a package as able to release capacity while a prerequisite it needs cannot progress. Prerequisites are the shared materialize image, each image provider's work until that provider settles as specified by `ensure-materialize-image`, an overlay provider's signed commit that withholds a consumer, and bun-bin's signed commit when it is delayed until the image is ensured. A package held by none of these that is not itself waiting for space SHALL count as eligible.
 
 #### Scenario: Dependency withheld until the image
 
-- **WHEN** package A retains staging and waits at its gate for package B, B is held until the shared image is ensured, the final ensure waits for node-gyp's file work, and node-gyp needs more space than is free
-- **THEN** update reports the stall for node-gyp instead of waiting, fails node-gyp and the packages waiting for the image, and continues independent packages
+- **WHEN** package A retains staging and waits at its gate for package B, B is held until the shared image is ensured, the final ensure waits for node-gyp to settle, and node-gyp needs more space than is free
+- **THEN** update reports the stall for node-gyp instead of waiting, fails node-gyp, and continues independent packages
+- **AND** when node-gyp's package directory and package cache match `HEAD`, the packages waiting for the image run with node-gyp's version at `HEAD` as specified by `ensure-materialize-image`
 
 #### Scenario: Consumer withheld on a provider
 
@@ -416,7 +417,7 @@ When deciding whether a waiting request can ever be satisfied, update SHALL NOT 
 
 #### Scenario: Delayed bun-bin commit
 
-- **WHEN** bun-bin has finished its file work and its signed commit is delayed until the image is ensured, the final ensure waits for qlot's file work, qlot needs more space than is free, and package A retains staging while it waits for a consumer withheld on bun-bin
+- **WHEN** bun-bin has passed its gate and its signed commit is delayed until the image is ensured, the final ensure waits for qlot to settle, qlot needs more space than is free, and package A retains staging while it waits for a consumer withheld on bun-bin
 - **THEN** update reports the stall for qlot instead of waiting
 
 #### Scenario: Gate wait without a reservation
@@ -431,8 +432,14 @@ When deciding whether a waiting request can ever be satisfied, update SHALL NOT 
 
 #### Scenario: Prerequisite readiness wakes waiters
 
-- **WHEN** a package waits for space while the file work the image waits on finishes
+- **WHEN** a package waits for space while an image provider the image waits on settles
 - **THEN** the waiter is re-evaluated, keeps waiting while the image build and the packages that depend on it can still release capacity, and is admitted after they release it
+
+#### Scenario: Clean provider failure keeps the image pending
+
+- **WHEN** node-gyp fails and is rolled back cleanly while package G waits for space and the final image still has to be ensured
+- **THEN** node-gyp no longer holds the image back
+- **AND** the image and the packages waiting for it still count as prerequisites that can progress, instead of being treated as failed
 
 ### Requirement: Stall report names the prerequisite chain
 

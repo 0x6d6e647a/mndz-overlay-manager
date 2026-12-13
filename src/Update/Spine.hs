@@ -32,7 +32,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Metrics.Core (Metrics (..), setCount)
 import Overlay.Types (Ebuild)
-import Overlay.Version (renderPV, renderPVNoRev)
+import Overlay.Version (renderPVNoRev)
 import Process.Priority (EffectivePriority)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
@@ -96,9 +96,13 @@ import Update.Materialize
     floorsIsEmpty,
     fullPathKeysFromClassify,
     neededFloorsFromClassified,
+    plannedGitMvVersion,
+    plannedNewestVersion,
+    providerFallbackWarning,
     readOverlayBunFloor,
     readOverlayNodeGypFloor,
     readOverlayQlotFloor,
+    withoutFailedProviders,
   )
 import Update.Md5Cache (EgencacheRunner)
 import Update.Npm.Cache (mkNpmCacheOps)
@@ -594,13 +598,26 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                       imageWaitKeys =
                         if bootstrapNodeGyp then filter (/= nodeGypPackageKey) t0FullKeys else t0FullKeys
                       recordEnsure outcome = do
+                        -- Units needed the image and it was not ensured.
+                        case outcome of
+                          Left _ -> mSetCounter (pcMetrics pcfg) "image" (String "failed")
+                          Right () -> pure ()
                         writeIORef t0EnsureOutcome (Just outcome)
                         pure outcome
-                      runEnsure classifyForFloors plansForFloors mh = do
+                      -- After image providers failed, their results and those of
+                      -- the consumers withheld on them no longer count, so each
+                      -- failed provider is read from the overlay at HEAD.
+                      runEnsure classifyForFloors plansForFloors failedProviders mh = do
+                        let (classifyUsable, plansUsable) =
+                              withoutFailedProviders
+                                (asWithheld admit)
+                                failedProviders
+                                classifyForFloors
+                                plansForFloors
                         eLive <-
                           withOverlayTree treeLock $ \tree -> do
-                            eBun <- bunFloorForEnsure tree overlayRoot plansForFloors
-                            eQlot <- qlotFloorForEnsure tree overlayRoot plansForFloors
+                            eBun <- bunFloorForEnsure tree overlayRoot plansUsable
+                            eQlot <- qlotFloorForEnsure tree overlayRoot plansUsable
                             eNode <- nodeGypFloorForEnsure tree overlayRoot
                             pure ((,,) <$> eBun <*> eQlot <*> eNode)
                         case eLive of
@@ -608,15 +625,23 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                           Right (bunFl, qlotFl, nodeGypFl) -> do
                             let floors =
                                   neededFloorsFromClassified
-                                    classifyForFloors
-                                    plansForFloors
+                                    classifyUsable
+                                    plansUsable
                                     bunFl
                                     qlotFl
                                     nodeGypFl
+                                headVersion k
+                                  | k == bunBinPackageKey = bunFl
+                                  | k == qlotPackageKey = qlotFl
+                                  | k == nodeGypPackageKey = nodeGypFl
+                                  | otherwise = Nothing
                             if floorsIsEmpty floors
                               then recordEnsure (Right ())
                               else do
-                                for_ (fullPathKeysFromClassify classifyForFloors) $ \k ->
+                                for_ (Set.toList failedProviders) $ \k ->
+                                  usingLoggerT (pcLogger pcfg) . logWarning $
+                                    providerFallbackWarning k (plannedNewestVersion k plansForFloors) (headVersion k)
+                                for_ (fullPathKeysFromClassify classifyUsable) $ \k ->
                                   mhStatus mh k ensuringMaterializeImageStatus
                                 usdEnsureImage deps treeLock floors >>= \case
                                   Left err -> recordEnsure (Left err)
@@ -680,7 +705,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                                     pure (failNeedsWork err planned')
                                   Right ok -> pure ok
                               Nothing -> do
-                                eEns <- runEnsure classifyR planned' mh
+                                eEns <- runEnsure classifyR planned' Set.empty mh
                                 case eEns of
                                   Left err ->
                                     pure (failNeedsWork err planned')
@@ -824,7 +849,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                             emptyMutate =
                               MutateEnsure
                                 { meFullPathKeys = [],
-                                  meImageEnsure = \_ -> pure (Right ()),
+                                  meImageEnsure = \_ _ -> pure (Right ()),
                                   meNodeGypBootstrap = Nothing,
                                   meImagePrerequisiteFailed = const (pure ()),
                                   meDelayCommit = Nothing,
@@ -902,7 +927,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                                       prepare
                                       MutateEnsure
                                         { meFullPathKeys = t0FullKeys,
-                                          meImageEnsure = \_ -> pure (Left err),
+                                          meImageEnsure = \_ _ -> pure (Left err),
                                           meNodeGypBootstrap = Nothing,
                                           meImagePrerequisiteFailed = const (pure ()),
                                           meDelayCommit = Nothing,
@@ -1127,9 +1152,4 @@ overlayGitMvFloorForEnsure ::
   [PackagePlanResult] ->
   IO (Either Text (Maybe Text))
 overlayGitMvFloorForEnsure key scanOverlay plans =
-  case [ renderPV remote
-       | PlanNeedsWork k (PlannedGitMv remote) <- plans,
-         k == key
-       ] of
-    (pv : _) -> pure (Right (Just pv))
-    [] -> scanOverlay
+  maybe scanOverlay (pure . Right . Just) (plannedGitMvVersion key plans)

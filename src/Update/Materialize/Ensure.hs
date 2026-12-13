@@ -9,6 +9,7 @@ module Update.Materialize.Ensure
     ensuringMaterializeImageStatus,
     overrideUnusableMessage,
     ensureFailedMessage,
+    providerFallbackWarning,
     imageDiskInsufficientMessage,
     firstImageNeedBytes,
     addToolchainNeedBytes,
@@ -67,6 +68,7 @@ import System.Posix.Unistd (SystemID (..), getSystemID)
 import Update.DiskSpace (DiskSpaceProbe)
 import Update.Materialize.Floors
   ( NeededFloors,
+    capOverlayAtoms,
     emptyFloors,
     floorsIsEmpty,
     floorsSatisfy,
@@ -150,6 +152,7 @@ import Update.Runtime.Ceilings
     uvBinPackageDir,
     uvPackageDir,
   )
+import Update.Types (PackageKey, packageKeyText)
 
 -- | Result of a successful ensure (no docker build vs built).
 data EnsureOutcome
@@ -203,6 +206,16 @@ overrideUnusableMessage image =
 ensureFailedMessage :: Text -> Text
 ensureFailedMessage err =
   "failed to ensure materialize image: " <> err
+
+-- | Warning when ensure proceeds after an image provider failed: the
+-- provider, the version that failed, and the version at @HEAD@ ensure uses.
+providerFallbackWarning :: PackageKey -> Maybe Text -> Maybe Text -> Text
+providerFallbackWarning provider planned headVersion =
+  "materialize image: "
+    <> packageKeyText provider
+    <> maybe "" (" " <>) planned
+    <> " failed; ensuring with "
+    <> maybe "no overlay version" (<> " from HEAD") headVersion
 
 -- | Default-tag generate path when @uname -m@ has no official OpenRC stage3.
 unmappedArchMessage :: String -> Text
@@ -381,7 +394,6 @@ ensureDefaultTag tag lock cfg needed = withMVar (ecBuildLock cfg) $ \() -> do
           pure (Left (ensureFailedMessage (unmappedArchMessage (ecUname cfg))))
         Just arch -> do
           let oldSatisfies = maybe emptyFloors isSatisfies mSide
-              unioned = unionFloors oldSatisfies needed
               oldId = either (const Nothing) Just eId
           do
             metas <- loadGentooToolchainMetas (ecGentooTree cfg)
@@ -394,7 +406,11 @@ ensureDefaultTag tag lock cfg needed = withMVar (ecBuildLock cfg) $ \() -> do
             case eOverlay of
               Left err -> pure (Left (ensureFailedMessage err))
               Right (Left err) -> pure (Left (ensureFailedMessage err))
-              Right (Right (bunMetas, qlotMetas, nodeGypMetas)) ->
+              Right (Right (bunMetas, qlotMetas, nodeGypMetas)) -> do
+                let unioned =
+                      unionFloors
+                        (capOverlayAtoms bunMetas qlotMetas nodeGypMetas oldSatisfies)
+                        needed
                 case resolveNeededInstalls (raKeywords arch) unioned metas bunMetas qlotMetas nodeGypMetas of
                   Left err ->
                     pure (Left (ensureFailedMessage err))
