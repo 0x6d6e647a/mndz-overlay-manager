@@ -15,6 +15,7 @@ import CLI.Parser qualified as Cmd
 import CLI.Progress
   ( MultiHandle (..),
     ProgressConfig (..),
+    detachActivePanel,
     mhStatus,
     mkProgressConfig,
     pauseActivePanel,
@@ -247,7 +248,9 @@ data Runtime c = Runtime
     -- tree, and whether it forces a sync.
     rtTreeSync :: Maybe Bool,
     -- | Command-line priority request (merged with the config's at load).
-    rtPriority :: PriorityRequest
+    rtPriority :: PriorityRequest,
+    -- | This run's metrics directory, when the run is recorded.
+    rtRunDir :: Maybe FilePath
   }
 
 -- | Before the config load: no counts yet.
@@ -287,7 +290,7 @@ runProgram = do
           (optNoMetrics opts)
           cmd
           runId
-      let rtFor m =
+      let rtFor runDir m =
             Runtime
               { rtOptions = opts,
                 rtCommand = cmd,
@@ -298,16 +301,17 @@ runProgram = do
                 rtProgress = pcfg {pcMetrics = m},
                 rtRunId = runId,
                 rtTreeSync = Cmd.commandTreeSync cmd,
-                rtPriority = cliPriority
+                rtPriority = cliPriority,
+                rtRunDir = runDir
               }
-          dispatch m = do
+          dispatch runDir m = do
             registerEnvSecrets m
-            usingLoggerT logger (runCommand (rtFor m) cmd)
+            usingLoggerT logger (runCommand (rtFor runDir m) cmd)
       case gate of
         Left err -> do
           usingLoggerT logger (logError err)
           exitWith (ExitFailure 1)
-        Right MetricsOff -> dispatch (pcMetrics pcfg)
+        Right MetricsOff -> dispatch Nothing (pcMetrics pcfg)
         Right (MetricsOn dir timeVersion) ->
           withRunMetrics
             RunSetup
@@ -321,7 +325,7 @@ runProgram = do
                   cfg <- productionSamplerConfig
                   startSampler cfg rec
               }
-            dispatch
+            (dispatch (Just dir))
 
 runCommand :: (WithLog env Message m, MonadIO m) => BaseRuntime -> Cmd.Command -> m ()
 runCommand rt cmd =
@@ -680,7 +684,9 @@ runUpdate rt0 refresh pkgArgs excludeArgs noCompileCache = do
                                         Just assets <- [mAssets]
                                       ]
                                 ),
-                          usdReleaseSigning = teardownGpgHandle gpg
+                          usdReleaseSigning = teardownGpgHandle gpg,
+                          usdHangupLog = (</> "hangup.log") <$> rtRunDir rt,
+                          usdOnHangup = detachActivePanel pcfg
                         }
                 runUpdatePhases deps entries ebuilds selected
             )

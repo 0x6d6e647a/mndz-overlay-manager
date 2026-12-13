@@ -10,10 +10,15 @@ module Update.Process
     ProcessResult (..),
     CommandRunner,
     productionCommandRunner,
+    executableOnPathOf,
+    findOnPathOf,
   )
 where
 
+import Data.Maybe (fromMaybe, listToMaybe)
+import System.Directory (findExecutablesInDirectories)
 import System.Exit (ExitCode)
+import System.FilePath (splitSearchPath)
 import System.Process
   ( CreateProcess (..),
     proc,
@@ -90,3 +95,17 @@ productionCommandRunner req = do
         prStdout = out,
         prStderr = err
       }
+
+-- | @name@ found on the @PATH@ of an explicit child environment.
+--
+-- 'createProcess' searches the parent's @PATH@ even when the child gets its
+-- own environment. The bare name is returned when that @PATH@ does not have it.
+executableOnPathOf :: [(String, String)] -> String -> IO FilePath
+executableOnPathOf env0 name = fromMaybe name <$> findOnPathOf env0 name
+
+-- | @name@ on the @PATH@ of an explicit child environment, if it is there.
+findOnPathOf :: [(String, String)] -> String -> IO (Maybe FilePath)
+findOnPathOf env0 name =
+  case lookup "PATH" env0 of
+    Nothing -> pure Nothing
+    Just path -> listToMaybe <$> findExecutablesInDirectories (splitSearchPath path) name

@@ -35,14 +35,15 @@ import Colog qualified as C
 import Config.Loader (ConfigError (..), loadConfig)
 import Config.Types (OverlayConfig (..))
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (mapConcurrently, race)
-import Control.Concurrent.MVar (MVar, newMVar)
+import Control.Concurrent.Async (mapConcurrently, poll, race, withAsync)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, readMVar, tryPutMVar)
 import Control.Exception (IOException, SomeException, bracket, finally, throwIO, try)
 import Control.Monad (forever, unless, void, when)
 import Data.Aeson (eitherDecodeStrict')
 import Data.Aeson.Types (parseMaybe)
 import Data.Bits ((.&.))
 import Data.ByteString qualified as BS
+import Data.Foldable (for_)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf, nub, sort, sortBy)
 import Data.Map.Strict qualified as Map
@@ -103,6 +104,7 @@ import System.Posix.IO
     defaultFileFlags,
     openFd,
   )
+import System.Posix.Signals (sigKILL, signalProcess)
 import System.Posix.Terminal (getSlaveTerminalName, openPseudoTerminal)
 import System.Process
   ( CreateProcess (..),
@@ -114,9 +116,9 @@ import System.Process
     waitForProcess,
   )
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
-import Test.Support (writeMatchingCachesForPackage)
+import Test.Support (installStub, procStat, waitGone, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (testCase)
+import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
   ( ApplyEnv (..),
     EbuildRunner,
@@ -253,6 +255,7 @@ import Update.GpgAgent
     noopSupervisor,
     parseKeyinfoCached,
     parseSignCapableKeygrip,
+    passphraseAlertLoopIn,
     pinentryChildEnv,
     prepareSigningSession,
     productionGpgAgentOps,
@@ -286,6 +289,7 @@ import Update.Process
   ( ProcessMode (..),
     ProcessRequest (..),
     ProcessResult (..),
+    productionCommandRunner,
   )
 import Update.Resolve (resolveSource)
 import Update.Runtime.Ceilings
@@ -340,6 +344,11 @@ tests =
       testCase "Cold Warm Key Fails" testColdWarmKeyFails,
       testCase "No Tty When Cold Fails" testNoTtyWhenColdFails,
       testCase "Clear Only If Warmed" testClearOnlyIfWarmed,
+      testCase "Mid-run cold unlock alerts until the warm ends" testMidRunUnlockAlerts,
+      testCase "Warm cache does not alert" testWarmCacheNoAlert,
+      testCase "Start-of-run unlock does not alert" testPrepareNoAlert,
+      testCase "Alert loop rings and replaces its notification" testAlertLoopNotifies,
+      testCase "Alert loop keeps ringing without notify-send" testAlertLoopWithoutNotifySend,
       testCase "Per Repo Keygrips" testPerRepoKeygrips,
       testCase "Worktree State Reused" testWorktreeStateReused,
       testCase "Gpg mk CommandRunner success edges" testGpgMkCommandRunnerSuccess,
@@ -348,6 +357,8 @@ tests =
       testCase "Distinct keygrips unlock once or twice" testDistinctKeygrips,
       testCase "Supervisor signal kills the session agent" testSupervisorSignalKills,
       testCase "Supervisor start failure skips warm-up" testSupervisorStartFailure,
+      testCase "Supervisor bad ready line kills the session agent" testSupervisorBadReady,
+      testCase "Session agent exits after its supervisor is killed" testRealAgentDiesWithSupervisor,
       testCase "Signing children carry the session home" testSigningChildrenEnv,
       testCase "gencache signs through the session home" testGencacheSessionHome,
       testCase "unchanged gencache does not prompt" testGencacheUnchangedSkips,
@@ -528,7 +539,9 @@ baseFakeOps =
       gaoKillSessionAgent = \_ -> pure (),
       gaoStartSupervisor = \_ -> pure (Right noopSupervisor),
       gaoReapSupervisor = \_ -> pure (),
-      gaoRemoveSessionHome = removeGpgSessionHome
+      gaoRemoveSessionHome = removeGpgSessionHome,
+      gaoAlertLoop = \_ _ -> pure (),
+      gaoAlertInterval = 0
     }
 
 testMissingSigningKeyFails :: IO ()
@@ -622,6 +635,136 @@ testClearOnlyIfWarmed =
     assertEq "session kill" [home] kills
     gone <- doesDirectoryExist home
     assertTrue "session home removed" (not gone)
+
+-- | A fake alert loop that runs until cancelled, counting starts and stops.
+data AlertProbe = AlertProbe
+  { apStarts :: IORef Int,
+    apStops :: IORef Int,
+    apRunning :: MVar (),
+    apLoop :: Int -> Maybe FilePath -> IO ()
+  }
+
+newAlertProbe :: IO AlertProbe
+newAlertProbe = do
+  starts <- newIORef 0
+  stops <- newIORef 0
+  running <- newEmptyMVar
+  let loop _ _ = do
+        atomicModifyIORef' starts (\n -> (n + 1, ()))
+        void (tryPutMVar running ())
+        forever (threadDelay 1_000_000)
+          `finally` atomicModifyIORef' stops (\n -> (n + 1, ()))
+  pure (AlertProbe starts stops running loop)
+
+-- | A cold warm-up that returns once the alert is running (or after 2s).
+warmAfterAlert :: AlertProbe -> Either T.Text () -> IO (Either T.Text ())
+warmAfterAlert probe result = do
+  void (race (threadDelay 2_000_000) (readMVar (apRunning probe)))
+  pure result
+
+testMidRunUnlockAlerts :: IO ()
+testMidRunUnlockAlerts = do
+  for_ [Right (), Left "pinentry cancelled"] $ \result -> do
+    probe <- newAlertProbe
+    let ops =
+          baseFakeOps
+            { gaoKeyinfoCached = \_ _ -> pure (Right False),
+              gaoWarmKey = \_ _ _ -> warmAfterAlert probe result,
+              gaoAlertLoop = apLoop probe
+            }
+    h <- newGpgHandle ops
+    got <- ensureGpgReady h "/tmp/overlay-repo"
+    assertEq "unlock result" result got
+    assertEq "alert started once" 1 =<< readIORef (apStarts probe)
+    assertEq "alert stopped with the warm-up" 1 =<< readIORef (apStops probe)
+    teardownGpgHandle h
+
+testWarmCacheNoAlert :: IO ()
+testWarmCacheNoAlert = do
+  probe <- newAlertProbe
+  let ops = baseFakeOps {gaoKeyinfoCached = \_ _ -> pure (Right True), gaoAlertLoop = apLoop probe}
+  h <- newGpgHandle ops
+  void . assertRight "warm" =<< ensureGpgReady h "/tmp/overlay-repo"
+  assertEq "no alert" 0 =<< readIORef (apStarts probe)
+  teardownGpgHandle h
+
+testPrepareNoAlert :: IO ()
+testPrepareNoAlert =
+  withSystemTempDirectory "mndz-gpg-noalert-" $ \tmp -> do
+    probe <- newAlertProbe
+    warms <- newIORef (0 :: Int)
+    let ops =
+          baseFakeOps
+            { gaoKeyinfoCached = \_ _ -> pure (Right False),
+              gaoWarmKey = \_ _ _ -> atomicModifyIORef' warms (\n -> (n + 1, ())) >> pure (Right ()),
+              gaoAlertLoop = apLoop probe
+            }
+    h <- newGpgHandle ops
+    void . assertRight "prepare" =<< prepareSigningSession h (tmp </> "run") [tmp </> "overlay"]
+    assertEq "cold start-of-run unlock warmed" 1 =<< readIORef warms
+    assertEq "no alert before package work" 0 =<< readIORef (apStarts probe)
+    teardownGpgHandle h
+
+-- | Poll until @ready@ holds, for at most 5s.
+waitFor :: String -> IO Bool -> IO ()
+waitFor label ready = go (50 :: Int)
+  where
+    go n = do
+      ok <- ready
+      unless ok $
+        if n <= 0
+          then assertFailure (label <> ": timed out")
+          else threadDelay 100_000 >> go (n - 1)
+
+testAlertLoopNotifies :: IO ()
+testAlertLoopNotifies =
+  withSystemTempDirectory "mndz-gpg-alert-" $ \tmp -> do
+    let bin = tmp </> "bin"
+        record = tmp </> "notify-args"
+        tty = tmp </> "tty"
+    createDirectoryIfMissing True bin
+    installStub
+      bin
+      "notify-send"
+      [ "printf '%s\\n' \"$*\" >> " <> show record,
+        "case \"$*\" in *--print-id*) echo 42 ;; esac"
+      ]
+    writeFile tty ""
+    env0 <- getEnvironment
+    let env1 = ("PATH", bin) : filter (\(k, _) -> k /= "PATH") env0
+        calls = do
+          there <- doesFileExist record
+          if there then T.lines <$> TIO.readFile record else pure []
+    withAsync (passphraseAlertLoopIn env1 20_000 (Just tty)) $ \_ ->
+      waitFor "three notifications" ((>= 3) . length <$> calls)
+    sent <- calls
+    case sent of
+      firstCall : later -> do
+        assertTrue "first call prints its id" ("--print-id" `T.isInfixOf` firstCall)
+        assertTrue "app name" ("--app-name=mndz-overlay-manager" `T.isInfixOf` firstCall)
+        assertTrue "normal urgency" ("--urgency=normal" `T.isInfixOf` firstCall)
+        assertTrue "says a passphrase is needed" ("GPG passphrase needed" `T.isInfixOf` firstCall)
+        assertTrue "names the terminal" (T.pack tty `T.isInfixOf` firstCall)
+        assertTrue
+          "later calls replace the first"
+          (all (\c -> "--replace-id=42" `T.isInfixOf` c && not ("--print-id" `T.isInfixOf` c)) later)
+      [] -> assertFailure "no notification"
+    bells <- BS.readFile tty
+    assertTrue "a bell each round" (BS.length bells >= 3 && BS.all (== 7) bells)
+
+testAlertLoopWithoutNotifySend :: IO ()
+testAlertLoopWithoutNotifySend =
+  withSystemTempDirectory "mndz-gpg-alert-none-" $ \tmp -> do
+    let empty = tmp </> "empty"
+        tty = tmp </> "tty"
+    createDirectoryIfMissing True empty
+    writeFile tty ""
+    env0 <- getEnvironment
+    let env1 = ("PATH", empty) : filter (\(k, _) -> k /= "PATH") env0
+    withAsync (passphraseAlertLoopIn env1 20_000 (Just tty)) $ \loop -> do
+      waitFor "three bells" ((>= 3) . BS.length <$> BS.readFile tty)
+      still <- poll loop
+      assertTrue "the loop neither threw nor stopped" (isNothing still)
 
 testPerRepoKeygrips :: IO ()
 testPerRepoKeygrips = do
@@ -818,7 +961,9 @@ testGpgMkCommandRunnerSuccess =
           _ -> pure (failResult ("unexpected warm: " <> show (prMode req)))
         opsWarm =
           (mkGpgAgentOps warmRun (pure ()) (pure ()))
-            { gaoControllingTty = pure (Just "/dev/pts/7")
+            { gaoControllingTty = pure (Just "/dev/pts/7"),
+              -- The fake tty may name a real terminal: never ring it.
+              gaoAlertLoop = \_ _ -> pure ()
             }
     h2 <- newGpgHandle opsWarm
     armGpgSession h2 home noopSupervisor
@@ -961,8 +1106,8 @@ testSessionHomeSigns =
     st <- getFileStatus sess
     assertEq "mode 700" 0o700 (fileMode st .&. 0o777)
     conf <- readFile (sess </> "gpg-agent.conf")
-    assertTrue "default-cache-ttl" ("default-cache-ttl 28800" `isInfixOf` conf)
-    assertTrue "max-cache-ttl" ("max-cache-ttl 28800" `isInfixOf` conf)
+    assertTrue "default-cache-ttl" ("default-cache-ttl 2147483647" `isInfixOf` conf)
+    assertTrue "max-cache-ttl" ("max-cache-ttl 2147483647" `isInfixOf` conf)
     assertTrue "pinentry-tty" ("pinentry-program /usr/bin/pinentry-tty" `isInfixOf` conf)
     assertTrue "pinentry-timeout" ("pinentry-timeout 2147483647" `isInfixOf` conf)
     commonThere <- doesFileExist (sess </> "common.conf")
@@ -1073,14 +1218,20 @@ testSupervisorSignalKills =
     let bin = tmp </> "bin"
         record = tmp </> "gpgconf-args"
         home = gpgHomeUnder tmp
+        agentRecord = tmp </> "gpg-agent-args"
     createDirectoryIfMissing True bin
     createDirectoryIfMissing True home
-    writeFile (bin </> "gpgconf") $
-      unlines
-        [ "#!/bin/sh",
-          "printf '%s\\n' \"$*\" > " <> show record
-        ]
-    setFileMode (bin </> "gpgconf") 0o755
+    installStub bin "gpgconf" ["printf '%s\\n' \"$*\" > " <> show record]
+    -- Stands in for gpg-agent: record the arguments, then exec what follows
+    -- "--" the way the real daemon's parent execs the supervisor.
+    installStub
+      bin
+      "gpg-agent"
+      [ "printf '%s\\n' \"$*\" > " <> show agentRecord,
+        "while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done",
+        "shift",
+        "exec \"$@\""
+      ]
     env0 <- getEnvironment
     -- A private tix path so this child does not rewrite the suite's .tix.
     -- Parallel coverage runs share one HPCTIXFILE; a second re-exec can
@@ -1092,6 +1243,12 @@ testSupervisorSignalKills =
             : filter (\(k, _) -> k /= "PATH" && k /= "HPCTIXFILE") env0
     started <- spawnGpgSessionSupervisorIn env1 home
     sup <- assertRight "supervisor started" started
+    agentArgs <- readFile agentRecord
+    exe <- getExecutablePath
+    assertEq
+      "agent started in daemon mode around the supervisor"
+      (unwords ["--homedir", home, "--daemon", "--", exe])
+      (filter (/= '\n') agentArgs)
     supReap sup
     body <- readFile record
     assertTrue "kill uses the session home" (home `isInfixOf` body)
@@ -1120,6 +1277,92 @@ testSupervisorStartFailure =
     teardownGpgHandle h
     gone <- doesDirectoryExist (gpgHomeUnder (tmp </> "run"))
     assertTrue "home removed after supervisor failure" (not gone)
+
+testSupervisorBadReady :: IO ()
+testSupervisorBadReady =
+  withSystemTempDirectory "mndz-gpg-sup-bad-" $ \tmp -> do
+    let bin = tmp </> "bin"
+        record = tmp </> "gpgconf-args"
+        home = gpgHomeUnder tmp
+    createDirectoryIfMissing True bin
+    createDirectoryIfMissing True home
+    installStub bin "gpgconf" ["printf '%s\\n' \"$*\" > " <> show record]
+    installStub bin "gpg-agent" ["echo not-ready", "exec sleep 30"]
+    env0 <- getEnvironment
+    let env1 =
+          ("PATH", bin <> ":" <> fromMaybe "" (lookup "PATH" env0))
+            : filter (\(k, _) -> k /= "PATH") env0
+    started <- spawnGpgSessionSupervisorIn env1 home
+    err <- case started of
+      Left e -> pure e
+      Right sup -> supReap sup >> assertFailure "bad ready line started a supervisor"
+    assertTrue "names the line" ("not-ready" `T.isInfixOf` err)
+    body <- readFile record
+    assertTrue "failure kills the session agent" ("--kill" `isInfixOf` body && home `isInfixOf` body)
+
+testRealAgentDiesWithSupervisor :: IO ()
+testRealAgentDiesWithSupervisor =
+  withSystemTempDirectory "mndz-gpg-real-" $ \tmp -> do
+    let src = tmp </> "source"
+        sess = gpgHomeUnder tmp
+        user = "tester <t@example.test>" :: String
+        pass = "correct horse battery"
+        loopback home =
+          ["--homedir", home, "--batch", "--pinentry-mode", "loopback", "--passphrase", pass]
+    createDirectoryIfMissing True src
+    setFileMode src 0o700
+    flip finally (killAgent sess >> killAgent src) $ do
+      gen <-
+        readProcessWithExitCode
+          "gpg"
+          (loopback src <> ["--quick-gen-key", user, "ed25519", "sign", "never"])
+          ""
+      assertEq "gen protected key" ExitSuccess (fst3 gen)
+      -- Skeleton first, as prepareSigningSession does: no keys, no gpg call.
+      void . assertRight "skeleton" =<< buildGpgSessionHome src sess []
+      env0 <- getEnvironment
+      let env1 =
+            ("HPCTIXFILE", tmp </> "child.tix")
+              : filter (\(k, _) -> k /= "HPCTIXFILE") env0
+      sup <- assertRight "supervisor started" =<< spawnGpgSessionSupervisorIn env1 sess
+      void . assertRight "session keys" =<< buildGpgSessionHome src sess [T.pack user]
+      (infoCode, infoOut, _) <-
+        readProcessWithExitCode "gpg-connect-agent" ["--homedir", sess, "GETINFO pid", "/bye"] ""
+      assertEq "GETINFO pid" ExitSuccess infoCode
+      agentPid <- case [p | ("D" : p : _) <- map words (lines infoOut)] of
+        (p : _) -> pure p
+        [] -> assertFailure ("no agent pid in " <> infoOut)
+      agentStat <- procStat agentPid
+      supPid <- case agentStat of
+        Just (_state : ppid : _) -> pure ppid
+        _ -> assertFailure "agent stat unreadable"
+      supStat <- procStat supPid
+      selfStat <- procStat "self"
+      let sessionOf = fmap (!! 3)
+      assertEq "supervisor leads its own session" (Just supPid) (sessionOf supStat)
+      assertTrue "supervisor is not in the test session" (sessionOf supStat /= sessionOf selfStat)
+      grip <- do
+        (_, out, _) <-
+          readProcessWithExitCode
+            "gpg"
+            ["--homedir", sess, "--list-secret-keys", "--with-colons", "--with-keygrip", user]
+            ""
+        either (assertFailure . T.unpack) pure (parseSignCapableKeygrip out)
+      let ops = mkGpgAgentOps productionCommandRunner (pure ()) (pure ())
+      cold <- gaoKeyinfoCached ops (Just sess) grip
+      assertEq "locked before unlock" (Right False) cold
+      signed <-
+        readProcessWithExitCode
+          "gpg"
+          (loopback sess <> ["--local-user", user, "--clearsign", "--output", "-", "--yes"])
+          "hello\n"
+      assertEq "loopback unlock" ExitSuccess (fst3 signed)
+      warm <- gaoKeyinfoCached ops (Just sess) grip
+      assertEq "passphrase cached" (Right True) warm
+      signalProcess sigKILL (read supPid)
+      supReap sup
+      gone <- waitGone 6000 agentPid
+      assertTrue "agent exits within 6s of its supervisor" gone
 
 testSigningChildrenEnv :: IO ()
 testSigningChildrenEnv =

@@ -24,6 +24,7 @@ import CLI.Progress
     atVersion,
     clearBytes,
     defaultPanelIO,
+    detachActivePanel,
     frameBytes,
     mhStatus,
     mhWait,
@@ -45,7 +46,7 @@ import Config.Types (OverlayConfig (..))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (mapConcurrently, race, wait, withAsync)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, takeMVar, tryPutMVar)
-import Control.Exception (SomeException, finally, throwIO, try)
+import Control.Exception (IOException, SomeException, finally, throwIO, try)
 import Control.Monad (forever, unless, void)
 import Data.Aeson (eitherDecodeStrict')
 import Data.Aeson.Types (parseMaybe)
@@ -57,6 +58,7 @@ import Data.Maybe (isJust, isNothing)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
+import GHC.IO.Exception (IOErrorType (..), IOException (..))
 import GHC.Stack (callStack)
 import Logging.Bootstrap
   ( fmtMessageColored,
@@ -299,6 +301,9 @@ unitTests =
       testCase "Host shows the cursor when worker cleanup fails (multi)" (testHostRestoresCursor runMulti),
       testCase "Host shows the cursor when worker cleanup fails (step)" (testHostRestoresCursor runStep),
       testCase "Host shows the cursor after a draw failure" testCursorAfterDrawFailure,
+      testCase "A write to a gone terminal detaches the panel (multi)" (testTerminalGoneDetaches runMulti),
+      testCase "A write to a gone terminal detaches the panel (step)" (testTerminalGoneDetaches runStep),
+      testCase "A detached panel writes nothing, not even at teardown" testDetachStopsWrites,
       testCase "Pause shows the cursor and resume hides it again" testPauseShowsCursor,
       testCase "Completion while drawing preserves package updates" testDrawOverlap,
       testCase "Sequential preflight counts successful work only" testSequentialCompletion,
@@ -922,6 +927,60 @@ testCursorAfterDrawFailure = do
   -- A failing show is ignored and the body result still comes back.
   r2 <- assertFinishesWithin "show failure ignored" $ withMultiProgressIO clearBombIO cfg "Checking" 1 (\_ -> pure (7 :: Int))
   assertEq "body result survives a failing show" 7 r2
+
+-- | What a write to a hung-up terminal raises: EIO.
+terminalGoneError :: IOException
+terminalGoneError = IOError Nothing HardwareFault "hPutBuf" "Input/output error" (Just 5) Nothing
+
+testTerminalGoneDetaches :: (PanelIO -> ProgressConfig -> IO Int -> IO Int) -> IO ()
+testTerminalGoneDetaches run = do
+  cfg <- mkEnabledProgressConfig
+  attempted <- newEmptyMVar
+  writes <- newIORef (0 :: Int)
+  let io =
+        defaultPanelIO
+          { pioTerminalSize = pure Nothing,
+            pioDrawFrame = \_ _ _ -> do
+              modifyIORef' writes (+ 1)
+              void (tryPutMVar attempted ())
+              throwIO terminalGoneError,
+            pioClearLines = \_ _ -> modifyIORef' writes (+ 1) >> throwIO terminalGoneError,
+            pioDelay = \_ -> threadDelay 1000
+          }
+  r <-
+    assertFinishesWithin "gone terminal teardown" $
+      run io cfg (takeMVar attempted >> threadDelay 20_000 >> pure 42)
+  assertEq "body result survives" 42 r
+  assertEq "only the failed write reached the writer" 1 =<< readIORef writes
+  assertTrue "panel detached" =<< readIORef (pcDetached cfg)
+
+testDetachStopsWrites :: IO ()
+testDetachStopsWrites = do
+  cfg <- mkEnabledProgressConfig
+  drawn <- newEmptyMVar
+  writes <- newIORef (0 :: Int)
+  let io =
+        defaultPanelIO
+          { pioTerminalSize = pure Nothing,
+            pioDrawFrame = \_ _ _ -> do
+              modifyIORef' writes (+ 1)
+              void (tryPutMVar drawn ())
+              pure 1,
+            pioClearLines = \_ _ -> modifyIORef' writes (+ 1),
+            pioDelay = \_ -> threadDelay 1000
+          }
+  before <-
+    assertFinishesWithin "detach" $
+      withMultiProgressIO io cfg "Checking" 1 $ \_ -> do
+        takeMVar drawn
+        detachActivePanel cfg
+        n <- readIORef writes
+        threadDelay 20_000
+        pure n
+  assertTrue "the panel drew before the detach" (before >= 1)
+  assertEq "no frame, clear, or cursor-show after the detach" before =<< readIORef writes
+  withStepProgressIO io cfg 1 (\_ -> threadDelay 20_000)
+  assertEq "a later panel writes nothing either" before =<< readIORef writes
 
 testPauseShowsCursor :: IO ()
 testPauseShowsCursor = do

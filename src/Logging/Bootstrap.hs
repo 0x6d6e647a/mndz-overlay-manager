@@ -11,6 +11,8 @@ module Logging.Bootstrap
     verbosityToSeverity,
     fmtMessageColored,
     showSeverityColored,
+    dropFailedWrites,
+    hPutLineQuiet,
   )
 where
 
@@ -29,6 +31,8 @@ import Colog
   )
 import Colog qualified as C
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar)
+import Control.Exception (IOException, try)
+import Control.Monad (void)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -39,6 +43,7 @@ import System.Console.ANSI
     SGR (..),
     setSGRCode,
   )
+import System.IO (Handle, hFlush, hPutStrLn)
 
 -- | Hold state for deferring log emission while activity panels are active.
 data LogHold = LogHold
@@ -103,4 +108,13 @@ mkLogger verbosity color hold =
         then modifyMVar_ (lhQueue hold) (\q -> pure (msg : q))
         else unLogAction sink msg
   where
-    sink = cmap (fmtMessageColored color) logTextStderr
+    sink = dropFailedWrites (cmap (fmtMessageColored color) logTextStderr)
+
+-- | Drop a message whose write fails (for example to a terminal that hung
+-- up), so the failure never reaches the thread that logged it.
+dropFailedWrites :: LogAction IO a -> LogAction IO a
+dropFailedWrites (LogAction emit) = LogAction (void . try @IOException . emit)
+
+-- | Write one line to a handle and flush it. A failed write drops the line.
+hPutLineQuiet :: Handle -> String -> IO ()
+hPutLineQuiet h line = void (try @IOException (hPutStrLn h line >> hFlush h))

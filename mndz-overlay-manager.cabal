@@ -183,6 +183,7 @@ library
         Build.GitRev
       , Paths_mndz_overlay_manager
       , Portage.MakeOpts
+      , Process.Hangup
       , Smoke.Prefix.Embed
       , Smoke.Runtime
       , Update.Adequacy
@@ -327,6 +328,7 @@ test-suite mndz-overlay-manager-test
         Test.Gastown
         Test.Gate
         Test.GatedPublish
+        Test.Hangup
         Test.Held
         Test.Git
         Test.GitVendor

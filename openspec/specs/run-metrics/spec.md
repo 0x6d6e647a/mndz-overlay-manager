@@ -385,6 +385,11 @@ When the command finishes, including early exits and handled interrupts, the pro
 - **WHEN** `update` exits with status `1` because a package target is unknown
 - **THEN** `run_end` records outcome `early-exit`, exit status `1`, and the phase it stopped in
 
+#### Scenario: Closed terminal is recorded as an interrupt
+
+- **WHEN** the terminal running `update` closes while packages are being applied
+- **THEN** `run_end` records outcome `interrupted` and exit status `130`
+
 ### Requirement: Comparison counters
 
 The `run_end` counters SHALL include check-cache hits and misses, GitHub API calls and the last observed rate-limit remaining, whether the materialize image was built, reused, not needed, or failed, package counts (selected, needing work, applied, skipped, failed), and total bytes of packed assets. The image counter SHALL record failed when units needed the final image and it was not ensured, either because ensure failed or because an image provider left changes in the overlay.

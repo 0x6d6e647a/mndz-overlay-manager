@@ -311,12 +311,11 @@ sshOk =
             else Nothing,
       saoSetEnv = \_ _ -> pure (),
       saoUnsetEnv = \_ -> pure (),
-      saoRunAgent = pure (Left "should not start"),
+      saoStartAgent = pure (Left "should not start"),
       saoSshAdd = \_ -> pure (Left "should not add"),
       saoFingerprint = \_ -> pure (Right "SHA256:configured"),
       saoListTokens = pure (Right ["SHA256:configured"]),
       saoKillAgent = \_ -> pure (),
-      saoStartSupervisor = \_ -> pure (Left "should not supervise"),
       saoOperatorHome = pure "/home/test",
       saoFileExists = \_ -> pure True
     }
@@ -571,7 +570,9 @@ baseSpine overlay assets dist gitOps releaseOps jobs preflight = do
         usdHeldRoot = overlay </> ".." </> "held",
         usdGitRunner = productionCommandRunner,
         usdPrepareSigning = \_ _ _ _ -> pure (Right ()),
-        usdReleaseSigning = pure ()
+        usdReleaseSigning = pure (),
+        usdHangupLog = Nothing,
+        usdOnHangup = pure ()
       }
 
 outcomeKey :: ApplyOutcome -> PackageKey
@@ -1686,7 +1687,7 @@ testOfferMismatchSkipsAdd =
                   { saoSshAdd = \_ -> do
                       atomicModifyIORef' nAdd (\n -> (n + 1, ()))
                       pure (Right ()),
-                    saoRunAgent = do
+                    saoStartAgent = do
                       atomicModifyIORef' nAgent (\n -> (n + 1, ()))
                       pure (Left "should not start"),
                     saoFingerprint = \path ->
@@ -2866,7 +2867,9 @@ sessionOps warmed events =
           gaoKillSessionAgent = \_ -> pure (),
           gaoStartSupervisor = \_ -> logEv "supervisor" >> pure (Right noopSupervisor),
           gaoReapSupervisor = \_ -> pure (),
-          gaoRemoveSessionHome = removeDirectoryIfPresent
+          gaoRemoveSessionHome = removeDirectoryIfPresent,
+          gaoAlertLoop = \_ _ -> pure (),
+          gaoAlertInterval = 0
         }
 
 removeDirectoryIfPresent :: FilePath -> IO ()

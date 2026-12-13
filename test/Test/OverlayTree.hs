@@ -175,6 +175,8 @@ nonEbuildAllowlist =
     "src/Metrics/Sampler.hs",
     "src/Metrics/Startup.hs",
     "src/Overlay/Validation.hs",
+    -- Reads /proc/self/status for the SIGHUP disposition; no overlay files.
+    "src/Process/Hangup.hs",
     "src/Smoke/Container.hs",
     "src/Smoke/Image.hs",
     -- Embeds data/prefix at compile time.

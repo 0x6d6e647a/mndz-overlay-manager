@@ -37,8 +37,8 @@ import Config.Types (OverlayConfig (..))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (mapConcurrently, race)
 import Control.Concurrent.MVar (MVar, newMVar)
-import Control.Exception (SomeException, throwIO, try)
-import Control.Monad (forever, join, unless, void)
+import Control.Exception (SomeException, finally, throwIO, try)
+import Control.Monad (forever, unless, void)
 import Data.Aeson (eitherDecodeStrict')
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString qualified as BS
@@ -70,13 +70,16 @@ import Overlay.Version
     prettyVersion,
   )
 import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute)
-import System.Environment (getEnvironment)
+import System.Environment (getEnvironment, getExecutablePath)
 import System.Exit (ExitCode (..), exitFailure)
 import System.FilePath (takeDirectory, (</>))
 import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (setFileMode)
+import System.Posix.Signals (sigKILL, signalProcess)
+import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode, readProcessWithExitCode)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
+import Test.Support (installStub, procStat, waitGone)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
@@ -257,12 +260,14 @@ import Update.Runtime.Ceilings
     parseRuntimeEbuildMeta,
   )
 import Update.SshAgent
-  ( SshAgentOps (..),
+  ( OwnedAgent (..),
+    SshAgentOps (..),
     SshSession (..),
     ensureSshAgent,
     guardSshIdentityOffered,
     guardSshIdentityOfferedFor,
     mkSshAgentOps,
+    parseSshReadyLine,
     prepareSshIdentity,
     resolveSshIdentity,
     spawnSshSessionSupervisorIn,
@@ -298,7 +303,10 @@ tests =
       testCase "Ssh add without the token kills the owned agent" testSshAddMissesToken,
       testCase "Ssh add failure kills the owned agent" testSshAddFailsKills,
       testCase "Ssh supervisor failure before ssh-add" testSshSupervisorFailure,
+      testCase "Ssh ready line" testSshReadyLine,
       testCase "Ssh supervisor kill records the agent pid" testSshSupervisorKill,
+      testCase "Ssh malformed ready line is a start failure" testSshSupervisorBadReady,
+      testCase "Ssh owned agent exits after its supervisor is killed" testSshRealAgentDiesWithSupervisor,
       testCase "Ssh teardown reused and owned" testSshTeardownReusedAndOwned,
       testCase "Go missing among assets tools" testGoMissingAmongAssetsTools,
       testCase "Ssh mk CommandRunner success lifecycle" testSshMkCommandRunnerSuccess,
@@ -319,12 +327,11 @@ baseSshOps =
     { saoLookupEnv = \_ -> pure Nothing,
       saoSetEnv = \_ _ -> pure (),
       saoUnsetEnv = \_ -> pure (),
-      saoRunAgent = pure (Left "should not start"),
+      saoStartAgent = pure (Left "should not start"),
       saoSshAdd = \_ -> pure (Left "should not add"),
       saoFingerprint = \_ -> pure (Right token),
       saoListTokens = pure (Right [token]),
       saoKillAgent = \_ -> pure (),
-      saoStartSupervisor = \_ -> pure (Right (pure ())),
       saoOperatorHome = pure "/home/u",
       saoFileExists = \_ -> pure True
     }
@@ -368,7 +375,7 @@ testSshReuseToken = do
   kills <- newIORef ([] :: [String])
   sets <- newIORef ([] :: [(String, String)])
   adds <- newIORef ([] :: [FilePath])
-  sups <- newIORef ([] :: [String])
+  starts <- newIORef (0 :: Int)
   let ops =
         baseSshOps
           { saoLookupEnv = \k ->
@@ -378,9 +385,9 @@ testSshReuseToken = do
               atomicModifyIORef' adds (\xs -> (xs <> [path], ()))
               pure (Right ()),
             saoKillAgent = \pid -> atomicModifyIORef' kills (\xs -> (xs <> [pid], ())),
-            saoStartSupervisor = \pid -> do
-              atomicModifyIORef' sups (\xs -> (xs <> [pid], ()))
-              pure (Right (pure ()))
+            saoStartAgent = do
+              atomicModifyIORef' starts (\n -> (n + 1, ()))
+              pure (Left "should not start")
           }
   session <- assertRight "reuse" =<< ensureSshAgent ops configuredKey
   case session of
@@ -391,7 +398,7 @@ testSshReuseToken = do
   assertEq "add not called" [] =<< readIORef adds
   assertEq "no setEnv" [] =<< readIORef sets
   assertEq "no kill" [] =<< readIORef kills
-  assertEq "no supervisor" [] =<< readIORef sups
+  assertEq "no agent started" 0 =<< readIORef starts
 
 -- | Existing socket has some other identity. Add only the configured key,
 -- and only after the owned socket is current.
@@ -418,16 +425,15 @@ assertOwnedAdd firstList = do
             saoListTokens = do
               n <- atomicModifyIORef' listRef (\i -> (i + 1, i))
               pure $ if n == 0 then firstList else Right [token],
-            saoRunAgent = pure (Right ("/tmp/owned.sock", "5150")),
+            saoStartAgent = do
+              atomicModifyIORef' order (\xs -> (xs <> ["start"], ()))
+              pure (Right (OwnedAgent "5150" "/tmp/owned.sock" (pure ()))),
             saoSshAdd = \path -> do
               sock <- Map.lookup "SSH_AUTH_SOCK" <$> readIORef envRef
               atomicModifyIORef' adds (\xs -> (xs <> [(path, sock)], ()))
               atomicModifyIORef' order (\xs -> (xs <> ["add"], ()))
               pure (Right ()),
-            saoKillAgent = \pid -> atomicModifyIORef' kills (\xs -> (xs <> [pid], ())),
-            saoStartSupervisor = \pid -> do
-              atomicModifyIORef' order (\xs -> (xs <> ["supervisor:" <> pid], ()))
-              pure (Right (pure ()))
+            saoKillAgent = \pid -> atomicModifyIORef' kills (\xs -> (xs <> [pid], ()))
           }
   session <- assertRight "owned" =<< ensureSshAgent ops configuredKey
   case session of
@@ -442,8 +448,8 @@ assertOwnedAdd firstList = do
   assertEq "existing agent stays up" [] =<< readIORef kills
   events <- readIORef order
   assertEq
-    "supervisor before ssh-add"
-    ["supervisor:5150", "add"]
+    "supervised agent before ssh-add"
+    ["start", "add"]
     events
 
 testSshKeygenFailure :: IO ()
@@ -460,9 +466,9 @@ testSshKeygenFailure = do
             saoSshAdd = \_ -> do
               atomicModifyIORef' adds (\n -> (n + 1, ()))
               pure (Right ()),
-            saoRunAgent = do
+            saoStartAgent = do
               atomicModifyIORef' starts (\n -> (n + 1, ()))
-              pure (Right ("/tmp/owned.sock", "1"))
+              pure (Right (OwnedAgent "1" "/tmp/owned.sock" (pure ())))
           }
   err <- assertLeft "keygen" =<< ensureSshAgent ops configuredKey
   assertTrue "stderr" ("invalid format" `T.isInfixOf` err)
@@ -478,12 +484,11 @@ testSshAddMissesToken = do
   let ops =
         baseSshOps
           { saoLookupEnv = \_ -> pure Nothing,
-            saoRunAgent = pure (Right ("/tmp/s", "77")),
+            saoStartAgent = pure (Right (OwnedAgent "77" "/tmp/s" (writeIORef reaped True))),
             saoSshAdd = \_ -> pure (Right ()),
             saoListTokens = pure (Right ["SHA256:other"]),
             saoKillAgent = \pid -> atomicModifyIORef' kills (\xs -> (xs <> [pid], ())),
-            saoUnsetEnv = \k -> atomicModifyIORef' unsets (\xs -> (xs <> [k], ())),
-            saoStartSupervisor = \_ -> pure (Right (writeIORef reaped True))
+            saoUnsetEnv = \k -> atomicModifyIORef' unsets (\xs -> (xs <> [k], ()))
           }
   err <- assertLeft "token missing" =<< ensureSshAgent ops configuredKey
   assertTrue "not loaded" ("not loaded" `T.isInfixOf` err)
@@ -498,7 +503,7 @@ testSshAddFailsKills = do
   let ops =
         baseSshOps
           { saoLookupEnv = \_ -> pure Nothing,
-            saoRunAgent = pure (Right ("/tmp/s", "77")),
+            saoStartAgent = pure (Right (OwnedAgent "77" "/tmp/s" (pure ()))),
             saoSshAdd = \_ -> pure (Left "no keys"),
             saoKillAgent = \pid -> atomicModifyIORef' kills (\xs -> (xs <> [pid], ())),
             saoUnsetEnv = \k -> atomicModifyIORef' unsets (\xs -> (xs <> [k], ()))
@@ -514,48 +519,154 @@ testSshSupervisorFailure :: IO ()
 testSshSupervisorFailure = do
   adds <- newIORef (0 :: Int)
   kills <- newIORef ([] :: [String])
-  unsets <- newIORef ([] :: [String])
+  sets <- newIORef ([] :: [String])
   let ops =
         baseSshOps
           { saoLookupEnv = \_ -> pure Nothing,
-            saoRunAgent = pure (Right ("/tmp/s", "88")),
+            saoStartAgent = pure (Left "SSH supervisor did not become ready"),
             saoSshAdd = \_ -> do
               atomicModifyIORef' adds (\n -> (n + 1, ()))
               pure (Right ()),
             saoKillAgent = \pid -> atomicModifyIORef' kills (\xs -> (xs <> [pid], ())),
-            saoUnsetEnv = \k -> atomicModifyIORef' unsets (\xs -> (xs <> [k], ())),
-            saoStartSupervisor = \_ -> pure (Left "SSH supervisor did not become ready")
+            saoSetEnv = \k _ -> atomicModifyIORef' sets (\xs -> (xs <> [k], ()))
           }
   err <- assertLeft "supervisor" =<< ensureSshAgent ops configuredKey
   assertTrue "names supervisor" ("supervisor" `T.isInfixOf` err)
   assertEq "no ssh-add" 0 =<< readIORef adds
-  assertEq "killed the agent it started" ["88"] =<< readIORef kills
-  assertTrue "sock unset" . ("SSH_AUTH_SOCK" `elem`) =<< readIORef unsets
+  assertEq "no pid to kill" [] =<< readIORef kills
+  assertEq "socket vars untouched" [] =<< readIORef sets
+
+testSshReadyLine :: IO ()
+testSshReadyLine = do
+  assertEq
+    "pid and socket"
+    (Right ("4242", "/run/user/1000/ssh-agent.sock"))
+    (parseSshReadyLine "ready 4242 /run/user/1000/ssh-agent.sock")
+  assertEq
+    "socket with a space"
+    (Right ("7", "/home/a b/.ssh/agent/s.x"))
+    (parseSshReadyLine "ready 7 /home/a b/.ssh/agent/s.x")
+  mapM_
+    (\bad -> void (assertLeft ("malformed: " <> bad) (parseSshReadyLine bad)))
+    ["ready", "ready 42", "ready 42 ", "ready x42 /s", "ready  /s", "ok 42 /s", ""]
+
+-- | Stub @ssh-agent@ in @bin@: run @body@, then exec what follows @--@, as
+-- the real agent's parent execs the supervisor.
+sshAgentStub :: FilePath -> [String] -> IO ()
+sshAgentStub bin body =
+  installStub bin "ssh-agent" $
+    body
+      <> [ "while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done",
+           "shift",
+           "exec \"$@\""
+         ]
+
+stubEnv :: FilePath -> FilePath -> IO [(String, String)]
+stubEnv tmp bin = do
+  env0 <- getEnvironment
+  -- A private tix path so this child does not rewrite the suite's .tix.
+  pure $
+    ("HPCTIXFILE", tmp </> "child.tix")
+      : ("PATH", bin <> ":" <> fromMaybe "" (lookup "PATH" env0))
+      : filter (\(k, _) -> k /= "PATH" && k /= "HPCTIXFILE") env0
 
 testSshSupervisorKill :: IO ()
 testSshSupervisorKill =
   withSystemTempDirectory "mndz-ssh-sup-" $ \tmp -> do
     let bin = tmp </> "bin"
         record = tmp </> "kill-args"
+        agentRecord = tmp </> "ssh-agent-args"
         pid = "424242"
+        sock = tmp </> "agent sock"
     createDirectoryIfMissing True bin
-    writeFile (bin </> "kill") $
-      unlines
-        [ "#!/bin/sh",
-          "printf '%s\\n' \"$*\" > " <> show record
-        ]
-    setFileMode (bin </> "kill") 0o755
-    env0 <- getEnvironment
-    -- A private tix path so this child does not rewrite the suite's .tix.
-    let tixPath = tmp </> "child.tix"
-        env1 =
-          ("HPCTIXFILE", tixPath)
-            : ("PATH", bin <> ":" <> fromMaybe "" (lookup "PATH" env0))
-            : filter (\(k, _) -> k /= "PATH" && k /= "HPCTIXFILE") env0
-    started <- spawnSshSessionSupervisorIn env1 pid
-    join (assertRight "supervisor started" started)
+    installStub bin "kill" ["printf '%s\\n' \"$*\" > " <> show record]
+    sshAgentStub
+      bin
+      [ "printf '%s\\n' \"$*\" > " <> show agentRecord,
+        "SSH_AGENT_PID=" <> pid <> "; export SSH_AGENT_PID",
+        "SSH_AUTH_SOCK=" <> show sock <> "; export SSH_AUTH_SOCK"
+      ]
+    env1 <- stubEnv tmp bin
+    agent <- assertRight "supervisor started" =<< spawnSshSessionSupervisorIn env1
+    assertEq "ready pid" pid (oaPid agent)
+    assertEq "ready socket" sock (oaSock agent)
+    exe <- getExecutablePath
+    agentArgs <- readFile agentRecord
+    assertEq "agent wraps the supervisor" ("-- " <> exe <> "\n") agentArgs
+    oaReap agent
     body <- readFile record
     assertTrue "kill saw the agent pid" (pid `isInfixOf` body)
+
+testSshSupervisorBadReady :: IO ()
+testSshSupervisorBadReady =
+  withSystemTempDirectory "mndz-ssh-sup-bad-" $ \tmp -> do
+    let bin = tmp </> "bin"
+    createDirectoryIfMissing True bin
+    installStub bin "ssh-agent" ["echo 'ready not-a-pid /tmp/s'", "exec sleep 30"]
+    env1 <- stubEnv tmp bin
+    bad <- spawnSshSessionSupervisorIn env1
+    errBad <- case bad of
+      Left e -> pure e
+      Right agent -> oaReap agent >> assertFailure "malformed ready line started"
+    assertTrue "names the line" ("not-a-pid" `T.isInfixOf` errBad)
+    -- No agent variables: the real supervisor refuses before ready.
+    sshAgentStub bin ["unset SSH_AGENT_PID SSH_AUTH_SOCK"]
+    missing <- spawnSshSessionSupervisorIn env1
+    errMissing <- case missing of
+      Left e -> pure e
+      Right agent -> oaReap agent >> assertFailure "supervisor without an agent started"
+    assertTrue "exited before ready" ("exited before ready" `T.isInfixOf` errMissing)
+
+testSshRealAgentDiesWithSupervisor :: IO ()
+testSshRealAgentDiesWithSupervisor =
+  -- A short prefix: the agent socket lands under $HOME/.ssh/agent here, and
+  -- AF_UNIX paths are limited to 108 bytes.
+  withSystemTempDirectory "ssr" $ \tmp -> do
+    let bin = tmp </> "bin"
+        key = tmp </> "id_test"
+        pass = "correct horse battery"
+    createDirectoryIfMissing True bin
+    (genCode, _, genErr) <-
+      readProcessWithExitCode
+        "ssh-keygen"
+        ["-q", "-t", "ed25519", "-N", pass, "-C", "session-agent-test", "-f", key]
+        ""
+    assertEq ("ssh-keygen: " <> genErr) ExitSuccess genCode
+    installStub bin "askpass" ["echo " <> show pass]
+    env0 <- getEnvironment
+    let base =
+          ("HOME", tmp)
+            : filter (\(k, _) -> k `notElem` ["HOME", "SSH_AUTH_SOCK", "SSH_AGENT_PID"]) env0
+        env1 = ("HPCTIXFILE", tmp </> "child.tix") : filter (\(k, _) -> k /= "HPCTIXFILE") base
+    agent <- assertRight "owned agent started" =<< spawnSshSessionSupervisorIn env1
+    let pid = oaPid agent
+        clientEnv = ("SSH_AUTH_SOCK", oaSock agent) : base
+        sshAdd args extra =
+          readCreateProcessWithExitCode
+            (proc "ssh-add" args) {env = Just (extra <> clientEnv)}
+            ""
+    flip finally (oaReap agent >> void (try @SomeException (readProcessWithExitCode "kill" [pid] ""))) $ do
+      agentStat <- procStat pid
+      supPid <- case agentStat of
+        Just (_state : ppid : _) -> pure ppid
+        _ -> assertFailure "agent stat unreadable"
+      supStat <- procStat supPid
+      selfStat <- procStat "self"
+      let sessionOf = fmap (!! 3)
+      assertEq "supervisor leads its own session" (Just supPid) (sessionOf supStat)
+      assertTrue "supervisor is not in the test session" (sessionOf supStat /= sessionOf selfStat)
+      (addCode, _, addErr) <-
+        sshAdd [key] [("SSH_ASKPASS", bin </> "askpass"), ("SSH_ASKPASS_REQUIRE", "force")]
+      assertEq ("ssh-add: " <> addErr) ExitSuccess addCode
+      (listCode, listed, _) <- sshAdd ["-l"] []
+      assertEq "ssh-add -l" ExitSuccess listCode
+      assertTrue "agent holds the key" ("session-agent-test" `isInfixOf` listed)
+      signalProcess sigKILL (read supPid)
+      oaReap agent
+      -- A client connection wakes the agent, which then sees its parent gone.
+      void (sshAdd ["-l"] [])
+      gone <- waitGone 1000 pid
+      assertTrue "agent exits within 1s of its supervisor" gone
 
 testSshTeardownReusedAndOwned :: IO ()
 testSshTeardownReusedAndOwned = do
@@ -615,10 +726,8 @@ execCmd req = case prMode req of
   ExecCmd cmd args -> Just (cmd, args)
   ShellCmd _ -> Nothing
 
-agentEnvOut :: String
-agentEnvOut =
-  "SSH_AUTH_SOCK=/tmp/mk-agent.sock; export SSH_AUTH_SOCK;\n"
-    <> "SSH_AGENT_PID=4242; export SSH_AGENT_PID;\n"
+mkAgent :: OwnedAgent
+mkAgent = OwnedAgent "4242" "/tmp/mk-agent.sock" (pure ())
 
 keygenOut :: String
 keygenOut = "256 SHA256:abc filecomment (ED25519)\n"
@@ -642,7 +751,6 @@ testSshMkCommandRunnerSuccess = do
         Just ("ssh-keygen", args)
           | matchesKeygen args ->
               pure (okResult keygenOut)
-        Just ("ssh-agent", ["-s"]) -> pure (okResult agentEnvOut)
         Just ("ssh-add", args)
           | matchesList args ->
               pure (okResult listOut)
@@ -658,7 +766,7 @@ testSshMkCommandRunnerSuccess = do
             saoSshAdd = \path -> do
               atomicModifyIORef' addRef (\xs -> (xs <> [path], ()))
               pure (Right ()),
-            saoStartSupervisor = \_ -> pure (Right (pure ()))
+            saoStartAgent = pure (Right mkAgent)
           }
   session <- assertRight "mk fresh success" =<< ensureSshAgent ops configuredKey
   case session of
@@ -707,36 +815,19 @@ testSshMkCommandRunnerSuccess = do
 
 testSshMkCommandRunnerFailures :: IO ()
 testSshMkCommandRunnerFailures = do
-  let failAgentRun req = case execCmd req of
+  let startFailRun req = case execCmd req of
         Just ("ssh-keygen", args)
           | matchesKeygen args ->
               pure (okResult keygenOut)
-        Just ("ssh-agent", ["-s"]) -> pure (failResult 1 "no ssh-agent binary")
         _ -> pure (failResult 1 "should not run")
       opsAgentFail =
-        (mkSshAgentOps failAgentRun)
+        (mkSshAgentOps startFailRun)
           { saoLookupEnv = \_ -> pure Nothing,
             saoSshAdd = \_ -> pure (Left "should not add"),
-            saoStartSupervisor = \_ -> pure (Right (pure ()))
+            saoStartAgent = pure (Left "SSH supervisor sent \"junk\"")
           }
-  errAgent <- assertLeft "run agent fail" =<< ensureSshAgent opsAgentFail configuredKey
-  assertTrue "ssh-agent failed" ("ssh-agent failed" `T.isInfixOf` errAgent)
-  assertTrue "stderr" ("no ssh-agent binary" `T.isInfixOf` errAgent)
-
-  let badEnvRun req = case execCmd req of
-        Just ("ssh-keygen", args)
-          | matchesKeygen args ->
-              pure (okResult keygenOut)
-        Just ("ssh-agent", ["-s"]) -> pure (okResult "not an env dump\n")
-        _ -> pure (failResult 1 "should not run")
-      opsBadEnv =
-        (mkSshAgentOps badEnvRun)
-          { saoLookupEnv = \_ -> pure Nothing,
-            saoSshAdd = \_ -> pure (Left "should not add"),
-            saoStartSupervisor = \_ -> pure (Right (pure ()))
-          }
-  errParse <- assertLeft "parse agent env" =<< ensureSshAgent opsBadEnv configuredKey
-  assertTrue "parse err" ("could not parse ssh-agent" `T.isInfixOf` errParse)
+  errAgent <- assertLeft "start agent fail" =<< ensureSshAgent opsAgentFail configuredKey
+  assertTrue "start error" ("SSH supervisor sent" `T.isInfixOf` errAgent)
 
   let listFailRun req = case execCmd req of
         Just ("ssh-keygen", args)
@@ -745,24 +836,22 @@ testSshMkCommandRunnerFailures = do
         Just ("ssh-add", args)
           | matchesList args ->
               pure (failResult 2 "Cannot connect to agent")
-        Just ("ssh-agent", ["-s"]) -> pure (failResult 127 "ssh-agent: not found")
         _ -> pure (failResult 1 ("unexpected: " <> show (prMode req)))
       opsListFail =
         (mkSshAgentOps listFailRun)
           { saoLookupEnv = \k ->
               pure $ if k == "SSH_AUTH_SOCK" then Just "/tmp/stale" else Nothing,
             saoSshAdd = \_ -> pure (Left "should not add"),
-            saoStartSupervisor = \_ -> pure (Right (pure ()))
+            saoStartAgent = pure (Left "SSH supervisor failed to start: ssh-agent: not found")
           }
   errList <- assertLeft "list then agent fail" =<< ensureSshAgent opsListFail configuredKey
-  assertTrue "agent after list fail" ("ssh-agent failed" `T.isInfixOf` errList)
+  assertTrue "agent after list fail" ("ssh-agent: not found" `T.isInfixOf` errList)
 
   killRef <- newIORef ([] :: [String])
   let killEdgeRun req = case execCmd req of
         Just ("ssh-keygen", args)
           | matchesKeygen args ->
               pure (okResult keygenOut)
-        Just ("ssh-agent", ["-s"]) -> pure (okResult agentEnvOut)
         Just ("kill", [pid]) -> do
           atomicModifyIORef' killRef (\xs -> (xs <> [pid], ()))
           pure (okResult "")
@@ -773,7 +862,7 @@ testSshMkCommandRunnerFailures = do
             saoSetEnv = \_ _ -> pure (),
             saoUnsetEnv = \_ -> pure (),
             saoSshAdd = \_ -> pure (Left "no keys on host"),
-            saoStartSupervisor = \_ -> pure (Right (pure ()))
+            saoStartAgent = pure (Right mkAgent)
           }
   errAdd <- assertLeft "add fail kills" =<< ensureSshAgent opsKill configuredKey
   assertEq "add error" "no keys on host" errAdd
@@ -783,7 +872,6 @@ testSshMkCommandRunnerFailures = do
         Just ("ssh-keygen", args)
           | matchesKeygen args ->
               pure (okResult keygenOut)
-        Just ("ssh-agent", ["-s"]) -> pure (okResult agentEnvOut)
         Just ("ssh-add", args)
           | matchesList args ->
               pure (failResult 1 "")
@@ -795,7 +883,7 @@ testSshMkCommandRunnerFailures = do
             saoSetEnv = \_ _ -> pure (),
             saoUnsetEnv = \_ -> pure (),
             saoSshAdd = \_ -> pure (Right ()),
-            saoStartSupervisor = \_ -> pure (Right (pure ()))
+            saoStartAgent = pure (Right mkAgent)
           }
   errEmpty <- assertLeft "still empty" =<< ensureSshAgent opsEmpty configuredKey
   assertTrue "not loaded" ("not loaded" `T.isInfixOf` errEmpty)

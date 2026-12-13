@@ -53,9 +53,10 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Logging.Bootstrap (hPutLineQuiet)
 import Metrics.Core (captureSpanContext)
 import Overlay.Version (renderPV, renderPVNoRev)
-import System.IO (hPutStrLn, stderr)
+import System.IO (stderr)
 import Update.Apply.Env (ApplyEnv (..), EbuildRunner, HoldRequest (..), ManifestRun, PublishControl (..), atUnitVersion, mkEbuildRunner, newPublishControl, productionEbuildRunner)
 import Update.Apply.GitMv
   ( PendingGitMvCommit,
@@ -332,7 +333,7 @@ holdInterrupted env = do
   inFlight <- Map.toList <$> readIORef (aeInFlight env)
   for_ inFlight $ \(key, hold) -> do
     r <- try @SomeException hold
-    hPutStrLn stderr $
+    hPutLineQuiet stderr $
       T.unpack (packageKeyText key) <> ": " <> case r of
         Right (ApplyHardFail _ msg _ _) -> T.unpack msg
         Right _ -> "interrupted"

@@ -24,6 +24,7 @@ import Test.Git qualified as Git
 import Test.GitHubResilience qualified as GitHubResilience
 import Test.GitVendor qualified as GitVendor
 import Test.Gpg qualified as Gpg
+import Test.Hangup qualified as Hangup
 import Test.Held qualified as Held
 import Test.Lanes qualified as Lanes
 import Test.LanguageData qualified as LanguageData
@@ -90,7 +91,8 @@ main = do
   tookSsh <- takeSshSessionSupervisor
   probed <- Gpg.takeGpgTtyProbe
   priorityProbed <- Priority.takePriorityProbe
-  unless (tookGpg || tookSsh || probed || priorityProbed) $ do
+  hangupProbed <- Hangup.takeHangupProbe
+  unless (tookGpg || tookSsh || probed || priorityProbed || hangupProbed) $ do
     Git.clearGitLocalEnv
     -- One short temp root per test process, set before any test runs. Run
     -- roots, fixtures, and agent sockets land here instead of the real
@@ -129,6 +131,7 @@ main = do
                   Gastown.tests,
                   Ssh.tests,
                   Gpg.tests,
+                  Hangup.tests,
                   Git.tests,
                   GitHubResilience.unitTests,
                   CLI.tests,

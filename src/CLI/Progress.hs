@@ -19,6 +19,7 @@ module CLI.Progress
     runProgressStep,
     pauseActivePanel,
     resumeActivePanel,
+    detachActivePanel,
     -- Test seam (production entry points wrap defaultPanelIO)
     PanelIO (..),
     defaultPanelIO,
@@ -48,7 +49,7 @@ import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, cancel, race, waitCatch, withAsync)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, tryPutMVar, tryTakeMVar, withMVar)
-import Control.Exception (SomeException, finally, onException, try)
+import Control.Exception (IOException, SomeException, finally, onException, try)
 import Control.Monad (unless, void, when)
 import Data.Aeson ((.=))
 import Data.ByteString qualified as BS
@@ -65,6 +66,7 @@ import Foreign.C.Types (CInt (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (peek)
+import GHC.IO.Exception (IOErrorType (..), IOException (..))
 import Layoutz
   ( Color (..),
     Element (renderElement),
@@ -97,13 +99,17 @@ data ProgressConfig = ProgressConfig
     -- | Run metrics recorder ('noopMetrics' unless this run records).
     pcMetrics :: Metrics,
     -- | Open @prompt@ span while the panel is paused for a prompt.
-    pcPromptSpan :: IORef (Maybe SpanId)
+    pcPromptSpan :: IORef (Maybe SpanId),
+    -- | Set once the terminal is gone: panels write nothing from then on.
+    pcDetached :: IORef Bool
   }
 
 -- | Pause/resume an active activity panel so interactive prompts can own the TTY.
 data PanelController = PanelController
   { panelPause :: IO (),
-    panelResume :: IO ()
+    panelResume :: IO (),
+    -- | Wait until no frame is being written.
+    panelSettle :: IO ()
   }
 
 -- | Handle for multi-progress package rows.
@@ -193,6 +199,7 @@ mkProgressConfig ::
 mkProgressConfig enabled color hold logger = do
   panelCtrl <- newIORef Nothing
   promptSpan <- newIORef Nothing
+  detached <- newIORef False
   pure
     ProgressConfig
       { pcEnabled = enabled,
@@ -202,7 +209,8 @@ mkProgressConfig enabled color hold logger = do
         pcHandle = stderr,
         pcPanelCtrl = panelCtrl,
         pcMetrics = noopMetrics,
-        pcPromptSpan = promptSpan
+        pcPromptSpan = promptSpan,
+        pcDetached = detached
       }
 
 -- | Clear and pause the active activity panel (if any).
@@ -228,6 +236,16 @@ resumeActivePanel cfg = do
   for_ mCtrl panelResume
   open <- atomicModifyIORef' (pcPromptSpan cfg) (Nothing,)
   for_ open $ \sid -> mSpanEnd (pcMetrics cfg) sid OutcomeOk []
+
+-- | Stop activity panels for good after the terminal hangs up. From now on
+-- no panel writes a frame or a control sequence, not even the cursor-show at
+-- teardown. Returns once a frame being written has finished. Messages held
+-- while a panel was live are still flushed at teardown.
+detachActivePanel :: ProgressConfig -> IO ()
+detachActivePanel cfg = do
+  writeIORef (pcDetached cfg) True
+  mCtrl <- readIORef (pcPanelCtrl cfg)
+  for_ mCtrl panelSettle
 
 ------------------------------------------------------------------------
 -- Injectable panel IO (test seam)
@@ -274,6 +292,30 @@ stderrSize =
       if ok == 0
         then pure Nothing
         else Just <$> ((TerminalSize . fromIntegral <$> peek rows) <*> (fromIntegral <$> peek cols))
+
+-- | Panel IO that writes nothing once @detached@ is set. A write that fails
+-- because the terminal is gone (EIO after a hangup, or EPIPE) sets it. Other
+-- failures propagate as before, so teardown still tries to show the cursor.
+detachable :: IORef Bool -> PanelIO -> PanelIO
+detachable detached pio =
+  pio
+    { pioDrawFrame = \h previous frame -> guarded 0 (pioDrawFrame pio h previous frame),
+      pioClearLines = \h n -> guarded () (pioClearLines pio h n)
+    }
+  where
+    guarded :: a -> IO a -> IO a
+    guarded skipped write = do
+      gone <- readIORef detached
+      if gone
+        then pure skipped
+        else do
+          written <- try @IOException write
+          case written of
+            Right v -> pure v
+            Left e
+              | terminalGone e -> writeIORef detached True >> pure skipped
+              | otherwise -> ioError e
+    terminalGone e = ioe_type e `elem` [HardwareFault, ResourceVanished]
 
 -- | Grace period for cooperative panel stop before cancel (300ms).
 panelStopGraceMicros :: Int
@@ -371,9 +413,10 @@ withMultiProgressRaw ::
   IO () ->
   (MultiHandle key -> IO a) ->
   IO a
-withMultiProgressRaw pio cfg displayKey label total afterClear action
+withMultiProgressRaw pio0 cfg displayKey label total afterClear action
   | not (pcEnabled cfg) || total <= 0 = action noopMultiHandle
   | otherwise = do
+      let pio = detachable (pcDetached cfg) pio0
       beginLogHold (pcLogHold cfg)
       stateRef <-
         newIORef
@@ -394,7 +437,8 @@ withMultiProgressRaw pio cfg displayKey label total afterClear action
           ctrl =
             PanelController
               { panelPause = pausePanel pio drawLock pausedRef footprintRef h,
-                panelResume = resumePanel drawLock pausedRef
+                panelResume = resumePanel drawLock pausedRef,
+                panelSettle = withDrawLock drawLock (pure ())
               }
       writeIORef (pcPanelCtrl cfg) (Just ctrl)
       withAsync
@@ -831,9 +875,10 @@ withStepProgressRaw ::
   Int ->
   (StepHandle -> IO a) ->
   IO a
-withStepProgressRaw pio cfg total action
+withStepProgressRaw pio0 cfg total action
   | not (pcEnabled cfg) || total <= 0 = action noopStepHandle
   | otherwise = do
+      let pio = detachable (pcDetached cfg) pio0
       beginLogHold (pcLogHold cfg)
       stateRef <-
         newIORef
@@ -861,7 +906,8 @@ withStepProgressRaw pio cfg total action
           ctrl =
             PanelController
               { panelPause = pausePanel pio drawLock pausedRef footprintRef h,
-                panelResume = resumePanel drawLock pausedRef
+                panelResume = resumePanel drawLock pausedRef,
+                panelSettle = withDrawLock drawLock (pure ())
               }
       writeIORef (pcPanelCtrl cfg) (Just ctrl)
       withAsync

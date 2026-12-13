@@ -444,7 +444,9 @@ fakeGpgOps =
       gaoKillSessionAgent = \_ -> pure (),
       gaoStartSupervisor = \_ -> pure (Right noopSupervisor),
       gaoReapSupervisor = \_ -> pure (),
-      gaoRemoveSessionHome = \_ -> pure ()
+      gaoRemoveSessionHome = \_ -> pure (),
+      gaoAlertLoop = \_ _ -> pure (),
+      gaoAlertInterval = 0
     }
 
 testGitAddCommitGpgNotReady :: IO ()

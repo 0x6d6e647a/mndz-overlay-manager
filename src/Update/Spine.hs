@@ -5,6 +5,8 @@ module Update.Spine
   ( UpdateSpineDeps (..),
     UpdateSpineResult (..),
     runUpdatePhases,
+    termAsInterrupt,
+    statusIgnoresHangup,
   )
 where
 
@@ -19,12 +21,12 @@ import CLI.Progress
 import Colog (logError, logWarning, usingLoggerT)
 import Control.Concurrent (myThreadId, throwTo)
 import Control.Concurrent.MVar (newMVar)
-import Control.Exception (AsyncException (..), bracket)
+import Control.Exception (AsyncException (..), IOException, bracket, try)
 import Control.Monad (unless, void, when)
 import Data.Aeson (Value (..))
 import Data.Containers.ListUtils (nubOrd)
 import Data.Foldable (for_)
-import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Set qualified as Set
@@ -33,10 +35,11 @@ import Data.Text qualified as T
 import Metrics.Core (Metrics (..), setCount)
 import Overlay.Types (Ebuild)
 import Overlay.Version (renderPVNoRev)
+import Process.Hangup (redirectAfterHangup, sighupIgnored, statusIgnoresHangup)
 import Process.Priority (EffectivePriority)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
-import System.Posix.Signals (Handler (..), installHandler, sigTERM)
+import System.Posix.Signals (Handler (..), installHandler, sigHUP, sigTERM)
 import Update.Apply
   ( ApplyEnv (..),
     EbuildRunner,
@@ -243,7 +246,13 @@ data UpdateSpineDeps = UpdateSpineDeps
       Maybe FilePath ->
       IO (Either Text ()),
     -- | Kill the session agent before a successful run root is removed.
-    usdReleaseSigning :: IO ()
+    usdReleaseSigning :: IO (),
+    -- | Where output goes after a terminal hangup during mutate:
+    -- @hangup.log@ in the metrics run directory, or 'Nothing' to discard it.
+    usdHangupLog :: Maybe FilePath,
+    -- | Runs first on a terminal hangup, before output is redirected (the
+    -- activity panel stops drawing).
+    usdOnHangup :: IO ()
   }
 
 data UpdateSpineResult = UpdateSpineResult
@@ -728,7 +737,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                               _ -> False
                           )
                           planResults'
-                      runMutate target = termAsInterrupt $ do
+                      runMutate target = termAsInterrupt (usdHangupLog deps) (usdOnHangup deps) $ do
                         assetsLock <- newMVar ()
                         overlayLock <- newMVar ()
                         tempRun <- openRunRootWith (usdRunId deps)
@@ -1054,13 +1063,37 @@ syncPreflight deps overlayRoot target mAssetsRoot = do
 
 -- | While mutating, SIGTERM interrupts this thread like Ctrl-C, so units in
 -- flight are held before the program exits.
-termAsInterrupt :: IO a -> IO a
-termAsInterrupt act = do
+--
+-- A terminal hangup (SIGHUP) does the same, unless SIGHUP is already ignored,
+-- as it is under @nohup@. The first hangup runs @onHangup@, points standard
+-- output and error at @hangupLog@ (or @\/dev\/null@) and standard input at
+-- @\/dev\/null@, then interrupts this thread. Cleanup output, including that
+-- of child processes started later, lands in the log. Later hangups do
+-- nothing, here and, once one has fired, for the rest of the process.
+termAsInterrupt :: Maybe FilePath -> IO () -> IO a -> IO a
+termAsInterrupt hangupLog onHangup act = do
   tid <- myThreadId
-  bracket
-    (installHandler sigTERM (Catch (throwTo tid UserInterrupt)) Nothing)
-    (\old -> installHandler sigTERM old Nothing)
-    (const act)
+  hupIgnored <- sighupIgnored
+  fired <- newIORef False
+  let hangup = do
+        first <- atomicModifyIORef' fired (\f -> (True, not f))
+        when first $ do
+          void (try @IOException onHangup)
+          redirectAfterHangup hangupLog
+          throwTo tid UserInterrupt
+      install = do
+        oldTerm <- installHandler sigTERM (Catch (throwTo tid UserInterrupt)) Nothing
+        oldHup <-
+          if hupIgnored
+            then pure Nothing
+            else Just <$> installHandler sigHUP (Catch hangup) Nothing
+        pure (oldTerm, oldHup)
+      restore (oldTerm, oldHup) = do
+        void (installHandler sigTERM oldTerm Nothing)
+        for_ oldHup $ \old -> do
+          hungUp <- readIORef fired
+          void (installHandler sigHUP (if hungUp then Ignore else old) Nothing)
+  bracket install restore (const act)
 
 -- | Promote classify hard-fails into plan results so mutate skips them.
 mergeClassifyHardFails ::

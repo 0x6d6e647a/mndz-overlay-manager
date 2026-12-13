@@ -27,11 +27,13 @@ module Update.GpgAgent
     takeGpgSessionSupervisor,
     spawnGpgSessionSupervisor,
     spawnGpgSessionSupervisorIn,
+    passphraseAlertLoopIn,
   )
 where
 
+import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (race)
+import Control.Concurrent.Async (race, withAsync)
 import Control.Concurrent.MVar
   ( MVar,
     modifyMVar_,
@@ -45,10 +47,12 @@ import Control.Concurrent.MVar
 import Control.Exception (IOException, bracket, bracket_, try)
 import Control.Monad (unless, void, when)
 import Data.Bits (shiftR, (.&.), (.|.))
+import Data.Char (isDigit)
 import Data.Containers.ListUtils (nubOrd)
+import Data.Foldable (for_)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (mapMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -59,6 +63,7 @@ import Foreign.C.Types (CInt (..), CLong (..), CUInt (..), CULong (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (peek, poke)
+import Logging.Bootstrap (hPutLineQuiet)
 import Metrics.Core (Metrics, Outcome (..), noopMetrics, openLifecycleSpan)
 import Metrics.Process (timedRunner, wallClockProc)
 import System.Directory
@@ -82,17 +87,17 @@ import System.IO
     hClose,
     hFlush,
     hGetLine,
-    hPutStr,
     hSetBuffering,
     stderr,
     stdout,
   )
 import System.Posix.Files (getFileStatus, setFileMode, specialDeviceID)
 import System.Posix.IO
-  ( OpenFileFlags (noctty),
-    OpenMode (ReadWrite),
+  ( OpenFileFlags (append, noctty),
+    OpenMode (ReadWrite, WriteOnly),
     closeFd,
     defaultFileFlags,
+    fdWrite,
     openFd,
   )
 import System.Posix.Process (getParentProcessID)
@@ -105,16 +110,20 @@ import System.Process
     StdStream (CreatePipe, NoStream),
     createProcess,
     proc,
+    readCreateProcessWithExitCode,
     readProcessWithExitCode,
     terminateProcess,
     waitForProcess,
   )
+import System.Timeout (timeout)
 import Update.Process
   ( CommandRunner,
     Measure (..),
     ProcessMode (..),
     ProcessRequest (..),
     ProcessResult (..),
+    executableOnPathOf,
+    findOnPathOf,
     productionCommandRunner,
   )
 
@@ -204,7 +213,12 @@ data GpgAgentOps = GpgAgentOps
     -- | Reap a supervisor started by 'gaoStartSupervisor'.
     gaoReapSupervisor :: Supervisor -> IO (),
     -- | Remove the session home. Must not follow a secret-key symlink.
-    gaoRemoveSessionHome :: FilePath -> IO ()
+    gaoRemoveSessionHome :: FilePath -> IO (),
+    -- | Alert the operator to an open passphrase prompt on this tty, every
+    -- interval (microseconds), until cancelled. Must not throw.
+    gaoAlertLoop :: Int -> Maybe FilePath -> IO (),
+    -- | Microseconds between alert rounds.
+    gaoAlertInterval :: Int
   }
 
 -- | Build GPG agent ops over an injectable command runner (Unit heat surface).
@@ -226,8 +240,16 @@ mkGpgAgentOps run pauseUi resumeUi =
       gaoKillSessionAgent = killSessionAgent run,
       gaoStartSupervisor = spawnGpgSessionSupervisor,
       gaoReapSupervisor = supReap,
-      gaoRemoveSessionHome = removeGpgSessionHome
+      gaoRemoveSessionHome = removeGpgSessionHome,
+      gaoAlertLoop = \interval mTty -> do
+        env0 <- getEnvironment
+        passphraseAlertLoopIn env0 interval mTty,
+      gaoAlertInterval = alertIntervalMicros
     }
+
+-- | Five minutes between mid-run passphrase alerts.
+alertIntervalMicros :: Int
+alertIntervalMicros = 300_000_000
 
 -- | Production ops. Pass pause\/resume from 'CLI.Progress' panel controls.
 productionGpgAgentOps :: Metrics -> IO () -> IO () -> GpgAgentOps
@@ -284,7 +306,7 @@ readySigningKey handle repoRoot =
     resolved <- resolveWorktree ops handle rootAbs
     case resolved of
       Left err -> pure (Left err)
-      Right st -> fmap (wsSigningKey st <$) (unlockCold handle st)
+      Right st -> fmap (wsSigningKey st <$) (unlockCold True handle st)
 
 -- | Build the session home, start the supervisor, and unlock each distinct key.
 --
@@ -369,8 +391,11 @@ lookupControllingTty handle = gaoControllingTty (ghOps handle)
 gpgAgentConfText :: Text
 gpgAgentConfText =
   T.unlines
-    [ "default-cache-ttl 28800",
-      "max-cache-ttl 28800",
+    [ -- INT_MAX: gpg-agent keeps cache timers in an int. A default of 2^32 or
+      -- more never caches, and larger maximums truncate or expire at once.
+      -- The supervisor bounds the agent's life, so the cache needs no limit.
+      "default-cache-ttl 2147483647",
+      "max-cache-ttl 2147483647",
       -- INT_MAX: pinentry reads this with atoi, and 0 sends no timeout, which
       -- falls back to pinentry's 60 second default.
       "pinentry-timeout 2147483647",
@@ -548,7 +573,7 @@ takeGpgSessionSupervisor = do
       runGpgSessionSupervisor home
       pure True
 
--- | Spawn a child that kills the session agent when its parent dies.
+-- | Start the session agent with a child that kills it when its parent dies.
 -- The child inherits the current process environment.
 spawnGpgSessionSupervisor :: FilePath -> IO (Either Text Supervisor)
 spawnGpgSessionSupervisor home = do
@@ -557,6 +582,12 @@ spawnGpgSessionSupervisor home = do
 
 -- | Like 'spawnGpgSessionSupervisor' with an explicit environment.
 -- @GNUPGHOME@ is not added. The supervisor variable is set to @home@.
+--
+-- Runs @gpg-agent --homedir \<home\> --daemon -- \<exe\>@ in a new session.
+-- The forked agent exits once the supervisor is gone, and the supervisor
+-- kills the agent when this process dies. In its own session the supervisor
+-- does not receive the terminal's hangup or a signal sent to this process
+-- group. Any failure after the spawn reaps the child and kills the agent.
 spawnGpgSessionSupervisorIn ::
   [(String, String)] ->
   FilePath ->
@@ -566,48 +597,45 @@ spawnGpgSessionSupervisorIn env0 home = do
   let env1 =
         (gpgSupervisorEnv, home)
           : filter (\(k, _) -> k /= gpgSupervisorEnv) env0
+  agent <- executableOnPathOf env1 "gpg-agent"
+  gpgconf <- executableOnPathOf env1 "gpgconf"
+  let failed ph mOut msg = do
+        reap ph
+        mapM_ hClose mOut
+        killSessionAgentWith gpgconf home
+        pure (Left msg)
   started <-
     try @IOException $
       createProcess
-        (proc exe [])
+        (proc agent ["--homedir", home, "--daemon", "--", exe])
           { env = Just env1,
             std_in = NoStream,
             std_out = CreatePipe,
-            std_err = NoStream
+            std_err = NoStream,
+            new_session = True
           }
   case started of
     Left e ->
       pure (Left (T.pack (show e)))
-    Right (Nothing, Just outH, Nothing, ph) ->
-      waitReady outH ph
-    Right _ ->
-      pure (Left "GPG session supervisor did not return a stdout pipe")
-  where
-    waitReady outH ph = do
+    Right (Nothing, Just outH, Nothing, ph) -> do
       ready <- race (threadDelay 60_000_000) (try @IOException (hGetLine outH))
       case ready of
-        Left () -> do
-          terminateProcess ph
-          void (waitForProcess ph)
-          hClose outH
-          pure (Left "GPG session supervisor did not become ready")
-        Right (Left _) -> do
-          ec <- waitForProcess ph
-          hClose outH
-          pure
-            ( Left
-                ( "GPG session supervisor exited before ready: "
-                    <> T.pack (show ec)
-                )
-            )
         Right (Right "ready") -> do
           hClose outH
           pure (Right (Supervisor {supReap = reap ph}))
-        Right (Right other) -> do
-          terminateProcess ph
-          void (waitForProcess ph)
-          hClose outH
-          pure (Left ("GPG session supervisor sent " <> T.pack (show other)))
+        Left () ->
+          failed ph (Just outH) "GPG session supervisor did not become ready"
+        Right (Left _) -> do
+          ec <- waitForProcess ph
+          failed
+            ph
+            (Just outH)
+            ("GPG session supervisor exited before ready: " <> T.pack (show ec))
+        Right (Right other) ->
+          failed ph (Just outH) ("GPG session supervisor sent " <> T.pack (show other))
+    Right (_, mOut, _, ph) ->
+      failed ph mOut "GPG session supervisor did not return a stdout pipe"
+  where
     reap ph = do
       terminateProcess ph
       void (waitForProcess ph)
@@ -636,13 +664,17 @@ runGpgSessionSupervisor home = do
       killSessionAgentDirect home
 
 killSessionAgentDirect :: FilePath -> IO ()
-killSessionAgentDirect home = go (3 :: Int)
+killSessionAgentDirect = killSessionAgentWith "gpgconf"
+
+-- | @\<gpgconf\> --homedir \<home\> --kill gpg-agent@, ignoring failures.
+killSessionAgentWith :: FilePath -> FilePath -> IO ()
+killSessionAgentWith gpgconf home = go (3 :: Int)
   where
     go n = do
       result <-
         try @IOException $
           readProcessWithExitCode
-            "gpgconf"
+            gpgconf
             ["--homedir", home, "--kill", "gpg-agent"]
             ""
       case result of
@@ -667,13 +699,16 @@ unlockMany handle = go Set.empty
     go seen (st : rest)
       | Set.member (wsKeygrip st) seen = go seen rest
       | otherwise = do
-          unlocked <- unlockCold handle st
+          unlocked <- unlockCold False handle st
           case unlocked of
             Left err -> pure (Left err)
             Right () -> go (Set.insert (wsKeygrip st) seen) rest
 
-unlockCold :: GpgHandle -> WorktreeState -> IO (Either Text ())
-unlockCold handle st = do
+-- | Unlock a cold key through the tty pinentry. With @alert@ set (a signed
+-- commit after package work started), the operator is alerted while the
+-- prompt is open; the unlock before package work passes 'False'.
+unlockCold :: Bool -> GpgHandle -> WorktreeState -> IO (Either Text ())
+unlockCold alert handle st = do
   let ops = ghOps handle
   mHome <- lookupGpgSessionHome handle
   cached <- gaoKeyinfoCached ops mHome (wsKeygrip st)
@@ -693,7 +728,51 @@ unlockCold handle st = do
               )
         Just _ ->
           bracket_ (gaoPauseUi ops) (gaoResumeUi ops) $
-            gaoWarmKey ops mHome mTty (wsSigningKey st)
+            alerting $
+              gaoWarmKey ops mHome mTty (wsSigningKey st)
+          where
+            alerting warm
+              | alert = withAsync (gaoAlertLoop ops (gaoAlertInterval ops) mTty) (const warm)
+              | otherwise = warm
+
+-- | Ring the bell on @mTty@ and show a desktop notification, then wait
+-- @interval@ microseconds, until cancelled. The first notification prints its
+-- id and later ones replace it, so at most one is shown. @notify-send@ is
+-- found on the @PATH@ of @env0@ and runs with that environment. Every failure
+-- is ignored: no @notify-send@, no session bus, a timeout, a tty write.
+passphraseAlertLoopIn :: [(String, String)] -> Int -> Maybe FilePath -> IO ()
+passphraseAlertLoopIn env0 interval mTty = do
+  mNotifySend <- findOnPathOf env0 "notify-send"
+  let go mId = do
+        ringBell
+        mId' <- maybe (pure Nothing) (`notify` mId) mNotifySend
+        threadDelay interval
+        go (mId' <|> mId)
+  go Nothing
+  where
+    ringBell =
+      for_ mTty $ \tty ->
+        void . try @IOException $
+          bracket
+            (openFd tty WriteOnly defaultFileFlags {noctty = True, append = True})
+            closeFd
+            (\fd -> void (fdWrite fd "\a"))
+    notify notifySend mId = do
+      let idArgs = maybe ["--print-id"] (\i -> ["--replace-id=" <> i]) mId
+          args =
+            ["--app-name=mndz-overlay-manager", "--urgency=normal"]
+              <> idArgs
+              <> [ "GPG passphrase needed",
+                   "mndz-overlay-manager is waiting for the GPG passphrase on "
+                     <> fromMaybe "its terminal" mTty
+                 ]
+      sent <-
+        timeout 10_000_000 . try @IOException $
+          readCreateProcessWithExitCode (proc notifySend args) {env = Just env0} ""
+      pure $ case (mId, sent) of
+        (Nothing, Just (Right (ExitSuccess, out, _)))
+          | [i] <- words out, all isDigit i -> Just i
+        _ -> Nothing
 
 ------------------------------------------------------------------------
 -- Resolve worktree state
@@ -892,8 +971,7 @@ warmKeyDummy run mHome mTty signingKey = do
       homeArgs = case mHome of
         Just home | not (null home) -> ["--homedir", home]
         _ -> []
-  hPutStr stderr "Unlocking GPG signing key (TTY pinentry)…\n"
-  hFlush stderr
+  hPutLineQuiet stderr "Unlocking GPG signing key (TTY pinentry)…"
   res <-
     run
       ProcessRequest

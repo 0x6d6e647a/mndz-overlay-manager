@@ -11,6 +11,9 @@ module Test.Support
     peakFetcher,
     unusedVendorOps,
     unusedReleaseOps,
+    installStub,
+    procStat,
+    waitGone,
   )
 where
 
@@ -43,7 +46,7 @@ import Config.Types (CheckCacheTtl (..), OverlayConfig (..))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (mapConcurrently, race)
 import Control.Concurrent.MVar (MVar, newMVar)
-import Control.Exception (SomeException, throwIO, try)
+import Control.Exception (IOException, SomeException, throwIO, try)
 import Control.Monad (forever, unless, void)
 import Data.Aeson (eitherDecodeStrict')
 import Data.Aeson.Types (parseMaybe)
@@ -80,6 +83,7 @@ import System.Exit (exitFailure)
 import System.FilePath (takeDirectory, (</>))
 import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
+import System.Process (callProcess)
 import Update.Apply
   ( ApplyEnv (..),
     ManifestRun,
@@ -437,3 +441,42 @@ peakFetcher ref _ = do
   threadDelay 100_000
   atomicModifyIORef' ref (\(cur, peak) -> ((cur - 1, peak), ()))
   pure (Right (parseEbuildVersion "0.1.0"))
+
+-- | Install @dir/name@ as an executable @sh@ script with @body@. Copied into
+-- place by @install@, so no fd of this process is open for writing on the
+-- executable while concurrent tests fork (exec would fail with ETXTBSY).
+installStub :: FilePath -> FilePath -> [String] -> IO ()
+installStub dir name body = do
+  let src = dir </> (name <> ".src")
+  writeFile src (unlines ("#!/bin/sh" : body))
+  callProcess "install" ["-m", "755", src, dir </> name]
+
+-- | Fields of @/proc/<pid>/stat@ after the command name: state, ppid, pgrp,
+-- session, and so on. 'Nothing' once the process is gone.
+procStat :: String -> IO (Maybe [String])
+procStat pid = do
+  body <- try @IOException $ do
+    text <- readFile ("/proc" </> pid </> "stat")
+    length text `seq` pure text
+  pure $ case body of
+    Left _ -> Nothing
+    Right text ->
+      case break (== ')') (reverse text) of
+        (afterName, _ : _) -> Just (words (reverse afterName))
+        _ -> Nothing
+
+-- | Gone, or a zombie waiting for its reaper.
+processGone :: String -> IO Bool
+processGone pid = do
+  st <- procStat pid
+  pure $ case st of
+    Nothing -> True
+    Just ("Z" : _) -> True
+    Just _ -> False
+
+waitGone :: Int -> String -> IO Bool
+waitGone budgetMs pid = do
+  gone <- processGone pid
+  if gone || budgetMs <= 0
+    then pure gone
+    else threadDelay 100_000 >> waitGone (budgetMs - 100) pid

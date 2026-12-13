@@ -6,6 +6,7 @@ module Update.SshAgent
     ensureSshAgent,
     teardownSshSession,
     SshAgentOps (..),
+    OwnedAgent (..),
     productionSshAgentOps,
     mkSshAgentOps,
     resolveSshIdentity,
@@ -14,6 +15,7 @@ module Update.SshAgent
     guardSshIdentityOfferedFor,
     takeSshSessionSupervisor,
     spawnSshSessionSupervisorIn,
+    parseSshReadyLine,
   )
 where
 
@@ -23,12 +25,12 @@ import Control.Concurrent.MVar (newEmptyMVar, takeMVar, tryPutMVar)
 import Control.Exception (IOException, try)
 import Control.Monad (filterM, unless, void, when)
 import Data.Aeson ((.=))
-import Data.Char (isSpace)
-import Data.List (isPrefixOf, isSuffixOf)
-import Data.Maybe (mapMaybe)
+import Data.Char (isDigit, isSpace)
+import Data.List (isPrefixOf, isSuffixOf, stripPrefix)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Foreign.C.Types (CInt (..), CLong (..))
+import Logging.Bootstrap (hPutLineQuiet)
 import Metrics.Core (Metrics, Outcome (..), openLifecycleSpan)
 import Metrics.Process (timedRunner, wallClockProc)
 import System.Directory (doesFileExist, getHomeDirectory)
@@ -47,7 +49,6 @@ import System.IO
     hClose,
     hFlush,
     hGetLine,
-    hPutStrLn,
     hSetBuffering,
     stderr,
     stdout,
@@ -73,10 +74,12 @@ import Update.Process
     ProcessMode (..),
     ProcessRequest (..),
     ProcessResult (..),
+    executableOnPathOf,
     productionCommandRunner,
   )
 
--- | Env var set only on the supervisor child. The value is the agent pid.
+-- | Marker env var set only on the supervisor child. The agent pid and socket
+-- come from the @SSH_AGENT_PID@ and @SSH_AUTH_SOCK@ that @ssh-agent@ sets.
 sshSupervisorEnv :: String
 sshSupervisorEnv = "MNDZ_OVERLAY_MANAGER_SSH_SUPERVISOR"
 
@@ -104,12 +107,23 @@ instance Show SshSession where
   show SshSessionReused = "SshSessionReused"
   show (SshSessionOwned pid _) = "SshSessionOwned " <> show pid
 
+-- | An @ssh-agent@ this process started, with its supervisor ready.
+data OwnedAgent = OwnedAgent
+  { oaPid :: String,
+    oaSock :: String,
+    -- | Signal the supervisor and wait until it exits.
+    oaReap :: IO ()
+  }
+
 -- | Injectable SSH agent operations.
 data SshAgentOps = SshAgentOps
   { saoLookupEnv :: String -> IO (Maybe String),
     saoSetEnv :: String -> String -> IO (),
     saoUnsetEnv :: String -> IO (),
-    saoRunAgent :: IO (Either Text (String, String)),
+    -- | Start an agent under its parent-death supervisor. 'Left' means the
+    -- supervisor did not become ready; it is already reaped, and no key has
+    -- been added.
+    saoStartAgent :: IO (Either Text OwnedAgent),
     -- | Interactive @ssh-add@ of the one resolved private key.
     saoSshAdd :: FilePath -> IO (Either Text ()),
     -- | @ssh-keygen -lf <path> -E sha256@, as the @SHA256:@ token only.
@@ -118,29 +132,25 @@ data SshAgentOps = SshAgentOps
     -- empty when the agent is reachable and has no identities.
     saoListTokens :: IO (Either Text [Text]),
     saoKillAgent :: String -> IO (),
-    -- | Start the parent-death supervisor for an agent this process owns.
-    -- 'Left' means it did not become ready. 'Right' is the reap action.
-    saoStartSupervisor :: String -> IO (Either Text (IO ())),
     saoOperatorHome :: IO FilePath,
     saoFileExists :: FilePath -> IO Bool
   }
 
 -- | Build SSH agent ops over an injectable command runner.
 --
--- Captured helpers (@ssh-keygen@, @ssh-agent@, @ssh-add -l@, @kill@) go
--- through the runner. Interactive @ssh-add@ stays on the inherited-stdio path.
+-- Captured helpers (@ssh-keygen@, @ssh-add -l@, @kill@) go through the
+-- runner. The agent start and interactive @ssh-add@ do not.
 mkSshAgentOps :: CommandRunner -> SshAgentOps
 mkSshAgentOps run =
   SshAgentOps
     { saoLookupEnv = lookupEnv,
       saoSetEnv = setEnv,
       saoUnsetEnv = unsetEnv,
-      saoRunAgent = runSshAgent run,
+      saoStartAgent = spawnSshSessionSupervisor,
       saoSshAdd = runSshAddInteractive,
       saoFingerprint = fingerprintOf run,
       saoListTokens = listTokens run,
       saoKillAgent = killSshAgent run,
-      saoStartSupervisor = spawnSshSessionSupervisor,
       saoOperatorHome = getHomeDirectory,
       saoFileExists = doesFileExist
     }
@@ -157,12 +167,12 @@ productionSshAgentOps m =
           ["interactive" .= True]
           (const Nothing)
           (runSshAddInteractive keyPath),
-      saoStartSupervisor = \pid -> do
+      saoStartAgent = do
         close <- openLifecycleSpan m "ssh-session-supervisor"
-        started <- spawnSshSessionSupervisor pid
+        started <- spawnSshSessionSupervisor
         case started of
           Left err -> close OutcomeFail >> pure (Left err)
-          Right reap -> pure (Right (reap >> close OutcomeOk))
+          Right agent -> pure (Right agent {oaReap = oaReap agent >> close OutcomeOk})
     }
 
 -- | Error for an omitted or empty @ssh-identity@. Names the key and no path.
@@ -410,7 +420,8 @@ offerMismatch keyPath offered errs =
 --
 -- Fingerprint the key before choosing a socket. Reuse a reachable agent only
 -- when that @SHA256:@ token is already loaded. Otherwise start an agent this
--- process owns, supervise it, and @ssh-add@ only @keyPath@.
+-- process owns under its supervisor, and @ssh-add@ only @keyPath@ with no
+-- lifetime limit: the agent stops with this process.
 ensureSshAgent :: SshAgentOps -> FilePath -> IO (Either Text SshSession)
 ensureSshAgent ops keyPath = do
   fingerprinted <- saoFingerprint ops keyPath
@@ -452,31 +463,25 @@ startOwnedAgent ::
   IO (Either Text SshSession)
 startOwnedAgent ops keyPath token = do
   note "Starting ssh-agent…"
-  started <- saoRunAgent ops
+  started <- saoStartAgent ops
   case started of
     Left err -> pure (Left err)
-    Right (sock, pid) -> do
+    Right (OwnedAgent pid sock reap) -> do
       saoSetEnv ops "SSH_AUTH_SOCK" sock
       saoSetEnv ops "SSH_AGENT_PID" pid
-      supervised <- saoStartSupervisor ops pid
-      case supervised of
+      note
+        ( "ssh-agent ready (SSH_AUTH_SOCK="
+            <> sock
+            <> "); adding "
+            <> keyPath
+            <> "…"
+        )
+      added <- saoSshAdd ops keyPath
+      case added of
         Left err -> do
-          abandonOwned ops pid
+          releaseOwned ops pid reap
           pure (Left err)
-        Right reap -> do
-          note
-            ( "ssh-agent ready (SSH_AUTH_SOCK="
-                <> sock
-                <> "); adding "
-                <> keyPath
-                <> "…"
-            )
-          added <- saoSshAdd ops keyPath
-          case added of
-            Left err -> do
-              releaseOwned ops pid reap
-              pure (Left err)
-            Right () -> confirmToken ops token (SshSessionOwned pid reap)
+        Right () -> confirmToken ops token (SshSessionOwned pid reap)
 
 confirmToken ::
   SshAgentOps ->
@@ -507,12 +512,6 @@ releaseOwned ops pid reap = do
   reap
   clearOwnedEnv ops
 
--- | Supervisor never became ready. Kill the agent and drop the socket vars.
-abandonOwned :: SshAgentOps -> String -> IO ()
-abandonOwned ops pid = do
-  saoKillAgent ops pid
-  clearOwnedEnv ops
-
 clearOwnedEnv :: SshAgentOps -> IO ()
 clearOwnedEnv ops = do
   saoUnsetEnv ops "SSH_AUTH_SOCK"
@@ -523,46 +522,11 @@ teardownSshSession _ SshSessionReused = pure ()
 teardownSshSession ops (SshSessionOwned pid reap) = releaseOwned ops pid reap
 
 note :: String -> IO ()
-note msg = do
-  hPutStrLn stderr msg
-  hFlush stderr
+note = hPutLineQuiet stderr
 
 ------------------------------------------------------------------------
 -- Agent process
 ------------------------------------------------------------------------
-
-runSshAgent :: CommandRunner -> IO (Either Text (String, String))
-runSshAgent run = do
-  res <-
-    run
-      ProcessRequest
-        { prMode = ExecCmd "ssh-agent" ["-s"],
-          prCwd = Nothing,
-          prEnv = Nothing,
-          prStdin = "",
-          prMeasure = Timed
-        }
-  if prExitCode res /= ExitSuccess
-    then
-      pure $
-        Left ("ssh-agent failed: " <> T.pack (nullToDash (prStderr res) (prStdout res)))
-    else pure $ parseAgentEnv (prStdout res)
-
-parseAgentEnv :: String -> Either Text (String, String)
-parseAgentEnv out =
-  let bindings = mapMaybe parseLine (lines out)
-      sock = lookup "SSH_AUTH_SOCK" bindings
-      pid = lookup "SSH_AGENT_PID" bindings
-   in case (sock, pid) of
-        (Just s, Just p) -> Right (s, p)
-        _ -> Left ("could not parse ssh-agent output: " <> T.pack out)
-  where
-    parseLine line =
-      case break (== '=') line of
-        (k, '=' : rest) ->
-          let val = takeWhile (/= ';') rest
-           in if null k || null val then Nothing else Just (k, val)
-        _ -> Nothing
 
 fingerprintOf :: CommandRunner -> FilePath -> IO (Either Text Text)
 fingerprintOf run path = do
@@ -631,105 +595,123 @@ killSshAgent run pid = do
 --
 -- Same sequence as the GPG session supervisor (re-exec, PR_SET_PDEATHSIG,
 -- recheck the parent, signal ready, then kill). A second copy lives here so
--- this change does not refactor the signing supervisor.
+-- the signing supervisor is not refactored with it.
 ------------------------------------------------------------------------
 
 -- | If this process was spawned as the SSH supervisor, run it and return
 -- @True@. The normal program returns @False@ without starting a supervisor.
 takeSshSessionSupervisor :: IO Bool
 takeSshSessionSupervisor = do
-  mPid <- lookupEnv sshSupervisorEnv
-  case mPid of
+  marker <- lookupEnv sshSupervisorEnv
+  case marker of
     Nothing -> pure False
-    Just pid -> do
+    Just _ -> do
       unsetEnv sshSupervisorEnv
-      runSshSessionSupervisor pid
+      runSshSessionSupervisor
       pure True
 
-spawnSshSessionSupervisor :: String -> IO (Either Text (IO ()))
-spawnSshSessionSupervisor pid = do
-  env0 <- getEnvironment
-  spawnSshSessionSupervisorIn env0 pid
+spawnSshSessionSupervisor :: IO (Either Text OwnedAgent)
+spawnSshSessionSupervisor = getEnvironment >>= spawnSshSessionSupervisorIn
 
--- | Like 'spawnSshSessionSupervisor' with an explicit environment.
--- The supervisor variable is set to the agent pid.
+-- | Start @ssh-agent -- \<exe\>@ in a new session with an explicit
+-- environment, and wait for the supervisor's @ready \<pid\> \<sock\>@ line.
+--
+-- @ssh-agent@ execs the supervisor and forks the agent, which exits once the
+-- supervisor is gone. The supervisor kills the agent when this process dies.
+-- In its own session it does not receive the terminal's hangup or a signal
+-- sent to this process group. Any failure before a well-formed ready line
+-- reaps the supervisor; the agent then exits on its own, holding no key.
 spawnSshSessionSupervisorIn ::
   [(String, String)] ->
-  String ->
-  IO (Either Text (IO ()))
-spawnSshSessionSupervisorIn env0 pid = do
+  IO (Either Text OwnedAgent)
+spawnSshSessionSupervisorIn env0 = do
   exe <- getExecutablePath
   let env1 =
-        (sshSupervisorEnv, pid)
+        (sshSupervisorEnv, "1")
           : filter (\(k, _) -> k /= sshSupervisorEnv) env0
+  agent <- executableOnPathOf env1 "ssh-agent"
   started <-
     try @IOException $
       createProcess
-        (proc exe [])
+        (proc agent ["--", exe])
           { env = Just env1,
             std_in = NoStream,
             std_out = CreatePipe,
-            std_err = NoStream
+            std_err = NoStream,
+            new_session = True
           }
   case started of
     Left e ->
       pure (Left ("SSH supervisor failed to start: " <> T.pack (show e)))
-    Right (Nothing, Just outH, Nothing, ph) ->
-      waitReady outH ph
-    Right _ ->
-      pure (Left "SSH supervisor did not return a stdout pipe")
-  where
-    waitReady outH ph = do
+    Right (Nothing, Just outH, Nothing, ph) -> do
       ready <- race (threadDelay 60_000_000) (try @IOException (hGetLine outH))
       case ready of
-        Left () -> do
-          terminateProcess ph
-          void (waitForProcess ph)
-          hClose outH
-          pure (Left "SSH supervisor did not become ready")
+        Left () -> failed ph (Just outH) "SSH supervisor did not become ready"
         Right (Left _) -> do
           ec <- waitForProcess ph
-          hClose outH
-          pure
-            ( Left
-                ( "SSH supervisor exited before ready: "
-                    <> T.pack (show ec)
-                )
-            )
-        Right (Right "ready") -> do
-          hClose outH
-          pure (Right (reap ph))
-        Right (Right other) -> do
-          terminateProcess ph
-          void (waitForProcess ph)
-          hClose outH
-          pure (Left ("SSH supervisor sent " <> T.pack (show other)))
+          failed ph (Just outH) ("SSH supervisor exited before ready: " <> T.pack (show ec))
+        Right (Right line) ->
+          case parseSshReadyLine line of
+            Left err -> failed ph (Just outH) err
+            Right (pid, sock) -> do
+              hClose outH
+              pure (Right OwnedAgent {oaPid = pid, oaSock = sock, oaReap = reap ph})
+    Right (_, mOut, _, ph) ->
+      failed ph mOut "SSH supervisor did not return a stdout pipe"
+  where
+    failed ph mOut msg = do
+      reap ph
+      mapM_ hClose mOut
+      pure (Left msg)
     reap ph = do
       terminateProcess ph
       void (waitForProcess ph)
 
--- | Set the parent-death signal, recheck the parent, then wait for @SIGTERM@.
-runSshSessionSupervisor :: String -> IO ()
-runSshSessionSupervisor pid = do
-  parent <- getParentProcessID
-  done <- newEmptyMVar
-  _ <-
-    installHandler
-      sigTERM
-      (Signals.Catch (void (tryPutMVar done ())))
-      Nothing
-  rc <- c_prctl prSetPdeathsig (fromIntegral sigTERM) 0 0 0
-  when (rc < 0) exitFailure
-  parent2 <- getParentProcessID
-  -- prctl then recheck: a parent that died in between is not signaled.
-  if parent2 /= parent || parent2 == 1
-    then killAgentPid pid
-    else do
-      hSetBuffering stdout LineBuffering
-      putStrLn "ready"
-      hFlush stdout
-      void (takeMVar done)
-      killAgentPid pid
+-- | @ready \<pid\> \<sock\>@: a numeric pid and a non-empty socket path,
+-- which may contain spaces.
+parseSshReadyLine :: String -> Either Text (String, String)
+parseSshReadyLine line =
+  case stripPrefix "ready " line of
+    Just rest
+      | (pid, ' ' : sock) <- break (== ' ') rest,
+        not (null pid),
+        all isDigit pid,
+        not (null sock) ->
+          Right (pid, sock)
+    _ -> Left ("SSH supervisor sent " <> T.pack (show line))
+
+-- | Read the agent that @ssh-agent@ started, set the parent-death signal,
+-- recheck the parent, report ready, then wait for @SIGTERM@ and kill the agent.
+runSshSessionSupervisor :: IO ()
+runSshSessionSupervisor = do
+  mPid <- lookupEnv "SSH_AGENT_PID"
+  mSock <- lookupEnv "SSH_AUTH_SOCK"
+  case (mPid, mSock) of
+    (Just pid, Just sock)
+      | Right _ <- parseSshReadyLine (readyLine pid sock) -> supervise pid sock
+    _ -> exitFailure
+  where
+    readyLine pid sock = "ready " <> pid <> " " <> sock
+    supervise pid sock = do
+      parent <- getParentProcessID
+      done <- newEmptyMVar
+      _ <-
+        installHandler
+          sigTERM
+          (Signals.Catch (void (tryPutMVar done ())))
+          Nothing
+      rc <- c_prctl prSetPdeathsig (fromIntegral sigTERM) 0 0 0
+      when (rc < 0) exitFailure
+      parent2 <- getParentProcessID
+      -- prctl then recheck: a parent that died in between is not signaled.
+      if parent2 /= parent || parent2 == 1
+        then killAgentPid pid
+        else do
+          hSetBuffering stdout LineBuffering
+          putStrLn (readyLine pid sock)
+          hFlush stdout
+          void (takeMVar done)
+          killAgentPid pid
 
 killAgentPid :: String -> IO ()
 killAgentPid pid =
