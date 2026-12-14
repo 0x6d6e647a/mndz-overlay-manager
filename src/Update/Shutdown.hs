@@ -40,6 +40,7 @@ module Update.Shutdown
     withShutdownStep,
     oldestStep,
     guardTeardown,
+    updateTeardown,
 
     -- * Waiting-on report
     waitingOn,
@@ -78,11 +79,13 @@ import Data.Text qualified as T
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import Metrics.Core (Metrics (..))
+import Update.Process (Teardown (..))
 
 -- | Stopping state of one mutate phase.
 data Shutdown = Shutdown
   { -- | Monotonic nanoseconds.
     sdClock :: IO Word64,
+    sdRemovalFailure :: IORef (Maybe Text),
     sdCount :: IORef Int,
     sdHungUp :: IORef Bool,
     sdFirst :: IORef (Maybe Word64),
@@ -106,7 +109,8 @@ newShutdown = newShutdownWith getMonotonicTimeNSec
 newShutdownWith :: IO Word64 -> IO Shutdown
 newShutdownWith clock =
   Shutdown clock
-    <$> newIORef 0
+    <$> newIORef Nothing
+    <*> newIORef 0
     <*> newIORef False
     <*> newIORef Nothing
     <*> newTVarIO False
@@ -270,6 +274,14 @@ oldestStep sd = do
     running ->
       let (name, started) = foldr1 (\a b -> if snd a <= snd b then a else b) running
        in Just (name, now - min now started)
+
+-- Both package adapters share this latch, even without a recorder.
+updateTeardown :: Shutdown -> Teardown
+updateTeardown sd = UpdateTeardown (guardTeardown sd) checkAdmission (writeIORef (sdRemovalFailure sd) . Just)
+  where
+    checkAdmission = do
+      hurried <- isHurried sd
+      if hurried then pure (Just "shutdown in progress") else readIORef (sdRemovalFailure sd)
 
 -- | Cleanup that a second press may skip: container and image removal.
 -- Skipped when @hurry@ is already set; otherwise registered as a step and

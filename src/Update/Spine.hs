@@ -139,10 +139,10 @@ import Update.Preflight
     buildGitMvUnitPlans,
     validateAssetsPath,
   )
-import Update.Process (CommandRunner, ProcessResult (..), Teardown (..))
+import Update.Process (CommandRunner, ProcessResult (..))
 import Update.Process.Docker (MaterializeDockerCfg (..), resolveMaterializeDockerCfg)
 import Update.Sbcl.Deps (mkSbclDepsOps)
-import Update.Shutdown (Shutdown, StopSignal (..), beginStep, endStep, guardTeardown, hungUp, lineReporter, markAbandoned, notifyPress, recordPress, registerPress, setHurry, setWaitReporter, shutdownOutcome, shutdownOutcomeText, startWatchdog, stopNotice, withShutdownStep)
+import Update.Shutdown (Shutdown, StopSignal (..), beginStep, endStep, hungUp, lineReporter, markAbandoned, notifyPress, recordPress, registerPress, setHurry, setWaitReporter, shutdownOutcome, shutdownOutcomeText, startWatchdog, stopNotice, updateTeardown, withShutdownStep)
 import Update.SshAgent
   ( SshAgentOps,
     SshSession,
@@ -816,7 +816,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                               | null t0FullKeys -> pure Nothing
                               | otherwise -> do
                                   cfg <- resolveMaterializeDockerCfg (usdMakeJobs deps) (rrRunId tempRun) (mTimeDir (pcMetrics pcfg)) (dpoGentooTree (usdDepsPlanOps deps)) (usdPriority deps)
-                                  pure (Just (cfg {mdcTeardown = Teardown (guardTeardown (usdShutdown deps))}, inner))
+                                  pure (Just (cfg {mdcTeardown = updateTeardown (usdShutdown deps)}, inner))
                         httpMgr <- newMetricsManager (pcMetrics pcfg)
                         inFlight <- newIORef Map.empty
                         publishControl0 <- newPublishControl target (usdPushOverlay deps) (usdVerifyAsset deps)

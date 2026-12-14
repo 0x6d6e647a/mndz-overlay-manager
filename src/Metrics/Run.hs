@@ -72,7 +72,7 @@ withRunMetrics rs0 body = do
         restore (body noopMetrics)
       Right h -> do
         writer <- newWriter (rsWarn rs) (handleSink h)
-        rec <- openRecorder writer (rsRunDir rs </> "time")
+        rec <- openRecorder (rsCommand rs) writer (rsRunDir rs </> "time")
         startedAt <- getZonedTime
         exeHash <- exeSha256
         host <- readHostFacts "/proc"

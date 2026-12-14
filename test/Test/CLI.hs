@@ -69,7 +69,7 @@ import Control.Concurrent.Chan (newChan, readChan, writeChan)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, takeMVar)
 import Control.Concurrent.STM (atomically, check)
 import Control.Exception (SomeException, bracket_, throwIO, try)
-import Control.Monad (forever, replicateM, unless, void)
+import Control.Monad (forever, replicateM, unless, void, when)
 import Data.Aeson (eitherDecodeStrict')
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString qualified as BS
@@ -122,7 +122,7 @@ import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (testCase)
+import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
   ( ApplyEnv (..),
     EbuildRunner,
@@ -325,7 +325,9 @@ tests =
       testCase "One-slot grant snapshots" (testGrantSnapshot 1),
       testCase "Two-slot grant snapshots" (testGrantSnapshot 2),
       testCase "One consumer batch grant through image handoff" testSharedGrant,
-      testCase "Pending pack yields and retains the package key" testReadyPack,
+      testCase "Pending pack retains job and package key" testReadyPack,
+      testCase "Pack FIFO across provider, repeated archive and failed tar" (testPackOrder False),
+      testCase "Pack head cancellation" (testPackOrder True),
       testCase "Jobs One Serial" testJobsOneSerial,
       testCase "Work Budget Bound" testWorkBudgetBound,
       testCase "Resolve Color Mode" testResolveColorMode,
@@ -452,12 +454,56 @@ testReadyPack = do
           withAsync (step "second" (writeChan order "same key")) $ \same -> do
             readChan queued
             view <- atomically (readySnapshot pool)
-            assertEq "queued duplicate cannot mask the pack waiter" (ReadySnapshot 2 1 1 (Map.fromList [("packing", Packing), ("second", AwaitPack)]) []) view
-            step "third" (writeChan order "independent")
-            putMVar release ()
-            mapM_ wait [packing, second, same]
-            replicateM 3 (readChan order)
-  assertEq "only eligible work runs while the pack is busy" (Right ["independent", "pack", "same key"]) result
+            assertEq "queued duplicate cannot mask the pack waiter" (ReadySnapshot 2 2 1 (Map.fromList [("packing", Packing), ("second", AwaitPack)]) []) view
+            withAsync (step "third" (pure ())) $ \third -> do
+              readChan queued
+              before <- atomically (readySnapshot pool)
+              assertEq "third job cannot start" (Just AwaitExecution) (Map.lookup "third" (packageGrants before))
+              putMVar release ()
+              mapM_ wait [packing, second, same, third]
+              replicateM 2 (readChan order)
+  assertEq "duplicate runs after compression" (Right ["pack", "same key"]) result
+
+testPackOrder :: Bool -> IO ()
+testPackOrder cancelHead = do
+  probed <- newIORef False
+  pool <- newReadyPool noopMetrics {mPackContext = writeIORef probed True >> pure Nothing} 3
+  slot <- newPackSlot
+  release <- newEmptyMVar
+  order <- newChan
+  busy <- newIORef False
+  let step k = withReadyStep pool (Just (k :: String))
+      await k state = atomically $ do
+        view <- readySnapshot pool
+        check (Map.lookup k (packageGrants view) == Just state)
+      archive k =
+        withPackSlot slot $
+          bracket_
+            (atomicModifyIORef' busy (True,) >>= assertEq "exclusive" False)
+            (writeIORef busy False)
+            (writeChan order (k :: String))
+      failed = do
+        result <- try @SomeException (withPackSlot slot (takeMVar release >> throwIO (userError "tar failed")))
+        either (const (pure ())) (const (assertFailure "expected tar failure")) result
+      owner = step "owner" UnlocksWork (failed >> archive "again")
+  withPackPool slot pool $
+    withAsync owner $ \a -> do
+      await "owner" Packing
+      withAsync (step "first" OrdinaryStep (archive "first")) $ \b -> do
+        await "first" AwaitPack
+        withAsync (step "provider" UnlocksWork (archive "provider")) $ \c -> do
+          await "provider" AwaitPack
+          when cancelHead (cancel b)
+          putMVar release ()
+          unless cancelHead (wait b)
+          mapM_ wait [a, c]
+          let expected = ["first" | not cancelHead] <> ["provider", "again"]
+          assertEq "FIFO" expected =<< replicateM (length expected) (readChan order)
+  assertEq "no leaked grants" (ReadySnapshot 3 0 0 Map.empty []) =<< atomically (readySnapshot pool)
+  putMVar release ()
+  failed
+  archive "standalone"
+  assertEq "no memory sampling when disabled" False =<< readIORef probed
 
 testGrantSnapshot :: Int -> IO ()
 testGrantSnapshot capacity = do
@@ -494,10 +540,10 @@ testGrantSnapshot capacity = do
         check (Map.lookup key (packageGrants view) == Just state)
       exercise = fill $ withPackPool pack pool $ step "owner" $ do
         checkOwner "granted" Executing
-        withPackSlot pack (checkOwner "joint grant" Packing)
         checkOwner "ordinary after pack" Executing
         withAsync (step "cancel" (pure ())) $ \pending -> do
           await "cancel" AwaitExecution
+          withPackSlot pack $ verify "pack before queued work" capacity 1 (("cancel", AwaitExecution) : ("owner", Packing) : others)
           verify "queued" capacity 0 (("cancel", AwaitExecution) : ("owner", Executing) : others)
           cancel pending
           checkOwner "cancelled waiter removed" Executing

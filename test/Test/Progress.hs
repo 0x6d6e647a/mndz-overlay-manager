@@ -1463,10 +1463,10 @@ testStopGrants = do
   ref <- newIORef (MultiState "Updating packages" 1 0 Map.empty Map.empty Nothing Nothing)
   let mh = multiHandle ref
       key = "dev-util/probe" :: T.Text
-      snapshot = ReadySnapshot 2 1 0 (Map.singleton key AwaitPack) [(ImageStage False 4 6 "building image" (Just "installing packages"), Executing)]
+      snapshot = ReadySnapshot 2 1 0 (Map.singleton key AwaitExecution) [(ImageStage False 4 6 "building image" (Just "installing packages"), Executing)]
       draw state = snd (renderTimedMulti 0 Map.empty ColorOff (Just (TerminalSize 12 120)) 0 id (Just snapshot) state)
   mhStart mh key
-  mhWait mh key "waiting for pack"
+  mhWait mh key "waiting for execution"
   mhStopRows mh
   mhStopping mh (Just (stoppingHeader 1))
   stopped <- draw <$> readIORef ref
@@ -1532,6 +1532,8 @@ testApplyTimers :: IO ()
 testApplyTimers = do
   let key = "dev/consumer" :: T.Text
       state = MultiState "Updating packages" 1 0 Map.empty Map.empty Nothing Nothing
+      snapshot AwaitPack = ReadySnapshot 2 2 1 (Map.fromList [(key, AwaitPack), ("dev/owner", Packing)]) []
+      snapshot AwaitExecution = ReadySnapshot 2 0 0 (Map.singleton key AwaitExecution) []
       snapshot grant = ReadySnapshot 2 1 (if grant == Packing then 1 else 0) (Map.singleton key grant) []
       frame now old width view = renderTimedMulti now old ColorOff (Just (TerminalSize 12 width)) 0 id (Just view)
       second = 1000000000
@@ -1543,7 +1545,9 @@ testApplyTimers = do
   replicateM_ 2 (mhComplete mh key "prepare")
   mhStatus unit key "compressing tarball"
   active <- readIORef ref
-  let draw now old width grant = frame now old width (snapshot grant) active
+  let draw now old width grant =
+        let panel = if grant == AwaitPack then active {msJobs = Map.insert "dev/owner" (JobActive (ActiveJob 0 0 "compressing tarball")) (msJobs active), msTotal = 2} else active
+         in frame now old width (snapshot grant) panel
       (initial, waiting) = draw 0 Map.empty 120 AwaitPack
       (_, early) = draw (30 * second - 1) initial 120 AwaitPack
       (later, atLimit) = draw (30 * second) initial 120 AwaitPack

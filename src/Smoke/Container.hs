@@ -143,7 +143,7 @@ import Update.Process
     ProcessMode (..),
     ProcessRequest (..),
     ProcessResult (..),
-    Teardown (..),
+    Teardown,
   )
 import Update.Process.Docker
   ( materializePidLabelKey,
@@ -153,6 +153,7 @@ import Update.Process.Docker
     registerContainerCgroup,
     snapshotContainer,
     waitUntilRunning,
+    withPackageContainer,
   )
 import Update.Runtime.Ceilings (KeywordTier (..))
 import Update.Types (PackageKey, packageKeyText)
@@ -770,33 +771,28 @@ withSmokeContainer m roots run cfg smokeRun k = do
   let name = smokeContainerName cfg smokeRun
       recording = mEnabled m && isJust (sccTimeDir cfg)
   withSpan m "container.session" ["container" .= name, "image" .= sccImage cfg] $ do
-    created <- dockerE Lifecycle run (smokeCreateArgs cfg smokeRun)
-    case created of
-      Left err -> pure (Left ("could not create smoke container: " <> err))
-      Right _ ->
-        ( do
-            started <- dockerE Timed run ["start", name]
-            ready <- either (pure . Left) (const (waitUntilRunning run name)) started
-            case ready of
-              Left err -> pure (Left ("could not start smoke container: " <> err))
-              Right () -> do
-                mCgroup <-
-                  if recording
-                    then registerContainerCgroup m roots run name
-                    else pure Nothing
-                let session =
-                      SmokeSession
-                        { ssName = name,
-                          ssExec = execIn (sccPriority cfg) name,
-                          ssSetup = execIn defaultEffectivePriority name AsRoot,
-                          ssNetwork = network name
-                        }
-                (Right <$> k session)
-                  `finally` do
-                    when recording (recordDisk name)
-                    snapshotContainer m roots name mCgroup
-        )
-          `finally` runTeardown (sccTeardown cfg) ("removing smoke container " <> T.pack name) (void (dockerE Timed run ["rm", "-f", name]))
+    let create = either (Left . ("could not create smoke container: " <>)) (const (Right ())) <$> dockerE Lifecycle run (smokeCreateArgs cfg smokeRun)
+        start = either (Left . ("could not start smoke container: " <>)) (const (Right ())) <$> dockerE Timed run ["start", name]
+    withPackageContainer m (sccTeardown cfg) ("removing smoke container " <> T.pack name) create start (dockerE Timed run ["rm", "-f", name]) $ do
+      ready <- waitUntilRunning run name
+      case ready of
+        Left err -> pure (Left ("could not start smoke container: " <> err))
+        Right () -> do
+          mCgroup <-
+            if recording
+              then registerContainerCgroup m roots run name
+              else pure Nothing
+          let session =
+                SmokeSession
+                  { ssName = name,
+                    ssExec = execIn (sccPriority cfg) name,
+                    ssSetup = execIn defaultEffectivePriority name AsRoot,
+                    ssNetwork = network name
+                  }
+          (Right <$> k session)
+            `finally` do
+              when recording (recordDisk name)
+              snapshotContainer m roots name mCgroup
   where
     execIn priority name user req =
       case (mEnabled m, sccTimeDir cfg) of

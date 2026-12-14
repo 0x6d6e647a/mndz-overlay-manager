@@ -204,7 +204,7 @@ import Update.Preflight
   ( AssetsPreflight (..),
     preflightUpdateTools,
   )
-import Update.Process (CommandRunner, Teardown (..), groupedCommandRunner, plainTeardown, productionCommandRunner)
+import Update.Process (CommandRunner, groupedCommandRunner, plainTeardown, productionCommandRunner)
 import Update.Process.Docker
   ( ToolsSession,
     isLiveOverlayManagerPid,
@@ -214,7 +214,7 @@ import Update.Process.Docker
     sweepStaleMaterializeSessions,
     withToolsSession,
   )
-import Update.Shutdown (Shutdown, guardTeardown, newShutdown, withShutdownStep)
+import Update.Shutdown (Shutdown, newShutdown, updateTeardown, withShutdownStep)
 import Update.Spine
   ( UpdateSpineDeps (..),
     UpdateSpineResult (..),
@@ -959,7 +959,7 @@ skippableTeardown sd senv =
       seSnapshot = (seSnapshot senv) {scTeardown = teardown}
     }
   where
-    teardown = Teardown (guardTeardown sd)
+    teardown = updateTeardown sd
 
 -- | @latch@ and @token@ are the command's GitHub latch and token (@update@);
 -- @smoke@ passes neither, so its stale-pin check is unauthenticated.

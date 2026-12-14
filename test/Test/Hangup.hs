@@ -102,7 +102,7 @@ takeHangupProbe =
       rec <- for metricsPath $ \path -> do
         h <- openBinaryFile path AppendMode
         w <- newWriter (\_ -> pure ()) (handleSink h)
-        openRecorder w (takeDirectory path </> "time")
+        openRecorder "update" w (takeDirectory path </> "time")
       sd <- newShutdown
       let m = maybe noopMetrics recMetrics rec
           hangupLog = if null value then Nothing else Just value

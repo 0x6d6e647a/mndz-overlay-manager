@@ -29,7 +29,7 @@ where
 
 import Build.Info (BuildInfo (..))
 import Control.Concurrent (ThreadId, myThreadId)
-import Control.Exception (AsyncException (..), IOException, SomeException, evaluate, finally, fromException, try)
+import Control.Exception (AsyncException (..), IOException, SomeException, bracket_, evaluate, finally, fromException, try)
 import Control.Monad (join, unless, void, when)
 import Data.Aeson (Value (..), object, (.=))
 import Data.Aeson.Key qualified as Key
@@ -84,8 +84,8 @@ data Recorder = Recorder
 -- | Build the recording 'Metrics' over an open writer.
 --
 -- @timeDir@ is the run's @time/@ directory for per-process GNU time files.
-openRecorder :: Writer -> FilePath -> IO Recorder
-openRecorder writer timeDir = do
+openRecorder :: Text -> Writer -> FilePath -> IO Recorder
+openRecorder command writer timeDir = do
   start <- getMonotonicTimeNSec
   nextId <- newIORef (1 :: Int)
   stacks <- newIORef (Map.empty :: Map ThreadId [SpanId])
@@ -97,6 +97,8 @@ openRecorder writer timeDir = do
   workStarted <- newIORef False
   secrets <- newIORef ([] :: [Text])
   cgroups <- newIORef ([] :: [Text])
+  occupancy <- newIORef (0, 0 :: Int)
+  sessions <- newIORef Map.empty
   ended <- newIORef False
   shutdownSrc <- newIORef (pure "complete")
   let tNs = do
@@ -104,7 +106,13 @@ openRecorder writer timeDir = do
         pure (fromIntegral (now - start) :: Integer)
       emit kind kvs = do
         t <- tNs
-        writeLine writer (("ev" .= kind) : ("t_ns" .= t) : kvs)
+        counts <-
+          if command == "update" && kind == "sample"
+            then do
+              (live, peak) <- readIORef occupancy
+              pure ["package_containers_live" .= live, "package_containers_peak" .= peak]
+            else pure []
+        writeLine writer (("ev" .= kind) : ("t_ns" .= t) : kvs <> counts)
       spanStartWith push name attrs = do
         sid <- atomicModifyIORef' nextId (\n -> (n + 1, n))
         tid <- myThreadId
@@ -188,6 +196,15 @@ openRecorder writer timeDir = do
             mTimeDir = Just timeDir,
             mAddSecret = addSecret,
             mRedactor = redactSecrets <$> readIORef secrets,
+            mPackageDelta = \delta -> atomicModifyIORef' occupancy $ \(live, peak) ->
+              let n = live + delta in ((n, max n peak), ()),
+            mWithPackContext = \name readBytes act -> do
+              tid <- myThreadId
+              let change f = atomicModifyIORef' sessions (\mp -> (f mp, ()))
+              bracket_ (change (Map.insert tid (name, readBytes))) (change (Map.delete tid)) act,
+            mPackContext = do
+              tid <- myThreadId
+              Map.lookup tid <$> readIORef sessions,
             mRegisterCgroup = registerCgroup,
             mShutdownSource = writeIORef shutdownSrc,
             mAbandonRunEnd = abandonRunEnd recorder

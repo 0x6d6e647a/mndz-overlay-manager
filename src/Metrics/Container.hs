@@ -9,6 +9,7 @@ module Metrics.Container
     cgroupOfPid,
     parseCgroupV2Path,
     cgroupSnapshot,
+    currentMemory,
     parseCpuStat,
   )
 where
@@ -56,6 +57,12 @@ parseCpuStat body =
     k `elem` ["usage_usec", "user_usec", "system_usec"],
     Just n <- [readMaybe (T.unpack v)]
   ]
+
+currentMemory :: CgroupRoots -> Maybe Text -> IO (Maybe Integer)
+currentMemory _ Nothing = pure Nothing
+currentMemory roots (Just cg) = do
+  value <- readText (crSys roots </> T.unpack (T.dropWhile (== '/') cg) </> "memory.current")
+  pure $ either (const Nothing) (readMaybe . T.unpack . T.strip) value
 
 -- | @container@ event attributes for a cgroup: CPU microseconds and peak
 -- memory bytes, or @error@ naming what could not be read.

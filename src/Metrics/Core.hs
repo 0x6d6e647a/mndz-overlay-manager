@@ -82,6 +82,11 @@ data Metrics = Metrics
     mRedactor :: IO (Text -> Text),
     -- | Register a materialize container cgroup path for process sampling.
     mRegisterCgroup :: Text -> IO (),
+    -- | Successful package starts and confirmed removals.
+    mPackageDelta :: Int -> IO (),
+    -- | Associate the current materialize job with its lazy cgroup reader.
+    mWithPackContext :: forall a. String -> IO (Maybe Integer) -> IO a -> IO a,
+    mPackContext :: IO (Maybe (String, IO (Maybe Integer))),
     -- | Where @run_end.shutdown@ of an interrupted run comes from (the
     -- latest registration wins; @complete@ without one).
     mShutdownSource :: IO Text -> IO (),
@@ -109,6 +114,9 @@ noopMetrics =
       mTimeDir = Nothing,
       mAddSecret = \_ -> pure (),
       mRedactor = pure id,
+      mPackageDelta = \_ -> pure (),
+      mWithPackContext = \_ _ act -> act,
+      mPackContext = pure Nothing,
       mRegisterCgroup = \_ -> pure (),
       mShutdownSource = \_ -> pure (),
       mAbandonRunEnd = pure ()

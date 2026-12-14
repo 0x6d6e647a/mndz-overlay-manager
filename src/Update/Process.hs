@@ -104,7 +104,9 @@ type CommandRunner = ProcessRequest -> IO ProcessResult
 -- container or an image. Called with the step's name (for the waiting-on
 -- report) and the removal. @update@ passes one that skips the removal once
 -- cleanup is being skipped; everything else runs it unchanged.
-newtype Teardown = Teardown {runTeardown :: Text -> IO () -> IO ()}
+data Teardown
+  = Teardown {runTeardown :: Text -> IO () -> IO ()}
+  | UpdateTeardown {runTeardown :: Text -> IO () -> IO (), admissionError :: IO (Maybe Text), blockAdmission :: Text -> IO ()}
 
 -- | Configuration records holding a 'Teardown' keep their 'Eq' and 'Show':
 -- every teardown compares equal.

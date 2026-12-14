@@ -24,6 +24,7 @@ module Update.Process.Docker
     materializeExecArgs,
     wrapMaterializeExecRequest,
     withUnitMaterializeSession,
+    withPackageContainer,
     measuredContainerExec,
     waitUntilRunning,
     registerContainerCgroup,
@@ -53,15 +54,16 @@ where
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar)
-import Control.Exception (IOException, SomeException, bracket, finally, mask, throwIO, try)
-import Control.Monad (forM_)
+import Control.Exception (IOException, SomeException, bracket, finally, mask, onException, throwIO, try)
+import Control.Monad (forM_, when)
 import Data.Aeson ((.=))
 import Data.Char (isSpace)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (isPrefixOf)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Metrics.Container (CgroupRoots, cgroupOfPid, cgroupSnapshot)
+import Metrics.Container (CgroupRoots, cgroupOfPid, cgroupSnapshot, currentMemory)
 import Metrics.Core (Metrics (..), Outcome (..), withSpan)
 import Metrics.Process (ingestTimeFile, procEndAttrs, procStartAttrs, timeFileName, timeWrapArgs)
 import Metrics.Startup (gnuTimePath)
@@ -341,35 +343,77 @@ withUnitMaterializeSession m roots inner cfg unit dirs k = do
       recording = mEnabled m && isJust (mdcTimeDir cfg)
       session =
         withSpan m "container.session" ["container" .= name, "image" .= mdcImage cfg] $ do
-          created <- dockerCreate inner cfg unit dirs
-          case created of
-            Left err -> pure (Left err)
-            Right () ->
-              ( do
-                  started <- dockerStart inner name
-                  case started of
+          withPackageContainer
+            m
+            (mdcTeardown cfg)
+            ("removing materialize container " <> T.pack name)
+            (dockerCreate inner cfg unit dirs)
+            (dockerStart inner name)
+            (runDocker inner ["rm", "-f", name] "")
+            $ do
+              ready <- configurePortageSession inner name (mdcJobs cfg) (mdcPriority cfg)
+              case ready of
+                Left err -> pure (Left err)
+                Right () -> do
+                  timeOk <-
+                    if recording
+                      then checkContainerGnuTime inner cfg name
+                      else pure (Right ())
+                  case timeOk of
                     Left err -> pure (Left err)
                     Right () -> do
-                      ready <- configurePortageSession inner name (mdcJobs cfg) (mdcPriority cfg)
-                      case ready of
-                        Left err -> pure (Left err)
-                        Right () -> do
-                          timeOk <-
-                            if recording
-                              then checkContainerGnuTime inner cfg name
-                              else pure (Right ())
-                          case timeOk of
-                            Left err -> pure (Left err)
-                            Right () -> do
-                              mCgroup <-
-                                if recording
-                                  then registerContainerCgroup m roots inner name
-                                  else pure Nothing
-                              k (sessionExecRunner m inner cfg name)
-                                `finally` snapshotContainer m roots name mCgroup
-              )
-                `finally` runTeardown (mdcTeardown cfg) ("removing materialize container " <> T.pack name) (dockerRm inner name)
+                      mCgroup <-
+                        if recording
+                          then registerContainerCgroup m roots inner name
+                          else pure Nothing
+                      mWithPackContext m name (currentMemory roots (mCgroup >>= either (const Nothing) Just)) (k (sessionExecRunner m inner cfg name))
+                        `finally` snapshotContainer m roots name mCgroup
   session
+
+-- A failed or interrupted removal closes update admission before job reuse.
+withPackageContainer :: Metrics -> Teardown -> Text -> IO (Either Text ()) -> IO (Either Text ()) -> IO (Either Text String) -> IO (Either Text a) -> IO (Either Text a)
+withPackageContainer m teardown label create start remove body = mask $ \restore -> do
+  blocked <- case teardown of
+    UpdateTeardown {} -> admissionError teardown
+    Teardown {} -> pure Nothing
+  case blocked of
+    Just err -> pure (Left err)
+    Nothing -> do
+      live <- newIORef False
+      failure <- newIORef Nothing
+      let stop err = case teardown of
+            Teardown {} -> pure ()
+            UpdateTeardown {} -> do
+              let message = label <> ": " <> err
+              blockAdmission teardown message
+              writeIORef failure (Just message)
+          cleanup =
+            runTeardown
+              teardown
+              label
+              ( do
+                  removed <- remove
+                  case removed of
+                    Left err -> stop err
+                    Right _ -> do
+                      counted <- readIORef live
+                      when counted (mPackageDelta m (-1))
+              )
+              `onException` stop "removal interrupted"
+          run = do
+            started <- start
+            case started of
+              Left err -> pure (Left err)
+              Right () -> do
+                writeIORef live True
+                mPackageDelta m 1
+                restore body
+      created <- create
+      case created of
+        Left err -> pure (Left err)
+        Right () -> do
+          result <- run `finally` cleanup
+          maybe result Left <$> readIORef failure
 
 -- | Wait for the container, configure Portage, and check for the priority
 -- tools (only when a priority change applies) before any workload exec.

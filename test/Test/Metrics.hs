@@ -21,7 +21,7 @@ import Build.Info
     flavorFromDefine,
     sha256File,
   )
-import CLI.Jobs (mapConcurrentlyKind, mapConcurrentlyN)
+import CLI.Jobs (StepPriority (..), mapConcurrentlyKind, mapConcurrentlyN, newPackSlot, newReadyPool, withPackPool, withPackSlot, withReadyStep)
 import CLI.Parser (Command (..))
 import CLI.Parser qualified as Cmd
 import CLI.Progress
@@ -39,7 +39,7 @@ import CLI.Progress
 import Colog (LogAction (..), Message, Msg (..), logWarning, usingLoggerT)
 import Config.Types (CheckCacheTtl (..), CountSettings (..), noCountSettings)
 import Control.Concurrent (forkIO, threadDelay, throwTo)
-import Control.Concurrent.Async (cancel, withAsync)
+import Control.Concurrent.Async (cancel, mapConcurrently, wait, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)
 import Control.Exception (AsyncException (..), IOException, SomeException, fromException, throwIO, try)
 import Control.Monad (forM_, join, unless, void, when)
@@ -191,11 +191,15 @@ import Update.Process
 import Update.Process.Docker
   ( MaterializeDockerCfg (..),
     MaterializeUnitRef (..),
+    ToolsContainerCfg (..),
     materializeCreateArgs,
     materializeExecArgs,
+    materializeSessionName,
+    toolsSessionRunner,
+    withToolsSession,
     withUnitMaterializeSession,
   )
-import Update.Shutdown (StopSignal (..), guardTeardown, newShutdown, recordPress, setHurry)
+import Update.Shutdown (StopSignal (..), guardTeardown, newShutdown, recordPress, setHurry, updateTeardown)
 import Update.TempWorkspace (UnitDirs (..))
 import Update.Types (mkPackageKey)
 
@@ -281,6 +285,11 @@ unitTests =
         [ testCase "create mounts time dir only when recording" testCreateArgsMount,
           testCase "exec wraps the inner command only when recording" testExecArgsInnerWrap,
           testCase "priority prelude runs outside GNU time" testExecArgsPriorityOutsideTime,
+          testCase "tools and failed starts excluded from package samples" testPackageSamples,
+          testCase "package sessions across jobs 1 and 2" testPackageBound,
+          testCase "package removal failure closes admission" testRemovalFailure,
+          testCase "pack contention and short overlap" (testPackMetrics False),
+          testCase "interrupted pack and missing current memory" (testPackMetrics True),
           testCase "recorded exec at a priority: inner still names the command" testSessionRecordedPriority,
           testCase "skipped cleanup leaves the materialize container" testSessionHurried,
           testCase "smoke container at a priority: workloads wrapped, setup not" testSmokeSessionPriority,
@@ -337,7 +346,7 @@ withRecorded act =
     h <- openBinaryFile (tmp </> "run.jsonl") WriteMode
     w <- newWriter (\_ -> pure ()) (handleSink h)
     createDirectoryIfMissing True (tmp </> "time")
-    rec <- openRecorder w (tmp </> "time")
+    rec <- openRecorder "update" w (tmp </> "time")
     a <- act (recMetrics rec)
     finishRecorder rec (Right ())
     evs <- readEvents (tmp </> "run.jsonl")
@@ -634,7 +643,7 @@ testWriterDegrade = do
   r <-
     withSystemTempDirectory "mndz-writer-run-" $ \_ -> do
       w2 <- newWriter (\_ -> pure ()) sink
-      rec <- openRecorder w2 "/nonexistent/time"
+      rec <- openRecorder "update" w2 "/nonexistent/time"
       out <- withSpan (recMetrics rec) "work" [] (pure (42 :: Int))
       finishRecorder rec (Right ())
       pure out
@@ -1682,6 +1691,131 @@ withCgroupFixture act =
     BS.writeFile (cgDir </> "memory.peak") "4194304\n"
     act roots
 
+testPackageSamples :: IO ()
+testPackageSamples = do
+  old <- decodeEvent "{\"ev\":\"sample\",\"t_ns\":42}"
+  assertEq "pre-extension sample" ("sample", Nothing) (evKind old, intField "package_containers_peak" old)
+  (base, _) <- fakeDocker ""
+  let tools = ToolsContainerCfg "1000:1000" "test" 1 "1234" "/tree" "/overlay" Nothing defaultEffectivePriority
+      failStart req = do
+        result <- base req
+        pure $ case prMode req of
+          ExecCmd "docker" ["start", _] -> result {prExitCode = ExitFailure 1}
+          _ -> result
+  (_, events) <- withRecorded $ \m -> withToolsSession base tools (pure (Right "image")) $ \session -> do
+    result <- toolsSessionRunner session (execReq "egencache" [])
+    assertEq "tools started" ExitSuccess (prExitCode result)
+    failed <- withSmokeContainer m productionCgroupRoots failStart (smokeCfg Nothing) smokeRun (\_ -> pure ())
+    assertTrue "startup failed" (failed /= Right ())
+    mEvent m "sample" []
+  assertEq "no package occupancy" [(Just 0, Just 0)] [(intField "package_containers_live" e, intField "package_containers_peak" e) | e <- events, evKind e == "sample"]
+
+testPackageBound :: IO ()
+testPackageBound = forM_ [1, 2] $ \jobs -> do
+  (base, seen) <- fakeDocker ""
+  sd <- newShutdown
+  slot <- newPackSlot
+  occupancy <- newIORef (0, 0 :: Int)
+  pool <- newReadyPool noopMetrics jobs
+  let change delta = atomicModifyIORef' occupancy $ \(live, peak) ->
+        let n = live + delta in ((n, max n peak), ())
+      run req = do
+        case prMode req of
+          ExecCmd "docker" ["start", _] -> change 1
+          ExecCmd "docker" ["rm", "-f", _] -> change (-1)
+          _ -> pure ()
+        base req
+      roots = productionCgroupRoots
+      work i =
+        withReadyStep pool (Just i) OrdinaryStep $
+          if i == (0 :: Int)
+            then withSmokeContainer noopMetrics roots run (smokeCfg Nothing) {sccTeardown = updateTeardown sd} smokeRun (\_ -> pure ())
+            else withUnitMaterializeSession noopMetrics roots run (dockerCfg Nothing) {mdcTeardown = updateTeardown sd} unitRef {murPV = T.pack (show i)} (unitDirsAt "/tmp") $ \runner -> do
+              void (runner (execReq "go" ["mod", "vendor"]))
+              void (withPackSlot slot (runner (execReq "tar" [])))
+              pure (Right ())
+  results <- withPackPool slot pool (mapConcurrently work [0 .. 4])
+  assertEq "all sessions" (replicate 5 (Right ())) results
+  (live, peak) <- readIORef occupancy
+  assertTrue "bounded and drained without recording" (live == 0 && peak <= jobs)
+  reqs <- seen
+  assertEq "one start per package" 5 (length [() | ProcessRequest {prMode = ExecCmd "docker" ["start", _]} <- reqs])
+  forM_ [1 .. 4 :: Int] $ \i -> do
+    let name = materializeSessionName (dockerCfg Nothing) unitRef {murPV = T.pack (show i)}
+    assertEq "same container for preparation and compression" ["go", "tar"] [cmd | ProcessRequest {prMode = ExecCmd "docker" ("exec" : args)} <- reqs, _ : cmd : _ <- [dropWhile (/= name) args], cmd `elem` ["go", "tar"]]
+
+testRemovalFailure :: IO ()
+testRemovalFailure = forM_ ["start", "rm", "hurry"] $ \mode -> do
+  sd <- newShutdown
+  (base, seen) <- fakeDocker ""
+  let run req = do
+        result <- base req
+        pure $ case prMode req of
+          ExecCmd "docker" (cmd : args) | cmd == mode && (mode /= "start" || any (T.isPrefixOf "mndz-mat-" . T.pack) args) -> result {prExitCode = ExitFailure 1}
+          _ -> result
+      cfg = (dockerCfg Nothing) {mdcTeardown = updateTeardown sd}
+      roots = productionCgroupRoots
+  first <- withUnitMaterializeSession noopMetrics roots run cfg unitRef (unitDirsAt "/tmp") $ \_ -> do
+    when (mode == "hurry") (setHurry sd)
+    pure (Right ())
+  assertEq "failure reported" (mode == "hurry") (first == Right ())
+  next <- withSmokeContainer noopMetrics roots run (smokeCfg Nothing) {sccTeardown = updateTeardown sd} smokeRun (\_ -> pure ())
+  assertEq "only successful teardown allows replacement" (mode == "start") (next == Right ())
+  reqs <- seen
+  let count cmd = length [() | ProcessRequest {prMode = ExecCmd "docker" (op : _)} <- reqs, op == cmd]
+  assertEq "admission" (if mode == "start" then 2 else 1) (count "create")
+  assertEq "partial startup also cleaned" (case mode of "start" -> 2; "rm" -> 1; _ -> 0) (count "rm")
+
+testPackMetrics :: Bool -> IO ()
+testPackMetrics interrupted = withCgroupFixture $ \roots -> do
+  (run, seen) <- fakeDocker "time (GNU Time) 1.9\n"
+  let path = crSys roots </> "system.slice/docker-abc.scope/memory.current"
+  BS.writeFile path "1024\n"
+  (_, events) <- withRecorded $ \m -> do
+    entered <- newEmptyMVar
+    release <- newEmptyMVar
+    finished <- newEmptyMVar
+    sampled <- newEmptyMVar
+    slot <- newPackSlot
+    let observed = m {mPackContext = fmap (fmap (\(name, readBytes) -> (name, readBytes <* void (tryPutMVar sampled ())))) (mPackContext m)}
+    pool <- newReadyPool observed 2
+    let packageStep key = withReadyStep pool (Just (key :: String)) OrdinaryStep
+        worker = packageStep "materialize" $ withUnitMaterializeSession m roots run (dockerCfg (mTimeDir m)) unitRef (unitDirsAt "/tmp") $ \_ ->
+          withPackSlot slot (pure (Right ()))
+        owner = packageStep "smoke" $ withSmokeContainer m roots run (smokeCfg (mTimeDir m)) smokeRun $ \_ -> do
+          withPackSlot slot (putMVar entered () >> takeMVar release)
+          readMVar finished
+    withPackPool slot pool $ withAsync owner $ \a -> do
+      takeMVar entered
+      withAsync worker $ \b -> do
+        takeMVar sampled
+        if interrupted
+          then removeFile path >> cancel b >> putMVar release ()
+          else do
+            BS.writeFile path "2048\n"
+            putMVar release ()
+            assertEq "materialized" (Right ()) =<< wait b
+        mEvent m "sample" []
+        putMVar finished ()
+        assertEq "smoke" (Right ()) =<< wait a
+    mEvent m "sample" []
+  reqs <- seen
+  assertEq "both cleaned" 2 (length [() | ProcessRequest {prMode = ExecCmd "docker" ("rm" : _)} <- reqs])
+  assertEq "short peak survives cleanup" [(Just 1, Just 2), (Just 0, Just 2)] [(intField "package_containers_live" e, intField "package_containers_peak" e) | e <- events, evKind e == "sample"]
+  let waits = [(sid, a) | (sid, _, "slot.wait", a) <- spanStarts events]
+  assertEq "no extra jobs wait" 2 (length [() | (_, a) <- waits, textField "kind" a == Just "jobs"])
+  case [(sid, a) | (sid, a) <- waits, textField "kind" a == Just "pack"] of
+    [(_, first), (sid, second)] -> do
+      let end = spanEndAttrs events sid
+      assertEq "admission" [Just "immediate", Just "contended"] (map (textField "admission") [first, second])
+      assertEq "capacity" (Just 1) (intField "capacity" second)
+      assertEq "container" (Just (T.pack (materializeSessionName (dockerCfg Nothing) unitRef))) (textField "container" second)
+      assertTrue "duration" (spanEndT events sid > spanStartT events sid)
+      assertEq "entry" (Just 1024) (intField "wait_start_memory_bytes" end)
+      assertEq "exit" (if interrupted then Nothing else Just 2048) (intField "wait_end_memory_bytes" end)
+      assertEq "cancelled" (if interrupted then Just (Bool True) else Nothing) (field "cancelled" end)
+    _ -> assertFailure "expected two pack waits"
+
 testSessionRecorded :: IO ()
 testSessionRecorded =
   withCgroupFixture $ \roots ->
@@ -2173,7 +2307,7 @@ testSamplerStartEnd =
     never <- newEmptyMVar
     h <- openBinaryFile (tmp </> "run.jsonl") WriteMode
     w <- newWriter (\_ -> pure ()) (handleSink h)
-    rec <- openRecorder w (tmp </> "time")
+    rec <- openRecorder "update" w (tmp </> "time")
     join (startSampler (fixtureCfg root) {scWait = readMVar never} rec)
     finishRecorder rec (Right ())
     evs <- readEvents (tmp </> "run.jsonl")

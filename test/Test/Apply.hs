@@ -5,6 +5,7 @@ module Test.Apply (unitTests, integrationTests) where
 
 import CLI.Jobs
   ( GrantState (..),
+    ReadySnapshot (..),
     StepPriority (..),
     WaitReason (..),
     cratesSlot,
@@ -12,7 +13,6 @@ import CLI.Jobs
     newPackSlot,
     newReadyPool,
     newWorkBudget,
-    packageGrants,
     readySnapshot,
     releaseFor,
     resumeReadyStep,
@@ -54,7 +54,7 @@ import Control.Concurrent.Async (mapConcurrently, race, withAsync)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, readMVar, tryPutMVar)
 import Control.Concurrent.STM (atomically, check)
 import Control.Exception (SomeException, throwIO, try)
-import Control.Monad (forever, unless, void, when)
+import Control.Monad (forM_, forever, unless, void, when)
 import Data.Aeson (eitherDecodeStrict')
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString qualified as BS
@@ -319,8 +319,6 @@ import Update.Types
   )
 
 -- | Single-concern helpers (pure apply math / vendor event order).
--- Queue all initial grants ahead of the pack requests. The smoke jobs
--- then hold both slots while every pack request waits for a joint grant.
 testApplyPressure :: IO ()
 testApplyPressure = do
   spans <- newIORef (0 :: Int)
@@ -349,9 +347,9 @@ testApplyPressure = do
           void (observe ((== Just (Released DiskSpace)) . Map.lookup "disk"))
           withAsync (mapConcurrently block ["first", "second"]) $ \_ -> do
             void (observe ((== 2) . length . filter (== Executing) . Map.elems))
-            withAsync (mapConcurrently pack packs) $ \_ -> do
-              void (observe ((== 13) . Map.size))
-              withAsync (mapConcurrently (`step` hold) smokes) $ \_ -> do
+            withAsync (mapConcurrently (`step` hold) smokes) $ \_ -> do
+              void (observe ((== 5) . Map.size))
+              withAsync (mapConcurrently pack packs) $ \_ -> do
                 void (observe ((== 15) . Map.size))
                 putMVar start ()
                 void (observe (\m -> all (\k -> Map.lookup k m == Just Executing) smokes))
@@ -361,14 +359,20 @@ testApplyPressure = do
                   let frame = render 24 view panel
                       folded = render 3 view panel
                       failed = render 24 view panel {msJobs = Map.insert "extra" (JobFailed "full diagnostic") jobs}
-                  assertEq "two jobs, ten pack and three execution waits" (2, 13, 9, 1, 3) (T.count "RUNNING" frame, T.count "WAITING" frame, T.count "waiting to compress tarball" frame, T.count "waiting to pack crates" frame, T.count "waiting for an execution slot" frame)
-                  assertTrue "joint wait leaves pack idle" ("Updating packages 0/15 [----------] | 2/2 jobs | 0/1 pack" `T.isInfixOf` frame)
+                  assertEq "two smoke jobs and thirteen execution waits" (2, 13, 0, 0, 13) (T.count "RUNNING" frame, T.count "WAITING" frame, T.count "waiting to compress tarball" frame, T.count "waiting to pack crates" frame, T.count "waiting for an execution slot" frame)
+                  assertTrue "smoke leaves pack idle" ("Updating packages 0/15 [----------] | 2/2 jobs | 0/1 pack" `T.isInfixOf` frame)
                   assertTrue "folded work retains utilization" ("2/2 jobs | 0/1 pack" `T.isInfixOf` folded && "Hidden" `T.isInfixOf` folded)
                   assertTrue "outcomes carry usage and detail" ("1 failed | 2/2 jobs | 0/1 pack" `T.isInfixOf` failed && "full diagnostic" `T.isInfixOf` failed)
                   assertEq "one row budget" 1 (length (T.lines (render 1 view panel)))
                   putMVar finish ()
                   void (observe Map.null)
   assertEq "pressure drains" (Right ()) =<< race (threadDelay 5000000) exercise
+  forM_ [("pack-1", AwaitCrates, "waiting to pack crates"), ("pack-2", AwaitPack, "waiting to compress tarball")] $ \(key, reason, label) -> do
+    let view = ReadySnapshot 2 2 1 (Map.fromList [("pack-3", Packing), (key, reason)]) []
+        small = panel {msJobs = Map.filterWithKey (\k _ -> k == key || k == "pack-3") jobs, msTotal = 2}
+        frame = render 10 view small
+    assertTrue "one running and one waiting" (T.count "RUNNING" frame == 1 && T.count "WAITING" frame == 1 && T.count "2/9" frame == 1 && label `T.isInfixOf` frame)
+    assertTrue "retained jobs under folding" (all (T.isInfixOf "2/2 jobs | 1/1 pack") [frame, render 2 view small])
   assertEq "18 execution and ten pack spans" 28 =<< readIORef spans
 
 unitTests :: TestTree
