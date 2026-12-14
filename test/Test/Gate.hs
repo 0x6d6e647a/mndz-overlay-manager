@@ -4,10 +4,11 @@
 module Test.Gate (tests) where
 
 import CLI.Jobs (StepPriority (OrdinaryStep), newPackSlot, newReadyPool, releaseReadyStep, resumeCleanupStep, withPackPool, withPackSlot, withReadyStep)
-import Control.Concurrent (forkIO, newQSem, signalQSem, threadDelay, waitQSem)
+import Control.Concurrent (forkIO, killThread, newQSem, signalQSem, threadDelay, waitQSem)
 import Control.Concurrent.Async (concurrently, mapConcurrently, wait, withAsync)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar)
-import Control.Monad (forM_, void, when)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)
+import Control.Exception (AsyncException (..), evaluate, throwIO, try)
+import Control.Monad (forM_, forever, void, when)
 import Data.Aeson (Value (..), eitherDecodeFileStrict, (.=))
 import Data.Aeson.KeyMap qualified as KM
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
@@ -24,7 +25,7 @@ import Overlay.Types (Ebuild (..))
 import Overlay.Version (parseEbuildVersion)
 import Process.Priority (defaultEffectivePriority)
 import Smoke.Check (argv, check, exitsWith, prefixUnsupported, smokeDef, step)
-import Smoke.CompileCache (CacheUse (..), newGoChecks)
+import Smoke.CompileCache (CacheUse (..), HelperCfg (..), PrepareCfg (..), PrepareResult (..), newGoChecks, prepareCompileCache)
 import Smoke.Container (ExecUser (..), FailStage (..), FetchShimPaths (..), OverlayMount (..), RunOutcome (..), RunResult (..), SmokeContainerCfg (..), SmokeSession (..), StagedFetch (..), fetchShimScript, performRun, smokeCreateArgs)
 import Smoke.Definitions (lookupSmokeDef)
 import Smoke.Plan (HostCeilings (..), LaneRuntime (..), SmokeRun (..), runAtom, runLabel)
@@ -57,7 +58,7 @@ import Update.Gate.Snapshot (buildCandidateSnapshot, isCacheEntryOf)
 import Update.Gate.Staging (buildStagingDir, copyStagingFile)
 import Update.Git (OverlayCandidate (..), captureOverlayCandidate, gitRevParseHead, rebaseOverlayCandidate)
 import Update.Held (GateRunRecord (..), HeldInput (..), HeldMeta (..), HeldReason (..), captureHeld)
-import Update.Process (ProcessMode (..), ProcessRequest (..), ProcessResult (..), productionCommandRunner)
+import Update.Process (ProcessMode (..), ProcessRequest (..), ProcessResult (..), plainTeardown, productionCommandRunner)
 import Update.Types (EcosystemSpec (..), PackageKey, UpdateTechnique (..), mkPackageKey, packageKeyText)
 
 tests :: TestTree
@@ -114,7 +115,8 @@ tests =
           testCase "gate actions name type, stage, and lane" testGateActionLanes,
           testCase "gate actions omit an absent lane" testGateActionNoLane,
           testCase "prune gate rows follow each retained version" testGateActionPruneVersions,
-          testCase "both images and probes before the first gated run" testGateSessionBothTypes
+          testCase "both images and probes before the first gated run" testGateSessionBothTypes,
+          testCase "an interrupt while the compile cache is prepared closes the session" testGateSessionInterruptedPrepare
         ]
     ]
 
@@ -236,7 +238,8 @@ testStaging =
               sccCache = CacheOff,
               sccPriority = defaultEffectivePriority,
               sccType = Native,
-              sccPrefixToolchain = ""
+              sccPrefixToolchain = "",
+              sccTeardown = plainTeardown
             }
         args = smokeCreateArgs cfg run
     assertTrue "staging mounted" (any (("src=" <> staging <> ",") `isInfixOf`) args)
@@ -747,7 +750,7 @@ testHeldDiagnostic =
           (unitCfg tmp repo "amd64" seen)
             { ugDefinition = const (Just (smokeDef (check "registry" (step (const (argv ["autolith", "registry"])) (exitsWith 0)) []) [])),
               ugRun = \mount progress cache _ run def dir ->
-                let container = SmokeContainerCfg "fixture" "1" "image" "snapshot" mount Nothing 1000 1 [] cache defaultEffectivePriority Native ""
+                let container = SmokeContainerCfg "fixture" "1" "image" "snapshot" mount Nothing 1000 1 [] cache defaultEffectivePriority Native "" plainTeardown
                  in performRun session container goChecks key def run dir (progress "deno")
             }
     result <- runUnitGate config noOps CacheOff (req key) {grIdentity = GatePV "2.9.3"}
@@ -1016,3 +1019,59 @@ testGateSessionBothTypes = do
         case got of
           GateFailed failure -> assertTrue "names the bootstrap" ("prefix bootstrap failed" `T.isInfixOf` gfMessage failure)
           other -> assertFailure ("expected a failure, got " <> show other)
+
+-- | Regression for the compile-cache cancel hang: the real session and cache
+-- preparation, a helper container that never ends, and an interrupt from the
+-- gated work once the helper runs. The session must close and the interrupt
+-- come back within 2 s. A live thread holds the worker's 'ThreadId' so GHC's
+-- deadlock detection cannot rescue a session that waits forever.
+testGateSessionInterruptedPrepare :: IO ()
+testGateSessionInterruptedPrepare =
+  withSystemTempDirectory "om-gate-interrupt" $ \tmp -> do
+    started <- newEmptyMVar
+    never <- newEmptyMVar
+    warnings <- newIORef []
+    let prepare =
+          PrepareCfg
+            { pcRun = \_ -> void (tryPutMVar started ()) >> readMVar never,
+              pcTypes = [Native, Prefix],
+              pcHelper = HelperCfg {hcImage = "smoke:local", hcPrefixUid = 1000, hcRunId = "r1", hcCliPid = "1"},
+              pcLockPath = tmp </> "compile-cache.lock",
+              pcNow = pure 0,
+              pcMaxSize = 1024,
+              pcInventory = ["dev-lang/deno-bin"],
+              pcSelected = ["dev-lang/deno-bin"],
+              pcReset = [],
+              pcEnabled = True
+            }
+        ops =
+          noOps
+            { soPrepareCache = do
+                r <- prepareCompileCache prepare
+                modifyIORef' warnings (<> prWarnings r)
+                pure (prUse r)
+            }
+        cfg =
+          GateSessionCfg
+            { gscSmokeOps = ops,
+              gscRunUnit = \_ _ -> pure (GatePassed [] []),
+              gscObservable = \_ _ -> pure ObserveAll,
+              gscDependencies = \_ -> pure (Right []),
+              gscAroundWait = \_ _ act -> act
+            }
+    result <- newEmptyMVar
+    worker <-
+      forkIO $
+        try @AsyncException (withGateSession cfg [mkPackageKey "dev-lang" "deno-bin"] (\_ _ -> takeMVar started >> throwIO UserInterrupt))
+          >>= putMVar result
+    keeper <- forkIO (forever (threadDelay 100000 >> evaluate worker))
+    got <- timeout 2000000 (takeMVar result)
+    killThread keeper
+    case got of
+      Nothing -> do
+        -- The stuck worker cannot take an exception; do not wait for it.
+        _ <- forkIO (killThread worker)
+        assertFailure "the gate session did not close within 2 s of the interrupt"
+      Just r -> assertEq "the interrupt comes back" (Left UserInterrupt :: Either AsyncException ()) r
+    logged <- readIORef warnings
+    assertEq "no compile-cache warning" [] logged

@@ -81,7 +81,14 @@ data Metrics = Metrics
     -- | Current redaction (replace every known secret with @\<redacted\>@).
     mRedactor :: IO (Text -> Text),
     -- | Register a materialize container cgroup path for process sampling.
-    mRegisterCgroup :: Text -> IO ()
+    mRegisterCgroup :: Text -> IO (),
+    -- | Where @run_end.shutdown@ of an interrupted run comes from (the
+    -- latest registration wins; @complete@ without one).
+    mShutdownSource :: IO Text -> IO (),
+    -- | Write @run_end@ for a run that quits at once (exit status 130,
+    -- outcome @interrupted@, @shutdown@ @abandoned@), bounded in time, and
+    -- close the event file. Later footers are not written.
+    mAbandonRunEnd :: IO ()
   }
 
 -- | Recording off: every operation is a no-op.
@@ -102,7 +109,9 @@ noopMetrics =
       mTimeDir = Nothing,
       mAddSecret = \_ -> pure (),
       mRedactor = pure id,
-      mRegisterCgroup = \_ -> pure ()
+      mRegisterCgroup = \_ -> pure (),
+      mShutdownSource = \_ -> pure (),
+      mAbandonRunEnd = pure ()
     }
 
 -- | Span around an action. Outcome @ok@ on return, @fail@ on an exception

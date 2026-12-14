@@ -204,7 +204,7 @@ import Update.Preflight
   ( AssetsPreflight (..),
     preflightUpdateTools,
   )
-import Update.Process (CommandRunner, productionCommandRunner)
+import Update.Process (CommandRunner, Teardown (..), groupedCommandRunner, plainTeardown, productionCommandRunner)
 import Update.Process.Docker
   ( ToolsSession,
     isLiveOverlayManagerPid,
@@ -214,9 +214,11 @@ import Update.Process.Docker
     sweepStaleMaterializeSessions,
     withToolsSession,
   )
+import Update.Shutdown (Shutdown, guardTeardown, newShutdown, withShutdownStep)
 import Update.Spine
   ( UpdateSpineDeps (..),
     UpdateSpineResult (..),
+    abandonProcess,
     runUpdatePhases,
   )
 import Update.SshAgent (productionSshAgentOps, takeSshSessionSupervisor)
@@ -588,7 +590,10 @@ runUpdate rt0 refresh pkgArgs excludeArgs noCompileCache = do
     ensureCfg <- liftIO (productionEnsureConfig rt cfg run overlayPath tree)
     heldRoot <- liftIO defaultHeldRoot
     overlayAbs <- liftIO (makeAbsolute overlayPath)
-    senv <- liftIO (mkSmokeEnv rt cfg run overlayAbs tree ebuilds priority (Just latch) token False)
+    shutdown <- liftIO newShutdown
+    -- A second stop press skips removing update's smoke containers and its
+    -- tree snapshot; the next run's sweep removes them.
+    senv <- liftIO (skippableTeardown shutdown <$> mkSmokeEnv rt cfg run overlayAbs tree ebuilds priority (Just latch) token False)
     uname <- liftIO hostMachineArch
     let hostArch = maybe "" raKeywords (lookupRecipeArch uname)
     spineResult <-
@@ -596,7 +601,7 @@ runUpdate rt0 refresh pkgArgs excludeArgs noCompileCache = do
         withRunToolsSession rt run ensureCfg tree (Just distDir) priority $ \tools ->
           bracket
             (newGpgHandle gpgOps)
-            teardownGpgHandle
+            (withShutdownStep shutdown "stopping session agents" . teardownGpgHandle)
             ( \gpg -> do
                 let unlockEnvelope =
                       case githubToken cfg of
@@ -672,7 +677,9 @@ runUpdate rt0 refresh pkgArgs excludeArgs noCompileCache = do
                             prefixArch <- prefixArchFor (gentooTreePath tree) uname
                             pure (gatePrerequisites uname definitionErrors pre prefixArch),
                           usdHeldRoot = heldRoot,
-                          usdGitRunner = run,
+                          -- Holds run git in its own process group: a second
+                          -- Ctrl-C at the terminal must not interrupt a hold.
+                          usdGitRunner = timedRunner (rtMetrics rt) groupedCommandRunner,
                           usdPrepareSigning =
                             \runRoot mayAssets overlay mAssets ->
                               prepareSigningSession
@@ -686,7 +693,9 @@ runUpdate rt0 refresh pkgArgs excludeArgs noCompileCache = do
                                 ),
                           usdReleaseSigning = teardownGpgHandle gpg,
                           usdHangupLog = (</> "hangup.log") <$> rtRunDir rt,
-                          usdOnHangup = detachActivePanel pcfg
+                          usdOnHangup = detachActivePanel pcfg,
+                          usdShutdown = shutdown,
+                          usdAbandon = mAbandonRunEnd (rtMetrics rt) >> abandonProcess
                         }
                 runUpdatePhases deps entries ebuilds selected
             )
@@ -941,6 +950,16 @@ data SmokeEnv = SmokeEnv
     seGoChecks :: GoChecks
   }
 
+-- | Container and snapshot removal that @update@'s second stop press skips.
+skippableTeardown :: Shutdown -> SmokeEnv -> SmokeEnv
+skippableTeardown sd senv =
+  senv
+    { seContainer = (seContainer senv) {sccTeardown = teardown},
+      seSnapshot = (seSnapshot senv) {scTeardown = teardown}
+    }
+  where
+    teardown = Teardown (guardTeardown sd)
+
 -- | @latch@ and @token@ are the command's GitHub latch and token (@update@);
 -- @smoke@ passes neither, so its stale-pin check is unauthenticated.
 mkSmokeEnv ::
@@ -984,7 +1003,8 @@ mkSmokeEnv rt cfg run overlay tree ebuilds priority mLatch token resetPrefix = d
               sccCache = CacheOff,
               sccPriority = priority,
               sccType = Native,
-              sccPrefixToolchain = ""
+              sccPrefixToolchain = "",
+              sccTeardown = plainTeardown
             },
         seImage =
           SmokeImageConfig
@@ -1024,7 +1044,8 @@ mkSmokeEnv rt cfg run overlay tree ebuilds priority mLatch token resetPrefix = d
             { scRunId = rtRunId rt,
               scCliPid = show pid,
               scImage = smokeImageTag,
-              scTree = gentooTreePath tree
+              scTree = gentooTreePath tree,
+              scTeardown = plainTeardown
             },
         seLogsDir = logsRoot </> dockerSafe (rtRunId rt),
         seCacheDir = cacheDir,

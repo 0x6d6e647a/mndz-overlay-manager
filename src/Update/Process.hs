@@ -10,12 +10,16 @@ module Update.Process
     ProcessResult (..),
     CommandRunner,
     productionCommandRunner,
+    groupedCommandRunner,
+    Teardown (..),
+    plainTeardown,
     executableOnPathOf,
     findOnPathOf,
   )
 where
 
 import Data.Maybe (fromMaybe, listToMaybe)
+import Data.Text (Text)
 import System.Directory (findExecutablesInDirectories)
 import System.Exit (ExitCode)
 import System.FilePath (splitSearchPath)
@@ -77,17 +81,45 @@ data ProcessResult = ProcessResult
 -- | Injectable process runner.
 type CommandRunner = ProcessRequest -> IO ProcessResult
 
+-- | How cleanup that a second stop press may skip is run: removing a
+-- container or an image. Called with the step's name (for the waiting-on
+-- report) and the removal. @update@ passes one that skips the removal once
+-- cleanup is being skipped; everything else runs it unchanged.
+newtype Teardown = Teardown {runTeardown :: Text -> IO () -> IO ()}
+
+-- | Configuration records holding a 'Teardown' keep their 'Eq' and 'Show':
+-- every teardown compares equal.
+instance Eq Teardown where
+  _ == _ = True
+
+instance Show Teardown where
+  show _ = "Teardown"
+
+-- | Run every removal unchanged.
+plainTeardown :: Teardown
+plainTeardown = Teardown (\_ act -> act)
+
 -- | Production runner mapping to @readCreateProcessWithExitCode@.
 productionCommandRunner :: CommandRunner
-productionCommandRunner req = do
+productionCommandRunner = runWith id
+
+-- | 'productionCommandRunner' with each child in its own process group, so
+-- a Ctrl-C at the terminal does not reach it (the @git@ commands a hold
+-- runs: only the program's third stop press may cut a hold short).
+groupedCommandRunner :: CommandRunner
+groupedCommandRunner = runWith (\cp -> cp {create_group = True})
+
+runWith :: (CreateProcess -> CreateProcess) -> CommandRunner
+runWith adjust req = do
   let base = case prMode req of
         ExecCmd cmd args -> proc cmd args
         ShellCmd cmd -> shell cmd
       cp =
-        base
-          { cwd = prCwd req,
-            env = prEnv req
-          }
+        adjust
+          base
+            { cwd = prCwd req,
+              env = prEnv req
+            }
   (code, out, err) <- readCreateProcessWithExitCode cp (prStdin req)
   pure
     ProcessResult

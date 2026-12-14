@@ -7,8 +7,10 @@ module Test.SmokeRun (tests) where
 
 import CLI.Parser (ColorMode (ColorOff))
 import CLI.Progress (MultiHandle (..), MultiState (..), mhStatus, multiHandle, renderMulti)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
-import Control.Monad (forM_, when)
+import Control.Concurrent (forkIO, throwTo)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)
+import Control.Exception (AsyncException (..), SomeException, try)
+import Control.Monad (forM_, void, when)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (sort)
 import Data.Map.Strict qualified as Map
@@ -18,10 +20,11 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (addUTCTime, getCurrentTime)
 import Metrics.Core (noopMetrics)
+import Metrics.Recorder (RunEnd (..), classifyRunEnd)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (parseEbuildVersion)
 import Smoke.Check (SmokeDef, prefixUnsupported)
-import Smoke.CompileCache (CacheReport (..), CacheUse (..), TrimCheck (..))
+import Smoke.CompileCache (CacheReport (..), CacheUse (..), HelperCfg (..), PrepareCfg (..), PrepareResult (..), TrimCheck (..), prepareCompileCache)
 import Smoke.Container (FailStage (..), RunOutcome (..), RunResult (..), runLogDir)
 import Smoke.Definitions (lookupSmokeDef, smokeDefinitions)
 import Smoke.Plan (HostCeilings (..), LaneRuntime (..), PackageInput (..), PlannedItem (..), RuntimeCap (..), SmokeRun (..), planSmokeRuns)
@@ -70,6 +73,7 @@ tests =
       testCase "tree lock is released before the first run" testLockRelease,
       testCase "compile cache report is logged, stdout unchanged" testCacheReportLogged,
       testCase "probe failure stops before any run" testProbeFails,
+      testCase "Ctrl-C while the compile cache is prepared stops the command" testInterruptedPrepare,
       testCase "one session runs two items through the executor" testSessionExecutor,
       testCase "missing definitions are named" testMissingDefinitions,
       testCase "eleventh earlier log directory is pruned" testPrune,
@@ -171,7 +175,7 @@ testParallelPackages = withSystemTempDirectory "om-smoke-parallel" $ \tmp -> do
   denoStarted <- newEmptyMVar
   beadsFinished <- newEmptyMVar
   beadsOrder <- newIORef []
-  progressState <- newIORef (MultiState "Smoke items" 6 0 Map.empty Map.empty)
+  progressState <- newIORef (MultiState "Smoke items" 6 0 Map.empty Map.empty Nothing Nothing)
   overlap <- newIORef ""
   let handle = multiHandle progressState
       frame = renderMulti ColorOff Nothing 0 fst <$> readIORef progressState
@@ -325,6 +329,48 @@ testProbeFails = do
   events <- readIORef (tEvents t)
   assertTrue "no run" (not (any ("run " `T.isPrefixOf`) events))
   assertTrue "snapshot still removed" ("snapshot removed" `elem` events)
+
+-- | Ctrl-C (GHC's handler throws 'UserInterrupt' at the command's thread)
+-- while the compile-cache helper runs: no warning, no run, and the command
+-- ends as an interrupted run with status 130.
+testInterruptedPrepare :: IO ()
+testInterruptedPrepare = withSystemTempDirectory "om-smoke-interrupt" $ \tmp -> do
+  t <- newTrace
+  started <- newEmptyMVar
+  never <- newEmptyMVar
+  let prepare =
+        PrepareCfg
+          { pcRun = \_ -> void (tryPutMVar started ()) >> readMVar never,
+            pcTypes = [Native],
+            pcHelper = HelperCfg {hcImage = "smoke:local", hcPrefixUid = 1000, hcRunId = "r1", hcCliPid = "1"},
+            pcLockPath = tmp </> "compile-cache.lock",
+            pcNow = pure 0,
+            pcMaxSize = 1024,
+            pcInventory = ["dev-util/beads"],
+            pcSelected = ["dev-util/beads"],
+            pcReset = [],
+            pcEnabled = True
+          }
+      ops =
+        (fakeOps t (\_ -> pure RunPass))
+          { soPrepareCache = do
+              r <- prepareCompileCache prepare
+              mapM_ (soLogWarning (fakeOps t (\_ -> pure RunPass))) (prWarnings r)
+              pure (prUse r)
+          }
+  result <- newEmptyMVar
+  worker <- forkIO (try @SomeException (runSmoke noopMetrics 1 [Native] ops noopSmokeProgress defFor (tmp </> "r1") items) >>= putMVar result)
+  takeMVar started
+  throwTo worker UserInterrupt
+  got <- timeout 2000000 (takeMVar result)
+  case got of
+    Nothing -> assertFailure "smoke did not stop within 2 s of Ctrl-C"
+    Just (Right r) -> assertFailure ("expected the interrupt to propagate, got " <> show r)
+    Just (Left e) -> assertEq "exit 130, interrupted" (RunEnd 130 "interrupted") (classifyRunEnd True (Left e))
+  events <- readIORef (tEvents t)
+  assertTrue "no run started" (not (any ("run " `T.isPrefixOf`) events))
+  errs <- readIORef (tErrors t)
+  assertEq "no compile-cache warning" [] errs
 
 testSessionExecutor :: IO ()
 testSessionExecutor = withSystemTempDirectory "om-smoke-session" $ \tmp -> do

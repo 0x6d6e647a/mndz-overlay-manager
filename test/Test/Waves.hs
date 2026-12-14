@@ -5,14 +5,15 @@ module Test.Waves (integrationTests) where
 
 import CLI.Jobs (newWorkBudget)
 import CLI.Parser (ColorMode (..))
-import CLI.Progress (ProgressConfig (pcLogger, pcMetrics), mkProgressConfig)
+import CLI.Progress (ProgressConfig (..), mkProgressConfig)
 import Colog (LogAction (..), Msg (..))
 import Config.Types (CheckCacheTtl (..))
-import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (cancel, poll, race, wait, withAsync)
+import Control.Concurrent (threadDelay, throwTo)
+import Control.Concurrent.Async (asyncThreadId, cancel, poll, race, wait, waitCatch, withAsync)
 import Control.Concurrent.Chan (newChan, readChan, writeChan)
 import Control.Concurrent.MVar
-  ( isEmptyMVar,
+  ( MVar,
+    isEmptyMVar,
     modifyMVar_,
     newEmptyMVar,
     newMVar,
@@ -21,9 +22,10 @@ import Control.Concurrent.MVar
     takeMVar,
     tryPutMVar,
   )
-import Control.Exception (IOException, finally, try)
-import Control.Monad (forM_, void, when)
+import Control.Exception (AsyncException (..), IOException, finally, fromException, try)
+import Control.Monad (forM_, join, void, when)
 import Data.Aeson (Value (..), (.=))
+import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString qualified as BS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (elemIndex, isInfixOf, sort)
@@ -32,7 +34,7 @@ import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
-import Logging.Bootstrap (mkLogHold)
+import Logging.Bootstrap (holdingLogger, mkLogHold)
 import Metrics.Container (productionCgroupRoots)
 import Metrics.Core (Metrics (..), noopMetrics)
 import Network.HTTP.Client (newManager)
@@ -54,10 +56,12 @@ import System.Directory
   )
 import System.Exit (ExitCode (..))
 import System.FilePath (takeBaseName, takeDirectory, (</>))
+import System.IO (IOMode (WriteMode), hClose, openFile)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertTrue)
+import Test.Metrics (evKind, field, spanStarts, withRecorded)
 import Test.Support
   ( dualArchGoCeilings,
     mockEgencacheWriteMatching,
@@ -110,10 +114,13 @@ import Update.Process
     ProcessMode (..),
     ProcessRequest (..),
     ProcessResult (..),
+    Teardown (..),
+    plainTeardown,
     productionCommandRunner,
   )
 import Update.Process.Docker (resolveMaterializeImage)
 import Update.Runtime.Ceilings (RuntimeCeilings (..))
+import Update.Shutdown (ShutdownOutcome (..), StopSignal (..), guardTeardown, newShutdown, notifyPress, registerPress, setHurry, shutdownOutcome)
 import Update.Spine
   ( UpdateSpineDeps (..),
     UpdateSpineResult (..),
@@ -188,6 +195,12 @@ integrationTests =
       testCase
         "interrupt cleans both gate containers and holds both units"
         testInterruptHolds,
+      testCase
+        "second Ctrl-C during container cleanup still holds the unit"
+        testSecondPressSkipsCleanup,
+      testCase
+        "Ctrl-C: rows stop, then hold; held messages after the panel clears"
+        testInterruptRows,
       testCase
         "GitMv-only work prepares SSH and syncs only the overlay"
         testGitMvOnlyPreparesSsh,
@@ -513,6 +526,7 @@ baseSpine overlay assets dist gitOps releaseOps jobs preflight = do
   depsOps <- liveBunOps overlay
   latch <- newGitHubLatch
   freshRunId <- newRunId
+  shutdown <- newShutdown
   pure
     UpdateSpineDeps
       { usdJobs = jobs,
@@ -572,7 +586,9 @@ baseSpine overlay assets dist gitOps releaseOps jobs preflight = do
         usdPrepareSigning = \_ _ _ _ -> pure (Right ()),
         usdReleaseSigning = pure (),
         usdHangupLog = Nothing,
-        usdOnHangup = pure ()
+        usdOnHangup = pure (),
+        usdShutdown = shutdown,
+        usdAbandon = pure ()
       }
 
 outcomeKey :: ApplyOutcome -> PackageKey
@@ -1215,6 +1231,7 @@ testInterruptHolds =
             defaultEffectivePriority
             Native
             ""
+            plainTeardown
         docker request = do
           out <- case prMode request of
             ExecCmd "docker" ["rm", "-f", name] ->
@@ -1254,6 +1271,174 @@ testInterruptHolds =
       assertTrue "reason interrupted" ("\"interrupted\"" `T.isInfixOf` meta)
       assertTrue "original ebuild restored" =<< doesFileExist original
       assertEq "proposed ebuild removed" False =<< doesFileExist (takeDirectory original </> atom <> ".ebuild")
+
+-- | The @signal-handling@ scenario "Second Ctrl-C during container
+-- cleanup": press 1 while the unit is gated, press 2 while its smoke
+-- container's removal blocks. The removal is abandoned, the unit is still
+-- held, and stopping ends as @skipped-cleanup@. Presses are driven through
+-- the shutdown state as the signal handler drives them.
+testSecondPressSkipsCleanup :: IO ()
+testSecondPressSkipsCleanup =
+  withSystemTempDirectory "om-wave-second-press" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        assets = tmp </> "assets"
+        dist = tmp </> "dist"
+        held = tmp </> "held"
+    bunPath <- seedBunBin overlay "1.1.0"
+    runId <- newRunId
+    let git args = callProcess "git" (["-C", overlay, "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false"] <> args)
+    git ["init", "-q"]
+    git ["add", "."]
+    git ["commit", "-q", "-m", "seed"]
+    initGitDir assets
+    createDirectoryIfMissing True dist
+    started <- newEmptyMVar
+    removing <- newEmptyMVar
+    removalEnded <- newEmptyMVar
+    never <- newEmptyMVar :: IO (MVar ())
+    gateNever <- newEmptyMVar
+    deps0 <- baseSpine overlay assets dist cleanGit releaseMissing 1 preflightOk
+    let sd = usdShutdown deps0
+        ebuilds = [Ebuild "dev-lang" "bun-bin" "1.1.0" bunPath]
+        entries = groupNewest ebuilds
+        smokeCfg =
+          SmokeContainerCfg
+            runId
+            "1"
+            "ci:smoke"
+            "ci:tree"
+            (SnapshotMount overlay Nothing)
+            Nothing
+            1000
+            1
+            []
+            CacheOff
+            defaultEffectivePriority
+            Native
+            ""
+            (Teardown (guardTeardown sd))
+        docker request = do
+          out <- case prMode request of
+            ExecCmd "docker" ["rm", "-f", _] ->
+              (putMVar removing () >> readMVar never >> pure "")
+                `finally` putMVar removalEnded ()
+            ExecCmd "docker" ("inspect" : _) -> pure "true\n"
+            _ -> pure ""
+          pure (ProcessResult ExitSuccess out "")
+        blocking =
+          passThroughGate
+            { ghGate = \request -> do
+                let eb = Ebuild "dev-lang" "bun-bin" "1.1.0" bunPath
+                    run = SmokeRun (grKey request) eb (parseEbuildVersion "1.2.0") "amd64" Nothing Nothing
+                result <- withSmokeContainer noopMetrics productionCgroupRoots docker smokeCfg run $ \_ -> do
+                  putMVar started ()
+                  readMVar gateNever
+                either (fail . T.unpack) pure result
+            }
+        deps = deps0 {usdRunId = runId, usdWithGate = \_ _ k -> k blocking (pure Nothing), usdHeldRoot = held}
+    withAsync (runUpdatePhases deps entries ebuilds entries) $ \running -> do
+      ready <- timeout 5000000 (takeMVar started)
+      assertEq "the gate container started" (Just ()) ready
+      _ <- registerPress sd SigInt
+      throwTo (asyncThreadId running) UserInterrupt
+      inRemoval <- timeout 5000000 (takeMVar removing)
+      assertEq "the container's removal started" (Just ()) inRemoval
+      _ <- registerPress sd SigInt
+      setHurry sd
+      ended <- timeout 5000000 (waitCatch running)
+      case ended of
+        Nothing -> assertFailure "the run did not stop after the second press"
+        Just (Right r) -> assertFailure ("expected an interrupt, got " <> show (fmap usrOutcomes r))
+        Just (Left e) -> assertEq "interrupted" (Just UserInterrupt) (fromException e)
+      abandoned <- timeout 1000000 (takeMVar removalEnded)
+      assertEq "the removal was abandoned" (Just ()) abandoned
+    meta <- TIO.readFile (held </> runId </> "dev-lang" </> "bun-bin-1.2.0" </> "held.json")
+    assertTrue "reason interrupted" ("\"interrupted\"" `T.isInfixOf` meta)
+    assertTrue "original ebuild restored" =<< doesFileExist bunPath
+    assertEq "proposed ebuild removed" False =<< doesFileExist (takeDirectory bunPath </> "bun-bin-1.2.0.ebuild")
+    outcome <- shutdownOutcome sd
+    assertEq "cleanup skipped" ShutdownSkippedCleanup outcome
+
+-- | One press while @dev-lang/bun-bin@ is gated, with the panel drawing:
+-- its row goes @stopping@, then @holding@, then a retained @held@ row, and
+-- the message naming the held entry reaches the logger only once no panel
+-- is active.
+testInterruptRows :: IO ()
+testInterruptRows =
+  withSystemTempDirectory "om-wave-rows" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        assets = tmp </> "assets"
+        dist = tmp </> "dist"
+        held = tmp </> "held"
+    bunPath <- seedBunBin overlay "1.1.0"
+    runId <- newRunId
+    let git args = callProcess "git" (["-C", overlay, "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false"] <> args)
+    git ["init", "-q"]
+    git ["add", "."]
+    git ["commit", "-q", "-m", "seed"]
+    initGitDir assets
+    createDirectoryIfMissing True dist
+    started <- newEmptyMVar
+    gateNever <- newEmptyMVar
+    panelActive <- newIORef (pure False)
+    logged <- newIORef []
+    hold <- mkLogHold
+    let record msg = do
+          active <- join (readIORef panelActive)
+          modifyIORef' logged (<> [(msgText msg, active)])
+    pcfg0 <- mkProgressConfig True ColorOff hold (holdingLogger hold (LogAction record))
+    panelOut <- openFile (tmp </> "panel") WriteMode
+    writeIORef panelActive (isJust <$> readIORef (pcPanelCtrl pcfg0))
+    (_, evs) <- withRecorded $ \m -> do
+      deps0 <- baseSpine overlay assets dist cleanGit releaseMissing 1 preflightOk
+      let sd = usdShutdown deps0
+          ebuilds = [Ebuild "dev-lang" "bun-bin" "1.1.0" bunPath]
+          entries = groupNewest ebuilds
+          docker request =
+            pure $ case prMode request of
+              ExecCmd "docker" ("inspect" : _) -> ProcessResult ExitSuccess "true\n" ""
+              _ -> ProcessResult ExitSuccess "" ""
+          smokeCfg =
+            SmokeContainerCfg runId "1" "ci:smoke" "ci:tree" (SnapshotMount overlay Nothing) Nothing 1000 1 [] CacheOff defaultEffectivePriority Native "" plainTeardown
+          blocking =
+            passThroughGate
+              { ghGate = \request -> do
+                  let eb = Ebuild "dev-lang" "bun-bin" "1.1.0" bunPath
+                      run = SmokeRun (grKey request) eb (parseEbuildVersion "1.2.0") "amd64" Nothing Nothing
+                  result <- withSmokeContainer noopMetrics productionCgroupRoots docker smokeCfg run $ \_ -> do
+                    putMVar started ()
+                    readMVar gateNever
+                  either (fail . T.unpack) pure result
+              }
+          deps =
+            deps0
+              { usdRunId = runId,
+                usdWithGate = \_ _ k -> k blocking (pure Nothing),
+                usdHeldRoot = held,
+                usdProgress = pcfg0 {pcHandle = panelOut, pcMetrics = m}
+              }
+      withAsync (runUpdatePhases deps entries ebuilds entries) $ \running -> do
+        ready <- timeout 5000000 (takeMVar started)
+        assertEq "the gate container started" (Just ()) ready
+        -- What the signal handler does for a first press.
+        Just n <- registerPress sd SigInt
+        notifyPress sd n
+        throwTo (asyncThreadId running) UserInterrupt
+        ended <- timeout 5000000 (waitCatch running)
+        assertTrue "the run stopped" (isJust ended)
+    hClose panelOut
+    let bun = String "dev-lang/bun-bin"
+        steps = [name | (_, _, "step", attrs) <- spanStarts evs, KM.lookup "package" attrs == Just bun, Just (String name) <- [KM.lookup "step" attrs]]
+        endReason e = case field "attrs" e of
+          Just (Object attrs) -> KM.lookup "reason" attrs
+          _ -> Nothing
+        packageEnds = [e | e <- evs, evKind e == "span_end", endReason e == Just (String "held: interrupted")]
+    assertEq "stopping, then holding" ["stopping", "holding"] (drop (length steps - 2) steps)
+    assertEq "a retained held row" 1 (length packageEnds)
+    messages <- readIORef logged
+    let heldLines = [(t, active) | (t, active) <- messages, "dev-lang/bun-bin: " `T.isPrefixOf` t]
+    assertTrue "the held entry is named" (not (null heldLines))
+    assertTrue "only after the panel cleared" (not (any snd heldLines))
 
 isPVGate :: GateIdentity -> Bool
 isPVGate = \case

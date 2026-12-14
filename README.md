@@ -402,15 +402,45 @@ Signed commits use a private GnuPG home for the run with its own `gpg-agent`; th
 
 If a signed commit after package work has started does find the key locked (for example because the session agent was killed), the prompt that opens alerts the operator: a terminal bell, plus a desktop notification ("GPG passphrase needed", naming the terminal) when `notify-send` can show one. Both repeat every 5 minutes until the prompt is answered or fails, and each notification replaces the previous one. The prompt at the start of the run never alerts.
 
-The session `gpg-agent` stops with the run. A normal exit, Ctrl-C, or SIGTERM stops it during cleanup. If the process ends without cleanup (SIGKILL, a SIGKILL to its whole process group, or a kill that also takes its helper process, as `pkill -9 mndz-overlay-manager` does), the agent exits on its own within 15 seconds, so no agent is left holding the passphrase.
+The session `gpg-agent` stops with the run. A normal exit, Ctrl-C, or SIGTERM stops it during cleanup. If the process ends without cleanup (a [third stop press](#stopping-update), SIGKILL, a SIGKILL to its whole process group, or a kill that also takes its helper process, as `pkill -9 mndz-overlay-manager` does), the agent exits on its own within 15 seconds, so no agent is left holding the passphrase.
 
 Pushes use the `ssh-identity` key. An agent on `SSH_AUTH_SOCK` that already holds that key is reused and left alone: the run adds nothing to it and does not stop it. Otherwise the run starts its own `ssh-agent` and adds the key once, with no lifetime limit, so a push late in a long run does not prompt again. That agent stops with the run in the same cases as the GPG agent: during cleanup, or on its own within 15 seconds when the process is killed without cleanup.
 
-**Closing the terminal.** Closing the terminal while `update` applies packages stops the run as Ctrl-C and SIGTERM do: units with uncommitted overlay changes are [held](#held-units) with reason `interrupted`, both session agents stop, `run.jsonl` ends with outcome `interrupted`, and the command exits with status 130. The terminal is gone by then, so the activity panel stops drawing, and everything the run and its child processes write afterwards, including the error naming each held entry, goes to `hangup.log` in the run's [metrics directory](#run-metrics). Under `--no-metrics` that output is discarded. A run started under `nohup` ignores the hangup: closing its terminal does not stop it, and it finishes as if the terminal were still open.
+**Closing the terminal.** Closing the terminal while `update` applies packages is a [stop press](#stopping-update), counted once however many hangups arrive. The terminal is gone by then, so the activity panel stops drawing, and everything the run and its child processes write afterwards, including the stop notices and the error naming each held entry, goes to `hangup.log` in the run's [metrics directory](#run-metrics). Under `--no-metrics` that output is discarded. A run started under `nohup` ignores the hangup: closing its terminal does not stop it, and it finishes as if the terminal were still open.
+
+#### Stopping `update`
+
+While `update` applies packages, Ctrl-C, SIGTERM and a terminal hangup are stop presses, and the three share one count. Each press goes further:
+
+1. **First press:** the run stops. Package work is cancelled and its smoke and materialize containers are removed, each unit with uncommitted overlay changes is [held](#held-units) with reason `interrupted`, the session agents stop, `run.jsonl` ends with outcome `interrupted`, and the command exits with status 130.
+2. **Second press:** the cleanup that has not finished is skipped: removing containers and images, and waiting for those removals. Units in flight are still held, and the command still exits with status 130. The next run's sweep removes the containers and images left behind.
+3. **Third press:** the program quits at once with status 130, even while a shutdown step is stuck. Units not yet held keep their uncommitted overlay changes, and the next `update` stops at its dirty preflight and names those packages. Only this press can leave overlay changes in place.
+
+Each press prints one line on standard error right away, saying what the run is doing and what another press does:
+
+```text
+Stopping: holding units in progress. Press Ctrl-C again to skip container cleanup, a third time to quit at once.
+Skipping cleanup; still holding units. Press Ctrl-C again to quit at once and leave overlay changes in place.
+Quitting without finishing holds. Overlay changes may be left in place; the next update's dirty preflight names them.
+```
+
+The lines stay in the scrollback after the activity panel clears. For SIGTERM and a hangup they name the signal instead of Ctrl-C.
+
+While the activity panel is up, it shows the stop as well. Its header says the run is stopping and what another press does. Rows that were running show `STOPPING`, then `HOLDING` while their unit is held, and then stay as `FAILED` rows with reason `held: interrupted`. Rows that had not started show `not started`. Per-unit messages naming the held entries are logged once the panel clears.
+
+If stopping takes more than 10 seconds, the run reports the shutdown step it has waited on longest, and for how long:
+
+```text
+Waiting on removing smoke container mndz-smoke-r1-hk for 12s.
+```
+
+With the panel up, this line is part of its header. Without a panel (for example after a hangup, or with the panel off), it is printed on standard error each time the step changes, and at least every 10 seconds while it does not. Possible steps are container and image removals, holding a unit, closing the gate session, and stopping the session agents.
+
+Before and after package work (planning, and the `smoke`, `gencache` and `outdated` commands) a single Ctrl-C stops the command.
 
 #### Held units
 
-A unit is **held** when it changed overlay files without committing and its gate fails, post-gate assets publication fails, its published assets fail verification, the run is interrupted (Ctrl-C, SIGTERM, or its terminal closes; see [Signing and SSH session agents](#signing-and-ssh-session-agents)), publishing halted, it is in a dependency cycle, or its passed gate went stale again after its one re-gate. Holding saves the unit's work first and only then rolls its overlay paths back to `HEAD` (other packages' files are untouched). If saving fails, the changed overlay paths stay in place and the error names them and the capture failure. A held unit does not get the "may be left dirty" warning. Failures before the gate (rename, `ebuild … manifest`, `egencache`) are not held and keep that warning.
+A unit is **held** when it changed overlay files without committing and its gate fails, post-gate assets publication fails, its published assets fail verification, the run is interrupted (Ctrl-C, SIGTERM, or its terminal closes; see [Stopping `update`](#stopping-update)), publishing halted, it is in a dependency cycle, or its passed gate went stale again after its one re-gate. Holding saves the unit's work first and only then rolls its overlay paths back to `HEAD` (other packages' files are untouched). If saving fails, the changed overlay paths stay in place and the error names them and the capture failure. A held unit does not get the "may be left dirty" warning. Failures before the gate (rename, `ebuild … manifest`, `egencache`) are not held and keep that warning.
 
 Entries are written to `${XDG_CACHE_HOME:-$HOME/.cache}/mndz/overlay-manager/held/<run-id>/<category>/<pn>-<pv>/` and contain:
 
@@ -605,7 +635,7 @@ Each run writes one directory:
 - `$XDG_STATE_HOME/mndz/overlay-manager/metrics/<run-id>-<command>/` when `XDG_STATE_HOME` is set and non-empty
 - otherwise `~/.local/state/mndz/overlay-manager/metrics/<run-id>-<command>/`
 
-The run id is the same one used for the temp workspace run root and the materialize container names. The directory holds `run.jsonl`: one JSON object per line, starting with a `run_start` header (build identity, host, invocation) and ending with a `run_end` footer (outcome, resource use, counters such as check-cache hits). Between them are timed spans for phases, package steps, subprocesses, HTTP requests, and slot waits, plus machine `sample` lines every 5 seconds, one `priority` event with the requested and effective [process priority](#process-priority), and one `counts` event after the config loads with each applicable count's resolved value and its source (`cli`, `config` or `default`). The `run_start` header (`schema` 2) carries no counts, because the config is not loaded when it is written. Subprocesses are measured with GNU time. Command arguments are recorded with the GitHub token and other known secrets replaced by `<redacted>`; environment variables are never recorded. A `time/` subdirectory holds per-process GNU time files only while they are being read (a file that cannot be parsed is kept there).
+The run id is the same one used for the temp workspace run root and the materialize container names. The directory holds `run.jsonl`: one JSON object per line, starting with a `run_start` header (build identity, host, invocation) and ending with a `run_end` footer (outcome, resource use, counters such as check-cache hits). Between them are timed spans for phases, package steps, subprocesses, HTTP requests, and slot waits, plus machine `sample` lines every 5 seconds, one `priority` event with the requested and effective [process priority](#process-priority), and one `counts` event after the config loads with each applicable count's resolved value and its source (`cli`, `config` or `default`). Each [stop press](#stopping-update) during `update`'s package work is an `interrupt` event with the signal (`INT`, `TERM` or `HUP`) and the press count. A `run_end` with outcome `interrupted` carries `shutdown`: `complete` when every stopping step ran, `skipped-cleanup` when a second press skipped cleanup, or `abandoned` when a third press quit at once. An abandoned run still writes its `run_end` before it exits, and may leave out the resource and runtime totals. The `run_start` header (`schema` 2) carries no counts, because the config is not loaded when it is written. Subprocesses are measured with GNU time. Command arguments are recorded with the GitHub token and other known secrets replaced by `<redacted>`; environment variables are never recorded. A `time/` subdirectory holds per-process GNU time files only while they are being read (a file that cannot be parsed is kept there).
 
 `smoke` measures each emerge step and check command in its containers like a materialize container command (an `.outer` result for the host `docker exec` and an `.inner` result for the command, under one span per container), records one span per run named by its atom and lane, and writes a `container` resource event before each container is removed. With the compile cache on, each run also writes a `compile-cache` event (its span and atom, ccache hits and misses, Rust cache hits and misses (`rust_hits`, `rust_misses`; zero when the run compiled no Rust), the Rust compiles sccache could not cache counted by reason (`rust_not_cached`, for example binaries and proc-macros), Go cache entries added, and the Go trim check result and Go version when that run checked), and each command writes one `compile-cache.cleanup` event (cache size before and after cleanup, the budget, and the packages removed). `--no-compile-cache` writes neither.
 

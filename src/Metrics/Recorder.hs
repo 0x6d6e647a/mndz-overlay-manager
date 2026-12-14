@@ -29,8 +29,8 @@ where
 
 import Build.Info (BuildInfo (..))
 import Control.Concurrent (ThreadId, myThreadId)
-import Control.Exception (AsyncException (..), IOException, SomeException, finally, fromException, try)
-import Control.Monad (when)
+import Control.Exception (AsyncException (..), IOException, SomeException, evaluate, finally, fromException, try)
+import Control.Monad (join, unless, void, when)
 import Data.Aeson (Value (..), object, (.=))
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.Types (Pair)
@@ -53,6 +53,7 @@ import Metrics.Core (Metrics (..), Outcome (..), SpanId (..), outcomeText)
 import Metrics.Writer (Writer, closeWriter, writeLine, writerDegraded)
 import System.Exit (ExitCode (..))
 import System.Posix.Unistd (SystemID (..), getSystemID)
+import System.Timeout (timeout)
 import Text.Read (readMaybe)
 
 -- | Event file format version written in @run_start.schema@.
@@ -73,7 +74,11 @@ data Recorder = Recorder
     recLastPhase :: IORef (Maybe Text),
     recWorkStarted :: IORef Bool,
     -- | Registered materialize container cgroup paths (sampler "ours" test).
-    recCgroups :: IO [Text]
+    recCgroups :: IO [Text],
+    -- | Set once @run_end@ is written: there is one footer per run.
+    recEnded :: IORef Bool,
+    -- | @run_end.shutdown@ of an interrupted run.
+    recShutdown :: IORef (IO Text)
   }
 
 -- | Build the recording 'Metrics' over an open writer.
@@ -92,6 +97,8 @@ openRecorder writer timeDir = do
   workStarted <- newIORef False
   secrets <- newIORef ([] :: [Text])
   cgroups <- newIORef ([] :: [Text])
+  ended <- newIORef False
+  shutdownSrc <- newIORef (pure "complete")
   let tNs = do
         now <- getMonotonicTimeNSec
         pure (fromIntegral (now - start) :: Integer)
@@ -181,19 +188,24 @@ openRecorder writer timeDir = do
             mTimeDir = Just timeDir,
             mAddSecret = addSecret,
             mRedactor = redactSecrets <$> readIORef secrets,
-            mRegisterCgroup = registerCgroup
+            mRegisterCgroup = registerCgroup,
+            mShutdownSource = writeIORef shutdownSrc,
+            mAbandonRunEnd = abandonRunEnd recorder
           }
-  pure
-    Recorder
-      { recMetrics = metrics,
-        recWriter = writer,
-        recStartNs = start,
-        recCounters = counters,
-        recPhase = phase,
-        recLastPhase = lastPhase,
-        recWorkStarted = workStarted,
-        recCgroups = readIORef cgroups
-      }
+      recorder =
+        Recorder
+          { recMetrics = metrics,
+            recWriter = writer,
+            recStartNs = start,
+            recCounters = counters,
+            recPhase = phase,
+            recLastPhase = lastPhase,
+            recWorkStarted = workStarted,
+            recCgroups = readIORef cgroups,
+            recEnded = ended,
+            recShutdown = shutdownSrc
+          }
+  pure recorder
 
 -- | Close the open command phase with @outcome@.
 closeRecorderPhase :: Recorder -> Outcome -> IO ()
@@ -355,32 +367,61 @@ classifyRunEnd workStarted = \case
     | otherwise -> RunEnd 1 "completed"
 
 -- | Write @run_end@ from the dispatch result, then drain and close the file.
+-- Nothing is written when the run already has its footer (an abandoned run).
 finishRecorder :: Recorder -> Either SomeException () -> IO ()
 finishRecorder rec result = do
   workStarted <- readIORef (recWorkStarted rec)
   let end = classifyRunEnd workStarted result
-  now <- getMonotonicTimeNSec
-  lastPhase <- readIORef (recLastPhase rec)
-  counters <- readIORef (recCounters rec)
+  shutdown <-
+    if reOutcome end == "interrupted"
+      then Just <$> join (readIORef (recShutdown rec))
+      else pure Nothing
+  writeRunEnd rec end shutdown (Just <$> rusageAndGhc)
+
+-- | The footer of a run that quits at once: exit status 130, outcome
+-- @interrupted@, @shutdown@ @abandoned@. Bounded at 500 ms; the resource and
+-- runtime totals are left out when they are not ready within 100 ms.
+abandonRunEnd :: Recorder -> IO ()
+abandonRunEnd rec =
+  void . timeout 500_000 $
+    writeRunEnd rec (RunEnd 130 "interrupted") (Just "abandoned") (timeout 100_000 rusageAndGhc)
+
+-- | @rusage@ and @ghc@ footer values.
+rusageAndGhc :: IO (Value, Value)
+rusageAndGhc = do
   self <- rusagePairs False
   children <- rusagePairs True
   ghc <- ghcStatsValue
-  degraded <- writerDegraded (recWriter rec)
-  let wallNs = fromIntegral (now - recStartNs rec) :: Integer
-  writeLine
-    (recWriter rec)
-    [ "ev" .= ("run_end" :: Text),
-      "t_ns" .= wallNs,
-      "exit_status" .= reExitStatus end,
-      "outcome" .= reOutcome end,
-      "last_phase" .= lastPhase,
-      "wall_ns" .= wallNs,
-      "rusage" .= object ["self" .= self, "children" .= children],
-      "ghc" .= ghc,
-      "counters" .= object [(Key.fromText k, v) | (k, v) <- Map.toList counters],
-      "metrics_degraded" .= degraded
-    ]
-  closeWriter (recWriter rec)
+  _ <- evaluate ghc
+  pure (object ["self" .= self, "children" .= children], ghc)
+
+-- | Write the one @run_end@ line and close the writer, unless a footer was
+-- already written.
+writeRunEnd :: Recorder -> RunEnd -> Maybe Text -> IO (Maybe (Value, Value)) -> IO ()
+writeRunEnd rec end shutdown totals = do
+  already <- atomicModifyIORef' (recEnded rec) (True,)
+  unless already $ do
+    now <- getMonotonicTimeNSec
+    lastPhase <- readIORef (recLastPhase rec)
+    counters <- readIORef (recCounters rec)
+    resources <- totals
+    degraded <- writerDegraded (recWriter rec)
+    let wallNs = fromIntegral (now - recStartNs rec) :: Integer
+    writeLine (recWriter rec) $
+      [ "ev" .= ("run_end" :: Text),
+        "t_ns" .= wallNs,
+        "exit_status" .= reExitStatus end,
+        "outcome" .= reOutcome end
+      ]
+        <> ["shutdown" .= v | Just v <- [shutdown]]
+        <> [ "last_phase" .= lastPhase,
+             "wall_ns" .= wallNs
+           ]
+        <> concat [["rusage" .= r, "ghc" .= g] | Just (r, g) <- [resources]]
+        <> [ "counters" .= object [(Key.fromText k, v) | (k, v) <- Map.toList counters],
+             "metrics_degraded" .= degraded
+           ]
+    closeWriter (recWriter rec)
 
 foreign import ccall unsafe "mndz_getrusage"
   c_getrusage :: CInt -> Ptr Int64 -> IO CInt

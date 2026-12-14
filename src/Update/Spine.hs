@@ -6,6 +6,8 @@ module Update.Spine
     UpdateSpineResult (..),
     runUpdatePhases,
     termAsInterrupt,
+    StopHooks (..),
+    abandonProcess,
     statusIgnoresHangup,
   )
 where
@@ -17,21 +19,23 @@ import CLI.Progress
     noopMultiHandle,
     runProgressStep,
     withStepProgress,
+    writeStopNotice,
   )
 import Colog (logError, logWarning, usingLoggerT)
 import Control.Concurrent (myThreadId, throwTo)
 import Control.Concurrent.MVar (newMVar)
-import Control.Exception (AsyncException (..), IOException, bracket, try)
+import Control.Exception (AsyncException (..), IOException, SomeException, bracket, finally, try)
 import Control.Monad (unless, void, when)
 import Data.Aeson (Value (..))
 import Data.Containers.ListUtils (nubOrd)
-import Data.Foldable (for_)
-import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.Foldable (for_, traverse_)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import GHC.Clock (getMonotonicTimeNSec)
 import Metrics.Core (Metrics (..), setCount)
 import Overlay.Types (Ebuild)
 import Overlay.Version (renderPVNoRev)
@@ -39,7 +43,8 @@ import Process.Hangup (redirectAfterHangup, sighupIgnored, statusIgnoresHangup)
 import Process.Priority (EffectivePriority)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
-import System.Posix.Signals (Handler (..), installHandler, sigHUP, sigTERM)
+import System.Posix.Process (exitImmediately)
+import System.Posix.Signals (Handler (..), installHandler, sigHUP, sigINT, sigTERM)
 import Update.Apply
   ( ApplyEnv (..),
     EbuildRunner,
@@ -135,9 +140,10 @@ import Update.Preflight
     buildGitMvUnitPlans,
     validateAssetsPath,
   )
-import Update.Process (CommandRunner, ProcessResult (..))
-import Update.Process.Docker (resolveMaterializeDockerCfg)
+import Update.Process (CommandRunner, ProcessResult (..), Teardown (..))
+import Update.Process.Docker (MaterializeDockerCfg (..), resolveMaterializeDockerCfg)
 import Update.Sbcl.Deps (mkSbclDepsOps)
+import Update.Shutdown (Shutdown, StopSignal (..), beginStep, endStep, guardTeardown, hungUp, lineReporter, markAbandoned, notifyPress, recordPress, registerPress, setHurry, setWaitReporter, shutdownOutcome, shutdownOutcomeText, startWatchdog, stopNotice, withShutdownStep)
 import Update.SshAgent
   ( SshAgentOps,
     SshSession,
@@ -234,7 +240,9 @@ data UpdateSpineDeps = UpdateSpineDeps
     usdGatePrereqs :: IO (Either Text ()),
     -- | Root of held entries.
     usdHeldRoot :: FilePath,
-    -- | Runs @git@ for held capture and rollback.
+    -- | Runs @git@ for held capture and rollback. In production each child
+    -- has its own process group, so a Ctrl-C at the terminal cannot
+    -- interrupt a hold.
     usdGitRunner :: CommandRunner,
     -- | Before workers and the image build, when a selected unit may sign.
     -- Arguments: run root, whether this run may publish assets, overlay root,
@@ -252,7 +260,12 @@ data UpdateSpineDeps = UpdateSpineDeps
     usdHangupLog :: Maybe FilePath,
     -- | Runs first on a terminal hangup, before output is redirected (the
     -- activity panel stops drawing).
-    usdOnHangup :: IO ()
+    usdOnHangup :: IO (),
+    -- | Stopping state of the mutate phase: presses, @hurry@, steps.
+    usdShutdown :: Shutdown,
+    -- | The third stop press: write the run's footer and quit at once with
+    -- status 130 ('abandonProcess' after the footer in production).
+    usdAbandon :: IO ()
   }
 
 data UpdateSpineResult = UpdateSpineResult
@@ -737,7 +750,24 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                               _ -> False
                           )
                           planResults'
-                      runMutate target = termAsInterrupt (usdHangupLog deps) (usdOnHangup deps) $ do
+                      runMutate target = do
+                        let sd = usdShutdown deps
+                            m = pcMetrics pcfg
+                        mShutdownSource m (shutdownOutcomeText <$> shutdownOutcome sd)
+                        -- Without the activity panel, the waiting-on report
+                        -- is a line like a stop notice.
+                        lineReporter getMonotonicTimeNSec (writeStopNotice pcfg) >>= setWaitReporter sd
+                        termAsInterrupt
+                          sd
+                          StopHooks
+                            { stopHangupLog = usdHangupLog deps,
+                              stopOnHangup = usdOnHangup deps,
+                              stopRecord = recordPress m,
+                              stopNotify = writeStopNotice pcfg,
+                              stopAbandon = usdAbandon deps
+                            }
+                          (mutateUnderSignals target)
+                      mutateUnderSignals target = do
                         assetsLock <- newMVar ()
                         overlayLock <- newMVar ()
                         tempRun <- openRunRootWith (usdRunId deps)
@@ -766,12 +796,18 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                         pool <- newReadyPool (pcMetrics pcfg) jobs
                         let mutate = mutateGated target pool assetsLock overlayLock tempRun
                         if maySign
-                          then
+                          then do
+                            -- The session closes once the gated work has
+                            -- ended; that close is a shutdown step.
+                            closing <- newIORef Nothing
+                            let sd = usdShutdown deps
+                                closeStep = beginStep sd "closing the gate session" >>= writeIORef closing . Just
                             usdWithGate
                               deps
                               (withReadyStep pool Nothing UnlocksWork)
                               [k | PlanNeedsWork k _ <- planResults']
-                              mutate
+                              (\gate stop -> mutate gate stop `finally` closeStep)
+                              `finally` (readIORef closing >>= traverse_ (endStep sd))
                           else mutate passThroughGate (pure Nothing)
                       mutateGated target pool assetsLock overlayLock tempRun gate gateStop = do
                         unless (null t0FullKeys) $
@@ -783,7 +819,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                               | null t0FullKeys -> pure Nothing
                               | otherwise -> do
                                   cfg <- resolveMaterializeDockerCfg (usdMakeJobs deps) (rrRunId tempRun) (mTimeDir (pcMetrics pcfg)) (dpoGentooTree (usdDepsPlanOps deps)) (usdPriority deps)
-                                  pure (Just (cfg, inner))
+                                  pure (Just (cfg {mdcTeardown = Teardown (guardTeardown (usdShutdown deps))}, inner))
                         httpMgr <- newMetricsManager (pcMetrics pcfg)
                         inFlight <- newIORef Map.empty
                         publishControl0 <- newPublishControl target (usdPushOverlay deps) (usdVerifyAsset deps)
@@ -847,7 +883,8 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                                   aeStageCopy = \_ _ -> copyStagingFile,
                                   aeReserveDistFetch = \_ _ _ -> pure (Right ()),
                                   aeWithDiskUnit = \_ _ action -> Right <$> action,
-                                  aeInFlight = inFlight
+                                  aeInFlight = inFlight,
+                                  aeShutdown = usdShutdown deps
                                 }
                             overlapReady =
                               [ r
@@ -980,7 +1017,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                                       (openPublishSsh deps overlayRoot target mAssetsRoot)
                                       ( \case
                                           Left _ -> pure ()
-                                          Right sess -> teardownSshSession (usdSshOps deps) sess
+                                          Right sess -> withShutdownStep (usdShutdown deps) "stopping session agents" (teardownSshSession (usdSshOps deps) sess)
                                       )
                                       ( \case
                                           Left err ->
@@ -1061,38 +1098,77 @@ syncPreflight deps overlayRoot target mAssetsRoot = do
         Left err -> pure (Left (label <> " sync check failed: " <> err))
         Right state -> pure (maybe (Right ()) Left (upstreamSyncError label dir state))
 
--- | While mutating, SIGTERM interrupts this thread like Ctrl-C, so units in
--- flight are held before the program exits.
+-- | What a stop press does besides counting and acting on the count.
+data StopHooks = StopHooks
+  { -- | Where output goes after a terminal hangup, or 'Nothing' to discard it.
+    stopHangupLog :: Maybe FilePath,
+    -- | Runs on the first hangup, before output is redirected.
+    stopOnHangup :: IO (),
+    -- | Record the press (signal and count after it), before acting on it.
+    stopRecord :: StopSignal -> Int -> IO (),
+    -- | Print the press's notice.
+    stopNotify :: Text -> IO (),
+    -- | Quit at once (third press). Does not return.
+    stopAbandon :: IO ()
+  }
+
+-- | End the process at once with status 130. No finalizer runs.
+abandonProcess :: IO ()
+abandonProcess = exitImmediately (ExitFailure 130)
+
+-- | While mutating, Ctrl-C, SIGTERM and a terminal hangup count as presses
+-- toward one shared count in @sd@:
 --
--- A terminal hangup (SIGHUP) does the same, unless SIGHUP is already ignored,
--- as it is under @nohup@. The first hangup runs @onHangup@, points standard
--- output and error at @hangupLog@ (or @\/dev\/null@) and standard input at
--- @\/dev\/null@, then interrupts this thread. Cleanup output, including that
--- of child processes started later, lands in the log. Later hangups do
--- nothing, here and, once one has fired, for the rest of the process.
-termAsInterrupt :: Maybe FilePath -> IO () -> IO a -> IO a
-termAsInterrupt hangupLog onHangup act = do
+-- 1. interrupts this thread with 'UserInterrupt', so units in flight are
+--    held before the program exits;
+-- 2. sets @hurry@, so cleanup that has not finished is skipped; nothing is
+--    thrown, so holds run to their end;
+-- 3. quits at once through 'stopAbandon', from the signal handler, even
+--    while this thread waits on something that cannot be interrupted.
+--
+-- Each press is recorded and acknowledged with a notice first.
+--
+-- A hangup counts unless SIGHUP is already ignored, as it is under @nohup@,
+-- and counts once. The first hangup runs 'stopOnHangup', points standard
+-- output and error at 'stopHangupLog' (or @\/dev\/null@) and standard input
+-- at @\/dev\/null@, then acts as a press. Cleanup output, including that of
+-- child processes started later, lands in the log. Later hangups do nothing,
+-- here and, once one has fired, for the rest of the process.
+--
+-- The previous SIGINT, SIGTERM and SIGHUP dispositions are restored
+-- afterwards.
+termAsInterrupt :: Shutdown -> StopHooks -> IO a -> IO a
+termAsInterrupt sd hooks act = do
   tid <- myThreadId
   hupIgnored <- sighupIgnored
-  fired <- newIORef False
-  let hangup = do
-        first <- atomicModifyIORef' fired (\f -> (True, not f))
-        when first $ do
-          void (try @IOException onHangup)
-          redirectAfterHangup hangupLog
-          throwTo tid UserInterrupt
+  let press sig =
+        registerPress sd sig >>= \case
+          Nothing -> pure ()
+          Just n -> do
+            void (try @SomeException (stopRecord hooks sig n))
+            when (sig == SigHup) $ do
+              void (try @IOException (stopOnHangup hooks))
+              redirectAfterHangup (stopHangupLog hooks)
+            void (try @SomeException (stopNotify hooks (stopNotice sig n)))
+            notifyPress sd n
+            case n of
+              1 -> startWatchdog sd >> throwTo tid UserInterrupt
+              2 -> setHurry sd
+              _ -> markAbandoned sd >> stopAbandon hooks
       install = do
-        oldTerm <- installHandler sigTERM (Catch (throwTo tid UserInterrupt)) Nothing
+        oldInt <- installHandler sigINT (Catch (press SigInt)) Nothing
+        oldTerm <- installHandler sigTERM (Catch (press SigTerm)) Nothing
         oldHup <-
           if hupIgnored
             then pure Nothing
-            else Just <$> installHandler sigHUP (Catch hangup) Nothing
-        pure (oldTerm, oldHup)
-      restore (oldTerm, oldHup) = do
+            else Just <$> installHandler sigHUP (Catch (press SigHup)) Nothing
+        pure (oldInt, oldTerm, oldHup)
+      restore (oldInt, oldTerm, oldHup) = do
+        void (installHandler sigINT oldInt Nothing)
         void (installHandler sigTERM oldTerm Nothing)
         for_ oldHup $ \old -> do
-          hungUp <- readIORef fired
-          void (installHandler sigHUP (if hungUp then Ignore else old) Nothing)
+          gone <- hungUp sd
+          void (installHandler sigHUP (if gone then Ignore else old) Nothing)
   bracket install restore (const act)
 
 -- | Promote classify hard-fails into plan results so mutate skips them.

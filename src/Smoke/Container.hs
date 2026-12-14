@@ -143,6 +143,7 @@ import Update.Process
     ProcessMode (..),
     ProcessRequest (..),
     ProcessResult (..),
+    Teardown (..),
   )
 import Update.Process.Docker
   ( materializePidLabelKey,
@@ -181,7 +182,9 @@ data SmokeContainerCfg = SmokeContainerCfg
     sccType :: SmokeType,
     -- | The prefix toolchain key (@glibc-\<ver\>-gcc\<major\>@) its
     -- binary packages are stored under; empty for native runs.
-    sccPrefixToolchain :: Text
+    sccPrefixToolchain :: Text,
+    -- | How the run's container is removed ('plainTeardown' outside @update@).
+    sccTeardown :: Teardown
   }
   deriving (Eq, Show)
 
@@ -793,7 +796,7 @@ withSmokeContainer m roots run cfg smokeRun k = do
                     when recording (recordDisk name)
                     snapshotContainer m roots name mCgroup
         )
-          `finally` dockerE Timed run ["rm", "-f", name]
+          `finally` runTeardown (sccTeardown cfg) ("removing smoke container " <> T.pack name) (void (dockerE Timed run ["rm", "-f", name]))
   where
     execIn priority name user req =
       case (mEnabled m, sccTimeDir cfg) of

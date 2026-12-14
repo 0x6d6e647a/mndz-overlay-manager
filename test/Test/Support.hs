@@ -260,6 +260,7 @@ import Update.Runtime.Ceilings
     parseRuntimeEbuildMeta,
   )
 import Update.Sbcl.Deps (productionSbclDepsOps)
+import Update.Shutdown (newShutdown)
 import Update.SshAgent
   ( SshAgentOps (..),
     SshSession (..),
@@ -322,6 +323,7 @@ mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLo
   (cache, _) <- openCheckCache CacheDisabled False "/tmp"
   compressSlot <- newPackSlot
   inFlight <- newIORef Map.empty
+  shutdown <- newShutdown
   publish <- newPublishControl (Just testOverlayTarget) (\_ _ _ -> pure (Right ())) (\_ _ _ _ _ -> pure (Right ()))
   pure
     ApplyEnv
@@ -368,7 +370,8 @@ mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLo
         aeStageCopy = \_ _ -> copyStagingFile,
         aeReserveDistFetch = \_ _ _ -> pure (Right ()),
         aeWithDiskUnit = \_ _ action -> Right <$> action,
-        aeInFlight = inFlight
+        aeInFlight = inFlight,
+        aeShutdown = shutdown
       }
 
 -- | Write a matching md5-dict cache file for one ebuild.

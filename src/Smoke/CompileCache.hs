@@ -78,7 +78,7 @@ module Smoke.CompileCache
   )
 where
 
-import Control.Exception (SomeException, bracket, displayException, try)
+import Control.Exception (SomeAsyncException, SomeException, bracket, catch, displayException, fromException, throwIO)
 import Data.Aeson (Key, Object, decodeStrict', withObject, (.!=), (.:), (.:?), (.=))
 import Data.Aeson.Types (Parser, parseMaybe)
 import Data.Either (lefts, rights)
@@ -993,28 +993,36 @@ prepareCompileCache cfg
   | otherwise = pure (PrepareResult CacheOff Nothing [])
   where
     off why = PrepareResult CacheOff Nothing ["running without the compile cache: " <> why]
-    locked act = do
-      r <- try @SomeException (withFileLock ExclusiveLock (pcLockPath cfg) act)
-      pure $ case r of
-        Right res -> res
-        Left e
-          | pcEnabled cfg -> off (T.pack (displayException e))
-          | otherwise -> PrepareResult CacheOff Nothing ["could not reset the compile cache: " <> T.pack (displayException e)]
+    -- A failure turns the cache off; an interrupt or cancellation is not a
+    -- failure and stops the command.
+    locked act =
+      withFileLock ExclusiveLock (pcLockPath cfg) act `catch` \e -> do
+        rethrowAsync e
+        pure $
+          if pcEnabled cfg
+            then off (T.pack (displayException e))
+            else PrepareResult CacheOff Nothing ["could not reset the compile cache: " <> T.pack (displayException e)]
     helper script = do
       res <-
-        pcRun
-          cfg
-          ProcessRequest
-            { prMode = ExecCmd "docker" (helperArgs (pcHelper cfg) script),
-              prCwd = Nothing,
-              prEnv = Nothing,
-              prStdin = "",
-              prMeasure = Timed
-            }
-      pure $
-        if prExitCode res == ExitSuccess
-          then Right (T.pack (prStdout res))
-          else Left (exitDetail res)
+        ( Right
+            <$> pcRun
+              cfg
+              ProcessRequest
+                { prMode = ExecCmd "docker" (helperArgs (pcHelper cfg) script),
+                  prCwd = Nothing,
+                  prEnv = Nothing,
+                  prStdin = "",
+                  prMeasure = Timed
+                }
+        )
+          `catch` \e -> do
+            rethrowAsync e
+            pure (Left (T.pack (displayException e)))
+      pure $ case res of
+        Left err -> Left err
+        Right r
+          | prExitCode r == ExitSuccess -> Right (T.pack (prStdout r))
+          | otherwise -> Left (exitDetail r)
     exitDetail res =
       let detail = T.strip (T.pack (prStderr res))
        in case prExitCode res of
@@ -1022,6 +1030,12 @@ prepareCompileCache cfg
             ExitSuccess -> detail
     lastLine = fromMaybe "" . lastMay . T.lines
     lastMay xs = if null xs then Nothing else Just (last xs)
+
+-- | Rethrow an asynchronous exception (interrupt, cancellation) unchanged.
+rethrowAsync :: SomeException -> IO ()
+rethrowAsync e = case fromException e :: Maybe SomeAsyncException of
+  Just _ -> throwIO e
+  Nothing -> pure ()
 
 -- | @compile-cache.cleanup@ event: sizes before and after, the budget, and
 -- the removed packages.

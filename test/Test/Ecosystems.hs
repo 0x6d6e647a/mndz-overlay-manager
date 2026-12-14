@@ -130,6 +130,7 @@ import Update.Process
     ProcessMode (..),
     ProcessRequest (..),
     ProcessResult (..),
+    plainTeardown,
     productionCommandRunner,
   )
 import Update.Process.Docker
@@ -3261,7 +3262,8 @@ sampleDockerCfg =
       mdcCliPid = "4242",
       mdcTimeDir = Nothing,
       mdcGentooTree = "/managed/gentoo",
-      mdcPriority = defaultEffectivePriority
+      mdcPriority = defaultEffectivePriority,
+      mdcTeardown = plainTeardown
     }
 
 sampleUnitRef :: MaterializeUnitRef

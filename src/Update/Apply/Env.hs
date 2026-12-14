@@ -55,6 +55,7 @@ import Update.Process
   )
 import Update.Process.Docker (MaterializeDockerCfg, ToolsSession, toolsSessionRunner)
 import Update.Sbcl.Deps (SbclDepsOps)
+import Update.Shutdown (Shutdown)
 import Update.TempWorkspace (RunRoot)
 import Update.Types (ApplyOutcome, Fetcher, PackageKey)
 import Update.Uv.Deps (UvDepsOps)
@@ -166,7 +167,9 @@ data ApplyEnv = ApplyEnv
     -- | Reserve the manifest run's write of a reuse unit's downloaded assets.
     aeReserveDistFetch :: PackageKey -> (Text -> IO ()) -> [FilePath] -> IO (Either Text ()),
     aeWithDiskUnit :: forall a. PackageKey -> (Text -> IO ()) -> IO a -> IO (Either Text a),
-    aeInFlight :: IORef (Map PackageKey (IO ApplyOutcome))
+    aeInFlight :: IORef (Map PackageKey (IO ApplyOutcome)),
+    -- | Stopping state of the run: presses, @hurry@, and shutdown steps.
+    aeShutdown :: Shutdown
   }
 
 -- | The environment of work on one exact ebuild version: package rows

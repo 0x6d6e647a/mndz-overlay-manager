@@ -260,6 +260,7 @@ import Update.Preflight (checkToolsOnPath, goAssetsRequiredTools, updateRequired
 import Update.Process
   ( ProcessRequest (..),
     ProcessResult (..),
+    plainTeardown,
   )
 import Update.Process.Docker
   ( MaterializeDockerCfg (..),
@@ -815,7 +816,8 @@ testGitMvCommitsOnSuccess =
               mdcCliPid = "1",
               mdcTimeDir = Nothing,
               mdcGentooTree = "/managed/gentoo",
-              mdcPriority = defaultEffectivePriority
+              mdcPriority = defaultEffectivePriority,
+              mdcTeardown = plainTeardown
             }
         env =
           env0
@@ -1815,7 +1817,11 @@ testFullPathApplyProgressSequence =
     let logEv e = atomicModifyIORef' events (\es -> (e : es, ()))
         mh =
           MultiHandle
-            { mhStart = \_ -> pure (),
+            { mhStopRows = pure (),
+              mhHolding = \_ -> pure (),
+              mhStopping = \_ -> pure (),
+              mhWaitingOn = \_ -> pure (),
+              mhStart = \_ -> pure (),
               mhWaitAt = \_ _ _ -> pure (),
               mhStatusAt = \_ _ name -> logEv ("status:" <> name),
               mhSteps = \_ n -> logEv ("steps:" <> T.pack (show n)),
@@ -1993,7 +1999,11 @@ testReusePathApplyProgressSequence =
     let logEv e = atomicModifyIORef' events (\es -> (e : es, ()))
         mh =
           MultiHandle
-            { mhStart = \_ -> pure (),
+            { mhStopRows = pure (),
+              mhHolding = \_ -> pure (),
+              mhStopping = \_ -> pure (),
+              mhWaitingOn = \_ -> pure (),
+              mhStart = \_ -> pure (),
               mhWaitAt = \_ _ _ -> pure (),
               mhStatusAt = \_ _ name -> logEv ("status:" <> name),
               mhSteps = \_ n -> logEv ("steps:" <> T.pack (show n)),
@@ -2084,7 +2094,8 @@ testReusePathApplyProgressSequence =
               mdcCliPid = "1",
               mdcTimeDir = Nothing,
               mdcGentooTree = "/managed/gentoo",
-              mdcPriority = defaultEffectivePriority
+              mdcPriority = defaultEffectivePriority,
+              mdcTeardown = plainTeardown
             }
         env =
           env0

@@ -38,6 +38,7 @@ import CLI.Progress
     runProgressStep,
     withMultiProgressIO,
     withStepProgressIO,
+    writeStopNotice,
   )
 import Colog (LogAction (..), Message, Msg (..))
 import Colog qualified as C
@@ -45,9 +46,9 @@ import Config.Loader (ConfigError (..), loadConfig)
 import Config.Types (OverlayConfig (..))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (mapConcurrently, race, wait, withAsync)
-import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, takeMVar, tryPutMVar)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryTakeMVar)
 import Control.Exception (IOException, SomeException, finally, throwIO, try)
-import Control.Monad (forever, unless, void)
+import Control.Monad (forever, unless, void, when)
 import Data.Aeson (eitherDecodeStrict')
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString qualified as BS
@@ -83,13 +84,14 @@ import Overlay.Version
 import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute)
 import System.Exit (exitFailure)
 import System.FilePath (takeDirectory, (</>))
-import System.IO (BufferMode (..), Handle, IOMode (..), hClose, hPutStrLn, hSetBuffering, stderr, withFile)
+import System.IO (BufferMode (..), Handle, IOMode (..), hClose, hFlush, hPutStrLn, hSetBuffering, openFile, stderr, withFile)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (createPipe)
+import System.Timeout (timeout)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.Support (mkTestApplyEnv, unusedVendorOps)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (testCase)
+import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
   ( ApplyEnv (..),
     EbuildRunner,
@@ -266,6 +268,7 @@ import Update.Runtime.Ceilings
     parseKeywordsField,
     parseRuntimeEbuildMeta,
   )
+import Update.Shutdown (StopSignal (..), beginStep, newShutdownWith, registerPress, stoppingHeader, waitingText, watchdogTick, withWaitReporter)
 import Update.SshAgent
   ( SshAgentOps (..),
     SshSession (..),
@@ -293,6 +296,9 @@ unitTests =
   testGroup
     "Progress"
     [ testCase "Multi Progress State" testMultiProgressState,
+      testCase "Header after Ctrl-C" testStopHeader,
+      testCase "Rows change after Ctrl-C" testStopRows,
+      testCase "Container removal is slow: the panel shows the step" testSlowRemovalPanel,
       testCase "Multi Progress Skip Vs Fail" testMultiProgressSkipVsFail,
       testCase "Plan Draw" testPlanDraw,
       testCase "Frame bytes are synchronized, hide the cursor, and keep the layout" testFrameBytes,
@@ -304,6 +310,8 @@ unitTests =
       testCase "A write to a gone terminal detaches the panel (multi)" (testTerminalGoneDetaches runMulti),
       testCase "A write to a gone terminal detaches the panel (step)" (testTerminalGoneDetaches runStep),
       testCase "A detached panel writes nothing, not even at teardown" testDetachStopsWrites,
+      testCase "A stop notice is written above a live panel" testStopNoticeAbovePanel,
+      testCase "A stop notice does not wait on a stalled panel" testStopNoticeStalledPanel,
       testCase "Pause shows the cursor and resume hides it again" testPauseShowsCursor,
       testCase "Completion while drawing preserves package updates" testDrawOverlap,
       testCase "Sequential preflight counts successful work only" testSequentialCompletion,
@@ -343,7 +351,9 @@ testMultiProgressState = do
           msTotal = 2,
           msSucceeded = 0,
           msJobs = Map.empty,
-          msVersions = Map.empty
+          msVersions = Map.empty,
+          msStopping = Nothing,
+          msWaitingOn = Nothing
         }
   let mh = multiHandle stateRef
       k1 = mkPackageKey "app-misc" "foo"
@@ -407,7 +417,9 @@ testMultiProgressSkipVsFail = do
           msTotal = 3,
           msSucceeded = 0,
           msJobs = Map.empty,
-          msVersions = Map.empty
+          msVersions = Map.empty,
+          msStopping = Nothing,
+          msWaitingOn = Nothing
         }
   let mh = multiHandle stateRef
       kSkip = mkPackageKey "app-misc" "skipped"
@@ -460,7 +472,9 @@ testWaitingNotHardFail = do
           msTotal = 2,
           msSucceeded = 0,
           msJobs = Map.empty,
-          msVersions = Map.empty
+          msVersions = Map.empty,
+          msStopping = Nothing,
+          msWaitingOn = Nothing
         }
   let mh = multiHandle stateRef
       bun = mkPackageKey "dev-lang" "bun-bin"
@@ -497,7 +511,9 @@ testWaitingOnEnsureNotHardFail = do
           msTotal = 2,
           msSucceeded = 0,
           msJobs = Map.empty,
-          msVersions = Map.empty
+          msVersions = Map.empty,
+          msStopping = Nothing,
+          msWaitingOn = Nothing
         }
   let mh = multiHandle stateRef
       bun = mkPackageKey "dev-lang" "bun-bin"
@@ -532,7 +548,9 @@ testRalphWaitsThroughManifestAndCommit = do
           msTotal = 2,
           msSucceeded = 0,
           msJobs = Map.empty,
-          msVersions = Map.empty
+          msVersions = Map.empty,
+          msStopping = Nothing,
+          msWaitingOn = Nothing
         }
   let mh = multiHandle stateRef
       bun = mkPackageKey "dev-lang" "bun-bin"
@@ -567,7 +585,9 @@ testQlotManifestVisibleAutolithNotWaiting = do
           msTotal = 2,
           msSucceeded = 0,
           msJobs = Map.empty,
-          msVersions = Map.empty
+          msVersions = Map.empty,
+          msStopping = Nothing,
+          msWaitingOn = Nothing
         }
   let mh = multiHandle stateRef
       qlot = mkPackageKey "dev-lisp" "qlot"
@@ -603,7 +623,9 @@ testNodeGypManifestVisibleOpencodeNotWaiting = do
           msTotal = 2,
           msSucceeded = 0,
           msJobs = Map.empty,
-          msVersions = Map.empty
+          msVersions = Map.empty,
+          msStopping = Nothing,
+          msWaitingOn = Nothing
         }
   let mh = multiHandle stateRef
       nodeGyp = mkPackageKey "dev-build" "node-gyp"
@@ -640,7 +662,9 @@ testHkWaitingOnUsageMiseNot = do
           msTotal = 4,
           msSucceeded = 0,
           msJobs = Map.empty,
-          msVersions = Map.empty
+          msVersions = Map.empty,
+          msStopping = Nothing,
+          msWaitingOn = Nothing
         }
   let mh = multiHandle stateRef
       bun = mkPackageKey "dev-lang" "bun-bin"
@@ -695,7 +719,11 @@ testApplyProgressSoftSkipHandle = do
             }
         mh =
           MultiHandle
-            { mhStart = \_ -> logTerm "start",
+            { mhStopRows = pure (),
+              mhHolding = \_ -> pure (),
+              mhStopping = \_ -> pure (),
+              mhWaitingOn = \_ -> pure (),
+              mhStart = \_ -> logTerm "start",
               mhWaitAt = \_ _ _ -> pure (),
               mhStatusAt = \_ _ _ -> pure (),
               mhSteps = \_ _ -> pure (),
@@ -1039,6 +1067,68 @@ hostNoHangBoundMicros = 2_000_000
 silentLogger :: LogAction IO Message
 silentLogger = LogAction (\_ -> pure ())
 
+-- | Panel IO that writes @FRAME@ and @CLEAR@ markers to the panel's handle,
+-- so they interleave with notices in write order. @stall@ blocks a draw
+-- (under the draw lock) while it is set.
+markerIO :: MVar () -> IORef Bool -> MVar () -> PanelIO
+markerIO drawn stall release =
+  defaultPanelIO
+    { pioTerminalSize = pure Nothing,
+      pioDrawFrame = \h _ frame -> do
+        stalled <- readIORef stall
+        when stalled (readMVar release)
+        hPutStrLn h ("FRAME " <> show (length (lines frame)))
+        hFlush h
+        void (tryPutMVar drawn ())
+        pure 1,
+      pioClearLines = \h n -> hPutStrLn h ("CLEAR " <> show n) >> hFlush h,
+      pioDelay = \_ -> threadDelay 1000
+    }
+
+-- | Write order on the panel's handle, for a panel whose body runs @body@.
+withMarkedPanel :: (ProgressConfig -> MVar () -> IORef Bool -> MVar () -> IO ()) -> IO [String]
+withMarkedPanel body =
+  withSystemTempDirectory "om-notice" $ \tmp -> do
+    cfg0 <- mkEnabledProgressConfig
+    h <- openFile (tmp </> "panel") WriteMode
+    drawn <- newEmptyMVar
+    stall <- newIORef False
+    release <- newEmptyMVar
+    let cfg = cfg0 {pcHandle = h}
+    assertFinishesWithin "panel with a notice" $
+      withMultiProgressIO (markerIO drawn stall release) cfg "Updating packages" 1 $ \_ ->
+        body cfg drawn stall release
+    hClose h
+    lines <$> readFile (tmp </> "panel")
+
+testStopNoticeAbovePanel :: IO ()
+testStopNoticeAbovePanel = do
+  written <- withMarkedPanel $ \cfg drawn _ _ -> do
+    takeMVar drawn
+    writeStopNotice cfg "NOTICE"
+    -- The next frame is drawn below the notice.
+    _ <- tryTakeMVar drawn
+    takeMVar drawn
+  case break (== "NOTICE") written of
+    (before, _ : after) -> do
+      assertTrue "the band is cleared first" (take 1 (reverse before) == ["CLEAR 1"])
+      assertTrue "a full frame follows the notice" ("FRAME 1" `elem` after)
+      assertTrue "the notice comes before the panel clears" (not (null after))
+    _ -> assertFailure ("no notice in " <> show written)
+
+testStopNoticeStalledPanel :: IO ()
+testStopNoticeStalledPanel = do
+  written <- withMarkedPanel $ \cfg drawn stall release -> do
+    takeMVar drawn
+    writeIORef stall True
+    -- Let the panel's next draw take the lock and stall in it.
+    threadDelay 50_000
+    timed <- timeout 300_000 (writeStopNotice cfg "NOTICE")
+    putMVar release ()
+    writeIORef stall False
+    assertEq "the notice is written within 300 ms" (Just ()) timed
+  assertTrue "the notice is written directly" ("NOTICE" `elem` written)
+
 mkEnabledProgressConfig :: IO ProgressConfig
 mkEnabledProgressConfig = do
   hold <- mkLogHold
@@ -1150,7 +1240,9 @@ testViewport = do
                   ("dev-util/failure", JobFailed "full failure reason"),
                   ("dev-util/skip", JobSkipped "full skip reason")
                 ],
-            msVersions = Map.empty
+            msVersions = Map.empty,
+            msStopping = Nothing,
+            msWaitingOn = Nothing
           }
       at height width = lines (renderMulti ColorOff (Just (TerminalSize height width)) 0 id st)
       wide = at 10 82
@@ -1207,7 +1299,7 @@ testColumnAlignment = do
               (Just (TerminalSize height width))
               0
               id
-              (MultiState "Checking" 9 1 (Map.fromList jobs) Map.empty)
+              (MultiState "Checking" 9 1 (Map.fromList jobs) Map.empty Nothing Nothing)
           )
       frame = frameAt 30
       running name = (name, JobActive (ActiveJob 4 1 "building"))
@@ -1279,7 +1371,7 @@ testAlignmentFallback = do
               (Just (TerminalSize 30 width))
               0
               id
-              (MultiState "Checking" 9 1 jobs Map.empty)
+              (MultiState "Checking" 9 1 jobs Map.empty Nothing Nothing)
           )
       barColumns rows = [columnOf "[" row | row <- rows, "/4" `isInfixOf` row]
   -- Roomy terminal: aligned rows, one line each, bars in one column.
@@ -1304,9 +1396,78 @@ testAlignmentFallback = do
   assertTrue "fallback uses single spaces" (any (isInfixOf "RUNNING a/b building distfiles [") fallback)
   assertTrue "fallback keeps single-space bar and fraction" (any (isInfixOf "] 2/4") fallback && any (isInfixOf "] 1/4") fallback)
 
+testStopHeader :: IO ()
+testStopHeader = do
+  stateRef <- newIORef (MultiState "Updating packages" 2 0 Map.empty Map.empty Nothing Nothing)
+  let mh = multiHandle stateRef
+      frame = lines . renderMulti ColorOff Nothing 0 packageKeyText <$> readIORef stateRef
+  mhStart mh (mkPackageKey "dev-util" "grok-bot-bin")
+  mhStopping mh (Just (stoppingHeader 1))
+  first <- frame
+  assertTrue "says the run is stopping" (any (isInfixOf "Stopping") (take 2 first))
+  assertTrue "says another press skips cleanup" (any (isInfixOf "Another press skips cleanup") (take 2 first))
+  mhStopping mh (Just (stoppingHeader 2))
+  second <- frame
+  assertTrue "second press: cleanup is being skipped" (any (isInfixOf "skipping cleanup") (take 2 second))
+  mhWaitingOn mh (Just "Waiting on removing smoke container c for 12s.")
+  waiting <- frame
+  assertTrue "waiting-on line in the header" (any (isInfixOf "removing smoke container c for 12s") (take 3 waiting))
+
+testStopRows :: IO ()
+testStopRows = do
+  stateRef <- newIORef (MultiState "Updating packages" 2 0 Map.empty Map.empty Nothing Nothing)
+  let mh = multiHandle stateRef
+      grok = mkPackageKey "dev-util" "grok-bot-bin"
+      ralph = mkPackageKey "dev-util" "ralph"
+      frameAt tick = lines . renderMulti ColorOff Nothing tick packageKeyText <$> readIORef stateRef
+      rowWith key rows = [row | row <- rows, T.unpack (packageKeyText key) `elem` words row]
+  mhStart mh grok
+  mhStatus mh grok "native smoke testing"
+  mhWait mh ralph "waiting on dev-util/bun-bin"
+  mhStopRows mh
+  rows <- frameAt 0
+  case rowWith grok rows of
+    [row] -> assertTrue ("grok-bot-bin stopping: " <> row) ("STOPPING" `isInfixOf` row)
+    other -> assertFailure ("expected one grok-bot-bin row, got " <> show other)
+  case rowWith ralph rows of
+    [row] -> assertTrue ("ralph not started: " <> row) ("not started" `isInfixOf` row)
+    other -> assertFailure ("expected one ralph row, got " <> show other)
+  later <- frameAt 7
+  assertEq "no spinner: the frame does not move" rows later
+  mhHolding mh grok
+  holding <- frameAt 0
+  assertTrue "holding" (any ("HOLDING" `isInfixOf`) (rowWith grok holding))
+  mhFail mh grok "held: interrupted"
+  held <- frameAt 0
+  assertTrue "retained held row" (any (\r -> "FAILED" `isInfixOf` r && "held: interrupted" `isInfixOf` r) (rowWith grok held))
+
+-- | The @cli-activity@ scenario "Waiting step shown on a slow stop": the
+-- watchdog publishes into the panel's header.
+testSlowRemovalPanel :: IO ()
+testSlowRemovalPanel = do
+  now <- newIORef 0
+  sd <- newShutdownWith (readIORef now)
+  stateRef <- newIORef (MultiState "Updating packages" 1 0 Map.empty Map.empty Nothing Nothing)
+  let mh = multiHandle stateRef
+      header = take 3 . lines . renderMulti ColorOff Nothing 0 packageKeyText <$> readIORef stateRef
+  mhStart mh (mkPackageKey "dev-util" "hk")
+  _ <- registerPress sd SigInt
+  _ <- beginStep sd "removing smoke container mndz-smoke-r1-hk"
+  withWaitReporter sd (mhWaitingOn mh . fmap waitingText) $ do
+    writeIORef now 5_000_000_000
+    watchdogTick sd
+    early <- header
+    assertTrue "nothing before 10 s" (not (any (isInfixOf "Waiting on") early))
+    writeIORef now 12_000_000_000
+    watchdogTick sd
+    late <- header
+    assertTrue
+      ("the removal and its age: " <> show late)
+      (any (isInfixOf "Waiting on removing smoke container mndz-smoke-r1-hk for 12s.") late)
+
 testVersionLabels :: IO ()
 testVersionLabels = do
-  stateRef <- newIORef (MultiState "Updating packages" 2 0 Map.empty Map.empty)
+  stateRef <- newIORef (MultiState "Updating packages" 2 0 Map.empty Map.empty Nothing Nothing)
   let mh = multiHandle stateRef
       pkg = mkPackageKey "dev-util" "b"
       -- Sorts after "dev-util/b" by key but before "dev-util/b-z" by label.

@@ -80,6 +80,8 @@ import Update.Process
     ProcessMode (..),
     ProcessRequest (..),
     ProcessResult (..),
+    Teardown (..),
+    plainTeardown,
   )
 import Update.TempWorkspace (UnitDirs (..))
 
@@ -151,7 +153,9 @@ data MaterializeDockerCfg = MaterializeDockerCfg
     -- @/var/db/repos/gentoo@ (for example @pycargoebuild@'s license mapping).
     mdcGentooTree :: FilePath,
     -- | The manager's effective priority, applied to every workload exec.
-    mdcPriority :: EffectivePriority
+    mdcPriority :: EffectivePriority,
+    -- | How a session container is removed ('plainTeardown' outside @update@).
+    mdcTeardown :: Teardown
   }
   deriving (Eq, Show)
 
@@ -188,7 +192,8 @@ resolveMaterializeDockerCfg jobs runId timeDir gentooTree priority = do
         mdcCliPid = show pid,
         mdcTimeDir = timeDir,
         mdcGentooTree = gentooTree,
-        mdcPriority = priority
+        mdcPriority = priority,
+        mdcTeardown = plainTeardown
       }
 
 -- | @mndz-mat-\<runId\>-\<cat\>-\<pn\>-\<pv\>@ with @/@ replaced by @-@.
@@ -363,7 +368,7 @@ withUnitMaterializeSession m roots inner cfg unit dirs k = do
                               k (sessionExecRunner m inner cfg name)
                                 `finally` snapshotContainer m roots name mCgroup
               )
-                `finally` dockerRm inner name
+                `finally` runTeardown (mdcTeardown cfg) ("removing materialize container " <> T.pack name) (dockerRm inner name)
   session
 
 -- | Wait for the container, configure Portage, and check for the priority

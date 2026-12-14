@@ -22,7 +22,7 @@ module Smoke.Tree
 where
 
 import Control.Exception (SomeException, finally, try)
-import Control.Monad (forM_)
+import Control.Monad (forM_, void)
 import Data.Text (Text)
 import Data.Text qualified as T
 import System.Exit (ExitCode (..))
@@ -32,6 +32,7 @@ import Update.Process
     ProcessMode (..),
     ProcessRequest (..),
     ProcessResult (..),
+    Teardown (..),
   )
 import Update.Process.Docker
   ( materializePidLabelKey,
@@ -58,7 +59,10 @@ data SnapshotCfg = SnapshotCfg
     -- | Image whose @tar@ writes the archive (the smoke image).
     scImage :: String,
     -- | Managed tree root.
-    scTree :: FilePath
+    scTree :: FilePath,
+    -- | How the @tar@ container and the snapshot image are removed
+    -- ('plainTeardown' outside @update@).
+    scTeardown :: Teardown
   }
   deriving (Eq, Show)
 
@@ -121,14 +125,14 @@ createSnapshot run cfg = do
           prMeasure = Timed
         }
   tarExit <- docker run ["inspect", "--format", "{{.State.ExitCode}}", name]
-  _ <- docker run ["rm", "-f", name]
+  runTeardown (scTeardown cfg) ("removing snapshot container " <> T.pack name) (void (docker run ["rm", "-f", name]))
   let tarOk = case tarExit of
         Right out -> T.strip (T.pack out) == "0"
         Left _ -> False
   if prExitCode piped == ExitSuccess && tarOk
     then pure (Right tag)
     else do
-      removeSnapshot run tag
+      removeSnapshot run cfg tag
       pure $
         Left $
           "could not snapshot the Gentoo tree into "
@@ -137,10 +141,13 @@ createSnapshot run cfg = do
             <> T.strip (T.pack (prStderr piped))
             <> either (\e -> " (tar container: " <> e <> ")") (const "") tarExit
 
-removeSnapshot :: CommandRunner -> String -> IO ()
-removeSnapshot run tag = do
-  _ <- try @SomeException (docker run ["rmi", tag])
-  pure ()
+removeSnapshot :: CommandRunner -> SnapshotCfg -> String -> IO ()
+removeSnapshot run cfg tag =
+  runTeardown (scTeardown cfg) ("removing snapshot image " <> T.pack tag) (removeImage run tag)
+
+-- | @docker rmi@; best effort.
+removeImage :: CommandRunner -> String -> IO ()
+removeImage run tag = void (try @SomeException (docker run ["rmi", tag]))
 
 -- | Snapshot, run the continuation with the tag, and remove the snapshot on
 -- return or exception.
@@ -149,7 +156,7 @@ withSnapshot run cfg k = do
   created <- createSnapshot run cfg
   case created of
     Left err -> pure (Left err)
-    Right tag -> Right <$> (k tag `finally` removeSnapshot run tag)
+    Right tag -> Right <$> (k tag `finally` removeSnapshot run cfg tag)
 
 -- | Remove snapshot images whose labeled pid is not a live overlay-manager.
 -- Best effort; never throws.
@@ -177,7 +184,7 @@ sweepStaleSnapshots run isLive = do
         keep <- case pidOut of
           Right p | not (null (trim p)) -> isLive (trim p)
           _ -> pure False
-        if keep then pure () else removeSnapshot run ref
+        if keep then pure () else removeImage run ref
     _ -> pure ()
   where
     trim = T.unpack . T.strip . T.pack

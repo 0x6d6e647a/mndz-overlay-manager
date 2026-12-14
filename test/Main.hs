@@ -40,6 +40,7 @@ import Test.Preflight qualified as Preflight
 import Test.Priority qualified as Priority
 import Test.Progress qualified as Progress
 import Test.Properties qualified as Properties
+import Test.Shutdown qualified as Shutdown
 import Test.SmokeCheck qualified as SmokeCheck
 import Test.SmokeCompileCache qualified as SmokeCompileCache
 import Test.SmokeContainer qualified as SmokeContainer
@@ -132,6 +133,7 @@ main = do
                   Ssh.tests,
                   Gpg.tests,
                   Hangup.tests,
+                  Shutdown.tests,
                   Git.tests,
                   GitHubResilience.unitTests,
                   CLI.tests,

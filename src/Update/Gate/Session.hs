@@ -87,7 +87,7 @@ data GateSessionCfg = GateSessionCfg
 -- | Open the smoke session concurrently and run @k@ with the gate and a
 -- start check: once the session has failed, @k@'s check returns the
 -- reason, and units already at or reaching their gate fail it. The session
--- (and its snapshot) closes when @k@ returns.
+-- (and its snapshot) closes when @k@ returns or throws.
 withGateSession ::
   GateSessionCfg ->
   [PackageKey] ->
@@ -124,8 +124,10 @@ withGateSession cfg selected k = do
           tryReadMVar ready >>= \case
             Just (Left err) -> pure (Just ("smoke gate prerequisites failed: " <> err))
             _ -> pure Nothing
-    result <- k gate stop
-    _ <- tryPutMVar done ()
+    -- The session closes once @k@ ends, however it ends: a session still in
+    -- setup when @k@ throws otherwise waits on @done@ forever, and so does
+    -- the uninterruptible cancel of 'withAsync'.
+    result <- k gate stop `finally` tryPutMVar done ()
     _ <- try @SomeException (wait running)
     pure result
 

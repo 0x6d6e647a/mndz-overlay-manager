@@ -5,6 +5,7 @@ module Logging.Bootstrap
   ( ColorMode (..),
     LogHold,
     mkLogger,
+    holdingLogger,
     mkLogHold,
     beginLogHold,
     flushLogHold,
@@ -102,13 +103,17 @@ fmtMessageColored mode Msg {..} =
 mkLogger :: Verbosity -> ColorMode -> LogHold -> LogAction IO Message
 mkLogger verbosity color hold =
   filterBySeverity (verbosityToSeverity verbosity) msgSeverity $
-    LogAction $ \msg -> do
-      holding <- readIORef (lhHolding hold)
-      if holding
-        then modifyMVar_ (lhQueue hold) (\q -> pure (msg : q))
-        else unLogAction sink msg
-  where
-    sink = dropFailedWrites (cmap (fmtMessageColored color) logTextStderr)
+    holdingLogger hold (dropFailedWrites (cmap (fmtMessageColored color) logTextStderr))
+
+-- | Write through @sink@, or queue the message while @hold@ is holding
+-- ('flushLogHold' emits the queue).
+holdingLogger :: LogHold -> LogAction IO Message -> LogAction IO Message
+holdingLogger hold sink =
+  LogAction $ \msg -> do
+    holding <- readIORef (lhHolding hold)
+    if holding
+      then modifyMVar_ (lhQueue hold) (\q -> pure (msg : q))
+      else unLogAction sink msg
 
 -- | Drop a message whose write fails (for example to a terminal that hung
 -- up), so the failure never reaches the thread that logged it.

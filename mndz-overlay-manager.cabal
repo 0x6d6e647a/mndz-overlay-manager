@@ -163,6 +163,7 @@ library
       , Update.Process.Docker
       , Update.Resolve
       , Update.Runtime.Ceilings
+      , Update.Shutdown
       , Update.Sbcl.Deps
       , Update.Pdm.Deps
       , Update.Pdm.Lock
@@ -358,6 +359,7 @@ test-suite mndz-overlay-manager-test
         Test.SmokePlan
         Test.SmokePrefix
         Test.SmokeRun
+        Test.Shutdown
         Test.Ssh
         Test.Support
         Test.Targets

@@ -7,7 +7,9 @@ module Test.SmokeCompileCache (tests) where
 
 import Config.Types (defaultSmokeCompileCacheMaxSize)
 import Control.Concurrent (forkIO, threadDelay)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.Async (AsyncCancelled (..), cancel, waitCatch, withAsync)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar)
+import Control.Exception (fromException)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.List (isInfixOf)
 import Data.Map.Strict qualified as Map
@@ -22,6 +24,7 @@ import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode)
+import System.Timeout (timeout)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase, testCaseInfo)
@@ -63,6 +66,7 @@ tests =
           testCase "apply script" testApplyScript,
           testCase "prepare: inspect, plan, apply" testPrepare,
           testCase "helper failure turns the cache off" testPrepareFails,
+          testCase "cancel while the helper runs is not a failure" testPrepareCancelled,
           testCase "held lock delays a second cleanup" testPrepareLock,
           testCase "opt-out runs no helper" testOptOut,
           testCase "reset with no compile cache" testResetNoCache
@@ -518,6 +522,25 @@ testPrepareFails =
     malformed <- newFake (helperFake "garbage\n")
     r2 <- prepareCompileCache (prepareCfg malformed (tmp </> "compile-cache.lock"))
     assertEq "malformed inspection turns the cache off" CacheOff (prUse r2)
+
+-- | A cancel that arrives while the helper container runs is rethrown, not
+-- turned into a @running without the compile cache@ warning.
+testPrepareCancelled :: IO ()
+testPrepareCancelled =
+  withSystemTempDirectory "om-cc-cancel" $ \tmp -> do
+    started <- newEmptyMVar
+    never <- newEmptyMVar
+    fake <- newFake (const (ok ""))
+    let blocking _ = putMVar started () >> readMVar never
+        cfg = (prepareCfg fake (tmp </> "compile-cache.lock")) {pcRun = blocking}
+    r <- timeout 2000000 $ withAsync (prepareCompileCache cfg) $ \a -> do
+      takeMVar started
+      cancel a
+      waitCatch a
+    case r of
+      Nothing -> assertFailure "prepareCompileCache did not stop within 2 s of the cancel"
+      Just (Right res) -> assertFailure ("expected the cancel to be rethrown, got " <> show (prWarnings res))
+      Just (Left e) -> assertEq "AsyncCancelled rethrown" (Just AsyncCancelled) (fromException e)
 
 testPrepareLock :: IO ()
 testPrepareLock =

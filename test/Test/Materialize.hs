@@ -406,7 +406,11 @@ recordingMulti :: IORef [T.Text] -> MultiHandle PackageKey
 recordingMulti events =
   let logEv e = atomicModifyIORef' events (\es -> (e : es, ()))
    in MultiHandle
-        { mhStart = \_ -> pure (),
+        { mhStopRows = pure (),
+          mhHolding = \_ -> pure (),
+          mhStopping = \_ -> pure (),
+          mhWaitingOn = \_ -> pure (),
+          mhStart = \_ -> pure (),
           mhWaitAt = \_ _ _ -> pure (),
           mhStatusAt = \_ version name -> do
             logEv ("at:" <> fromMaybe "-" version <> ":" <> name)

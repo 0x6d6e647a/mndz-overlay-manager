@@ -31,11 +31,12 @@ where
 import CLI.Jobs (ReadyPool, StepPriority (..), mapConcurrentlyN, releaseReadyStep, resumeCleanupStep, resumeReadyStep, withPackPool, withReadyStep, withReadyStepNotifying)
 import CLI.Progress
   ( MultiHandle (..),
-    ProgressConfig,
+    ProgressConfig (..),
     mhStatus,
     mhWait,
     withMultiProgress,
   )
+import Colog (logError, usingLoggerT)
 import Control.Concurrent.Async (concurrently_, mapConcurrently_)
 import Control.Concurrent.Chan (newChan, readChan, writeChan)
 import Control.Concurrent.MVar (MVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryTakeMVar, withMVar)
@@ -43,8 +44,8 @@ import Control.Concurrent.STM (atomically, check, modifyTVar', newTVarIO, readTV
 import Control.Exception (IOException, SomeAsyncException, SomeException, bracket_, catch, finally, mask, throwIO, try)
 import Control.Monad (filterM, join, replicateM_, unless, void, when)
 import Data.Either (fromRight, partitionEithers)
-import Data.Foldable (for_)
-import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import Data.Foldable (for_, traverse_)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -53,10 +54,8 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import Logging.Bootstrap (hPutLineQuiet)
 import Metrics.Core (captureSpanContext)
 import Overlay.Version (renderPV, renderPVNoRev)
-import System.IO (stderr)
 import Update.Apply.Env (ApplyEnv (..), EbuildRunner, HoldRequest (..), ManifestRun, PublishControl (..), atUnitVersion, mkEbuildRunner, newPublishControl, productionEbuildRunner)
 import Update.Apply.GitMv
   ( PendingGitMvCommit,
@@ -101,6 +100,7 @@ import Update.OverlayWaves
     overlayProviderCascadeMessage,
   )
 import Update.Process.Docker (MaterializeDockerCfg (mdcImage))
+import Update.Shutdown (beginStep, endStep, stoppingHeader, waitingText, withPressListener, withShutdownStep, withWaitReporter)
 import Update.TempWorkspace (cleanupRunSuccess)
 import Update.Types
   ( ApplyOutcome (..),
@@ -305,20 +305,37 @@ applyOverlayFromPlan pool pcfg env overlayRoot entries planResults prepare mutat
                     unless (isJust (meNodeGypBootstrap mutate)) $
                       void (withReadyStep pool Nothing UnlocksWork (meImageEnsure mutate Set.empty mh))
                     pure []
-                  else
-                    runAdmitPool
-                      pool
-                      env'
-                      overlayRoot
-                      readyWork
-                      ensureWork
-                      mutate
-                      withheldSet
-                      byEntry
-                      prepare
-                      `catch` \(e :: SomeAsyncException) -> do
-                        holdInterrupted env'
-                        throwIO e
+                  else do
+                    let sd = aeShutdown env'
+                    stopping <- newIORef Nothing
+                    -- Rows show the stop before the pool is cancelled: the
+                    -- first press reaches this listener before it
+                    -- interrupts the run.
+                    let onPress n = do
+                          when (n == 1) $ do
+                            mhStopRows mh
+                            sid <- beginStep sd "stopping package work"
+                            writeIORef stopping (Just sid)
+                          mhStopping mh (Just (stoppingHeader n))
+                    -- While the panel draws, the waiting-on report is in
+                    -- its header.
+                    withWaitReporter sd (mhWaitingOn mh . fmap waitingText) . withPressListener sd onPress $
+                      runAdmitPool
+                        pool
+                        env'
+                        overlayRoot
+                        readyWork
+                        ensureWork
+                        mutate
+                        withheldSet
+                        byEntry
+                        prepare
+                        `catch` \(e :: SomeAsyncException) -> do
+                          -- The pool's workers have stopped.
+                          readIORef stopping >>= traverse_ (endStep sd)
+                          mhStopRows mh
+                          holdInterrupted (logHeld pcfg) env'
+                          throwIO e
           let outcomes = carried <> setupOutcomes <> cascadeFails <> nested
           unless (any outcomeIsHardFail outcomes) $ do
             aeReleaseSigningSession env
@@ -326,18 +343,28 @@ applyOverlayFromPlan pool pcfg env overlayRoot entries planResults prepare mutat
           pure outcomes
 
 -- | After an interrupt: hold every unit still in flight (its gated
--- container was removed when its worker was cancelled). A second
--- interrupt stops the sweep; the dirty preflight names what is left.
-holdInterrupted :: ApplyEnv -> IO ()
-holdInterrupted env = do
+-- container was removed when its worker was cancelled, unless a second
+-- press skipped that). Each row shows @holding@, then a retained @held@
+-- row. A second press does not interrupt the holds; only the third press,
+-- which quits at once, leaves units unheld for the dirty preflight. Each
+-- unit's message goes to @report@, which defers it until the panel clears.
+holdInterrupted :: (Text -> IO ()) -> ApplyEnv -> IO ()
+holdInterrupted report env = do
   inFlight <- Map.toList <$> readIORef (aeInFlight env)
   for_ inFlight $ \(key, hold) -> do
-    r <- try @SomeException hold
-    hPutLineQuiet stderr $
-      T.unpack (packageKeyText key) <> ": " <> case r of
-        Right (ApplyHardFail _ msg _ _) -> T.unpack msg
-        Right _ -> "interrupted"
-        Left err -> "interrupted; could not hold: " <> show err
+    mhHolding (aeMulti env) key
+    r <- withShutdownStep (aeShutdown env) ("holding " <> packageKeyText key) (try @SomeException hold)
+    let (row, message) = case r of
+          Right (ApplyHardFail _ msg _ _) -> ("held: interrupted", msg)
+          Right _ -> ("held: interrupted", "interrupted")
+          Left err -> ("interrupted; could not hold", "interrupted; could not hold: " <> T.pack (show err))
+    mhFail (aeMulti env) key row
+    report (packageKeyText key <> ": " <> message)
+
+-- | An interrupted unit's message, through the logger: held until the
+-- activity panel clears, or written at once without a panel.
+logHeld :: ProgressConfig -> Text -> IO ()
+logHeld pcfg = usingLoggerT (pcLogger pcfg) . logError
 
 partitionEnsure ::
   [PackageKey] ->

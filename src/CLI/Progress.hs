@@ -20,6 +20,7 @@ module CLI.Progress
     pauseActivePanel,
     resumeActivePanel,
     detachActivePanel,
+    writeStopNotice,
     -- Test seam (production entry points wrap defaultPanelIO)
     PanelIO (..),
     defaultPanelIO,
@@ -48,12 +49,12 @@ import Colog (LogAction, Message)
 import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, cancel, race, waitCatch, withAsync)
-import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, tryPutMVar, tryTakeMVar, withMVar)
-import Control.Exception (IOException, SomeException, finally, onException, try)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, tryPutMVar, tryTakeMVar, withMVar)
+import Control.Exception (IOException, SomeException, finally, mask_, onException, try)
 import Control.Monad (unless, void, when)
 import Data.Aeson ((.=))
 import Data.ByteString qualified as BS
-import Data.Char (GeneralCategory (..), generalCategory, isControl, ord)
+import Data.Char (GeneralCategory (..), generalCategory, isControl, ord, toUpper)
 import Data.Foldable (for_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (intercalate, sortOn)
@@ -76,7 +77,7 @@ import Layoutz
     text,
     withColor,
   )
-import Logging.Bootstrap (LogHold, beginLogHold, flushLogHold)
+import Logging.Bootstrap (LogHold, beginLogHold, flushLogHold, hPutLineQuiet)
 import Metrics.Core
   ( Metrics (..),
     Outcome (..),
@@ -109,7 +110,9 @@ data PanelController = PanelController
   { panelPause :: IO (),
     panelResume :: IO (),
     -- | Wait until no frame is being written.
-    panelSettle :: IO ()
+    panelSettle :: IO (),
+    -- | Write one line above the panel right away (see 'writeStopNotice').
+    panelNotice :: String -> IO ()
   }
 
 -- | Handle for multi-progress package rows.
@@ -131,6 +134,15 @@ data MultiHandle key = MultiHandle
     -- | Soft-skip terminal: retain row with skip/warning chrome (not hard-fail).
     mhSkip :: key -> Text -> IO (),
     mhFail :: key -> Text -> IO (),
+    -- | The run is stopping: running rows show @stopping@ (no spinner) and
+    -- waiting rows show that they were not started.
+    mhStopRows :: IO (),
+    -- | A stopped row's overlay changes are being held.
+    mhHolding :: key -> IO (),
+    -- | Header line while the run stops ('Nothing' clears it).
+    mhStopping :: Maybe Text -> IO (),
+    -- | Header line naming the shutdown step the run waits on.
+    mhWaitingOn :: Maybe Text -> IO (),
     -- | Recorder for spans opened by work under this handle.
     mhMetrics :: Metrics
   }
@@ -170,6 +182,10 @@ noopMultiHandle =
       mhSuccess = \_ -> pure (),
       mhSkip = \_ _ -> pure (),
       mhFail = \_ _ -> pure (),
+      mhStopRows = pure (),
+      mhHolding = \_ -> pure (),
+      mhStopping = \_ -> pure (),
+      mhWaitingOn = \_ -> pure (),
       mhMetrics = noopMetrics
     }
 
@@ -246,6 +262,18 @@ detachActivePanel cfg = do
   writeIORef (pcDetached cfg) True
   mCtrl <- readIORef (pcPanelCtrl cfg)
   for_ mCtrl panelSettle
+
+-- | Write a stop notice to standard error right away, even while a panel is
+-- drawing: the notice bypasses the log hold and stays in the scrollback.
+-- With a live panel it is written above the panel under the draw lock;
+-- without one (or once the terminal is gone) it is written directly.
+writeStopNotice :: ProgressConfig -> Text -> IO ()
+writeStopNotice cfg line = do
+  mCtrl <- readIORef (pcPanelCtrl cfg)
+  gone <- readIORef (pcDetached cfg)
+  case mCtrl of
+    Just ctrl | not gone -> panelNotice ctrl (T.unpack line)
+    _ -> hPutLineQuiet (pcHandle cfg) (T.unpack line)
 
 ------------------------------------------------------------------------
 -- Injectable panel IO (test seam)
@@ -355,6 +383,8 @@ data JobRow
     JobWaiting Text
   | JobSkipped Text
   | JobFailed Text
+  | -- | Work that has stopped: @stopping@, then @holding@. No spinner.
+    JobStopping Text
   deriving (Eq, Show)
 
 data MultiState key = MultiState
@@ -363,7 +393,11 @@ data MultiState key = MultiState
     msSucceeded :: Int,
     msJobs :: Map key JobRow,
     -- | Exact version of each row's current work, shown after its key.
-    msVersions :: Map key Text
+    msVersions :: Map key Text,
+    -- | Header line while the run stops.
+    msStopping :: Maybe Text,
+    -- | Header line naming the shutdown step the run waits on.
+    msWaitingOn :: Maybe Text
   }
   deriving (Eq, Show)
 
@@ -425,7 +459,9 @@ withMultiProgressRaw pio0 cfg displayKey label total afterClear action
               msTotal = total,
               msSucceeded = 0,
               msJobs = Map.empty,
-              msVersions = Map.empty
+              msVersions = Map.empty,
+              msStopping = Nothing,
+              msWaitingOn = Nothing
             }
       stopVar <- newEmptyMVar
       drawLock <- newMVar ()
@@ -438,7 +474,8 @@ withMultiProgressRaw pio0 cfg displayKey label total afterClear action
             PanelController
               { panelPause = pausePanel pio drawLock pausedRef footprintRef h,
                 panelResume = resumePanel drawLock pausedRef,
-                panelSettle = withDrawLock drawLock (pure ())
+                panelSettle = withDrawLock drawLock (pure ()),
+                panelNotice = noticePanel pio drawLock footprintRef h
               }
       writeIORef (pcPanelCtrl cfg) (Just ctrl)
       withAsync
@@ -567,6 +604,27 @@ multiHandle stateRef =
               },
             ()
           ),
+      mhStopRows =
+        atomicModifyIORef' stateRef $ \s ->
+          ( s
+              { msJobs =
+                  Map.map
+                    ( \case
+                        JobActive _ -> JobStopping "stopping"
+                        JobWaiting _ -> JobSkipped "not started"
+                        other -> other
+                    )
+                    (msJobs s)
+              },
+            ()
+          ),
+      mhHolding = \key ->
+        atomicModifyIORef' stateRef $ \s ->
+          (s {msJobs = Map.insert key (JobStopping "holding") (msJobs s)}, ()),
+      mhStopping = \note ->
+        atomicModifyIORef' stateRef $ \s -> (s {msStopping = note}, ()),
+      mhWaitingOn = \note ->
+        atomicModifyIORef' stateRef $ \s -> (s {msWaitingOn = note}, ()),
       mhMetrics = noopMetrics
     }
 
@@ -618,6 +676,8 @@ renderMulti color dimensions tick displayKey MultiState {..} =
       unwords [show msSucceeded <> " succeeded", show skipped <> " skipped", show failed <> " failed"]
     header =
       [(ColorBrightCyan, barLines width 0 title done msTotal)]
+        <> [(ColorBrightYellow, wrap width 0 (cleanText (T.unpack note))) | Just note <- [msStopping]]
+        <> [(ColorBrightYellow, wrap width 0 (cleanText (T.unpack note))) | Just note <- [msWaitingOn]]
         <> [(ColorBrightCyan, wrap width 0 outcomes) | skipped + failed > 0]
     rowKey key = displayKey key <> maybe "" ("-" <>) (Map.lookup key msVersions)
     rows = [(jobState job, rowText tick (rowKey key) job) | (key, job) <- ordered]
@@ -632,6 +692,7 @@ data JobState = Running | Waiting | FailedState | SkippedState
 jobState :: JobRow -> JobState
 jobState = \case
   JobActive _ -> Running
+  JobStopping _ -> Running
   JobWaiting _ -> Waiting
   JobFailed _ -> FailedState
   JobSkipped _ -> SkippedState
@@ -664,6 +725,7 @@ rowText tick key job =
     JobWaiting reason -> mk ColorBrightCyan "WAITING" (T.unpack reason) Nothing
     JobFailed reason -> mk ColorBrightRed "FAILED" (T.unpack reason) Nothing
     JobSkipped reason -> mk ColorBrightYellow "SKIPPED" (T.unpack reason) Nothing
+    JobStopping what -> mk ColorBrightYellow (map toUpper (T.unpack what)) (T.unpack what) Nothing
   where
     mk shade marker action = RowText shade (cleanText marker) (cleanText (T.unpack key)) (cleanText action)
 
@@ -907,7 +969,8 @@ withStepProgressRaw pio0 cfg total action
             PanelController
               { panelPause = pausePanel pio drawLock pausedRef footprintRef h,
                 panelResume = resumePanel drawLock pausedRef,
-                panelSettle = withDrawLock drawLock (pure ())
+                panelSettle = withDrawLock drawLock (pure ()),
+                panelNotice = noticePanel pio drawLock footprintRef h
               }
       writeIORef (pcPanelCtrl cfg) (Just ctrl)
       withAsync
@@ -1004,6 +1067,32 @@ clearPanel pio h footprintRef = do
   dimensions <- pioTerminalSize pio
   pioClearLines pio h . footprintHeight dimensions =<< readIORef footprintRef
   writeIORef footprintRef emptyFootprint
+
+-- | How long a notice waits for the draw lock before writing directly.
+noticeLockWaitMicros :: Int
+noticeLockWaitMicros = 200_000
+
+-- | Take the draw lock (waiting at most 'noticeLockWaitMicros'), clear the
+-- panel's band, write the line, and release the lock; the next frame draws
+-- below the line. A wedged panel cannot block the notice: without the lock
+-- the line is written directly.
+noticePanel :: PanelIO -> MVar () -> IORef Footprint -> Handle -> String -> IO ()
+noticePanel pio drawLock footprintRef h line = mask_ $ do
+  locked <- acquire (noticeLockWaitMicros `div` step)
+  if locked
+    then
+      (void (try @IOException (clearPanel pio h footprintRef)) >> hPutLineQuiet h line)
+        `finally` putMVar drawLock ()
+    else hPutLineQuiet h line
+  where
+    step = 10_000
+    acquire :: Int -> IO Bool
+    acquire n =
+      tryTakeMVar drawLock >>= \case
+        Just () -> pure True
+        Nothing
+          | n <= 0 -> pure False
+          | otherwise -> threadDelay step >> acquire (n - 1)
 
 pausePanel :: PanelIO -> MVar () -> IORef Bool -> IORef Footprint -> Handle -> IO ()
 pausePanel pio drawLock pausedRef footprintRef h =
@@ -1194,6 +1283,13 @@ instrumentMultiHandle m label inner action
                 mhFail = \key reason -> do
                   mhFail inner key reason
                   finish key OutcomeFail ["reason" .= reason],
+                mhStopRows = do
+                  mhStopRows inner
+                  open <- Map.keys <$> readIORef spansRef
+                  for_ open $ \key -> nextStep key "stopping" [],
+                mhHolding = \key -> do
+                  mhHolding inner key
+                  nextStep key "holding" [],
                 mhMetrics = m
               }
       r <- action handle `onException` closeAll OutcomeFail

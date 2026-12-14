@@ -68,7 +68,7 @@ import Update.Go.Plan (PlanOps (..), noopPlanProgress)
 import Update.Go.Vendor (VendorOps (..))
 import Update.Hardcoded (lookupLaneArches, lookupPolicy)
 import Update.Md5Cache (cacheFilePath)
-import Update.Process (ProcessRequest (..), ProcessResult (..))
+import Update.Process (ProcessRequest (..), ProcessResult (..), plainTeardown)
 import Update.Process.Docker (MaterializeDockerCfg (..), defaultMaterializeImage)
 import Update.Runtime.Ceilings (ArchCeilings (..), KeywordTier (..), RuntimeCeilings (..))
 import Update.Targets (TargetError (..), resolveTargets)
@@ -667,7 +667,8 @@ publish overlayRoot assetsRoot ent probe releaseOps vendorOps dockerArmed manife
             mdcCliPid = "1",
             mdcTimeDir = Nothing,
             mdcGentooTree = "/managed/gentoo",
-            mdcPriority = defaultEffectivePriority
+            mdcPriority = defaultEffectivePriority,
+            mdcTeardown = plainTeardown
           }
       env =
         env0

@@ -5,6 +5,7 @@ module Test.Metrics
 
     -- * Helpers for other metrics tests
     withRecorded,
+    readEvents,
     Event,
     evKind,
     spanStarts,
@@ -40,25 +41,25 @@ import Config.Types (CheckCacheTtl (..), CountSettings (..), noCountSettings)
 import Control.Concurrent (forkIO, threadDelay, throwTo)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Exception (AsyncException (..), IOException, SomeException, fromException, throwIO, try)
-import Control.Monad (join, void, when)
+import Control.Monad (forM_, join, void, when)
 import Data.Aeson (Value (..), decodeStrict, object, toJSON, (.=))
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.Char (isHexDigit)
-import Data.Foldable (toList)
+import Data.Foldable (for_, toList)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.List (isSuffixOf)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (getCurrentTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
 import Logging.Bootstrap (mkLogHold)
-import Metrics.Container (CgroupRoots (..), cgroupOfPid, cgroupSnapshot)
+import Metrics.Container (CgroupRoots (..), cgroupOfPid, cgroupSnapshot, productionCgroupRoots)
 import Metrics.Core
   ( Metrics (..),
     Outcome (..),
@@ -180,6 +181,8 @@ import Update.Process
     ProcessMode (..),
     ProcessRequest (..),
     ProcessResult (..),
+    Teardown (..),
+    plainTeardown,
     productionCommandRunner,
   )
 import Update.Process.Docker
@@ -189,6 +192,7 @@ import Update.Process.Docker
     materializeExecArgs,
     withUnitMaterializeSession,
   )
+import Update.Shutdown (StopSignal (..), guardTeardown, newShutdown, recordPress, setHurry)
 import Update.TempWorkspace (UnitDirs (..))
 import Update.Types (mkPackageKey)
 
@@ -235,6 +239,10 @@ unitTests =
           testCase "counts event" testCountsEvent,
           testCase "unknown target exit is early-exit status 1" testFooterEarlyExit,
           testCase "UserInterrupt is interrupted" testFooterInterrupted,
+          testCase "stop presses are interrupt events" testInterruptEvents,
+          testCase "an interrupted run records how far stopping got" testFooterShutdown,
+          testCase "a run that is not interrupted has no shutdown" testFooterNoShutdown,
+          testCase "an abandoned run writes one footer, last" testFooterAbandoned,
           testCase "interrupt while the sampler starts still writes the footer" testFooterInterruptSamplerStart,
           testCase "trySync catches sync and rethrows async exceptions" testTrySync,
           testCase "counters reach the footer" testFooterCounters,
@@ -270,6 +278,7 @@ unitTests =
           testCase "exec wraps the inner command only when recording" testExecArgsInnerWrap,
           testCase "priority prelude runs outside GNU time" testExecArgsPriorityOutsideTime,
           testCase "recorded exec at a priority: inner still names the command" testSessionRecordedPriority,
+          testCase "skipped cleanup leaves the materialize container" testSessionHurried,
           testCase "smoke container at a priority: workloads wrapped, setup not" testSmokeSessionPriority,
           testCase "materialize image without ionice fails setup" testSessionMissingIonice,
           testCase "recorded exec: inner/outer under one parent, lifecycle create" testSessionRecorded,
@@ -869,6 +878,58 @@ testFooterInterrupted = do
   assertEq "outcome" (Just (String "interrupted")) (field "outcome" footer)
   assertEq "phase" (Just (String "mutate")) (field "last_phase" footer)
 
+testInterruptEvents :: IO ()
+testInterruptEvents = do
+  (_, evs) <- runRecorded $ \m -> do
+    recordPress m SigInt 1
+    recordPress m SigInt 2
+    recordPress m SigHup 3
+  let presses = [(field "signal" e, field "count" e) | e <- evs, evKind e == "interrupt"]
+  assertEq
+    "signal and count, in order"
+    [(Just (String "INT"), Just (Number 1)), (Just (String "INT"), Just (Number 2)), (Just (String "HUP"), Just (Number 3))]
+    presses
+  assertTrue "each has t_ns" (all (isJust . field "t_ns") [e | e <- evs, evKind e == "interrupt"])
+  case take 1 evs of
+    [header] -> assertEq "schema unchanged" (Just 2) (intField "schema" header)
+    _ -> assertFailure "no header"
+
+testFooterShutdown :: IO ()
+testFooterShutdown = do
+  forM_ [Nothing, Just "complete", Just "skipped-cleanup", Just "abandoned"] $ \source -> do
+    (_, evs) <- runRecorded $ \m -> do
+      for_ source (mShutdownSource m . pure)
+      void (mSpanStart m "package" [])
+      throwIO UserInterrupt
+    footer <- footerOf evs
+    assertEq "outcome" (Just (String "interrupted")) (field "outcome" footer)
+    assertEq ("shutdown from " <> show source) (Just (String (fromMaybe "complete" source))) (field "shutdown" footer)
+
+testFooterNoShutdown :: IO ()
+testFooterNoShutdown = do
+  (_, done) <- runRecorded (\m -> mShutdownSource m (pure "skipped-cleanup"))
+  footer <- footerOf done
+  assertEq "completed" (Just (String "completed")) (field "outcome" footer)
+  assertEq "no shutdown" Nothing (field "shutdown" footer)
+  (_, failed) <- runRecorded (\m -> mShutdownSource m (pure "complete") >> throwIO (ExitFailure 1))
+  failedFooter <- footerOf failed
+  assertEq "no shutdown on a failed run" Nothing (field "shutdown" failedFooter)
+
+testFooterAbandoned :: IO ()
+testFooterAbandoned = do
+  (_, evs) <- runRecorded $ \m -> do
+    void (mSpanStart m "package" [])
+    mBump m "check_cache.hits" 2
+    mAbandonRunEnd m
+    -- The process would exit here; whatever is written later is dropped.
+    mEvent m "sample" []
+    throwIO UserInterrupt
+  footer <- footerOf evs
+  assertEq "exit status" (Just 130) (intField "exit_status" footer)
+  assertEq "outcome" (Just (String "interrupted")) (field "outcome" footer)
+  assertEq "abandoned" (Just (String "abandoned")) (field "shutdown" footer)
+  assertTrue "counters kept" (isJust (field "counters" footer))
+
 testFooterInterruptSamplerStart :: IO ()
 testFooterInterruptSamplerStart = do
   (r, evs) <- runRecordedWith (\_ -> throwIO UserInterrupt) (\_ -> pure ())
@@ -1388,7 +1449,8 @@ dockerCfg timeDir =
       mdcCliPid = "4242",
       mdcTimeDir = timeDir,
       mdcGentooTree = "/managed/gentoo",
-      mdcPriority = defaultEffectivePriority
+      mdcPriority = defaultEffectivePriority,
+      mdcTeardown = plainTeardown
     }
 
 unitRef :: MaterializeUnitRef
@@ -1478,6 +1540,26 @@ testSessionRecordedPriority =
       case [a | (_, Just p, "proc", a) <- spanStarts evs, p == parent] of
         [attrs] -> assertEq "inner names go" (Just (String "go")) (KM.lookup "cmd" attrs)
         other -> assertFailure ("expected the inner proc under container.exec, got " <> show (length other))
+
+-- | A second stop press skips the session container's @rm@.
+testSessionHurried :: IO ()
+testSessionHurried =
+  withSystemTempDirectory "mndz-session-" $ \tmp -> do
+    (run, seen) <- fakeDocker "time (GNU Time) 1.9\n"
+    sd <- newShutdown
+    setHurry sd
+    let hurried = (dockerCfg Nothing) {mdcTeardown = Teardown (guardTeardown sd)}
+    result <- withUnitMaterializeSession noopMetrics productionCgroupRoots run hurried unitRef (unitDirsAt tmp) $ \runner ->
+      Right <$> runner (execReq "go" ["mod", "vendor"])
+    either (assertFailure . T.unpack) (assertEq "exec ok" ExitSuccess . prExitCode) result
+    reqs <- seen
+    assertTrue "no rm" (null [() | ProcessRequest {prMode = ExecCmd "docker" ("rm" : _)} <- reqs])
+    -- Without hurry the same session is removed.
+    (run2, seen2) <- fakeDocker "time (GNU Time) 1.9\n"
+    _ <- withUnitMaterializeSession noopMetrics productionCgroupRoots run2 (dockerCfg Nothing) unitRef (unitDirsAt tmp) $ \runner ->
+      Right <$> runner (execReq "go" ["mod", "vendor"])
+    reqs2 <- seen2
+    assertTrue "removed without hurry" (not (null [() | ProcessRequest {prMode = ExecCmd "docker" ("rm" : _)} <- reqs2]))
 
 testSmokeSessionPriority :: IO ()
 testSmokeSessionPriority =
@@ -1629,7 +1711,8 @@ smokeCfg timeDir =
       sccCache = CacheOff,
       sccPriority = defaultEffectivePriority,
       sccType = Native,
-      sccPrefixToolchain = ""
+      sccPrefixToolchain = "",
+      sccTeardown = plainTeardown
     }
 
 smokeRun :: SmokeRun

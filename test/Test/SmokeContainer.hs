@@ -87,8 +87,9 @@ import System.Process (readProcessWithExitCode)
 import Test.Assert (assertEq, assertLeft, assertTrue)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
-import Update.Process (Measure (..), ProcessMode (..), ProcessRequest (..), ProcessResult (..))
+import Update.Process (Measure (..), ProcessMode (..), ProcessRequest (..), ProcessResult (..), Teardown (..), plainTeardown)
 import Update.Runtime.Ceilings (KeywordTier (..))
+import Update.Shutdown (guardTeardown, newShutdown, setHurry)
 import Update.Types (PackageKey, mkPackageKey)
 
 tests :: TestTree
@@ -101,7 +102,8 @@ tests =
           testCase "snapshot removed on normal exit" testSnapshotRemovedNormal,
           testCase "snapshot removed on exception" testSnapshotRemovedException,
           testCase "failed tar fails the snapshot" testSnapshotTarFails,
-          testCase "leftover removed, live command's snapshot kept" testSweep
+          testCase "leftover removed, live command's snapshot kept" testSweep,
+          testCase "skipped cleanup leaves the snapshot image and tar container" testSnapshotHurried
         ],
       testGroup
         "container"
@@ -111,6 +113,7 @@ tests =
           testCase "fetch shim under sh: staged, unstaged assets, other URL" testShimUnderSh,
           testCase "fetch make.conf lines call the shim" testShimMakeConf,
           testCase "container removed in every outcome" testRemovedAlways,
+          testCase "skipped cleanup leaves the container" testRemovalHurried,
           testCase "runtime keywords and confirmation" testRuntimeKeywords,
           testCase "installed runtime gate" testRuntimeGate,
           testCase "stable and testing slots" testSlotProbe,
@@ -206,7 +209,8 @@ snapCfg =
     { scRunId = "20261115T120000+0100-4242.ab12",
       scCliPid = "4242",
       scImage = "mndz-overlay-manager/smoke:local",
-      scTree = "/cache/gentoo"
+      scTree = "/cache/gentoo",
+      scTeardown = plainTeardown
     }
 
 testSnapshotArgv :: IO ()
@@ -249,6 +253,20 @@ testSnapshotRemovedException = do
   assertTrue "rethrown" (either (const True) (const False) r)
   calls <- dockerCalls fake
   assertTrue "removed" (["rmi", snapshotTag (scRunId snapCfg)] `elem` calls)
+
+-- | A second stop press skips the snapshot's @rmi@ and the @tar@
+-- container's @rm@.
+testSnapshotHurried :: IO ()
+testSnapshotHurried = do
+  sd <- newShutdown
+  setHurry sd
+  let hurried = snapCfg {scTeardown = Teardown (guardTeardown sd)}
+  fake <- newFake tarOk
+  got <- withSnapshot (runFake fake) hurried (pure . length)
+  assertTrue "ran" (either (const False) (> 0) got)
+  calls <- dockerCalls fake
+  assertTrue "no rmi" (["rmi", snapshotTag (scRunId snapCfg)] `notElem` calls)
+  assertTrue "no tar container rm" (not (any (\c -> take 2 c == ["rm", "-f"]) calls))
 
 testSnapshotTarFails :: IO ()
 testSnapshotTarFails = do
@@ -296,7 +314,8 @@ cfg =
       sccCache = CacheOff,
       sccPriority = defaultEffectivePriority,
       sccType = Native,
-      sccPrefixToolchain = ""
+      sccPrefixToolchain = "",
+      sccTeardown = plainTeardown
     }
 
 mkRun :: Text -> Text -> Text -> Maybe RuntimeCap -> Maybe Text -> SmokeRun
@@ -457,6 +476,16 @@ isSub needle hay = any (needle `isPrefixOf`) (tailsOf hay)
   where
     tailsOf [] = [[]]
     tailsOf xs@(_ : rest) = xs : tailsOf rest
+
+testRemovalHurried :: IO ()
+testRemovalHurried = do
+  sd <- newShutdown
+  setHurry sd
+  fake <- newFake (const Nothing)
+  r <- withSmokeContainer noopMetrics noRoots (runFake fake) cfg {sccTeardown = Teardown (guardTeardown sd)} crushTilde (\_ -> pure ())
+  assertEq "ok" (Right ()) r
+  calls <- dockerCalls fake
+  assertTrue "no rm" (["rm", "-f", smokeContainerName cfg crushTilde] `notElem` calls)
 
 testRemovedAlways :: IO ()
 testRemovedAlways = do

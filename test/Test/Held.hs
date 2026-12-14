@@ -26,6 +26,7 @@ import System.Directory
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
+import System.Posix.Process (getProcessGroupID)
 import System.Process (callProcess, readProcess)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.Tasty (TestTree, testGroup)
@@ -35,7 +36,7 @@ import Update.Apply.TestSupport (mkHold)
 import Update.Distfiles (cleanManagerDistfilesKeeping)
 import Update.Held
 import Update.OverlayTree (newTreeLock)
-import Update.Process (ProcessMode (..), ProcessRequest (..), ProcessResult (..), productionCommandRunner)
+import Update.Process (Measure (..), ProcessMode (..), ProcessRequest (..), ProcessResult (..), groupedCommandRunner, productionCommandRunner)
 import Update.Types (mkPackageKey)
 
 tests :: TestTree
@@ -55,7 +56,8 @@ tests =
       testCase "eclean leaves held entries" testEcleanKeepsHeld,
       testCase "prune hold captures deletions and restores them" testPruneMkHold,
       testCase "prune hold leaves deletions in place when capture fails" testPruneMkHoldCaptureFails,
-      testCase "prune hold reports paths it cannot safely restore" testPruneMkHoldUnsafe
+      testCase "prune hold reports paths it cannot safely restore" testPruneMkHoldUnsafe,
+      testCase "the hold runner starts children in their own process group" testHoldRunnerGroup
     ]
 
 testEntryPath :: IO ()
@@ -447,3 +449,14 @@ testPruneMkHoldUnsafe = withSystemTempDirectory "om-held-prune-unsafe" $ \tmp ->
   assertTrue "entry was saved" ("saved held entry" `T.isInfixOf` err)
   assertTrue "safe paths restored" =<< doesFileExist (repo </> "dev-util/hk/hk-2.11.0.ebuild")
   assertEq "committed Manifest untouched" "DIST b 1\n" =<< TIO.readFile (repo </> "dev-util/hk/Manifest")
+
+-- | A child of the hold runner is in a process group of its own, so the
+-- terminal's SIGINT does not reach it.
+testHoldRunnerGroup :: IO ()
+testHoldRunnerGroup = do
+  own <- getProcessGroupID
+  res <- groupedCommandRunner (ProcessRequest (ExecCmd "sh" ["-c", "ps -o pgid= -p $$"]) Nothing Nothing "" Untimed)
+  assertEq "exit" ExitSuccess (prExitCode res)
+  case reads (prStdout res) :: [(Integer, String)] of
+    [(pgid, _)] -> assertTrue ("child pgid " <> show pgid <> " differs from " <> show own) (pgid /= fromIntegral own)
+    _ -> assertFailure ("unexpected ps output: " <> prStdout res)
