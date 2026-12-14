@@ -12,7 +12,7 @@ import Data.ByteString.Char8 qualified as B8
 import Data.ByteString.Lazy qualified as LBS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.List (isInfixOf)
-import Data.Maybe (isNothing)
+import Data.Maybe (isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
@@ -84,6 +84,7 @@ import Update.Materialize
     lookupRecipeArch,
     materializeGeneratorId,
     neededFloorsFromClassified,
+    newBuildObserver,
     overlayBunFloorFromMetas,
     overrideUnusableMessage,
     parseContainerdDump,
@@ -154,6 +155,8 @@ unitTests =
       testCase "skip docker build when satisfies" testSkipWhenSatisfies,
       testCase "recipe reads the managed tree and pins stage3" testRecipeManagedTree,
       testCase "Synced tree leaves a satisfying image" testSyncedTreeNoBuild,
+      testCase "Docker build progress records" testBuildProgress,
+      testCase "Docker single build fallback" testBuildFallback,
       testCase "Build sees the planning tree" testBuildSeesPlanningTree,
       testCase "Newer stage3 rebuilds" testNewerStage3Rebuilds,
       testCase "Same stage3 resets the timer" testSameStage3ResetsTimer,
@@ -1287,6 +1290,7 @@ fakeRunner fake req = case prMode req of
           then pure (okResult "sha256:built\n")
           else
             pure (failResult 1 ("Error: No such image: " <> last rest))
+  ExecCmd "docker" ["build", "--help"] -> pure (okResult "plain")
   ExecCmd "docker" ("build" : args) -> do
     atomicModifyIORef' (fdBuildShouldRun fake) (\xs -> (args : xs, ()))
     pure (okResult "")
@@ -1348,7 +1352,8 @@ mkCfgUname overlay sidecar fake probe mOverride uname = do
         ecStage3Digest = \_ -> pure (Right testStage3Digest),
         ecBaseCheckInterval = 3 * 24 * 60 * 60,
         ecWarn = \_ -> pure (),
-        ecBuildLock = buildLock
+        ecBuildLock = buildLock,
+        ecProgress = Nothing
       }
 
 -- | Digest the fake registry reports; sidecar fixtures record it too.
@@ -1456,6 +1461,57 @@ testSyncedTreeNoBuild =
     assertEq "skipped" (Right EnsureSkipped) got
     assertEq "no docker build" [] =<< readIORef builds
 
+testBuildProgress :: IO ()
+testBuildProgress = do
+  details <- newIORef []
+  observe <- newBuildObserver (\detail -> modifyIORef' details (<> [detail]))
+  let event body = "{\"vertexes\":[{" <> body <> "}]}\n"
+      start key name = event ("\"digest\":\"" <> key <> "\",\"name\":\"" <> name <> "\",\"started\":\"now\"")
+      first = start "b" "[1/6] RUN emerge private-token\\u001b"
+  observe (BS.take 17 first)
+  assertEq "incomplete record" [] =<< readIORef details
+  observe (BS.drop 17 first)
+  observe (start "a" "COPY /secret")
+  observe (event "\"digest\":\"a\",\"cached\":true")
+  observe (event "\"digest\":\"b\",\"completed\":\"later\"")
+  observe (start "c" "[internal] load build definition")
+  observe "invalid\n"
+  observe (BS.replicate 65537 120)
+  observe first
+  observe (start "d" "exporting layers")
+  observe BS.empty
+  assertEq
+    "safe labels with deterministic concurrency and fallback"
+    [Just "installing packages", Just "copying files", Just "installing packages", Nothing, Just "reading recipe", Nothing, Just "exporting image", Nothing]
+    =<< readIORef details
+
+testBuildFallback :: IO ()
+testBuildFallback = mapM_ exercise [Nothing, Just False, Just True]
+  where
+    exercise support = withSystemTempDirectory "om-build-fallback" $ \tmp -> do
+      let overlay = tmp </> "ov"
+      createDirectoryIfMissing True overlay
+      seedGoAmd64 (tmp </> "gentoo")
+      builds <- mkLogRef
+      fake <- mkFakeDocker False "" builds
+      cfg <- mkCfg overlay (tmp </> "side") fake plentyDisk Nothing
+      stages <- newIORef []
+      let run req = case prMode req of
+            ExecCmd "docker" ["build", "--help"] -> do
+              assertTrue "disabled never probes" (isJust support)
+              pure (okResult (if support == Just True then "--progress rawjson" else "plain"))
+            ExecCmd "docker" ("build" : args) -> do
+              modifyIORef' builds (args :)
+              pure (failResult 9 "{\"logs\":[{\"data\":\"private\"}]}\nERROR: build failed\n")
+            _ -> fakeRunner fake req
+          report done total _ _ = modifyIORef' stages (<> [(done, total)])
+      got <- ensureImage cfg {ecRun = run, ecProgress = report <$ support} neededGo
+      case got of
+        Left err -> assertTrue "plain failure without raw records" ("ERROR: build failed" `T.isInfixOf` err && not ("private" `T.isInfixOf` err))
+        Right _ -> assertFailure "failed build was accepted"
+      assertEq "one build, structured only when supported" [support == Just True] . map (elem "--progress=rawjson") =<< readIORef builds
+      assertEq "failure never completes the build" (if isNothing support then [] else [(0, 6), (1, 6), (2, 6), (3, 6), (4, 6)]) =<< readIORef stages
+
 testBuildSeesPlanningTree :: IO ()
 testBuildSeesPlanningTree =
   withSystemTempDirectory "om-ensure-tree" $ \tmp -> do
@@ -1467,7 +1523,12 @@ testBuildSeesPlanningTree =
     fake <- mkFakeDocker False "" builds
     cfg0 <- mkCfg overlay sidecar fake plentyDisk Nothing
     let cfg = cfg0 {ecGentooCommit = "15034c13615c2da8b1353a4a784c28d82ef53286"}
-    got <- ensureImage cfg neededGo
+    stages <- newIORef []
+    let reporting = cfg {ecProgress = Just (\d total _ _ -> modifyIORef' stages (<> [(d, total)]))}
+    _ <- ensureImage reporting emptyFloors
+    assertEq "empty requirements are silent" [] =<< readIORef stages
+    got <- ensureImage reporting neededGo
+    assertEq "only completed stages advance" [(0, 6), (1, 6), (2, 6), (3, 6), (4, 6), (5, 6), (6, 6)] =<< readIORef stages
     assertEq "built" (Right EnsureBuilt) got
     calls <- readIORef builds
     case [args | args <- calls, "-t" `elem` args] of
@@ -1573,7 +1634,12 @@ testOverrideSkipsBaseCheck =
     fake <- mkFakeDocker True "sha256:x" builds
     cfg0 <- mkCfg overlay sidecar fake plentyDisk (Just "op/override:tag")
     let cfg = cfg0 {ecStage3Digest = \_ -> modifyIORef' asked (+ 1) >> pure (Right "sha256:new")}
-    _ <- ensureImage cfg neededGo
+    stages <- newIORef []
+    let reporting = cfg {ecProgress = Just (\d total _ _ -> modifyIORef' stages (<> [(d, total)]))}
+    _ <- ensureImage reporting emptyFloors
+    assertEq "empty requirements are silent" [] =<< readIORef stages
+    _ <- ensureImage reporting neededGo
+    assertEq "only completed stages advance" [(0, 1), (1, 1)] =<< readIORef stages
     assertEq "registry not asked" 0 =<< readIORef asked
 
 testRegistryDigest :: IO ()
@@ -1618,7 +1684,12 @@ testSkipWhenSatisfies =
     builds <- mkLogRef
     fake <- mkFakeDocker True iid builds
     cfg <- mkCfg overlay sidecar fake plentyDisk Nothing
-    got <- ensureImage cfg neededGo
+    stages <- newIORef []
+    let reporting = cfg {ecProgress = Just (\d total _ _ -> modifyIORef' stages (<> [(d, total)]))}
+    _ <- ensureImage reporting emptyFloors
+    assertEq "empty requirements are silent" [] =<< readIORef stages
+    got <- ensureImage reporting neededGo
+    assertEq "only completed stages advance" [(0, 6), (1, 6), (2, 2)] =<< readIORef stages
     assertEq "skipped" (Right EnsureSkipped) got
     calls <- readIORef builds
     assertEq "no docker build" [] calls

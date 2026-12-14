@@ -14,6 +14,10 @@ module CLI.Progress
     noopMultiHandle,
     noopStepHandle,
     withMultiProgress,
+    withApplyProgress,
+    withApplyProgressIO,
+    renderReadyMulti,
+    renderTimedMulti,
     withSmokeProgress,
     withStepProgress,
     runProgressStep,
@@ -44,12 +48,14 @@ module CLI.Progress
   )
 where
 
+import CLI.Jobs (GrantState (..), ReadyPool, ReadySnapshot (..), SharedWork (..), WaitReason (..), readySnapshot)
 import CLI.Parser (ColorMode (..))
 import Colog (LogAction, Message)
 import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, cancel, race, waitCatch, withAsync)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, tryPutMVar, tryTakeMVar, withMVar)
+import Control.Concurrent.STM (STM, atomically, modifyTVar', newTVarIO, readTVar)
 import Control.Exception (IOException, SomeException, finally, mask_, onException, try)
 import Control.Monad (unless, void, when)
 import Data.Aeson ((.=))
@@ -60,13 +66,16 @@ import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (intercalate, sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isNothing)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
+import Data.Word (Word64)
 import Foreign.C.Types (CInt (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (peek)
+import GHC.Clock (getMonotonicTimeNSec)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
 import Layoutz
   ( Color (..),
@@ -86,6 +95,7 @@ import Metrics.Core
     withSpan,
   )
 import System.IO (Handle, hFlush, hIsTerminalDevice, stderr)
+import Text.Printf (printf)
 import Update.Types (PackageKey, packageKeyText)
 
 -- | Runtime configuration for activity indicators.
@@ -381,6 +391,7 @@ data JobRow
   = JobActive ActiveJob
   | -- | Withheld on an overlay wait-edge provider (reason names the provider).
     JobWaiting Text
+  | JobSuspended ActiveJob Text
   | JobSkipped Text
   | JobFailed Text
   | -- | Work that has stopped: @stopping@, then @holding@. No spinner.
@@ -418,7 +429,7 @@ withMultiProgressIO ::
   (MultiHandle PackageKey -> IO a) ->
   IO a
 withMultiProgressIO pio cfg label total action0 =
-  withMultiProgressRaw pio cfg packageKeyText label total (pure ()) $ \mh ->
+  withMultiProgressRaw pio cfg Nothing packageKeyText label total (pure ()) $ \mh ->
     instrumentMultiHandle (pcMetrics cfg) label mh action0
 
 -- | Standalone smoke identifies rows by atom/lane and the item's plan index.
@@ -434,26 +445,37 @@ withSmokeProgress cfg total emit action
       pending <- newIORef []
       let enqueue line = atomicModifyIORef' pending (\ls -> (line : ls, ()))
           flush = readIORef pending >>= mapM_ emit . reverse
-      withMultiProgressRaw defaultPanelIO cfg fst "Smoke items" total flush $ \mh ->
+      withMultiProgressRaw defaultPanelIO cfg Nothing fst "Smoke items" total flush $ \mh ->
         action mh enqueue
+
+withApplyProgress :: ReadyPool PackageKey -> ProgressConfig -> Int -> (MultiHandle PackageKey -> IO a) -> IO a
+withApplyProgress = withApplyProgressIO defaultPanelIO
+
+withApplyProgressIO :: PanelIO -> ReadyPool PackageKey -> ProgressConfig -> Int -> (MultiHandle PackageKey -> IO a) -> IO a
+withApplyProgressIO pio pool cfg total action =
+  withMultiProgressRaw pio cfg (Just pool) packageKeyText label total (pure ()) $ \mh ->
+    instrumentMultiHandle (pcMetrics cfg) label mh action
+  where
+    label = "Updating packages"
 
 withMultiProgressRaw ::
   (Ord key) =>
   PanelIO ->
   ProgressConfig ->
+  Maybe (ReadyPool key) ->
   (key -> Text) ->
   Text ->
   Int ->
   IO () ->
   (MultiHandle key -> IO a) ->
   IO a
-withMultiProgressRaw pio0 cfg displayKey label total afterClear action
-  | not (pcEnabled cfg) || total <= 0 = action noopMultiHandle
+withMultiProgressRaw pio0 cfg pool displayKey label total afterClear action
+  | not (pcEnabled cfg) || (total <= 0 && isNothing pool) = action noopMultiHandle
   | otherwise = do
       let pio = detachable (pcDetached cfg) pio0
       beginLogHold (pcLogHold cfg)
       stateRef <-
-        newIORef
+        newTVarIO
           MultiState
             { msLabel = label,
               msTotal = total,
@@ -469,7 +491,8 @@ withMultiProgressRaw pio0 cfg displayKey label total afterClear action
       footprintRef <- newIORef emptyFootprint
       let h = pcHandle cfg
           color = pcColor cfg
-          handle = multiHandle stateRef
+          handle = multiHandleWith (\f -> atomically (modifyTVar' stateRef (fst . f)))
+          snapshot = (,) <$> readTVar stateRef <*> traverse readySnapshot pool
           ctrl =
             PanelController
               { panelPause = pausePanel pio drawLock pausedRef footprintRef h,
@@ -479,7 +502,7 @@ withMultiProgressRaw pio0 cfg displayKey label total afterClear action
               }
       writeIORef (pcPanelCtrl cfg) (Just ctrl)
       withAsync
-        (multiPanelLoop pio h color displayKey stateRef stopVar drawLock pausedRef footprintRef)
+        (multiPanelLoop pio h color displayKey snapshot stopVar drawLock pausedRef footprintRef)
         $ \panel ->
           action handle `finally` do
             reapPanel panel stopVar
@@ -488,47 +511,39 @@ withMultiProgressRaw pio0 cfg displayKey label total afterClear action
             afterClear `finally` flushLogHold (pcLogHold cfg) (pcLogger cfg)
 
 multiHandle :: (Ord key) => IORef (MultiState key) -> MultiHandle key
-multiHandle stateRef =
+multiHandle stateRef = multiHandleWith (atomicModifyIORef' stateRef)
+
+multiHandleWith :: (Ord key) => ((MultiState key -> (MultiState key, ())) -> IO ()) -> MultiHandle key
+multiHandleWith update =
   MultiHandle
     { mhStart = \key ->
-        atomicModifyIORef' stateRef $ \s ->
-          ( s
-              { msJobs =
-                  Map.insert
-                    key
-                    ( JobActive
-                        ActiveJob
-                          { ajStepTotal = 0,
-                            ajStepDone = 0,
-                            ajName = ""
-                          }
-                    )
-                    (msJobs s),
-                msVersions = Map.delete key (msVersions s)
-              },
-            ()
-          ),
+        update $ \s ->
+          let (job, versions) = case Map.lookup key (msJobs s) of
+                Just (JobSuspended saved _) -> (saved, msVersions s)
+                _ -> (ActiveJob 0 0 "", Map.delete key (msVersions s))
+           in (s {msJobs = Map.insert key (JobActive job) (msJobs s), msVersions = versions}, ()),
       mhWaitAt = \key version reason ->
-        atomicModifyIORef' stateRef $ \s ->
-          ( s
-              { msJobs = Map.insert key (JobWaiting reason) (msJobs s),
-                msVersions = Map.alter (const version) key (msVersions s)
-              },
-            ()
-          ),
+        update $ \s ->
+          let (job, current) = case Map.lookup key (msJobs s) of
+                Just (JobActive saved) -> (JobSuspended saved reason, version <|> Map.lookup key (msVersions s))
+                Just (JobSuspended saved _) -> (JobSuspended saved reason, version <|> Map.lookup key (msVersions s))
+                _ -> (JobWaiting reason, version)
+           in (s {msJobs = Map.insert key job (msJobs s), msVersions = Map.alter (const current) key (msVersions s)}, ()),
       mhStatusAt = \key version phase ->
-        atomicModifyIORef' stateRef $ \s ->
+        update $ \s ->
           let jobs = msJobs s
               current = Map.lookup key jobs
               live = case current of
                 Just (JobActive _) -> True
                 Just (JobWaiting _) -> True
+                Just (JobSuspended _ _) -> True
                 _ -> False
            in ( s
                   { msJobs =
                       Map.adjust
                         ( \case
                             JobActive aj -> JobActive aj {ajName = phase}
+                            JobSuspended saved _ -> JobActive saved {ajName = phase}
                             JobWaiting _ -> JobWaiting phase
                             other -> other
                         )
@@ -542,7 +557,7 @@ multiHandle stateRef =
                 ()
               ),
       mhSteps = \key total ->
-        atomicModifyIORef' stateRef $ \s ->
+        update $ \s ->
           ( s
               { msJobs =
                   Map.adjust
@@ -561,7 +576,7 @@ multiHandle stateRef =
             ()
           ),
       mhComplete = \key _ ->
-        atomicModifyIORef' stateRef $ \s ->
+        update $ \s ->
           ( s
               { msJobs =
                   Map.adjust
@@ -584,12 +599,12 @@ multiHandle stateRef =
             ()
           ),
       mhSuccess = \key ->
-        atomicModifyIORef' stateRef $ \s ->
+        update $ \s ->
           let jobs' = Map.delete key (msJobs s)
               succ' = msSucceeded s + 1
            in (s {msJobs = jobs', msSucceeded = succ', msVersions = Map.delete key (msVersions s)}, ()),
       mhSkip = \key reason ->
-        atomicModifyIORef' stateRef $ \s ->
+        update $ \s ->
           ( s
               { msJobs = Map.insert key (JobSkipped reason) (msJobs s),
                 msVersions = Map.delete key (msVersions s)
@@ -597,7 +612,7 @@ multiHandle stateRef =
             ()
           ),
       mhFail = \key reason ->
-        atomicModifyIORef' stateRef $ \s ->
+        update $ \s ->
           ( s
               { msJobs = Map.insert key (JobFailed reason) (msJobs s),
                 msVersions = Map.delete key (msVersions s)
@@ -605,12 +620,13 @@ multiHandle stateRef =
             ()
           ),
       mhStopRows =
-        atomicModifyIORef' stateRef $ \s ->
+        update $ \s ->
           ( s
               { msJobs =
                   Map.map
                     ( \case
                         JobActive _ -> JobStopping "stopping"
+                        JobSuspended _ _ -> JobStopping "stopping"
                         JobWaiting _ -> JobSkipped "not started"
                         other -> other
                     )
@@ -619,12 +635,12 @@ multiHandle stateRef =
             ()
           ),
       mhHolding = \key ->
-        atomicModifyIORef' stateRef $ \s ->
+        update $ \s ->
           (s {msJobs = Map.insert key (JobStopping "holding") (msJobs s)}, ()),
       mhStopping = \note ->
-        atomicModifyIORef' stateRef $ \s -> (s {msStopping = note}, ()),
+        update $ \s -> (s {msStopping = note}, ()),
       mhWaitingOn = \note ->
-        atomicModifyIORef' stateRef $ \s -> (s {msWaitingOn = note}, ()),
+        update $ \s -> (s {msWaitingOn = note}, ()),
       mhMetrics = noopMetrics
     }
 
@@ -634,13 +650,14 @@ multiPanelLoop ::
   Handle ->
   ColorMode ->
   (key -> Text) ->
-  IORef (MultiState key) ->
+  STM (MultiState key, Maybe (ReadySnapshot key)) ->
   MVar () ->
   MVar () ->
   IORef Bool ->
   IORef Footprint ->
   IO ()
-multiPanelLoop pio h color displayKey stateRef stopVar drawLock pausedRef footprintRef = do
+multiPanelLoop pio h color displayKey snapshot stopVar drawLock pausedRef footprintRef = do
+  timers <- newIORef Map.empty
   let cleanup =
         withDrawLock drawLock $ do
           clearPanel pio h footprintRef
@@ -649,11 +666,15 @@ multiPanelLoop pio h color displayKey stateRef stopVar drawLock pausedRef footpr
         withDrawLock drawLock $ do
           paused <- readIORef pausedRef
           unless paused $ do
-            s <- readIORef stateRef
+            (s, grants) <- atomically snapshot
             dimensions <- pioTerminalSize pio
-            let frame = renderMulti color dimensions tick displayKey s
+            now <- getMonotonicTimeNSec
+            previous <- readIORef timers
+            let (current, frame) = renderTimedMulti now previous color dimensions tick displayKey grants s
+            writeIORef timers $! current
             drawPanel pio h footprintRef dimensions frame
-        case stopped of
+        stoppedAfterDraw <- tryTakeMVar stopVar
+        case stopped <|> stoppedAfterDraw of
           Just () -> pure ()
           Nothing -> do
             pioDelay pio 80_000
@@ -662,28 +683,116 @@ multiPanelLoop pio h color displayKey stateRef stopVar drawLock pausedRef footpr
 
 -- | Render one snapshot. Each job group occupies whole physical rows.
 renderMulti :: (Ord key) => ColorMode -> Maybe TerminalSize -> Int -> (key -> Text) -> MultiState key -> String
-renderMulti color dimensions tick displayKey MultiState {..} =
-  unlines $ map renderLine $ fitRows height width phaseCount header jobs
+renderMulti color dimensions tick displayKey = renderReadyMulti color dimensions tick displayKey Nothing
+
+renderReadyMulti :: (Ord key) => ColorMode -> Maybe TerminalSize -> Int -> (key -> Text) -> Maybe (ReadySnapshot key) -> MultiState key -> String
+renderReadyMulti color dimensions tick displayKey grants state =
+  snd (renderTimedMulti 0 Map.empty color dimensions tick displayKey grants state)
+
+-- Key by logical row and compare only state and action. Spinner ticks,
+-- counter changes, wrapping, folding and Docker detail never reset a clock.
+type Timers = Map String (JobState, String, Word64)
+
+renderTimedMulti :: (Ord key) => Word64 -> Timers -> ColorMode -> Maybe TerminalSize -> Int -> (key -> Text) -> Maybe (ReadySnapshot key) -> MultiState key -> (Timers, String)
+renderTimedMulti now previous color dimensions tick displayKey grants MultiState {..} =
+  (current, unlines $ map renderLine $ fitRows height width phaseCount header jobs)
   where
     (height, width) = frameBounds dimensions
-    ordered = sortOn (\(key, job) -> (jobState job, displayKey key)) (Map.toList msJobs)
+    (visibleJobs, shared) = case grants of
+      Nothing -> (msJobs, [])
+      Just snapshot ->
+        let states = packageGrants snapshot
+            queued = Map.mapMaybe (\g -> if g == AwaitExecution then Just awaiting else Nothing) states
+            project key row = case row of
+              JobStopping _ -> row
+              JobFailed _ -> row
+              JobSkipped _ -> row
+              _ -> case Map.lookup key states of
+                Just AwaitPack -> JobWaiting "waiting to compress tarball"
+                Just AwaitCrates -> JobWaiting "waiting to pack crates"
+                Just AwaitExecution -> awaiting
+                Just AwaitPrune -> JobWaiting "waiting for an execution slot for prune"
+                Just (Released RepositoryLock) -> JobWaiting "waiting for repository lock"
+                Just (Released PruneGate) -> case row of
+                  JobActive aj -> JobWaiting ("waiting for prune gate: " <> ajName aj)
+                  _ -> JobWaiting "waiting for prune gate"
+                Just (Released GatePrerequisite) -> case row of
+                  JobActive aj -> JobWaiting ("gate: " <> ajName aj)
+                  other -> other
+                Just (Released _) -> case row of
+                  JobActive aj -> JobWaiting (ajName aj)
+                  other -> other
+                Just Executing -> executing row
+                Just Packing -> executing row
+                Nothing -> case row of
+                  JobActive _ -> awaiting
+                  _ -> row
+         in (Map.mapWithKey project msJobs `Map.union` queued, sortOn sharedOrder (sharedGrants snapshot))
+    awaiting = JobWaiting "waiting for an execution slot"
+    executing (JobSuspended saved _) = JobActive saved
+    executing (JobWaiting _) = JobActive (ActiveJob 0 0 "starting")
+    executing other = other
+    sharedOrder (owner, _) = case owner of
+      MaterializeImage -> (False, Nothing)
+      ImageStage {} -> (False, Nothing)
+      GateImage -> (True, Nothing)
+      PreparingConsumers provider -> (True, Just provider)
+    sharedRow (owner, grant) =
+      let (name, action, doneSteps, totalSteps, detail) = case owner of
+            PreparingConsumers provider -> ("consumers of " <> displayKey provider, "preparing", 0, 0, Nothing)
+            MaterializeImage -> ("materialize image", "ensuring materialize image", 0, 0, Nothing)
+            ImageStage bootstrap d t label info -> (if bootstrap then "node-gyp bootstrap image" else "materialize image", label, d, t, info)
+            GateImage -> ("smoke image", "preparing", 0, 0, Nothing)
+          active = JobActive (ActiveJob totalSteps doneSteps action)
+          job = case grant of
+            _ | Just _ <- msStopping -> JobStopping "stopping"
+            Executing -> active
+            Packing -> active
+            _ -> awaiting
+       in (jobState job, (rowText tick name job) {rtDetail = if isNothing msStopping then detail else Nothing})
+    ordered = sortOn (\(key, job) -> (jobState job, displayKey key)) (Map.toList visibleJobs)
     skipped = length [() | (_, JobSkipped _) <- ordered]
     failed = length [() | (_, JobFailed _) <- ordered]
     done = msSucceeded + skipped + failed
-    phaseCount = fraction done msTotal
+    phaseCount = if msTotal == 0 then "image" else fraction done msTotal
     title = cleanText (T.unpack msLabel) <> " " <> phaseCount
     outcomes =
       unwords [show msSucceeded <> " succeeded", show skipped <> " skipped", show failed <> " failed"]
+    usage = case grants of
+      Nothing -> ""
+      Just snapshot -> " | " <> fraction (jobsUsed snapshot) (jobsCapacity snapshot) <> " jobs | " <> fraction (packsUsed snapshot) 1 <> " pack"
+    hasOutcomes = skipped + failed > 0
+    phase
+      | msTotal == 0 = ["Image preparation" <> usage | cells ("Image preparation" <> usage) <= width && height > 1]
+      | not hasOutcomes && cells title + cells usage + 5 <= width = progressLines width 0 title usage done msTotal
+      | otherwise = barLines width 0 title done msTotal
+    summary = if cells outcomes + cells usage <= width then outcomes <> usage else outcomes
     header =
-      [(ColorBrightCyan, barLines width 0 title done msTotal)]
+      [(ColorBrightCyan, phase)]
         <> [(ColorBrightYellow, wrap width 0 (cleanText (T.unpack note))) | Just note <- [msStopping]]
         <> [(ColorBrightYellow, wrap width 0 (cleanText (T.unpack note))) | Just note <- [msWaitingOn]]
-        <> [(ColorBrightCyan, wrap width 0 outcomes) | skipped + failed > 0]
+        <> [(ColorBrightCyan, wrap width 0 summary) | hasOutcomes]
     rowKey key = displayKey key <> maybe "" ("-" <>) (Map.lookup key msVersions)
-    rows = [(jobState job, rowText tick (rowKey key) job) | (key, job) <- ordered]
+    baseRows = sortOn fst (map sharedRow shared <> [(jobState job, rowText tick (rowKey key) job) | (key, job) <- ordered])
+    rows = [(st, r {rtAction = rtAction r <> maybe "" (((": " <>) . cleanText) . T.unpack) (rtDetail r)}) | (st, r) <- baseRows]
     -- Widths come from every row of the group, before the viewport folds any.
     layouts = Map.map (groupLayout width) (Map.fromListWith (flip (<>)) [(st, [r]) | (st, r) <- rows])
-    jobs = [(st, renderRow (Map.findWithDefault Unaligned st layouts) width r) | (st, r) <- rows]
+    started st row = case Map.lookup (rtKey row) previous of
+      Just (old, action, at) | old == st && action == rtAction row -> at
+      _ -> now
+    current = case grants of
+      Nothing -> Map.empty
+      Just _ -> Map.fromList [(rtKey r, entry st r) | (st, r) <- baseRows, st == Running || st == Waiting]
+    entry st r = let at = started st r in at `seq` (st, rtAction r, at)
+    jobs = [(st, timedRow st r) | (st, r) <- rows]
+    timedRow st row =
+      let layout = Map.findWithDefault Unaligned st layouts
+          (shade, rendered) = renderRow layout width row
+          seconds = maybe 0 (\(_, _, at) -> (now - min now at) `div` 1000000000) (Map.lookup (rtKey row) current)
+          suffix = printf " %02d:%02d:%02d" (seconds `div` 3600) ((seconds `div` 60) `mod` 60) (seconds `mod` 60)
+       in case rendered of
+            [line] | seconds >= 30 && cells line + length suffix <= width -> (shade, [line <> suffix])
+            _ -> (shade, rendered)
     renderLine (shade, line) = renderElement (maybeColor color shade (text line))
 
 data JobState = Running | Waiting | FailedState | SkippedState
@@ -694,6 +803,7 @@ jobState = \case
   JobActive _ -> Running
   JobStopping _ -> Running
   JobWaiting _ -> Waiting
+  JobSuspended _ _ -> Waiting
   JobFailed _ -> FailedState
   JobSkipped _ -> SkippedState
 
@@ -704,7 +814,8 @@ data RowText = RowText
     rtKey :: String,
     rtAction :: String,
     -- | Step counters when the row shows a bar.
-    rtBar :: Maybe (Int, Int)
+    rtBar :: Maybe (Int, Int),
+    rtDetail :: Maybe Text
   }
 
 -- | Column layout for one state group.
@@ -722,12 +833,13 @@ rowText tick key job =
         (renderElement (spinner "RUNNING" tick SpinnerDots))
         (T.unpack ajName)
         (if ajStepTotal > 1 then Just (ajStepDone, ajStepTotal) else Nothing)
+    JobSuspended _ reason -> mk ColorBrightCyan "WAITING" (T.unpack reason) Nothing
     JobWaiting reason -> mk ColorBrightCyan "WAITING" (T.unpack reason) Nothing
     JobFailed reason -> mk ColorBrightRed "FAILED" (T.unpack reason) Nothing
     JobSkipped reason -> mk ColorBrightYellow "SKIPPED" (T.unpack reason) Nothing
     JobStopping what -> mk ColorBrightYellow (map toUpper (T.unpack what)) (T.unpack what) Nothing
   where
-    mk shade marker action = RowText shade (cleanText marker) (cleanText (T.unpack key)) (cleanText action)
+    mk shade marker action steps = RowText shade (cleanText marker) (cleanText (T.unpack key)) (cleanText action) steps Nothing
 
 unalignedLabel :: RowText -> String
 unalignedLabel RowText {..} = cleanText (unwords [rtMarker, rtKey, rtAction])
@@ -1005,7 +1117,8 @@ stepPanelLoop pio h color stateRef stopVar drawLock pausedRef footprintRef = do
             dimensions <- pioTerminalSize pio
             let frame = renderStep color dimensions s
             drawPanel pio h footprintRef dimensions frame
-        case stopped of
+        stoppedAfterDraw <- tryTakeMVar stopVar
+        case stopped <|> stoppedAfterDraw of
           Just () -> pure ()
           Nothing -> do
             pioDelay pio 80_000
@@ -1025,29 +1138,20 @@ renderStep color dimensions StepState {..} =
 -- Panel pause + stderr frame drawing
 ------------------------------------------------------------------------
 
--- | Explicit line breaks keep logical rows distinct. On resize, a terminal
--- may reflow a previously emitted line into several physical rows.
-data Footprint = Footprint (Maybe TerminalSize) Int [String]
+-- Keep hard line boundaries, including the prefix temporarily above a
+-- short viewport. Reflow may add physical lines, but assuming it did can
+-- erase preceding output on clipping terminals. Repaint from scratch on
+-- every tick, even at identical dimensions (including resize bursts).
+newtype Footprint = Footprint [Int]
 
 emptyFootprint :: Footprint
-emptyFootprint = Footprint Nothing 0 []
+emptyFootprint = Footprint []
 
-footprintHeight :: Maybe TerminalSize -> Footprint -> Int
-footprintHeight (Just size) (Footprint (Just previous) count content)
-  | terminalColumns size /= terminalColumns previous =
-      min (terminalRows size) (sum (map (reflowLines (terminalColumns size)) content))
-  | otherwise = min (terminalRows size) count
-footprintHeight _ (Footprint _ count _) = count
-
-reflowLines :: Int -> String -> Int
-reflowLines width = go 1 width
+ownedBand :: Maybe TerminalSize -> Footprint -> ([Int], Int)
+ownedBand dimensions (Footprint widths) = (take hidden widths, count - hidden)
   where
-    go rows _ [] = rows
-    go rows remaining (c : cs)
-      | occupied <= remaining = go rows (remaining - occupied) cs
-      | otherwise = go (rows + 1) (max 0 (width - occupied)) cs
-      where
-        occupied = cellWidth c
+    count = length widths
+    hidden = maybe 0 (max 0 . (count -) . terminalRows) dimensions
 
 -- All styling introduced by the renderer is SGR. Diagnostics are sanitized
 -- before color is applied, so their text cannot introduce escape sequences.
@@ -1058,15 +1162,22 @@ withoutColor [] = []
 
 drawPanel :: PanelIO -> Handle -> IORef Footprint -> Maybe TerminalSize -> String -> IO ()
 drawPanel pio h footprintRef dimensions frame = do
-  previous <- footprintHeight dimensions <$> readIORef footprintRef
+  (hidden, previous) <- ownedBand dimensions <$> readIORef footprintRef
+  -- A partial write has no reliable anchor. Never retry from the old one.
+  writeIORef footprintRef emptyFootprint
   stored <- pioDrawFrame pio h previous frame
-  writeIORef footprintRef (Footprint dimensions stored (map withoutColor (lines frame)))
+  after <- pioTerminalSize pio
+  let widths = take stored (map (cells . withoutColor) (lines frame))
+      -- A resize during output can leave the old prefix disconnected.
+      prefix = if after == dimensions then hidden else []
+  writeIORef footprintRef (Footprint (prefix <> widths))
 
 clearPanel :: PanelIO -> Handle -> IORef Footprint -> IO ()
 clearPanel pio h footprintRef = do
   dimensions <- pioTerminalSize pio
-  pioClearLines pio h . footprintHeight dimensions =<< readIORef footprintRef
+  (_, previous) <- ownedBand dimensions <$> readIORef footprintRef
   writeIORef footprintRef emptyFootprint
+  pioClearLines pio h previous
 
 -- | How long a notice waits for the draw lock before writing directly.
 noticeLockWaitMicros :: Int
@@ -1159,10 +1270,10 @@ frameBytes DrawPlan {..} =
   syncBegin
     <> hideCursor
     <> "\r"
-    <> cursorUp (dpMoveUp - 1)
-    <> intercalate "\r\n" (map (<> "\ESC[K") dpContentLines <> replicate dpClearExtra "\ESC[K")
-    <> "\r"
-    <> cursorUp dpMoveBack
+    -- Clear surplus rows bottom up before anchoring at content end.
+    <> concat (replicate dpClearExtra "\ESC[2K\ESC[1A")
+    <> cursorUp (dpMoveUp - dpMoveBack - 1)
+    <> intercalate "\r\n" (map ("\ESC[2K" <>) dpContentLines)
     <> syncEnd
 
 -- | Full bytes for clearing an owned band of @n@ rows. The cursor is shown
@@ -1173,7 +1284,7 @@ clearBytes n = band <> showCursor
   where
     back = "\r" <> cursorUp (n - 1)
     band
-      | n > 0 = syncBegin <> back <> intercalate "\r\n" (replicate n "\ESC[K") <> back <> syncEnd
+      | n > 0 = syncBegin <> back <> intercalate "\r\n" (replicate n "\ESC[2K") <> back <> syncEnd
       | otherwise = ""
 
 -- | Emit one string as one write. Encoding to UTF-8 bytes and using 'BS.hPut'

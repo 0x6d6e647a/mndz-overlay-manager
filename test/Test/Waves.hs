@@ -3,9 +3,9 @@
 -- | Fake-ops spine tests for overlay wait-edges (admit / re-plan / cascade).
 module Test.Waves (integrationTests) where
 
-import CLI.Jobs (newWorkBudget)
+import CLI.Jobs (StepPriority (..), newReadyPool, newWorkBudget, observeImage, withReadyStep)
 import CLI.Parser (ColorMode (..))
-import CLI.Progress (ProgressConfig (..), mkProgressConfig)
+import CLI.Progress (MultiHandle (..), PanelIO (..), ProgressConfig (..), TerminalSize (..), defaultPanelIO, mhStatus, mhWait, mkProgressConfig, withApplyProgressIO)
 import Colog (LogAction (..), Msg (..))
 import Config.Types (CheckCacheTtl (..))
 import Control.Concurrent (threadDelay, throwTo)
@@ -56,7 +56,7 @@ import System.Directory
   )
 import System.Exit (ExitCode (..))
 import System.FilePath (takeBaseName, takeDirectory, (</>))
-import System.IO (IOMode (WriteMode), hClose, openFile)
+import System.IO (IOMode (WriteMode), hClose, openFile, withFile)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
 import System.Timeout (timeout)
@@ -282,6 +282,7 @@ integrationTests =
       testCase
         "warm full-path node-gyp prepares with two slots before final ensure"
         (testNodeGypImageStages 2 EnsureSkipped),
+      testCase "Provider, image and bootstrap grant handoffs" testProviderFrames,
       testCase "node-gyp disk admission with ample space" (testBootstrapDiskAdmission BootstrapAmple),
       testCase "node-gyp disk admission stalls on the image dependency chain" (testBootstrapDiskAdmission BootstrapStall),
       testCase "node-gyp stall leaving its cache dirty fails the image waiter" (testBootstrapDiskAdmission BootstrapStallDirty),
@@ -567,8 +568,8 @@ baseSpine overlay assets dist gitOps releaseOps jobs preflight = do
         usdEbuildRunner = const fakeEbuildRun,
         usdEgencacheRunner = mockEgencacheWriteMatching,
         usdPreflightTools = preflight,
-        usdEnsureNodeGypBootstrap = \_ _ -> pure (Left "unexpected node-gyp bootstrap"),
-        usdEnsureImage = \_ _ -> pure (Right EnsureSkipped),
+        usdEnsureNodeGypBootstrap = \_ _ _ -> pure (Left "unexpected node-gyp bootstrap"),
+        usdEnsureImage = \_ _ _ -> pure (Right EnsureSkipped),
         usdPruneMaterialize = pure (),
         usdSweepMaterialize = pure (),
         usdMaterializeDockerRunner = Nothing,
@@ -942,7 +943,7 @@ testGitMvOnlyNeverEnsure =
     nEnsure <- newIORef (0 :: Int)
     deps0 <-
       baseSpine overlay assets dist cleanGit releaseMissing 2 preflightOk
-    let deps = deps0 {usdEnsureImage = countingEnsure nEnsure}
+    let deps = deps0 {usdEnsureImage = const (countingEnsure nEnsure)}
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
       Left err -> assertFailure $ "spine failed: " <> T.unpack err
@@ -995,7 +996,7 @@ testBunGatePassEnsureFails =
     ev <- newIORef []
     let (entries, ebuilds) = mkEntries bunPath ralphPath
     deps0 <- baseSpine overlay assets dist (commitRecorder ev) releaseMissing 2 preflightOk
-    let deps = deps0 {usdEnsureImage = failingEnsure, usdWithGate = \_ _ k -> k (recordingGate ev []) (pure Nothing)}
+    let deps = deps0 {usdEnsureImage = const failingEnsure, usdWithGate = \_ _ k -> k (recordingGate ev []) (pure Nothing)}
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
       Left err -> assertFailure $ "spine failed: " <> T.unpack err
@@ -1060,7 +1061,7 @@ testEnsureRaisesEndsUpdate =
     createDirectoryIfMissing True dist
     let (entries, ebuilds) = mkEntries bunPath ralphPath
     deps0 <- baseSpine overlay assets dist cleanGit releaseMissing 2 preflightOk
-    let deps = deps0 {usdEnsureImage = \_ _ -> ioError (userError injected)}
+    let deps = deps0 {usdEnsureImage = \_ _ _ -> ioError (userError injected)}
     assertUpdateEndsWithError injected deps entries ebuilds
 
 testBunGateFails :: IO ()
@@ -1104,7 +1105,7 @@ testBunGitMvOnlyGate =
         entries = groupNewest ebuilds
     nEnsure <- newIORef (0 :: Int)
     deps0 <- baseSpine overlay assets dist (commitRecorder ev) releaseMissing 2 preflightOk
-    let deps = deps0 {usdEnsureImage = countingEnsure nEnsure, usdWithGate = \_ _ k -> k (recordingGate ev []) (pure Nothing)}
+    let deps = deps0 {usdEnsureImage = const (countingEnsure nEnsure), usdWithGate = \_ _ k -> k (recordingGate ev []) (pure Nothing)}
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
       Left err -> assertFailure $ "spine failed: " <> T.unpack err
@@ -1741,7 +1742,7 @@ testReuseOnlyNeverEnsure =
       baseSpine overlay assets dist cleanGit releaseRalphReuse 2 preflightOk
     let deps =
           deps0
-            { usdEnsureImage = countingEnsure nEnsure,
+            { usdEnsureImage = const (countingEnsure nEnsure),
               usdSshOps =
                 sshOk
                   { saoSshAdd = \_ -> do
@@ -1942,7 +1943,7 @@ testFailedReEnsureKeepsCommit =
     let (entries, ebuilds) = mkEntries bunPath ralphPath
     deps0 <-
       baseSpine overlay assets dist cleanGit releaseMissing 2 preflightOk
-    let deps = deps0 {usdEnsureImage = failingEnsure}
+    let deps = deps0 {usdEnsureImage = const failingEnsure}
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
       Left err -> assertFailure $ "spine failed: " <> T.unpack err
@@ -1976,7 +1977,7 @@ testSecondEnsureAfterBunBin =
     nEnsure <- newIORef (0 :: Int)
     deps0 <-
       baseSpine overlay assets dist cleanGit releaseMissing 2 preflightOk
-    let deps = deps0 {usdEnsureImage = countingEnsure nEnsure}
+    let deps = deps0 {usdEnsureImage = const (countingEnsure nEnsure)}
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
       Left err -> assertFailure $ "spine failed: " <> T.unpack err
@@ -2044,7 +2045,7 @@ testDirtyBunBinFailsUpdateDolt =
         preflightOk
     let deps =
           deps0
-            { usdEnsureImage = countingEnsure nEnsure,
+            { usdEnsureImage = const (countingEnsure nEnsure),
               usdFetcher = \_ -> pure (Right (parseEbuildVersion "1.0.1"))
             }
     result <- runUpdatePhases deps entries ebuilds entries
@@ -2079,7 +2080,7 @@ testDirtySelectedPackageFails =
         releaseMissing
         2
         preflightOk
-    let deps = deps0 {usdEnsureImage = countingEnsure nEnsure}
+    let deps = deps0 {usdEnsureImage = const (countingEnsure nEnsure)}
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
       Left err ->
@@ -2109,7 +2110,7 @@ testOverlayRootDirtOk =
         releaseMissing
         2
         preflightOk
-    let deps = deps0 {usdEnsureImage = countingEnsure nEnsure}
+    let deps = deps0 {usdEnsureImage = const (countingEnsure nEnsure)}
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
       Left err ->
@@ -2129,6 +2130,61 @@ testOverlayRootDirtOk =
           )
         n <- readIORef nEnsure
         assertEq "GitMv-only no ensure" 0 n
+
+-- Observe real grant changes with two withheld consumers and an
+-- independent worker. Use draw notifications rather than sleeps.
+testProviderFrames :: IO ()
+testProviderFrames = do
+  cfg <- disabledProgress
+  pool <- newReadyPool noopMetrics 2
+  frames <- newChan
+  let io =
+        defaultPanelIO
+          { pioTerminalSize = pure (Just (TerminalSize 16 140)),
+            pioDrawFrame = \_ _ frame -> writeChan frames (T.pack frame) >> pure (length (lines frame)),
+            pioClearLines = \_ _ -> pure (),
+            pioDelay = const (threadDelay 1000)
+          }
+      await fragments = do
+        frame <- readChan frames
+        if all (`T.isInfixOf` frame) fragments then pure frame else await fragments
+      bun = mkPackageKey "dev-lang" "bun-bin"
+      ralph = mkPackageKey "dev-util" "ralph-tui"
+      hk = mkPackageKey "dev-util" "hk"
+      independent = mkPackageKey "dev-util" "grok-build-bin"
+      exercise = withApplyProgressIO io pool cfg {pcEnabled = True} 4 $ \mh -> do
+        mhWait mh ralph "waiting on dev-lang/bun-bin"
+        mhWait mh hk "waiting on dev-util/usage"
+        mhWait mh bun "waiting on materialize image"
+        withReadyStep pool (Just independent) OrdinaryStep $ do
+          mhStart mh independent
+          mhStatus mh independent "independent work"
+          withAsync
+            ( withReadyStep pool Nothing UnlocksWork $ observeImage True pool False $ \report -> do
+                forM_ report $ \send -> send 4 6 "building image" Nothing
+                frame <- await ["4/6", "waiting on dev-lang/bun-bin", "waiting on dev-util/usage", "independent work"]
+                assertEq "image and independent grant" 2 (T.count "RUNNING" frame)
+            )
+            wait
+          mhWait mh bun "waiting for an execution slot"
+          frame <- await ["waiting for an execution slot", "waiting on dev-lang/bun-bin"]
+          assertTrue "image row removed before delayed commit" (not ("building image" `T.isInfixOf` frame))
+          mhSuccess mh bun
+          mhWait mh ralph "waiting for an execution slot"
+          after <- await ["1/4", "waiting for an execution slot", "waiting on dev-util/usage"]
+          assertTrue "only released consumer advances" (not ("waiting on dev-lang/bun-bin" `T.isInfixOf` after))
+          observeImage True pool True $ \_ -> void (await ["node-gyp bootstrap image"])
+          void (await ["independent work", "1/2 jobs"])
+      ensureOnly = withApplyProgressIO io pool cfg {pcEnabled = True} 0 $ \_ -> do
+        started <- newEmptyMVar
+        stop <- newEmptyMVar
+        withAsync (withReadyStep pool Nothing UnlocksWork $ observeImage True pool False $ \_ -> putMVar started () >> takeMVar stop) $ \worker -> do
+          takeMVar started
+          frame <- await ["Image preparation", "materialize image"]
+          assertTrue "no fictitious package total" (not ("0/1 [" `T.isInfixOf` frame))
+          cancel worker
+          void (await ["Image preparation", "0/2 jobs"])
+  assertEq "provider transitions settle" (Just ()) =<< timeout 5000000 (exercise >> ensureOnly)
 
 testEnsureWaitsForBunBinManifest :: IO ()
 testEnsureWaitsForBunBinManifest =
@@ -2155,7 +2211,7 @@ testEnsureWaitsForBunBinManifest =
     let deps =
           deps0
             { usdEbuildRunner = const delayedEbuild,
-              usdEnsureImage = gatedEnsure
+              usdEnsureImage = const gatedEnsure
             }
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
@@ -2206,7 +2262,7 @@ testGrokBuildBinOverlapsEnsure =
           deps0
             { usdFetcher = fetchMix,
               usdEbuildRunner = const blockGrok,
-              usdEnsureImage = overlappingEnsure
+              usdEnsureImage = const overlappingEnsure
             }
     raced <-
       race
@@ -2261,7 +2317,7 @@ testT0EnsureHypoBunFloor =
           deps0
             { usdFetcher = fetch14,
               usdDepsPlanOps = ops14,
-              usdEnsureImage = recordFloors
+              usdEnsureImage = const recordFloors
             }
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
@@ -2304,7 +2360,7 @@ imageCounterFor ensureResult =
     let deps =
           deps0
             { usdProgress = (usdProgress deps0) {pcMetrics = metrics},
-              usdEnsureImage = \_ _ -> pure ensureResult
+              usdEnsureImage = \_ _ _ -> pure ensureResult
             }
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
@@ -2407,7 +2463,7 @@ testHypoPlanNotCachedUnderOldBunBin =
     let deps =
           deps0
             { usdCheckCache = cache,
-              usdEnsureImage = failingEnsure
+              usdEnsureImage = const failingEnsure
             }
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
@@ -2500,7 +2556,7 @@ testDirtyQlotFailsAutolith =
         preflightOk
     let deps =
           deps0
-            { usdEnsureImage = countingEnsure nEnsure,
+            { usdEnsureImage = const (countingEnsure nEnsure),
               usdFetcher = fetchAutolithAndQlot,
               usdDepsPlanOps = ops
             }
@@ -2532,7 +2588,7 @@ testQlotOnlyNeverEnsure =
       baseSpine overlay assets dist cleanGit releaseMissing 2 preflightOk
     let deps =
           deps0
-            { usdEnsureImage = countingEnsure nEnsure,
+            { usdEnsureImage = const (countingEnsure nEnsure),
               usdFetcher = fetchAutolithAndQlot,
               usdProgress = (usdProgress deps0) {pcMetrics = metrics}
             }
@@ -2597,7 +2653,7 @@ testEnsureWaitsForQlotManifestCommitNotDelayed =
     let deps =
           deps0
             { usdEbuildRunner = const delayedQlot,
-              usdEnsureImage = gatedEnsure,
+              usdEnsureImage = const gatedEnsure,
               usdFetcher = fetchAutolithAndQlot,
               usdDepsPlanOps = ops
             }
@@ -2680,11 +2736,11 @@ testNodeGypImageStages jobs finalImage = withSystemTempDirectory "om-node-gyp-bo
                 { dpoListVersions = \_ -> pure (Right (map parseEbuildVersion [old, new])),
                   dpoFetchNpmEngines = \_ _ -> pure (Right "22.0.0")
                 },
-            usdEnsureNodeGypBootstrap = \_ floors -> do
+            usdEnsureNodeGypBootstrap = \_ _ floors -> do
               assertEq "bootstrap only requires node" Nothing (nfNodeGyp floors)
               note "bootstrap"
               pure (Right buildTag),
-            usdEnsureImage = \_ floors -> do
+            usdEnsureImage = \_ _ floors -> do
               assertEq "final image requires rewritten node-gyp" (Just new) (nfNodeGyp floors)
               assertTrue "updated md5-cache exists"
                 =<< doesFileExist
@@ -2905,13 +2961,16 @@ testBootstrapDiskAdmission scenario = withSystemTempDirectory "om-bootstrap-disk
                 let dependencies = filter ("RDEPEND=" `T.isPrefixOf`) (T.lines body)
                 TIO.appendFile path (T.unlines (map (T.filter (/= '"')) dependencies))
               pure written,
-            usdEnsureNodeGypBootstrap = \_ _ -> do
+            usdEnsureNodeGypBootstrap = \_ _ _ -> do
               readMVar holderWaiting
               readMVar independentReady
               note "bootstrap returns"
               writeIORef armed True
               pure (Right "ci/bootstrap:node"),
-            usdEnsureImage = \_ floors -> do
+            usdEnsureImage = \report _ floors -> do
+              assertTrue "live final preparation reporter" (isJust report)
+              forM_ report $ \send -> send 4 6 "building image" Nothing
+              threadDelay 170000
               assertEq "final ensure sees node-gyp's version" (Just finalNodeGyp) (nfNodeGyp floors)
               assertTrue "final ensure sees node-gyp's cache" =<< (cachePath nodeGyp finalNodeGyp >>= doesFileExist)
               note "final ensure"
@@ -2924,7 +2983,11 @@ testBootstrapDiskAdmission scenario = withSystemTempDirectory "om-bootstrap-disk
             usdMaterializeDockerRunner = Just docker
           }
       entries = groupNewest ebuilds
-  completed <- timeout 5000000 (runUpdatePhases settings entries ebuilds entries) `finally` removePathForcibly workspace
+  let capture = tmp </> "panel"
+  completed <- withFile capture WriteMode $ \h ->
+    timeout 5000000 (runUpdatePhases settings {usdProgress = (usdProgress settings) {pcEnabled = True, pcHandle = h}} entries ebuilds entries) `finally` removePathForcibly workspace
+  panel <- TIO.readFile capture
+  assertEq "only clean providers permit image execution" (not dirty) ("building image" `T.isInfixOf` panel)
   outcomes <- case completed of
     Just (Right done) -> pure (usrOutcomes done)
     Just (Left err) -> fail (T.unpack err)
@@ -3015,7 +3078,7 @@ testDirtyNodeGypFailsRalph =
         preflightOk
     let deps =
           deps0
-            { usdEnsureImage = countingEnsure nEnsure,
+            { usdEnsureImage = const (countingEnsure nEnsure),
               usdFetcher = fetchRalphLatest,
               usdDepsPlanOps = ops
             }
@@ -3137,7 +3200,7 @@ testOverlapCommitSkipsPrompt =
           deps0
             { usdFetcher = fetchMix,
               usdEbuildRunner = const gateGrok,
-              usdEnsureImage = overlappingEnsure,
+              usdEnsureImage = const overlappingEnsure,
               usdPrepareSigning = \runRoot mayAssets ov mAssets -> do
                 logEv "prepare"
                 let trees =
@@ -3250,7 +3313,7 @@ testCargoLockPreflight =
                   { dpoListVersions = const (pure (Right [latest])),
                     dpoFetchCargoToml = \_ _ _ _ _ -> pure (CargoTomlBody "[package]\nrust-version = \"1.85.0\"\n")
                   },
-              usdEnsureImage = \_ _ -> noCall "image ensure",
+              usdEnsureImage = \_ _ _ -> noCall "image ensure",
               usdSweepMaterialize = noCall "materialize sweep",
               usdPruneMaterialize = noCall "image prune",
               usdMaterializeDockerRunner = Just (const (noCall "materialize")),

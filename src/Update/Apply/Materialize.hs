@@ -711,6 +711,8 @@ materializeDepsPlan env overlayRoot entry src eco plan localPVs contentFix force
   if not (null failures)
     then pure (successes <> failures)
     else do
+      mhSteps mh key 0
+      mhStatus mh key "checking for versions to prune"
       baseResult <- goRevParseHead (aeGitOps env) overlayRoot
       let pruneCtx paths = UnitCtx key GatePrune (either (const Nothing) Just baseResult) paths (pruneCommitMessage key) (gapSuccessLines localPVs needPVs plan) (noPublish (depsTechniqueText eco) Nothing)
           clearPrune = atomicModifyIORef' (aeInFlight env) (\units -> (Map.delete key units, ()))

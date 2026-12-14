@@ -13,9 +13,20 @@ module CLI.Jobs
     ReadyPool,
     StepPriority (..),
     newReadyPool,
+    SharedWork (..),
+    GrantState (..),
+    ReadySnapshot (..),
+    readySnapshot,
+    withSharedStep,
+    withImageActivity,
+    ImageReporter,
+    observeImage,
     withReadyStep,
     withReadyStepNotifying,
     releaseReadyStep,
+    releaseFor,
+    WaitReason (..),
+    cratesSlot,
     resumeReadyStep,
     resumeCleanupStep,
     PackSlot,
@@ -43,10 +54,35 @@ import Metrics.Core (Metrics, captureSpanContext, noopMetrics, withSpan)
 data StepPriority = UnlocksWork | OrdinaryStep
   deriving (Eq, Ord)
 
-data StepState = Waiting StepPriority Integer Bool | Running Bool | Suspended
+data QueueKind = ExecutionQueue | PruneQueue | PackQueue Bool
+
+data StepState = Waiting StepPriority Integer QueueKind | Running Bool | Suspended WaitReason
+
+-- Display ownership is independent of the package exclusion key. In
+-- particular a batch must never reserve its provider's execution key.
+type ImageReporter = Int -> Int -> Text -> Maybe Text -> IO ()
+
+data SharedWork key = PreparingConsumers key | MaterializeImage | GateImage | ImageStage Bool Int Int Text (Maybe Text)
+  deriving (Eq, Ord, Show)
+
+data WaitReason = DiskSpace | Dependency | GatePrerequisite | PruneGate | RepositoryLock
+  deriving (Eq, Show)
+
+data GrantState = Executing | Packing | AwaitExecution | AwaitPrune | AwaitPack | AwaitCrates | Released WaitReason
+  deriving (Eq, Show)
+
+data ReadySnapshot key = ReadySnapshot
+  { jobsCapacity :: Int,
+    jobsUsed :: Int,
+    packsUsed :: Int,
+    packageGrants :: Map key GrantState,
+    sharedGrants :: [(SharedWork key, GrantState)]
+  }
+  deriving (Eq, Show)
 
 data Step key = Step
   { stepKey :: Maybe key,
+    stepShared :: Maybe (SharedWork key),
     stepPriority :: StepPriority,
     stepStarted :: Bool,
     stepState :: StepState
@@ -64,29 +100,96 @@ newReadyPool :: Metrics -> Int -> IO (ReadyPool key)
 newReadyPool metrics capacity =
   ReadyPool (max 1 capacity) metrics <$> newTVarIO (0, Map.empty)
 
+-- Read in the same transaction as the panel state. A queued duplicate
+-- key must not conceal its started (possibly suspended) predecessor.
+readySnapshot :: (Ord key) => ReadyPool key -> STM (ReadySnapshot key)
+readySnapshot pool = do
+  (_, steps) <- readTVar (readySteps pool)
+  let entries = Map.elems steps
+      running = [pack | step <- entries, Running pack <- [stepState step]]
+      state step = case stepState step of
+        Running True -> Packing
+        Running False -> Executing
+        Waiting _ _ (PackQueue crates) -> if crates then AwaitCrates else AwaitPack
+        Waiting _ _ ExecutionQueue -> AwaitExecution
+        Waiting _ _ PruneQueue -> AwaitPrune
+        Suspended reason -> Released reason
+      packages started =
+        Map.fromList
+          [ (key, state step)
+          | step <- entries,
+            stepStarted step == started,
+            Nothing <- [stepShared step],
+            Just key <- [stepKey step]
+          ]
+      shared = [(owner, state step) | step <- entries, Just owner <- [stepShared step]]
+  pure
+    ( ReadySnapshot
+        (readyCapacity pool)
+        (length running)
+        (length (filter id running))
+        (Map.union (packages True) (packages False))
+        shared
+    )
+
+-- Temporarily transfer presentation of an existing grant. Do not queue
+-- again or release any package exclusion while the ensure runs.
+withImageActivity :: ReadyPool key -> IO a -> IO a
+withImageActivity pool action = do
+  self <- myThreadId
+  let replace owner = atomically $ do
+        (ticket, steps) <- readTVar (readySteps pool)
+        case Map.lookup self steps of
+          Nothing -> pure Nothing
+          Just step -> do
+            writeTVar (readySteps pool) (ticket, Map.insert self step {stepShared = owner} steps)
+            pure (stepShared step)
+  bracket (replace (Just MaterializeImage)) replace (const action)
+
+-- Capture the grant owner here so stream observers can report from a
+-- different thread without registering or charging another job.
+observeImage :: Bool -> ReadyPool key -> Bool -> (Maybe ImageReporter -> IO a) -> IO a
+observeImage False _ _ action = action Nothing
+observeImage True pool bootstrap action = withImageActivity pool $ do
+  owner <- myThreadId
+  let report done total name detail =
+        atomically $
+          modifyTVar' (readySteps pool) (fmap (Map.adjust (\step -> step {stepShared = Just (ImageStage bootstrap done total name detail)}) owner))
+  report 0 6 "inspecting image" Nothing
+  action (Just report)
+
+withSharedStep :: (Ord key) => ReadyPool key -> SharedWork key -> StepPriority -> IO a -> IO a
+withSharedStep pool owner priority = registerStep pool Nothing (Just owner) priority (pure ())
+
 withReadyStep :: (Ord key) => ReadyPool key -> Maybe key -> StepPriority -> IO a -> IO a
 withReadyStep pool key priority = withReadyStepNotifying pool key priority (pure ())
 
 -- | Signal that this step is eligible in the same transaction that queues it.
 withReadyStepNotifying :: (Ord key) => ReadyPool key -> Maybe key -> StepPriority -> STM () -> IO a -> IO a
-withReadyStepNotifying pool key priority notify action = mask $ \restore -> do
+withReadyStepNotifying pool key = registerStep pool key Nothing
+
+registerStep :: (Ord key) => ReadyPool key -> Maybe key -> Maybe (SharedWork key) -> StepPriority -> STM () -> IO a -> IO a
+registerStep pool key shared priority notify action = mask $ \restore -> do
   self <- myThreadId
   let remove = atomically $ modifyTVar' (readySteps pool) (fmap (Map.delete self))
   atomically $ do
     modifyTVar' (readySteps pool) $ \(ticket, steps) ->
-      (ticket + 1, Map.insert self (Step key priority False (Waiting priority ticket False)) steps)
+      (ticket + 1, Map.insert self (Step key shared priority False (Waiting priority ticket ExecutionQueue)) steps)
     notify
   (grant pool self False >> restore action) `finally` remove
 
 releaseReadyStep :: ReadyPool key -> IO ()
-releaseReadyStep pool = do
+releaseReadyStep pool = releaseFor pool Dependency
+
+releaseFor :: ReadyPool key -> WaitReason -> IO ()
+releaseFor pool reason = do
   self <- myThreadId
-  atomically $ modifyTVar' (readySteps pool) (fmap (Map.adjust (\step -> step {stepState = Suspended}) self))
+  atomically $ modifyTVar' (readySteps pool) (fmap (Map.adjust (\step -> step {stepState = Suspended reason}) self))
 
 resumeReadyStep :: (Ord key) => ReadyPool key -> IO ()
 resumeReadyStep pool = do
   self <- myThreadId
-  queueStep pool self Nothing False
+  queueStep pool self Nothing ExecutionQueue
   grant pool self False
 
 -- Taking a settled gate through publication enables release of its staging.
@@ -94,13 +197,19 @@ resumeReadyStep pool = do
 resumeCleanupStep :: (Ord key) => ReadyPool key -> IO ()
 resumeCleanupStep pool = do
   self <- myThreadId
-  queueStep pool self (Just UnlocksWork) False
+  queueStep pool self (Just UnlocksWork) ExecutionQueue
   awaitGrant pool self False
 
-queueStep :: ReadyPool key -> ThreadId -> Maybe StepPriority -> Bool -> IO ()
-queueStep pool self priority needsPack = atomically $
+queueStep :: ReadyPool key -> ThreadId -> Maybe StepPriority -> QueueKind -> IO ()
+queueStep pool self priority kind = atomically $
   modifyTVar' (readySteps pool) $ \(ticket, steps) ->
-    (ticket + 1, Map.adjust (\step -> step {stepState = Waiting (fromMaybe (stepPriority step) priority) ticket needsPack}) self steps)
+    (ticket + 1, Map.adjust (enqueue ticket) self steps)
+  where
+    enqueue ticket step =
+      let queue = case (stepState step, kind) of
+            (Suspended PruneGate, ExecutionQueue) -> PruneQueue
+            _ -> kind
+       in step {stepState = Waiting (fromMaybe (stepPriority step) priority) ticket queue}
 
 grant :: (Ord key) => ReadyPool key -> ThreadId -> Bool -> IO ()
 grant pool self needsPack =
@@ -113,13 +222,13 @@ grant pool self needsPack =
 awaitGrant :: (Ord key) => ReadyPool key -> ThreadId -> Bool -> IO ()
 awaitGrant pool self needsPack = atomically $ do
   (ticket, steps) <- readTVar (readySteps pool)
-  let running = [pack | Step _ _ _ (Running pack) <- Map.elems steps]
+  let running = [pack | step <- Map.elems steps, Running pack <- [stepState step]]
       keysInUse = Set.fromList [key | step <- Map.elems steps, stepStarted step, Just key <- [stepKey step]]
       candidates =
         [ (priority, age, thread)
         | (thread, step) <- Map.toList steps,
-          Waiting priority age pack <- [stepState step],
-          not pack || not (or running),
+          Waiting priority age queue <- [stepState step],
+          case queue of PackQueue _ -> not (or running); _ -> True,
           stepStarted step || maybe True (`Set.notMember` keysInUse) (stepKey step)
         ]
   check (length running < readyCapacity pool && not (null candidates))
@@ -185,11 +294,12 @@ withWorkSlot wb = withMeasuredSlot (wbMetrics wb) "work" (wbCapacity wb) (wbSem 
 
 -- | The update's shared capacity-1 compression slot. Waiting for it is a
 -- @slot.wait@ span of kind @pack@.
-newtype PackGrant = PackGrant (forall a. IO a -> IO a)
+newtype PackGrant = PackGrant (forall a. Bool -> IO a -> IO a)
 
 data PackSlot = PackSlot
   { packSem :: QSem,
     packMetrics :: Metrics,
+    packCrates :: Bool,
     packGrant :: IORef (Maybe PackGrant)
   }
 
@@ -197,7 +307,11 @@ newPackSlot :: IO PackSlot
 newPackSlot = do
   sem <- newQSem 1
   grantRef <- newIORef Nothing
-  pure PackSlot {packSem = sem, packMetrics = noopMetrics, packGrant = grantRef}
+  pure PackSlot {packSem = sem, packMetrics = noopMetrics, packCrates = False, packGrant = grantRef}
+
+-- A view on the same semaphore and ready pool for the Cargo archive.
+cratesSlot :: PackSlot -> PackSlot
+cratesSlot slot = slot {packCrates = True}
 
 -- | Recorder for spans and counters of work under this slot.
 packSlotMetrics :: PackSlot -> Metrics
@@ -213,7 +327,7 @@ withPackSlot slot action = do
   configured <- readIORef (packGrant slot)
   case configured of
     Nothing -> measuredPack slot action
-    Just (PackGrant run) -> run action
+    Just (PackGrant run) -> run (packCrates slot) action
 
 measuredPack :: PackSlot -> IO a -> IO a
 measuredPack slot = withMeasuredSlot (packMetrics slot) "pack" 1 (packSem slot)
@@ -228,15 +342,15 @@ withPackPool slot pool action =
       previous <- readIORef (packGrant slot)
       writeIORef (packGrant slot) (Just (PackGrant run))
       pure previous
-    run :: IO b -> IO b
-    run pack =
+    run :: Bool -> IO b -> IO b
+    run crates pack =
       mask $ \restore -> do
         self <- myThreadId
         (_, steps) <- readTVarIO (readySteps pool)
         case Map.lookup self steps of
-          Nothing -> restore (withReadyStep pool Nothing OrdinaryStep (run pack))
+          Nothing -> restore (withReadyStep pool Nothing OrdinaryStep (run crates pack))
           Just _ -> do
-            queueStep pool self Nothing True
+            queueStep pool self Nothing (PackQueue crates)
             grant pool self True
             restore pack
               `finally` atomically

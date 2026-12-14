@@ -4,9 +4,21 @@
 module Test.Apply (unitTests, integrationTests) where
 
 import CLI.Jobs
-  ( mapConcurrentlyN,
+  ( GrantState (..),
+    StepPriority (..),
+    WaitReason (..),
+    cratesSlot,
+    mapConcurrentlyN,
+    newPackSlot,
     newReadyPool,
     newWorkBudget,
+    packageGrants,
+    readySnapshot,
+    releaseFor,
+    resumeReadyStep,
+    withPackPool,
+    withPackSlot,
+    withReadyStep,
     withWorkSlot,
     workBudgetCapacity,
   )
@@ -20,6 +32,7 @@ import CLI.Progress
     MultiState (..),
     PanelIO (..),
     ProgressConfig,
+    TerminalSize (..),
     defaultPanelIO,
     mkProgressConfig,
     multiHandle,
@@ -27,6 +40,7 @@ import CLI.Progress
     pauseActivePanel,
     planDraw,
     renderMulti,
+    renderReadyMulti,
     resumeActivePanel,
     withMultiProgressIO,
     withStepProgressIO,
@@ -36,8 +50,9 @@ import Colog qualified as C
 import Config.Loader (ConfigError (..), loadConfig)
 import Config.Types (OverlayConfig (..))
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (mapConcurrently, race)
+import Control.Concurrent.Async (mapConcurrently, race, withAsync)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, readMVar, tryPutMVar)
+import Control.Concurrent.STM (atomically, check)
 import Control.Exception (SomeException, throwIO, try)
 import Control.Monad (forever, unless, void, when)
 import Data.Aeson (eitherDecodeStrict')
@@ -61,7 +76,7 @@ import Logging.Bootstrap
     showSeverityColored,
     verbosityToSeverity,
   )
-import Metrics.Core (noopMetrics)
+import Metrics.Core (Metrics (..), SpanId (..), noopMetrics)
 import Network.HTTP.Client (path)
 import Overlay.Discovery
   ( DiscoveryError (..),
@@ -304,11 +319,64 @@ import Update.Types
   )
 
 -- | Single-concern helpers (pure apply math / vendor event order).
+-- Queue all initial grants ahead of the pack requests. The smoke jobs
+-- then hold both slots while every pack request waits for a joint grant.
+testApplyPressure :: IO ()
+testApplyPressure = do
+  spans <- newIORef (0 :: Int)
+  let metrics = noopMetrics {mEnabled = True, mSpanStart = \_ _ -> atomicModifyIORef' spans (\n -> (n + 1, SpanId 0))}
+  pool <- newReadyPool metrics 2
+  slot <- newPackSlot
+  start <- newEmptyMVar
+  disk <- newEmptyMVar
+  finish <- newEmptyMVar
+  let step k = withReadyStep pool (Just k) OrdinaryStep
+      observe predicate = atomically $ do
+        view <- readySnapshot pool
+        check (predicate (packageGrants view))
+        pure view
+      hold = readMVar finish
+      packs = ["pack-" <> T.pack (show i) | i <- [1 .. 10 :: Int]]
+      smokes = ["smoke-a", "smoke-b"]
+      pack k = step k (withPackSlot (if k == "pack-1" then cratesSlot slot else slot) hold)
+      row k = JobActive (if k `elem` packs then ActiveJob 9 2 "compressing tarball" else ActiveJob 0 0 "smoke testing")
+      jobs = Map.fromList [(k, row k) | k <- packs <> smokes <> ["disk", "a", "b"]]
+      panel = MultiState "Updating packages" 15 0 jobs Map.empty Nothing Nothing
+      render h view state = T.pack (renderReadyMulti ColorOff (Just (TerminalSize h 120)) 0 id (Just view) state)
+      block key = step key (readMVar start)
+      exercise = withPackPool slot pool $
+        withAsync (step "disk" (releaseFor pool DiskSpace >> readMVar disk >> resumeReadyStep pool >> hold)) $ \_ -> do
+          void (observe ((== Just (Released DiskSpace)) . Map.lookup "disk"))
+          withAsync (mapConcurrently block ["first", "second"]) $ \_ -> do
+            void (observe ((== 2) . length . filter (== Executing) . Map.elems))
+            withAsync (mapConcurrently pack packs) $ \_ -> do
+              void (observe ((== 13) . Map.size))
+              withAsync (mapConcurrently (`step` hold) smokes) $ \_ -> do
+                void (observe ((== 15) . Map.size))
+                putMVar start ()
+                void (observe (\m -> all (\k -> Map.lookup k m == Just Executing) smokes))
+                putMVar disk ()
+                withAsync (mapConcurrently (`step` hold) ["a", "b"]) $ \_ -> do
+                  view <- observe (\m -> Map.size m == 15 && Map.lookup "disk" m == Just AwaitExecution)
+                  let frame = render 24 view panel
+                      folded = render 3 view panel
+                      failed = render 24 view panel {msJobs = Map.insert "extra" (JobFailed "full diagnostic") jobs}
+                  assertEq "two jobs, ten pack and three execution waits" (2, 13, 9, 1, 3) (T.count "RUNNING" frame, T.count "WAITING" frame, T.count "waiting to compress tarball" frame, T.count "waiting to pack crates" frame, T.count "waiting for an execution slot" frame)
+                  assertTrue "joint wait leaves pack idle" ("Updating packages 0/15 [----------] | 2/2 jobs | 0/1 pack" `T.isInfixOf` frame)
+                  assertTrue "folded work retains utilization" ("2/2 jobs | 0/1 pack" `T.isInfixOf` folded && "Hidden" `T.isInfixOf` folded)
+                  assertTrue "outcomes carry usage and detail" ("1 failed | 2/2 jobs | 0/1 pack" `T.isInfixOf` failed && "full diagnostic" `T.isInfixOf` failed)
+                  assertEq "one row budget" 1 (length (T.lines (render 1 view panel)))
+                  putMVar finish ()
+                  void (observe Map.null)
+  assertEq "pressure drains" (Right ()) =<< race (threadDelay 5000000) exercise
+  assertEq "18 execution and ten pack spans" 28 =<< readIORef spans
+
 unitTests :: TestTree
 unitTests =
   testGroup
     "Apply"
-    [ testCase "New Ebuild File Name" testNewEbuildFileName,
+    [ testCase "Apply grant pressure" testApplyPressure,
+      testCase "New Ebuild File Name" testNewEbuildFileName,
       testCase "Fold Exit Hard Fail" testFoldExitHardFail,
       testCase "Mark Success Lines Reused" testMarkSuccessLinesReused,
       testCase "Vendor Progress Event Order" testVendorProgressEventOrder,

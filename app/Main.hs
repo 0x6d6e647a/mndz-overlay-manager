@@ -646,8 +646,8 @@ runUpdate rt0 refresh pkgArgs excludeArgs noCompileCache = do
                           usdEbuildRunner = productionEbuildRunner tools distDir,
                           usdEgencacheRunner = productionEgencacheRunner tools,
                           usdPreflightTools = preflightUpdateTools,
-                          usdEnsureNodeGypBootstrap = (`ensureNodeGypBootstrap` ensureCfg),
-                          usdEnsureImage = (`ensureMaterializeImage` ensureCfg),
+                          usdEnsureNodeGypBootstrap = \report lock -> ensureNodeGypBootstrap lock ensureCfg {ecProgress = report},
+                          usdEnsureImage = \report lock -> ensureMaterializeImage lock ensureCfg {ecProgress = report},
                           usdPruneMaterialize =
                             prunePreviousMaterializeImage ensureCfg,
                           usdSweepMaterialize =
@@ -746,7 +746,8 @@ productionEnsureConfig rt cfg run overlayPath tree = do
         ecStage3Digest = stage3DigestWith (httpLbsEither mgr),
         ecBaseCheckInterval = materializeBaseCheckInterval cfg,
         ecWarn = usingLoggerT (rtLogger rt) . logWarning,
-        ecBuildLock = buildLock
+        ecBuildLock = buildLock,
+        ecProgress = Nothing
       }
 
 -- | The run's Portage tools container (created on first @ebuild@ /

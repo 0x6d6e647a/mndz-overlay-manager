@@ -6,10 +6,11 @@
 -- messages.
 module Test.GatedPublish (tests) where
 
-import CLI.Jobs (newWorkBudget)
+import CLI.Jobs (GrantState (..), ReadySnapshot (..), StepPriority (..), newReadyPool, newWorkBudget, readySnapshot, withReadyStep)
 import CLI.Progress (MultiHandle (..), noopMultiHandle)
 import Control.Concurrent.Async (wait, withAsync)
-import Control.Concurrent.MVar (newMVar, tryReadMVar)
+import Control.Concurrent.MVar (newEmptyMVar, newMVar, putMVar, takeMVar, tryReadMVar)
+import Control.Concurrent.STM (atomically)
 import Control.Monad (forM_, when)
 import Data.Aeson (Value (..), decode, toJSON)
 import Data.Aeson.KeyMap qualified as KM
@@ -90,6 +91,8 @@ tests =
     [ testGroup
         "overlay push"
         [ testCase "commit and push alternate across two units" testCommitPushOrder,
+          testCase "push inherits the only grant" (testPushGrant 1),
+          testCase "push inherits one of two grants" (testPushGrant 2),
           testCase "push failure keeps the commit, prints no success" testPushFailureNoSuccess,
           testCase "Git Operations outage stops the push and halts" testGitOperationsBeforePush,
           testCase "empty parent advance reuses an identical gated tree" (testGatedParentAdvance IdenticalTree),
@@ -268,6 +271,24 @@ withGitMv pkgs k =
 
 ------------------------------------------------------------------------
 -- Overlay push
+
+testPushGrant :: Int -> IO ()
+testPushGrant capacity = withGitMv [deno] $ \root entries -> do
+  events <- newIORef []
+  env <- gatedEnv events root (root </> "assets") (manifestWriter root) unusedReleaseOps unusedVendorOps passGate
+  pool <- newReadyPool noopMetrics capacity
+  started <- newEmptyMVar
+  finish <- newEmptyMVar
+  let publish = (aePublish env) {pcPushOverlay = \_ _ _ -> putMVar started () >> takeMVar finish >> pure (Right ())}
+      run entry = withReadyStep pool (Just (peKey entry)) OrdinaryStep (applyPackagePhase1 env {aePublish = publish} root entry)
+  result <- timeout 5000000 $ withAsync (concat <$> mapM run entries) $ \worker -> do
+    takeMVar started
+    snapshot <- atomically (readySnapshot pool)
+    assertEq "push inherits exactly one package grant" (ReadySnapshot capacity 1 0 (Map.singleton denoKey Executing) []) snapshot
+    putMVar finish ()
+    wait worker
+  assertTrue "push finished" (maybe False (any isSuccess) result)
+  assertEq "commit released after push" (ReadySnapshot capacity 0 0 Map.empty []) =<< atomically (readySnapshot pool)
 
 testCommitPushOrder :: IO ()
 testCommitPushOrder = withGitMv [deno, kiroCli] $ \overlayRoot entries -> do

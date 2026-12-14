@@ -357,3 +357,17 @@ AGENTS.md            guidance for AI coding agents
 | `dist/release/hie/` | HIE collected from the release build for stan/weeder |
 | `.hie/` | Legacy HIE tree; still ignored. Analysis reads `dist/release/hie/` |
 | `dist-newstyle/` | Previous Cabal build tree; still ignored. Flavor builds do not use it |
+
+### Checking progress in a terminal
+
+After `just build-release`, run `scripts/test-progress-terminal` with Python 3,
+tmux (tested on 3.8) and the project's GHC and Cabal on PATH. It compiles
+`scripts/ProgressProbe.hs` in a temporary directory, runs with 120 ms draws
+and uses a private tmux socket. It checks physical and joined captures
+including history across a split, zoom, layout changes, pause and teardown.
+It needs no overlay or Docker. To reproduce manually, run
+`cabal exec --builddir=dist/release -- runghc -package=mndz-overlay-manager scripts/ProgressProbe.hs`
+in a terminal with echo disabled. Resize between presses of Enter to pause,
+resume, clear and exit. Restore echo afterwards. A resize can leave even a
+complete old header above the live rows. xterm clipped the same lines that
+tmux reflowed, so erasing predicted continuations can lose preceding output.

@@ -57,6 +57,7 @@ import Update.Process
     ProcessMode (..),
     ProcessRequest (..),
     ProcessResult (..),
+    observedLengths,
   )
 
 -- | GNU time @-f@ format writing one JSON object (see design D5 for omitted
@@ -120,13 +121,16 @@ procStartAttrs m cmd args cwd = do
 
 -- | End attributes from a captured result.
 procEndAttrs :: ProcessResult -> Attrs
-procEndAttrs res =
-  [ "exit" .= exitInt (prExitCode res),
-    "stdout_bytes" .= utf8Len (prStdout res),
-    "stderr_bytes" .= utf8Len (prStderr res)
-  ]
+procEndAttrs res = resultAttrs res (utf8Len (prStdout res), utf8Len (prStderr res))
   where
     utf8Len = BS.length . TE.encodeUtf8 . T.pack
+
+resultAttrs :: ProcessResult -> (Int, Int) -> Attrs
+resultAttrs res (outBytes, errBytes) =
+  [ "exit" .= exitInt (prExitCode res),
+    "stdout_bytes" .= outBytes,
+    "stderr_bytes" .= errBytes
+  ]
 
 exitInt :: ExitCode -> Int
 exitInt = \case
@@ -146,6 +150,7 @@ timedRunner :: Metrics -> CommandRunner -> CommandRunner
 timedRunner m inner req =
   case (mEnabled m, mTimeDir m, prMeasure req) of
     (True, Just dir, Timed) -> measured dir "" []
+    (True, Just dir, TimedObserved _) -> measured dir "" []
     (True, Just dir, TimedInteractive) -> measured dir "" ["interactive" .= True]
     (True, Just dir, TimedContainerExec) -> measured dir ".outer" []
     _ -> inner req
@@ -161,7 +166,8 @@ timedRunner m inner req =
         pkg <- mCurrentPackage m
         let file = dir </> timeFileName sid pkg cmd suffix
             (timeCmd, timeArgs) = timeWrapArgs file (cmd : args)
-            marker = takeFileName file
+            -- Span IDs and command names repeat across independent runs.
+            marker = file
         baseEnv <- maybe getEnvironment pure (prEnv req)
         let wrapped =
               req
@@ -182,7 +188,8 @@ timedRunner m inner req =
               if found
                 then ingestTimeFile file
                 else pure ["unwrapped" .= ("command not found" :: Text)]
-            mSpanEnd m sid (outcomeOf (prExitCode res)) (procEndAttrs res <> timeAttrs)
+            sizes <- observedLengths (prMeasure req)
+            mSpanEnd m sid (outcomeOf (prExitCode res)) (maybe (procEndAttrs res) (resultAttrs res) sizes <> timeAttrs)
             pure res
 
 -- | Environment variable naming the wrapped request a process belongs to.

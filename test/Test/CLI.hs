@@ -4,14 +4,23 @@
 module Test.CLI (tests) where
 
 import CLI.Jobs
-  ( StepPriority (..),
+  ( GrantState (..),
+    ReadySnapshot (..),
+    SharedWork (..),
+    StepPriority (..),
+    WaitReason (..),
     mapConcurrentlyN,
     newPackSlot,
     newReadyPool,
     newWorkBudget,
+    readySnapshot,
+    releaseReadyStep,
+    resumeReadyStep,
+    withImageActivity,
     withPackPool,
     withPackSlot,
     withReadyStep,
+    withSharedStep,
     withWorkSlot,
     workBudgetCapacity,
   )
@@ -37,6 +46,7 @@ import CLI.Progress
     MultiState (..),
     PanelIO (..),
     ProgressConfig,
+    TerminalSize (..),
     defaultPanelIO,
     mkProgressConfig,
     multiHandle,
@@ -44,6 +54,7 @@ import CLI.Progress
     pauseActivePanel,
     planDraw,
     renderMulti,
+    renderReadyMulti,
     resumeActivePanel,
     withMultiProgressIO,
     withStepProgressIO,
@@ -56,6 +67,7 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (cancel, mapConcurrently, race, wait, withAsync)
 import Control.Concurrent.Chan (newChan, readChan, writeChan)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, takeMVar)
+import Control.Concurrent.STM (atomically, check)
 import Control.Exception (SomeException, bracket_, throwIO, try)
 import Control.Monad (forever, replicateM, unless, void)
 import Data.Aeson (eitherDecodeStrict')
@@ -310,6 +322,9 @@ tests =
       testCase "No Color Strips Escapes" testNoColorStripsEscapes,
       testCase "Jobs Bound" testJobsBound,
       testCase "Ready steps prioritize providers, preserve age and recover from cancellation" testReadyOrder,
+      testCase "One-slot grant snapshots" (testGrantSnapshot 1),
+      testCase "Two-slot grant snapshots" (testGrantSnapshot 2),
+      testCase "One consumer batch grant through image handoff" testSharedGrant,
       testCase "Pending pack yields and retains the package key" testReadyPack,
       testCase "Jobs One Serial" testJobsOneSerial,
       testCase "Work Budget Bound" testWorkBudgetBound,
@@ -436,11 +451,96 @@ testReadyPack = do
           readChan queued
           withAsync (step "second" (writeChan order "same key")) $ \same -> do
             readChan queued
+            view <- atomically (readySnapshot pool)
+            assertEq "queued duplicate cannot mask the pack waiter" (ReadySnapshot 2 1 1 (Map.fromList [("packing", Packing), ("second", AwaitPack)]) []) view
             step "third" (writeChan order "independent")
             putMVar release ()
             mapM_ wait [packing, second, same]
             replicateM 3 (readChan order)
   assertEq "only eligible work runs while the pack is busy" (Right ["independent", "pack", "same key"]) result
+
+testGrantSnapshot :: Int -> IO ()
+testGrantSnapshot capacity = do
+  pool <- newReadyPool noopMetrics capacity
+  pack <- newPackSlot
+  let step key = withReadyStep pool (Just (key :: T.Text)) OrdinaryStep
+      snapshot = atomically (readySnapshot pool)
+      verify label used packed states = do
+        observed <- snapshot
+        assertEq label (ReadySnapshot capacity used packed (Map.fromList states) []) observed
+        let rows = Map.fromList [(key, JobActive (ActiveJob 9 2 "work")) | (key, _) <- states]
+            panel = MultiState "Updating packages" 4 0 rows Map.empty Nothing Nothing
+            frame = lines (renderReadyMulti ColorOff (Just (TerminalSize 10 120)) 0 id (Just observed) panel)
+            count marker = length (filter (isInfixOf marker) frame)
+        assertEq (label <> " running rows") used (count "RUNNING")
+        assertEq (label <> " waiting rows") (length states - used) (count "WAITING")
+        assertEq (label <> " only executing rows show counters") used (count "2/9")
+      holder = step "other"
+      fill action =
+        if capacity == 2
+          then do
+            started <- newEmptyMVar
+            stop <- newEmptyMVar
+            withAsync (holder (putMVar started () >> takeMVar stop)) $ \worker -> do
+              takeMVar started
+              action
+              putMVar stop ()
+              wait worker
+          else action
+      others = [("other", Executing) | capacity == 2]
+      checkOwner label grant = verify label capacity (if grant == Packing then 1 else 0) (("owner", grant) : others)
+      await key state = atomically $ do
+        view <- readySnapshot pool
+        check (Map.lookup key (packageGrants view) == Just state)
+      exercise = fill $ withPackPool pack pool $ step "owner" $ do
+        checkOwner "granted" Executing
+        withPackSlot pack (checkOwner "joint grant" Packing)
+        checkOwner "ordinary after pack" Executing
+        withAsync (step "cancel" (pure ())) $ \pending -> do
+          await "cancel" AwaitExecution
+          verify "queued" capacity 0 (("cancel", AwaitExecution) : ("owner", Executing) : others)
+          cancel pending
+          checkOwner "cancelled waiter removed" Executing
+        releaseReadyStep pool
+        verify "released" (capacity - 1) 0 (("owner", Released Dependency) : others)
+        stop <- newEmptyMVar
+        withAsync (step "replacement" (takeMVar stop)) $ \replacement -> do
+          await "replacement" Executing
+          withAsync (await "owner" AwaitExecution >> putMVar stop ()) $ \barrier -> do
+            resumeReadyStep pool
+            wait barrier
+          wait replacement
+        checkOwner "resumed" Executing
+  assertEq "grant barriers finish" (Right ()) =<< race (threadDelay 5000000) exercise
+  verify "removed" 0 0 []
+  blocked <- newEmptyMVar
+  withAsync (step "owner" (withPackPool pack pool (withPackSlot pack (takeMVar blocked)))) $ \worker -> do
+    await "owner" Packing
+    cancel worker
+  verify "cancelled pack releases both resources" 0 0 []
+
+testSharedGrant :: IO ()
+testSharedGrant = do
+  pool <- newReadyPool noopMetrics 1
+  let batch = PreparingConsumers ("dev/provider" :: T.Text)
+      waiting = JobWaiting "waiting for preparation"
+      jobs = Map.fromList [("dev/a", waiting), ("dev/b", waiting)]
+      state = MultiState "Updating packages" 2 0 jobs Map.empty Nothing Nothing
+      checkFrame owner expected absent = do
+        view <- atomically (readySnapshot pool)
+        assertEq "one shared grant" (ReadySnapshot 1 1 0 Map.empty [(owner, Executing)]) view
+        let frame = renderReadyMulti ColorOff (Just (TerminalSize 10 120)) 0 id (Just view) state
+            count marker = length (filter (isInfixOf marker) (lines frame))
+        assertEq "one running, two waiting, no outcome" (1, 2, 1) (count "RUNNING", count "WAITING", count "0/2")
+        assertEq "temporary identity" (1, 0) (count expected, count absent)
+      checkBatch = checkFrame batch "consumers of dev/provider" "materialize image"
+  withSharedStep pool batch UnlocksWork $ do
+    checkBatch
+    withImageActivity pool $ checkFrame MaterializeImage "materialize image" "consumers of dev/provider"
+    checkBatch
+    void (try @SomeException (withImageActivity pool (throwIO (userError "ensure failed"))))
+    checkBatch
+  assertEq "shared row removed" (ReadySnapshot 1 0 0 Map.empty []) =<< atomically (readySnapshot pool)
 
 testJobsBound :: IO ()
 testJobsBound = do

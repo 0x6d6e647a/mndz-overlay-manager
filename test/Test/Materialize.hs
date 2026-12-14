@@ -987,7 +987,9 @@ testNpmFullPathProgressSequence =
     assertEq "nine materialize steps" fullPathMaterializeSteps (length matSteps)
     -- Planning spans the package; materialize through publication writes 2.0.0.
     let labelled = [T.breakOn ":" (T.drop 3 e) | e <- evs, "at:" `T.isPrefixOf` e]
-        (planning, unit) = break ((== ":waiting for disk space") . snd) labelled
+        (planning, work) = break ((== ":waiting for disk space") . snd) labelled
+        (unit, prune) = break ((== ":checking for versions to prune") . snd) work
+    assertEq "prune inspection is package-wide" [("-", ":checking for versions to prune")] prune
     assertTrue "planning statuses name no version" (not (null planning) && all ((== "-") . fst) planning)
     assertTrue "unit statuses name the written version" (not (null unit) && all ((== "2.0.0") . fst) unit)
     assertTrue "unit disk wait names the version" (take 1 unit == [("2.0.0", ":waiting for disk space")])

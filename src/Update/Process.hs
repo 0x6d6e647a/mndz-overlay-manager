@@ -15,19 +15,37 @@ module Update.Process
     plainTeardown,
     executableOnPathOf,
     findOnPathOf,
+    observeStderr,
+    observedLengths,
   )
 where
 
+import Control.Concurrent.Async (concurrently, withAsync)
+import Control.Concurrent.STM (atomically, flushTBQueue, isFullTBQueue, newTBQueueIO, readTBQueue, writeTBQueue)
+import Control.Exception (IOException, finally, onException, try)
+import Control.Monad (forever, unless, void, when)
+import Data.ByteString qualified as BS
+import Data.Foldable (for_)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+import Data.Text.Encoding.Error (lenientDecode)
 import System.Directory (findExecutablesInDirectories)
 import System.Exit (ExitCode)
 import System.FilePath (splitSearchPath)
+import System.IO (hClose, hPutStr)
+import System.Posix.Signals (sigKILL, signalProcessGroup)
 import System.Process
   ( CreateProcess (..),
+    StdStream (CreatePipe),
+    getPid,
     proc,
     readCreateProcessWithExitCode,
     shell,
+    waitForProcess,
+    withCreateProcess,
   )
 
 -- | How to invoke the process: argv exec or shell string.
@@ -47,6 +65,7 @@ data ProcessMode
 data Measure
   = -- | Wrap with GNU time and record a @proc@ span (the default).
     Timed
+  | TimedObserved Observer
   | -- | Like 'Timed', plus @interactive: true@ on the span (the process may
     -- wait on the operator).
     TimedInteractive
@@ -120,7 +139,9 @@ runWith adjust req = do
             { cwd = prCwd req,
               env = prEnv req
             }
-  (code, out, err) <- readCreateProcessWithExitCode cp (prStdin req)
+  (code, out, err) <- case prMeasure req of
+    TimedObserved observer -> runObserved observer cp (prStdin req)
+    _ -> readCreateProcessWithExitCode cp (prStdin req)
   pure
     ProcessResult
       { prExitCode = code,
@@ -141,3 +162,58 @@ findOnPathOf env0 name =
   case lookup "PATH" env0 of
     Nothing -> pure Nothing
     Just path -> listToMaybe <$> findExecutablesInDirectories (splitSearchPath path) name
+
+-- The hook is local to this request. Its identity can be compared without
+-- evaluating the callback or including captured data in logs.
+data Observer = Observer (IORef (Maybe (Int, Int))) (BS.ByteString -> IO ())
+
+instance Eq Observer where
+  Observer a _ == Observer b _ = a == b
+
+instance Show Observer where
+  show _ = "<stderr observer>"
+
+-- | Observe stderr chunks on an ordinary timed invocation. An empty
+-- chunk signals dropped data and invalidates any partial record.
+observeStderr :: (BS.ByteString -> IO ()) -> CommandRunner -> CommandRunner
+observeStderr notify run req = do
+  token <- newIORef Nothing
+  run req {prMeasure = TimedObserved (Observer token notify)}
+
+-- Drain both pipes independently of the bounded observer queue. Keep the
+-- original stream for status, diagnostics and measured byte counts.
+runObserved :: Observer -> CreateProcess -> String -> IO (ExitCode, String, String)
+runObserved (Observer sizes notify) cp input = do
+  queue <- newTBQueueIO 16
+  let enqueue bytes = atomically $ do
+        full <- isFullTBQueue queue
+        when full $ do
+          void (flushTBQueue queue)
+          writeTBQueue queue BS.empty
+        writeTBQueue queue bytes
+      drain h chunks = do
+        bytes <- BS.hGetSome h 16384
+        if BS.null bytes
+          then pure (BS.concat (reverse chunks))
+          else enqueue bytes >> drain h (bytes : chunks)
+      observer = forever (atomically (readTBQueue queue) >>= notify)
+      decode = T.unpack . TE.decodeUtf8With lenientDecode
+      pipes = cp {std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe, create_group = True}
+  withAsync observer $ \_ ->
+    withCreateProcess pipes $ \stdinH stdoutH stderrH child ->
+      case (stdinH, stdoutH, stderrH) of
+        (Just hin, Just hout, Just herr) -> do
+          pid <- getPid child
+          let stop = for_ pid $ \group -> void (try @IOException (signalProcessGroup sigKILL group))
+              writeInput = unless (null input) (hPutStr hin input) `finally` hClose hin
+              collect = do
+                (_, (out, err)) <- concurrently writeInput (concurrently (BS.hGetContents hout) (drain herr []))
+                code <- waitForProcess child
+                writeIORef sizes (Just (BS.length out, BS.length err))
+                pure (code, decode out, decode err)
+          collect `onException` stop
+        _ -> ioError (userError "missing observed process pipes")
+
+observedLengths :: Measure -> IO (Maybe (Int, Int))
+observedLengths (TimedObserved (Observer sizes _)) = readIORef sizes
+observedLengths _ = pure Nothing

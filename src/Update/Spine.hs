@@ -12,12 +12,12 @@ module Update.Spine
   )
 where
 
-import CLI.Jobs (StepPriority (..), mapConcurrentlyKind, newPackSlot, newReadyPool, packSlotWithMetrics, withReadyStep)
+import CLI.Jobs (ImageReporter, SharedWork (..), StepPriority (..), mapConcurrentlyKind, newPackSlot, newReadyPool, observeImage, packSlotWithMetrics, withReadyStep, withSharedStep)
 import CLI.Progress
   ( ProgressConfig (..),
-    mhStatus,
     noopMultiHandle,
     runProgressStep,
+    withApplyProgress,
     withStepProgress,
     writeStopNotice,
   )
@@ -100,7 +100,6 @@ import Update.Materialize
   ( EnsureOutcome (..),
     NeededFloors (..),
     emptyFloors,
-    ensuringMaterializeImageStatus,
     floorsIsEmpty,
     fullPathKeysFromClassify,
     neededFloorsFromClassified,
@@ -212,8 +211,8 @@ data UpdateSpineDeps = UpdateSpineDeps
     usdEgencacheRunner :: EgencacheRunner,
     usdPreflightTools :: AssetsPreflight -> IO (Either Text ()),
     -- | Ensure the materialize image for these floors (fake in tests).
-    usdEnsureNodeGypBootstrap :: TreeLock -> NeededFloors -> IO (Either Text String),
-    usdEnsureImage :: TreeLock -> NeededFloors -> IO (Either Text EnsureOutcome),
+    usdEnsureNodeGypBootstrap :: Maybe ImageReporter -> TreeLock -> NeededFloors -> IO (Either Text String),
+    usdEnsureImage :: Maybe ImageReporter -> TreeLock -> NeededFloors -> IO (Either Text EnsureOutcome),
     -- | After mutate: rmi previous default-tag id if unused, then prune -f.
     usdPruneMaterialize :: IO (),
     -- | Best-effort leftover materialize-session sweep (no-op in tests).
@@ -629,7 +628,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                       -- After image providers failed, their results and those of
                       -- the consumers withheld on them no longer count, so each
                       -- failed provider is read from the overlay at HEAD.
-                      runEnsure classifyForFloors plansForFloors failedProviders mh = do
+                      runEnsure pool classifyForFloors plansForFloors failedProviders _mh = do
                         let (classifyUsable, plansUsable) =
                               withoutFailedProviders
                                 (asWithheld admit)
@@ -663,9 +662,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                                 for_ (Set.toList failedProviders) $ \k ->
                                   usingLoggerT (pcLogger pcfg) . logWarning $
                                     providerFallbackWarning k (plannedNewestVersion k plansForFloors) (headVersion k)
-                                for_ (fullPathKeysFromClassify classifyUsable) $ \k ->
-                                  mhStatus mh k ensuringMaterializeImageStatus
-                                usdEnsureImage deps treeLock floors >>= \case
+                                observeImage (pcEnabled pcfg) pool False (\report -> usdEnsureImage deps report treeLock floors) >>= \case
                                   Left err -> recordEnsure (Left err)
                                   Right out -> do
                                     recordImageCounter out
@@ -691,7 +688,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                               Right (DiskGateOk _) -> do
                                 extendDiskPlans admission newUnits
                                 pure (Right planned')
-                      prepare _provider consumers mh = do
+                      prepare pool _provider consumers mh = do
                         -- Admit withheld consumers on the t0 hypo plan (no disk re-plan).
                         let planned =
                               [ r
@@ -727,7 +724,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                                     pure (failNeedsWork err planned')
                                   Right ok -> pure ok
                               Nothing -> do
-                                eEns <- runEnsure classifyR planned' Set.empty mh
+                                eEns <- runEnsure pool classifyR planned' Set.empty mh
                                 case eEns of
                                   Left err ->
                                     pure (failNeedsWork err planned')
@@ -804,7 +801,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                                 closeStep = beginStep sd "closing the gate session" >>= writeIORef closing . Just
                             usdWithGate
                               deps
-                              (withReadyStep pool Nothing UnlocksWork)
+                              (withSharedStep pool GateImage UnlocksWork)
                               [k | PlanNeedsWork k _ <- planResults']
                               (\gate stop -> mutate gate stop `finally` closeStep)
                               `finally` (readIORef closing >>= traverse_ (endStep sd))
@@ -891,7 +888,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                               | r@(PlanNeedsWork k _) <- admittedAfter,
                                 k `notElem` imageWaitKeys
                               ]
-                            t0Ensure = runEnsure classifyResults planResults'
+                            t0Ensure = runEnsure pool classifyResults planResults'
                             emptyMutate =
                               MutateEnsure
                                 { meFullPathKeys = [],
@@ -911,7 +908,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                               overlayRoot
                               entries
                               planResults'
-                              prepare
+                              (prepare pool)
                               emptyMutate
                           else
                             if bootstrapNodeGyp || not (null overlapReady)
@@ -923,13 +920,13 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                                   overlayRoot
                                   entries
                                   planResults'
-                                  prepare
+                                  (prepare pool)
                                   MutateEnsure
                                     { meFullPathKeys = imageWaitKeys,
                                       meImageEnsure = t0Ensure,
                                       meNodeGypBootstrap =
                                         if bootstrapNodeGyp
-                                          then Just (usdEnsureNodeGypBootstrap deps treeLock emptyFloors {nfNode = nfNode t0Floors})
+                                          then Just (observeImage (pcEnabled pcfg) pool True (\report -> usdEnsureNodeGypBootstrap deps report treeLock emptyFloors {nfNode = nfNode t0Floors}))
                                           else Nothing,
                                       meImagePrerequisiteFailed = void . recordEnsure . Left,
                                       meDelayCommit = delayCommit,
@@ -940,10 +937,10 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                                 eEns <-
                                   if floorsIsEmpty t0Floors
                                     then recordEnsure (Right ()) >> pure (Right EnsureSkipped)
-                                    else withStepProgress pcfg 1 $ \step ->
+                                    else withApplyProgress pool pcfg 0 $ \_ -> withStepProgress pcfg {pcEnabled = False} 1 $ \step ->
                                       runProgressStep step "Ensuring materialize image" $ do
                                         preLock <- newTreeLock
-                                        withReadyStep pool Nothing UnlocksWork (usdEnsureImage deps preLock t0Floors) >>= \case
+                                        withReadyStep pool Nothing UnlocksWork (observeImage (pcEnabled pcfg) pool False (\report -> usdEnsureImage deps report preLock t0Floors)) >>= \case
                                           Left err -> do
                                             void (recordEnsure (Left err))
                                             pure (Left err)
@@ -960,7 +957,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                                       overlayRoot
                                       entries
                                       planResults'
-                                      prepare
+                                      (prepare pool)
                                       emptyMutate
                                   Left err ->
                                     applyOverlayFromPlan
@@ -970,7 +967,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                                       overlayRoot
                                       entries
                                       planResults'
-                                      prepare
+                                      (prepare pool)
                                       MutateEnsure
                                         { meFullPathKeys = t0FullKeys,
                                           meImageEnsure = \_ _ -> pure (Left err),

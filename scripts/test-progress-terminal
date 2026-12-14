@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Run after just build-release. No overlay, network or user tmux server."""
+import pathlib
+import subprocess
+import tempfile
+import time
+
+with tempfile.TemporaryDirectory() as work:
+    probe = str(pathlib.Path(work) / "probe")
+    subprocess.run(["cabal", "exec", "--builddir=dist/release", "--", "ghc",
+                    "-package", "mndz-overlay-manager", "-threaded", "-outputdir",
+                    work, "-o", probe, "scripts/ProgressProbe.hs"], check=True)
+
+    def tm(*args):
+        return subprocess.check_output(["tmux", "-S", work + "/socket", "-f",
+                                        "/dev/null", *args], text=True)
+
+    def capture(join=False):
+        return tm("capture-pane", "-t", "%0", "-pJ" if join else "-p", "-S", "-")
+
+    def settle(marker):
+        for _ in range(100):
+            if marker in capture(True):
+                time.sleep(.45)
+                return
+            time.sleep(.05)
+        raise AssertionError(capture())
+
+    def check_panel():
+        for output in [capture(), capture(True)]:
+            live = output.rsplit("Updating packages", 1)[-1]
+            assert "Updating packages" in output and "SENTINEL" in output, output
+            for state in ["RUNNING", "WAITING", "FAILED"]:
+                assert live.count(state) == (2 if state == "RUNNING" else 1), output
+            assert all(term in live for term in ["2/2 jobs | 0/1 pack", "4/6", "2/9"]), output
+            assert not any(sum(state in line for state in ["RUNNING", "WAITING", "FAILED"]) > 1
+                           for line in live.splitlines()), output
+
+    for args in [[], ["--no-progress"]]:
+        result = subprocess.run([probe, *args], input="\n"*4, capture_output=True,
+                                text=True, check=True)
+        assert "\x1b" not in result.stderr and "FINAL long diagnostic" in result.stderr
+
+    tm("new-session", "-d", "-x", "114", "-y", "24", "stty -echo; exec " + probe)
+    try:
+        settle("RUNNING")
+        check_panel()
+        tm("resize-window", "-x", "114", "-y", "4")
+        settle("Hidden")
+        tm("resize-window", "-x", "114", "-y", "24")
+        time.sleep(.6)
+        check_panel()
+        tm("split-window", "-hd", "sleep 60")
+        time.sleep(.5)
+        for _ in range(3):
+            tm("resize-pane", "-Z", "-t", "%0")
+            tm("resize-pane", "-Z", "-t", "%0")
+            tm("next-layout")
+            for w, h in [(68, 9), (100, 14), (114, 24)]:
+                tm("resize-window", "-x", str(w), "-y", str(h))
+                time.sleep(.05)
+        tm("resize-pane", "-Z", "-t", "%0")
+        time.sleep(.7)
+        check_panel()
+        tm("send-keys", "-t", "%0", "Enter")
+        settle("PROMPT")
+        tm("send-keys", "-t", "%0", "Enter")
+        settle("RUNNING")
+        check_panel()
+        tm("send-keys", "-t", "%0", "Enter")
+        settle("FINAL")
+        for output in [capture(), capture(True)]:
+            assert output.count("SENTINEL") == output.count("PROMPT") == 1, output
+            assert "Updating packages" not in output.split("PROMPT")[-1], output
+        assert "on a narrow display" in capture(True), capture(True)
+        tm("respawn-pane", "-k", "-t", "%0", "stty -echo; exec " + probe + " --no-progress")
+        settle("SENTINEL")
+        tm("send-keys", "-t", "%0", "Enter", "Enter", "Enter")
+        settle("FINAL")
+        disabled = capture(True).rsplit("SENTINEL", 1)[-1]
+        assert "FINAL" in disabled and "Updating packages" not in disabled, capture(True)
+    finally:
+        tm("kill-server")

@@ -31,7 +31,7 @@ Activity indicators SHALL be enabled only when standard error is a terminal and 
 
 ### Requirement: Multi-progress for concurrent package work
 
-With indicators enabled, concurrent outdated and update apply work SHALL show a labeled determinate package bar counting terminal jobs over all jobs. Each active row SHALL identify its category/package and current action with a spinner. Success removes the row. Skips and failures SHALL retain distinct non-spinning rows and reasons until clear, subject to viewport folding. Presentation SHALL preserve exit codes and apply failure policy.
+With indicators enabled, concurrent outdated and update apply work SHALL show a labeled determinate package bar counting terminal jobs over all jobs. Each executing package row SHALL identify its category/package and current action with a spinner. Success removes the row. Skips and failures SHALL retain distinct non-spinning rows and reasons until clear, subject to viewport folding. Presentation SHALL preserve exit codes and apply failure policy.
 
 #### Scenario: Success removes package row
 
@@ -58,18 +58,18 @@ With indicators enabled, concurrent outdated and update apply work SHALL show a 
 
 #### Scenario: Multi-step package row shows step progress
 
-- **WHEN** indicators are enabled and a package job reports a step total greater than one with a current step name
+- **WHEN** indicators are enabled and an executing package job reports a step total greater than one with a current step name
 - **THEN** that package’s row includes a spinner, the package key, a determinate step progress bar, a steps done/total counter, and the current step name
 
 #### Scenario: Single-step package row omits step bar
 
-- **WHEN** indicators are enabled and a package job has at most one step (or no multi-step total)
+- **WHEN** indicators are enabled and an executing package job has at most one step (or no multi-step total)
 - **THEN** that package’s row shows a spinner, the package key, and a phase or step name without a per-package step bar or steps done/total fraction
 
 #### Scenario: Top bar counts packages not inner steps
 
 - **WHEN** a multi-step package advances its inner step counter during multi-progress
-- **THEN** the top-level done/total counter does not increase solely due to that inner step advance; it increases only when a package job reaches a terminal state
+- **THEN** the top-level done/total counter does not increase solely due to that inner step advance. It increases only when a package job reaches a terminal state
 
 ### Requirement: In-place multi-line panel redraw
 
@@ -140,17 +140,19 @@ While a multi-progress or sequential step-bar panel is drawing, the terminal cur
 
 ### Requirement: Step telemetry for long package pipelines
 
-When indicators are enabled, long multi-step package pipelines (including Go tree-lane planning during `outdated` and multi-phase work during `update` phase 1) SHALL update the package row’s step total, step completion count, and current step name as work proceeds so the row reflects real progress rather than a single frozen phase label for the entire job.
+With indicators enabled, long package pipelines SHALL update the current step name, completed count and total as work proceeds. This includes Go tree-lane planning in `outdated` and multi-phase work in `update` phase 1. For each `DepsAndAssets` Go version, materialization SHALL show the ordered steps of the selected build or reuse path.
 
-For `DepsAndAssets` Go **materialize** work during `update` phase 1, when indicators are enabled the package row SHALL advance discrete steps for the chosen path rather than a single frozen `vendoring` or `publishing assets` label spanning multiple long subprocesses.
+#### Scenario: Planning and materialization share a step total
 
-Full path (new vendor tarball build and publish) SHALL advance through these step names in order (or equivalent short phrases containing the same intent): `cloning upstream`, `go mod download`, `compressing tarball`, `regenerating manifest`, `smoke testing`, `committing assets`, `pushing assets`, `uploading release asset`, `verifying published asset`. Host Go version gating MAY run under the `go mod download` step without a separate step. Hashing and sidecar writes MAY run under `committing assets`. Creating the GitHub release MAY run under `uploading release asset`.
+- **WHEN** planning finishes and apply probes for a release asset
+- **THEN** the total includes completed planning steps and the full-path upper bound for remaining materialization
+- **AND** the row may show `probing release asset` without advancing the completed count
+- **AND** selecting reuse for a version reduces the total to reflect the remaining work
 
-Reuse path (existing release vendor asset) SHALL advance through: `reusing release assets`, `verifying vendor asset`, `regenerating manifest`, `smoke testing`, and SHALL NOT claim `vendoring`, `publishing assets`, `cloning upstream`, `go mod download`, `compressing tarball`, `committing assets`, `pushing assets`, `uploading release asset`, or `verifying published asset` for that PV’s reuse work.
+#### Scenario: GitMvAndManifest reaches smoke testing
 
-`GitMvAndManifest` work SHALL show a `smoke testing` step after its Manifest and md5-cache regeneration.
-
-Before path selection, the package row MAY show a non-advancing status indicating release-asset probe (for example `probing release asset`) without counting as a completed materialize step. Per-package step totals SHALL account for planning steps already completed and for remaining materialize work using a full-path upper bound that is revised when a PV takes the reuse path so the step bar remains consistent.
+- **WHEN** `GitMvAndManifest` work finishes regenerating the Manifest and md5-cache
+- **THEN** the row shows a `smoke testing` step
 
 #### Scenario: Go outdated check advances steps during planning
 
@@ -161,6 +163,7 @@ Before path selection, the package row MAY show a non-advancing status indicatin
 
 - **WHEN** indicators are enabled and apply builds and publishes a new vendor tarball for a package PV
 - **THEN** the package row’s step progress advances through cloning, go mod download, compressing the tarball, regenerating the manifest, smoke testing, committing assets, pushing assets, uploading the release asset, and verifying the published asset (or equivalent short names with the same intent) rather than remaining on a single `vendoring` or `publishing assets` label for those phases
+- **AND** the row may include host Go version checks under `go mod download`, hashing and sidecar writes under `committing assets`, and GitHub release creation under `uploading release asset`
 
 #### Scenario: Reuse path advances through reuse sub-steps only
 
@@ -201,7 +204,7 @@ Activity indicators SHALL be rendered in-process as multi-line terminal progress
 
 ### Requirement: Reuse path progress status strings
 
-When indicators are enabled and a `DepsAndAssets` Go package PV is materialized via the **reuse** path (existing release vendor asset), the multi-progress package row SHALL use status or step names that reflect reuse and verification (phrases containing `reusing release assets` and `verifying vendor asset`, then Manifest regeneration) and SHALL NOT claim `vendoring` or `publishing assets` for that PV’s reuse work. When the same package uses the full vendor+publish path for a PV, the package row SHALL use the finer full-path step names defined under step telemetry for long package pipelines (clone, go mod download, compress, commit assets, push assets, upload release asset, regenerating manifest) rather than only coarse `vendoring` / `publishing assets` labels for the long work.
+With indicators enabled, each `DepsAndAssets` Go version that reuses a vendor asset SHALL show `reusing release assets` and `verifying vendor asset` in order, followed by Manifest regeneration. Its row SHALL NOT claim `vendoring`, `publishing assets` or any build-only step. Versions built and published by the same package SHALL show the full sequence defined in “Step telemetry for long package pipelines”.
 
 #### Scenario: Reuse statuses on progress row
 
@@ -215,7 +218,7 @@ When indicators are enabled and a `DepsAndAssets` Go package PV is materialized 
 
 ### Requirement: Update plan phase multi-progress
 
-When activity indicators are enabled, the `update` plan phase SHALL show a multi-progress panel for concurrent per-package planning (same presentation family as `outdated` package checks), with package rows for the selected set (or the packages being planned). Valid check-cache hits SHALL skip upstream plan or latest network sub-steps for that package but SHALL still complete the row (including local adequacy work) rather than omitting the package from the panel solely because of a cache hit. The plan panel SHALL clear when the plan phase finishes or fails hard at spine level. The plan phase SHALL NOT use only a sequential single-step bar as the sole presentation for per-package planning when indicators are enabled and more than zero packages are planned.
+With indicators enabled and at least one package to plan, `update` SHALL use a multi-progress panel like the one for `outdated`, with a row for every package being planned. Valid check-cache hits SHALL skip cached upstream planning or latest-version requests and still complete local adequacy checks in the row. The panel SHALL clear when planning finishes or the phase fails.
 
 #### Scenario: Plan panel for bare update
 
@@ -229,11 +232,12 @@ When activity indicators are enabled, the `update` plan phase SHALL show a multi
 
 ### Requirement: Reliable activity panel teardown
 
-When activity indicators are enabled, multi-progress and sequential step-bar hosts SHALL use an exception-safe mutual exclusion mechanism for all redraw, clear, pause, and resume critical sections that update the panel on standard error, so a throw during those sections cannot leave the panel lock permanently acquired.
+Multi-progress and sequential step-bar hosts SHALL serialize redraw, clear, pause and resume on stderr with one exception-safe lock per panel. Each host SHALL own its panel worker and stop it on every exit from the phase. Panel failure alone SHALL NOT turn a successful phase into a command failure.
 
-Panel lifetime SHALL be structured (parent-owned background work), not fire-and-forget work whose completion is signaled only by a one-shot empty completion signal that the panel may never fill. After the phase body finishes (successfully or by exception), the host SHALL request cooperative stop of the panel, wait briefly for the panel to exit, and if the panel has not exited SHALL cancel the panel work and reap it so that host teardown cannot block indefinitely on progress-internal synchronization.
+#### Scenario: Panel worker does not exit promptly
 
-Panel chrome is best-effort: if the panel fails or is cancelled after the phase body has completed successfully, the program SHALL still complete the phase teardown path (including clearing the owned panel band when possible and flushing deferred logs) and SHALL NOT treat panel failure alone as a command failure for that successful body.
+- **WHEN** the phase ends by success or exception and the worker does not exit within a brief grace period after a cooperative stop request
+- **THEN** the host cancels and reaps the worker without waiting indefinitely for a completion signal
 
 #### Scenario: Redraw failure does not hang the host
 
@@ -257,18 +261,20 @@ Panel chrome is best-effort: if the panel fails or is cancelled after the phase 
 
 ### Requirement: One update apply panel for overlay wait admission
 
-When activity indicators are enabled, `update` mutate SHALL use a **single** multi-progress panel for package apply (the existing apply phase label such as `Updating packages`), not a second apply panel per overlay wait-edge wave. Packages withheld on an overlay wait-edge provider SHALL appear in that panel in a **waiting** presentation (not in-flight mutate, not hard-fail, not soft-skip) until they are admitted or hard-fail without admit; the waiting row SHALL name the provider (for example waiting on `dev-lang/bun-bin`). Packages waiting on materialize image ensure SHALL likewise use waiting presentation in that panel until ensure succeeds or fails. Waiting SHALL NOT occupy a package job slot. When a withheld package is admitted, its row SHALL become an ordinary in-flight mutate row in the same panel. The top-level done/total count SHALL include withheld packages that will still need a terminal outcome in this apply panel so the panel is not treated as complete while consumers remain waiting. Independents and providers that are already admitted MAY run concurrently in that same panel under `--jobs`.
+With indicators enabled, `update` SHALL use one apply panel across all overlay admission waves. Its package total SHALL include withheld packages awaiting an outcome. A withheld row SHALL name its provider until admission or failure. Packages awaiting materialize image preparation SHALL show WAITING until it succeeds or fails. Waiting SHALL consume no job slot.
 
 #### Scenario: Ralph waits in the same panel as bun-bin
 
 - **WHEN** indicators are enabled, bun-bin needs work, and ralph-tui is withheld
 - **THEN** the apply multi-progress panel shows bun-bin as in-flight (or completed) and ralph-tui as waiting on `dev-lang/bun-bin`
 - **AND** there is not a second apply panel opened solely because ralph-tui was withheld
+- **AND** admitted providers and independent packages may run concurrently up to the `--jobs` limit
 
 #### Scenario: Waiting is not hard-fail presentation
 
 - **WHEN** ralph-tui is waiting on bun-bin
-- **THEN** the ralph-tui row does not use hard-fail presentation solely because it has not been admitted yet
+- **THEN** waiting alone counts as neither a skip nor a failure
+- **AND** after admission the row remains WAITING in the same panel until execution starts or the package fails
 
 #### Scenario: Full-path waits on ensure in the same panel
 
@@ -278,7 +284,12 @@ When activity indicators are enabled, `update` mutate SHALL use a **single** mul
 
 ### Requirement: Atom-closure overlay-write wait is visible
 
-When activity indicators are enabled and a package is waiting for an overlay-internal atom-closure provider before overlay mutation, as specified by `overlay-atom-closure`, the apply multi-progress row for that package SHALL use waiting presentation naming the provider. That wait SHALL NOT occupy a package job slot. The program SHALL NOT open a second apply panel solely for this wait. Ceiling wait-edge withhold presentation specified for `overlay-apply-waves` SHALL remain unchanged: a Cargo package waiting only on atom closure MAY already be in-flight for language materialize, then show waiting when blocked on overlay write.
+With indicators enabled, a package blocked on an `overlay-atom-closure` provider before overlay mutation SHALL show WAITING and name that provider in the existing apply panel. This wait SHALL consume no job slot. Ceiling waits under `overlay-apply-waves` SHALL retain their existing presentation.
+
+#### Scenario: Cargo materialization precedes an overlay write wait
+
+- **WHEN** a Cargo package depends on a provider only for atom closure
+- **THEN** its row may show language materialization running before it switches to WAITING at the blocked overlay write
 
 #### Scenario: hk waits on usage at overlay write
 
@@ -293,7 +304,7 @@ When activity indicators are enabled and a package is waiting for an overlay-int
 
 ### Requirement: bun-bin Manifest wait and post-ensure commit are visible
 
-When activity indicators are enabled and `update` will `docker build` a recipe that emerges overlay bun-bin, the program SHALL show bun-bin file work (`ebuild … manifest` / egencache) so that wait is not indistinguishable from a hung ensure. When bun-bin’s signed overlay commit is delayed until ensure finishes, the sequential commit progress (or bun-bin’s apply row) SHALL indicate that commit after the ensure attempt. Full-path packages waiting on ensure SHALL keep waiting presentation as already specified.
+With indicators enabled, when the image recipe emerges overlay bun-bin, `update` SHALL show bun-bin Manifest and egencache work before `docker build`. If the signed overlay commit is delayed, sequential commit progress or bun-bin’s apply row SHALL show it after the image preparation attempt. Full-path packages awaiting the image SHALL remain WAITING during preparation.
 
 #### Scenario: bun-bin manifest is a visible status
 
@@ -328,12 +339,12 @@ When activity indicators are enabled and `update` will `docker build` a recipe t
 
 ### Requirement: Materialize image ensure is visible in progress
 
-When activity indicators are enabled and `update` ensures the materialize image as specified by `ensure-materialize-image`, the program SHALL show that work so a long `docker build` is not indistinguishable from a hung apply panel. At the first ensure in the run (t0 full-path), a sequential step (or equivalent) SHALL indicate ensuring the materialize image. When consumers remain withheld until bun-bin’s signed commit after that ensure, their rows SHALL stay in waiting presentation naming the provider; the program SHALL NOT open a second apply panel solely for that admit. Full-path packages waiting on ensure SHALL use waiting presentation, not hard-fail, until ensure succeeds or fails.
+With activity indicators enabled, `update` SHALL show an animated materialize image row during preparation under `ensure-materialize-image`, including the first sequential or concurrent ensure. Full-path consumers SHALL wait until ensure succeeds or fails. Consumers withheld until bun-bin's signed commit SHALL remain waiting on that provider in the same apply panel. The program SHALL NOT open another apply panel solely for that admission.
 
 #### Scenario: t0 ensure has a step
 
 - **WHEN** indicators are enabled and `update` must `docker build` the materialize image before admitted full-path work
-- **THEN** a sequential step (or equivalent) indicates ensuring the materialize image
+- **THEN** an animated materialize image row shows the preparation action and applicable completed steps
 
 #### Scenario: Ralph stays waiting through ensure until bun-bin commit
 
@@ -343,8 +354,8 @@ When activity indicators are enabled and `update` ensures the materialize image 
 
 #### Scenario: Re-entry ensure uses waiting row status
 
-- **WHEN** indicators are enabled, ralph-tui is waiting after bun-bin file work, and t0 ensure runs for hypo bun floors
-- **THEN** the ralph-tui row in the same apply panel remains waiting on `dev-lang/bun-bin` (or indicates ensuring the image)
+- **WHEN** indicators are enabled and re-entry after provider settlement triggers image preparation for newly admitted consumers
+- **THEN** those consumers wait on preparation while any consumer still withheld on a provider continues to name that provider
 - **AND** a second apply panel is not opened solely for ensure
 
 ### Requirement: Gate waits are visible
@@ -395,7 +406,7 @@ With indicators enabled, standalone smoke SHALL show a phase bar over planned it
 
 ### Requirement: Phase and outcome summary
 
-Aggregate headers SHALL show the phase and finished/total. From the first skip or failure until clear, a second line SHALL give the success, skip and failure counts. Before that outcome occurs the header SHALL occupy only one line when width permits.
+Aggregate headers SHALL show the phase and finished/total. From the first skip or failure until clear, a second line SHALL give the success, skip and failure counts. During update apply, append utilization to the outcome line or, before the first skip or failure, to the phase line when space permits. Before that outcome occurs the header SHALL occupy only one line when width permits.
 
 #### Scenario: Mixed results
 
@@ -404,7 +415,7 @@ Aggregate headers SHALL show the phase and finished/total. From the first skip o
 
 ### Requirement: Readable state and action rows
 
-Rows SHALL be grouped in RUNNING, WAITING, FAILED, SKIPPED order and alphabetized by package within each group. Each visible row SHALL show its state word, package or smoke item, action or reason, then its compact step bar and fraction when applicable. Running rows SHALL retain the spinner.
+During normal operation rows SHALL be grouped in RUNNING, WAITING, FAILED, SKIPPED order and alphabetized by package within each group. Each visible row SHALL show its state word, package, image or smoke item, action or reason, then its compact step bar and fraction when applicable. Running rows SHALL retain the spinner. A shared image row SHALL lead its state group. Elapsed time, when shown, follows the action and any step fraction.
 
 #### Scenario: Color disabled during a dependency wait
 
@@ -557,3 +568,95 @@ A stop notice is the line printed for each Ctrl-C, SIGTERM or hangup during `upd
 - **WHEN** the operator presses Ctrl-C while the `update` apply panel is drawing
 - **THEN** the stop notice appears on standard error before the panel clears
 - **AND** the errors naming the held entries appear after the panel clears
+
+### Requirement: Inline recovery through repeated layout changes
+
+Multi-progress and sequential panels SHALL recover a single coherent live frame after repeated width and height changes, including changes between draws. Recovery SHALL preserve preceding output, prompts and scrollback. If prior content has become inaccessible or cannot safely be identified as panel output, the renderer SHALL leave it intact and resume within a safely owned area.
+
+#### Scenario: Ambiguous wrapping
+- **WHEN** removing a previous header after a width change could erase preceding output on a terminal that clips lines
+- **THEN** the panel preserves preceding output even if a whole old header remains visible outside the safely owned area
+
+#### Scenario: Cycle layouts under load
+- **WHEN** a long diagnostic wraps during splits, zoom, restoration and repeated changes ending at the starting size, with some draws delayed
+- **THEN** the settled live panel has one header, distinct rows and no obsolete continuations in the owned area
+- **AND** individual rows remain distinct when copied as logical lines
+
+#### Scenario: Height collapses and grows
+- **WHEN** four panel rows below earlier output shrink to two, redraw and expand again
+- **THEN** the panel removes safely identifiable obsolete rows and preserves earlier output without clearing terminal history
+- **AND** it retains detailed diagnostics whenever they fit and accounts for folded rows by state
+
+#### Scenario: Last row wraps during pause or exit
+- **WHEN** a resize wraps the last row before a prompt, cancellation or normal cleanup
+- **THEN** the cursor is restored and subsequent output remains readable without overwriting the prompt or preceding output
+- **AND** resuming draws a fresh panel below intervening output
+
+### Requirement: Update execution state and utilization
+
+With indicators enabled, update apply SHALL show used and available total capacity as used/total jobs and used/total pack when space permits. During normal operation each executing operation SHALL count once and appear as RUNNING subject to folding. Stop and hold states SHALL take precedence over grant and image activity. Waiting SHALL consume neither grant. The header and rows SHALL describe the same instant, including work hidden by folding. Package totals SHALL count only package outcomes.
+
+#### Scenario: Full jobs capacity with an idle packer
+- **WHEN** two smoke steps hold both slots, ten packages await compression and three await execution
+- **THEN** the summary includes `2/2 jobs | 0/1 pack` at sufficient width
+- **AND** only the two smoke steps show RUNNING and the other thirteen show WAITING with their respective reasons
+
+#### Scenario: Compression granted
+- **WHEN** a package acquires the exclusive packer and one of two free job slots
+- **THEN** that package shows RUNNING with its actual pack action and the counts show `1/2 jobs | 1/1 pack`
+
+#### Scenario: Shared preparation after provider settlement
+- **WHEN** one execution slot prepares a batch of released consumers
+- **THEN** the panel shows one RUNNING preparation row naming the provider while the consumers remain WAITING
+- **AND** image preparation within that slot temporarily replaces the batch row without adding a job or changing package counts
+
+#### Scenario: Changing prerequisites
+- **WHEN** disk, dependency, repository lock, image or gate waits give way to a queue for execution
+- **THEN** the row replaces the resolved reason with the remaining blocker or execution wait, preserving applicable version context
+- **AND** the spinner returns only on execution and a push inheriting a grant never counts twice
+
+### Requirement: Suspended and successive operations
+
+Waiting rows SHALL omit spinners, bars and fractions. Resuming the same operation SHALL restore its completed count and applicable total. Starting a distinct operation SHALL clear the previous operation's fraction. A row SHALL display only counters that describe its current work.
+
+#### Scenario: Resume a paused pack
+- **WHEN** a package at 2/9 waits for compression and later starts packing
+- **THEN** its waiting row hides the bar and the executing row resumes at 2/9 until another step completes
+
+#### Scenario: Prune follows publication
+- **WHEN** a 9/9 materialization is followed by package-wide prune admission and smoke checks of retained versions
+- **THEN** the wait identifies prune and omits the old fraction and version
+- **AND** each version-specific check identifies the retained version and shows no stale materialization fraction
+
+### Requirement: Elapsed time for update operations
+
+With indicators enabled, executing and waiting update apply rows and materialize image actions SHALL show monotonic elapsed time in hours, minutes and seconds from 30 seconds onward when space permits. A change of action or wait reason SHALL restart the timer. Resizing, redrawing and detail updates within a single build SHALL preserve elapsed time.
+
+#### Scenario: Long wait in a narrow panel
+- **WHEN** a wait reaches 30 seconds, the panel narrows, then widens after a minute
+- **THEN** the row first shows `00:00:30`, drops elapsed time before sacrificing action or bar space and restores the current duration on growth
+- **AND** the subsequent execution begins without the previous duration
+
+### Requirement: Materialize preparation stages and live build detail
+
+With indicators enabled, update SHALL show materialize image preparation as an animated RUNNING row with the current action and completed steps for the applicable path. The image SHALL count once against execution capacity and never as a package. Available Docker activity SHALL refine the build description without advancing the preparation count. Missing detail SHALL leave a useful animated build status.
+
+#### Scenario: Full build while all consumers wait
+- **WHEN** inspection, base check, toolchain resolution and preparation have finished and Docker is building the image
+- **THEN** the image row shows 4/6 and identifies a current build operation when available, even when all consumer rows say WAITING
+- **AND** cached or concurrent Docker operations do not advance the fraction until the build succeeds, followed by recording the image
+
+#### Scenario: Sequential, reuse and bootstrap paths
+- **WHEN** update prepares an image before apply, reuses a compatible image, inspects an override or prepares a node-gyp bootstrap image
+- **THEN** the row identifies the applicable image and revises totals to exclude unnecessary work without double-counting a bootstrap grant
+- **AND** empty requirements produce no fictitious build
+
+#### Scenario: Provider settlement and completion
+- **WHEN** a clean provider failure permits preparation from HEAD or a dirty provider failure prevents preparation
+- **THEN** only actual preparation shows RUNNING and independent work remains visible
+- **AND** success, failure or cancellation removes the image activity and leaves consumers with their actual remaining waits, work or outcomes
+
+#### Scenario: Unavailable or malformed progress
+- **WHEN** Docker supplies no usable detail or progress reporting fails
+- **THEN** the same build continues without a progress-driven retry and retains its exit status, diagnostics and cancellation behavior
+- **AND** raw build events never appear in the panel or bypass disabled indicators

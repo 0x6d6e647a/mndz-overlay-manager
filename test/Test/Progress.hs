@@ -4,7 +4,11 @@
 module Test.Progress (unitTests, integrationTests) where
 
 import CLI.Jobs
-  ( mapConcurrentlyN,
+  ( GrantState (..),
+    ReadySnapshot (..),
+    SharedWork (..),
+    WaitReason (..),
+    mapConcurrentlyN,
     newWorkBudget,
     withWorkSlot,
     workBudgetCapacity,
@@ -34,6 +38,7 @@ import CLI.Progress
     pauseActivePanel,
     planDraw,
     renderMulti,
+    renderTimedMulti,
     resumeActivePanel,
     runProgressStep,
     withMultiProgressIO,
@@ -48,7 +53,7 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (mapConcurrently, race, wait, withAsync)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryTakeMVar)
 import Control.Exception (IOException, SomeException, finally, throwIO, try)
-import Control.Monad (forever, unless, void, when)
+import Control.Monad (forever, replicateM_, unless, void, when)
 import Data.Aeson (eitherDecodeStrict')
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString qualified as BS
@@ -298,8 +303,12 @@ unitTests =
     [ testCase "Multi Progress State" testMultiProgressState,
       testCase "Header after Ctrl-C" testStopHeader,
       testCase "Rows change after Ctrl-C" testStopRows,
+      testCase "Stopping takes precedence over suspended and shared grants" testStopGrants,
       testCase "Container removal is slow: the panel shows the step" testSlowRemovalPanel,
       testCase "Multi Progress Skip Vs Fail" testMultiProgressSkipVsFail,
+      testCase "Resize multi" (testResize runMulti),
+      testCase "Resize step" (testResize runStep),
+      testCase "Apply clocks, suspension and distinct operations" testApplyTimers,
       testCase "Plan Draw" testPlanDraw,
       testCase "Frame bytes are synchronized, hide the cursor, and keep the layout" testFrameBytes,
       testCase "Clear bytes show the cursor even for an empty band" testClearBytes,
@@ -870,18 +879,19 @@ testFrameBytes = do
         let bytes = frameBytes (planDraw prev frame)
         assertEq (label <> " frame is sync-wrapped with hide first and the prior layout inside") (syncBeginSeq <> hideSeq <> body <> syncEndSeq) bytes
         assertTrue (label <> " frame never shows the cursor") (not (showSeq `isInfixOf` bytes))
-  check "first" 0 "top\nrow1\nrow2" "\rtop\ESC[K\r\nrow1\ESC[K\r\nrow2\ESC[K\r"
-  check "grow" 2 "a\nb\nc\nd" "\r\ESC[1Aa\ESC[K\r\nb\ESC[K\r\nc\ESC[K\r\nd\ESC[K\r"
-  check "same" 3 "x\ny\nz" "\r\ESC[2Ax\ESC[K\r\ny\ESC[K\r\nz\ESC[K\r"
-  check "shrink" 5 "top\nrow" "\r\ESC[4Atop\ESC[K\r\nrow\ESC[K\r\n\ESC[K\r\n\ESC[K\r\n\ESC[K\r\ESC[3A"
+  check "first" 0 "top\nrow1\nrow2" "\r\ESC[2Ktop\r\n\ESC[2Krow1\r\n\ESC[2Krow2"
+  check "grow" 2 "a\nb\nc\nd" "\r\ESC[1A\ESC[2Ka\r\n\ESC[2Kb\r\n\ESC[2Kc\r\n\ESC[2Kd"
+  check "same" 3 "x\ny\nz" "\r\ESC[2A\ESC[2Kx\r\n\ESC[2Ky\r\n\ESC[2Kz"
+  check "shrink" 5 "top\nrow" ("\r" <> concat (replicate 3 "\ESC[2K\ESC[1A") <> "\ESC[1A\ESC[2Ktop\r\n\ESC[2Krow")
+  check "margin" 1 "界é" "\r\ESC[2K界é"
 
 testClearBytes :: IO ()
 testClearBytes = do
   assertEq
     "clear wraps the band in sync markers and ends with show"
-    (syncBeginSeq <> "\r\ESC[2A\ESC[K\r\n\ESC[K\r\n\ESC[K\r\ESC[2A" <> syncEndSeq <> showSeq)
+    (syncBeginSeq <> "\r\ESC[2A\ESC[2K\r\n\ESC[2K\r\n\ESC[2K\r\ESC[2A" <> syncEndSeq <> showSeq)
     (clearBytes 3)
-  assertEq "clear of one row" (syncBeginSeq <> "\r\ESC[K\r" <> syncEndSeq <> showSeq) (clearBytes 1)
+  assertEq "clear of one row" (syncBeginSeq <> "\r\ESC[2K\r" <> syncEndSeq <> showSeq) (clearBytes 1)
   assertEq "clear of an empty band still shows the cursor" showSeq (clearBytes 0)
 
 -- | Write through a handle opened unbuffered and return the file's bytes.
@@ -916,6 +926,41 @@ runMulti io cfg body = withMultiProgressIO io cfg "Checking" 1 (const body)
 
 runStep :: PanelIO -> ProgressConfig -> IO a -> IO a
 runStep io cfg body = withStepProgressIO io cfg 1 (const body)
+
+testResize :: (PanelIO -> ProgressConfig -> IO Int -> IO Int) -> IO ()
+testResize run = do
+  cfg <- mkEnabledProgressConfig
+  let size n = Just (TerminalSize n 6)
+  dims <- newIORef (size 4)
+  drawn <- newEmptyMVar
+  advance <- newEmptyMVar
+  let io =
+        defaultPanelIO
+          { pioTerminalSize = readIORef dims,
+            pioDrawFrame = \_ previous frame -> do
+              putMVar drawn (previous, length (lines frame))
+              pure (length (lines frame)),
+            pioClearLines = \_ _ -> pure (),
+            pioDelay = \_ -> takeMVar advance
+          }
+      next dimensions = writeIORef dims dimensions >> putMVar advance () >> takeMVar drawn
+  void $ assertFinishesWithin "resize" $ run io cfg $ do
+    (initial, height) <- takeMVar drawn
+    assertEq "fresh anchor" 0 initial
+    (short, _) <- next (size 1)
+    assertEq "single row" 1 short
+    (grown, _) <- next (size 8)
+    assertEq "recover hidden prefix" height grown
+    writeIORef dims (size 1)
+    (same, count) <- next (size 8)
+    assertTrue "same-size burst repaints" (same > 0)
+    (unknown, _) <- next Nothing
+    assertEq "unknown dimensions use hard lines" count unknown
+    pauseActivePanel cfg
+    resumeActivePanel cfg
+    (fresh, _) <- next (size 4)
+    assertEq "resume below prompt" 0 fresh
+    pure 0
 
 -- | The worker's own cleanup fails (non-empty band), so only the host's
 -- restore can show the cursor; it records a zero-height clear.
@@ -1413,6 +1458,24 @@ testStopHeader = do
   waiting <- frame
   assertTrue "waiting-on line in the header" (any (isInfixOf "removing smoke container c for 12s") (take 3 waiting))
 
+testStopGrants :: IO ()
+testStopGrants = do
+  ref <- newIORef (MultiState "Updating packages" 1 0 Map.empty Map.empty Nothing Nothing)
+  let mh = multiHandle ref
+      key = "dev-util/probe" :: T.Text
+      snapshot = ReadySnapshot 2 1 0 (Map.singleton key AwaitPack) [(ImageStage False 4 6 "building image" (Just "installing packages"), Executing)]
+      draw state = snd (renderTimedMulti 0 Map.empty ColorOff (Just (TerminalSize 12 120)) 0 id (Just snapshot) state)
+  mhStart mh key
+  mhWait mh key "waiting for pack"
+  mhStopRows mh
+  mhStopping mh (Just (stoppingHeader 1))
+  stopped <- draw <$> readIORef ref
+  assertEq "both started operations stop" 2 (length (filter (isInfixOf "STOPPING") (lines stopped)))
+  assertTrue "stale grants cannot animate or relabel stopped work" (not (any (`isInfixOf` stopped) ["RUNNING", "WAITING", "installing packages", "4/6"]))
+  mhHolding mh key
+  holding <- draw <$> readIORef ref
+  assertTrue "hold survives queue snapshot" ("HOLDING" `isInfixOf` holding)
+
 testStopRows :: IO ()
 testStopRows = do
   stateRef <- newIORef (MultiState "Updating packages" 2 0 Map.empty Map.empty Nothing Nothing)
@@ -1464,6 +1527,69 @@ testSlowRemovalPanel = do
     assertTrue
       ("the removal and its age: " <> show late)
       (any (isInfixOf "Waiting on removing smoke container mndz-smoke-r1-hk for 12s.") late)
+
+testApplyTimers :: IO ()
+testApplyTimers = do
+  let key = "dev/consumer" :: T.Text
+      state = MultiState "Updating packages" 1 0 Map.empty Map.empty Nothing Nothing
+      snapshot grant = ReadySnapshot 2 1 (if grant == Packing then 1 else 0) (Map.singleton key grant) []
+      frame now old width view = renderTimedMulti now old ColorOff (Just (TerminalSize 12 width)) 0 id (Just view)
+      second = 1000000000
+  ref <- newIORef state
+  let mh = multiHandle ref
+      unit = atVersion (Just "1") mh
+  mhStart mh key
+  mhSteps mh key 9
+  replicateM_ 2 (mhComplete mh key "prepare")
+  mhStatus unit key "compressing tarball"
+  active <- readIORef ref
+  let draw now old width grant = frame now old width (snapshot grant) active
+      (initial, waiting) = draw 0 Map.empty 120 AwaitPack
+      (_, early) = draw (30 * second - 1) initial 120 AwaitPack
+      (later, atLimit) = draw (30 * second) initial 120 AwaitPack
+      (narrow, small) = draw (60 * second) later 40 AwaitPack
+      (_, restored) = draw (360001 * second) narrow 120 AwaitPack
+      (running, resumed) = draw (360002 * second) narrow 120 Packing
+      (_, changed) = draw (360003 * second) narrow 120 AwaitExecution
+  assertTrue "waiting keeps version without a spinner or fraction" ("dev/consumer-1" `isInfixOf` waiting && not ("2/9" `isInfixOf` waiting))
+  assertTrue "strict timer threshold" (not ("00:00:" `isInfixOf` early) && "00:00:30" `isInfixOf` atLimit)
+  assertTrue "remove duration first and restore unbounded hours" (not ("00:01:00" `isInfixOf` small) && "100:00:01" `isInfixOf` restored)
+  assertTrue "reason change resets" (not ("100:" `isInfixOf` changed))
+  assertTrue "packing resumes" ("1/2 jobs | 1/1 pack" `isInfixOf` resumed && "2/9" `isInfixOf` resumed && not ("100:" `isInfixOf` resumed))
+  mhStatus unit key "compressing tarball"
+  repeated <- readIORef ref
+  let (_, same) = frame (360032 * second) running 120 (snapshot Packing) repeated
+  assertTrue "repeated status preserves time" ("2/9 00:00:30" `isInfixOf` same)
+  mhWait mh key "waiting on dev/provider"
+  mhStart mh key
+  mhSteps mh key 5
+  saved <- readIORef ref
+  assertEq "provider suspension and dynamic reuse total" (Just (JobActive (ActiveJob 5 2 "compressing tarball"))) (Map.lookup key (msJobs saved))
+  assertEq "version restored" (Just "1") (Map.lookup key (msVersions saved))
+  mhSteps mh key 9
+  replicateM_ 7 (mhComplete mh key "publish")
+  completed <- readIORef ref
+  assertTrue "materialization completed" ("9/9" `isInfixOf` renderMulti ColorOff Nothing 0 id completed)
+  mhSteps mh key 0
+  mhStatus mh key "smoke testing"
+  prune <- readIORef ref
+  let (_, gate) = frame 0 Map.empty 120 (snapshot (Released PruneGate)) prune
+  assertTrue "package prune drops completed work" ("waiting for prune gate" `isInfixOf` gate && not ("9/9" `isInfixOf` gate || "consumer-1" `isInfixOf` gate))
+  mhStatus mh key "waiting at gate for dev/provider"
+  blocked <- readIORef ref
+  let (_, dependency) = frame 0 Map.empty 120 (snapshot (Released PruneGate)) blocked
+      (_, queuedPrune) = frame 0 Map.empty 120 (snapshot AwaitPrune) blocked
+  assertTrue "prune names dependency" ("dev/provider" `isInfixOf` dependency)
+  assertTrue "prune queue drops dependency" ("execution slot for prune" `isInfixOf` queuedPrune && not ("dev/provider" `isInfixOf` queuedPrune))
+  mhStatusAt mh key (Just "2") "native smoke testing"
+  checked <- readIORef ref
+  let (_, retained) = frame 0 Map.empty 120 (snapshot Executing) checked
+  assertTrue "retained version only" ("consumer-2" `isInfixOf` retained && not ("9/9" `isInfixOf` retained))
+  let image info = ReadySnapshot 2 1 0 Map.empty [(ImageStage False 4 6 "building image" info, Executing)]
+      consumer = state {msJobs = Map.singleton key (JobWaiting "waiting on materialize image")}
+      (before, _) = frame 0 Map.empty 120 (image Nothing) consumer
+      (_, built) = frame (60 * second) before 120 (image (Just "installing packages")) consumer
+  assertTrue "live image detail preserves step count and action time" (all (`isInfixOf` built) ["RUNNING", "WAITING", "building image: installing packages", "4/6 00:01:00", "0/1 [", "1/2 jobs"])
 
 testVersionLabels :: IO ()
 testVersionLabels = do

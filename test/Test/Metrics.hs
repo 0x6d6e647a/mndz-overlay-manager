@@ -39,9 +39,10 @@ import CLI.Progress
 import Colog (LogAction (..), Message, Msg (..), logWarning, usingLoggerT)
 import Config.Types (CheckCacheTtl (..), CountSettings (..), noCountSettings)
 import Control.Concurrent (forkIO, threadDelay, throwTo)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar)
+import Control.Concurrent.Async (cancel, withAsync)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)
 import Control.Exception (AsyncException (..), IOException, SomeException, fromException, throwIO, try)
-import Control.Monad (forM_, join, void, when)
+import Control.Monad (forM_, join, unless, void, when)
 import Data.Aeson (Value (..), decodeStrict, object, toJSON, (.=))
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KM
@@ -157,6 +158,7 @@ import System.FilePath ((</>))
 import System.IO (IOMode (WriteMode), openBinaryFile)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (readProcessWithExitCode)
+import System.Timeout (timeout)
 import Test.Assert (assertEq, assertTrue)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
@@ -182,6 +184,7 @@ import Update.Process
     ProcessRequest (..),
     ProcessResult (..),
     Teardown (..),
+    observeStderr,
     plainTeardown,
     productionCommandRunner,
   )
@@ -266,6 +269,7 @@ unitTests =
           testCase "completed request leaves its background processes alone" testTimedNoReapOnSuccess,
           testCase "missing tool under TimedInteractive raises as without metrics" testTimedInteractiveMissingTool,
           testCase "argv token is redacted in proc span" testTimedRedaction,
+          testCase "Live observed process drains and cancels" testObservedProcess,
           testCase "real GNU time keeps stderr and exit 2" testTimedRealBinary,
           testCase "git ops record measured proc spans" testGitProcSpans,
           testCase "git argv token is redacted in proc span" testGitArgvRedaction,
@@ -1278,6 +1282,8 @@ testTimedMarker = do
       assertTrue "marker names the time file" (maybe False (".json" `isSuffixOf`) (lookup requestMarkerVar env1))
     other -> assertFailure ("unexpected inner requests: " <> show other)
   (_, reqsInherit, _, _) <- runTimed validTime (execReq "sh" [])
+  let markers requests = [value | ProcessRequest {prEnv = Just env} <- requests, Just value <- [lookup requestMarkerVar env]]
+  assertTrue "cancellation markers distinguish identical spans across runs" (markers reqs /= markers reqsInherit)
   case reqsInherit of
     [ProcessRequest {prEnv = Just env1}] -> do
       assertTrue "inherited env carried over" (any ((== "PATH") . fst) env1)
@@ -1318,6 +1324,42 @@ testTimedRedaction = do
         && case field "attrs" e of
           Just (Object a) -> not (KM.member "env" a)
           _ -> True
+
+testObservedProcess :: IO ()
+testObservedProcess = do
+  let req = execReq "sh" ["-c", "head -c 524288 /dev/zero >&2; head -c 524288 /dev/zero; printf 'failure' >&2; exit 17", "github_pat_SECRET"]
+      run m observer = do
+        mAddSecret m "github_pat_SECRET"
+        result <- timeout 5000000 (observeStderr observer (timedRunner m productionCommandRunner) req)
+        case result of
+          Nothing -> assertFailure "observer stalled a pipe"
+          Just res -> do
+            assertEq "exit preserved" (ExitFailure 17) (prExitCode res)
+            assertEq "stdout drained" 524288 (length (prStdout res))
+            assertTrue "diagnostic retained" ("failure" `isSuffixOf` prStderr res)
+      slow _ = threadDelay 10000000
+      failed _ = throwIO (userError "bad observer")
+  run noopMetrics slow
+  run noopMetrics failed
+  (_, events) <- withRecorded $ \m -> run m failed
+  (sid, attrs) <- procSpan events
+  let end = spanEndAttrs events sid
+  assertEq "exact stdout bytes" (Just (Number 524288)) (KM.lookup "stdout_bytes" end)
+  assertEq "exact stderr bytes" (Just (Number 524295)) (KM.lookup "stderr_bytes" end)
+  assertTrue "observed argv is redacted" (not ("github_pat_SECRET" `T.isInfixOf` T.pack (show attrs)))
+  assertTrue "time retained" (KM.member "time" end)
+  let interrupted m = do
+        ready <- newEmptyMVar
+        let observe bytes = unless (BS.null bytes) (void (tryPutMVar ready ()))
+            child = execReq "sh" ["-c", "sleep 7381 & echo ready >&2; wait"]
+        ended <- timeout 5000000 $ withAsync (observeStderr observe (timedRunner m productionCommandRunner) child) $ \worker -> do
+          takeMVar ready
+          cancel worker
+        assertEq "observer saw live stderr and child was cancelled" (Just ()) ended
+        (code, _, _) <- readProcessWithExitCode "pgrep" ["-f", "^sleep 7381$"] ""
+        assertEq "no observed child left" (ExitFailure 1) code
+  interrupted noopMetrics
+  void (withRecorded interrupted)
 
 testTimedRealBinary :: IO ()
 testTimedRealBinary = do

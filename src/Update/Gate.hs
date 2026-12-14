@@ -101,7 +101,7 @@ data GateHandle = GateHandle
     -- skipped); units waiting on it may gate.
     ghTerminal :: PackageKey -> IO (),
     -- | Release and re-acquire the caller's package job slot.
-    ghWireSlots :: IO () -> IO () -> IO (),
+    ghWireSlots :: (GateIdentity -> IO ()) -> IO () -> IO (),
     ghWireDiskWait :: (PackageKey -> Set PackageKey -> IO ()) -> IO ()
   }
 
@@ -148,11 +148,11 @@ data SchedulerState = SchedulerState
 newGateScheduler :: GateConfig -> IO GateHandle
 newGateScheduler cfg = do
   st <- SchedulerState <$> newTVarIO Set.empty <*> newTVarIO Map.empty <*> newTVarIO Map.empty
-  release <- newIORef (pure ())
+  release <- newIORef (const (pure ()))
   acquire <- newIORef (pure ())
   diskWait <- newIORef (\_ _ -> pure ())
   let gate req = do
-        readiness <- bracket_ (join' release) (gcAroundWait cfg (grKey req) WaitExecution (join' acquire)) $ do
+        readiness <- bracket_ (readIORef release >>= ($ grIdentity req)) (gcAroundWait cfg (grKey req) WaitExecution (join' acquire)) $ do
           notify <- readIORef diskWait
           let waitAndRefresh current = do
                 gcDependencies cfg current >>= \case
@@ -176,6 +176,7 @@ newGateScheduler cfg = do
           waitAndRefresh req >>= \case
             Left failure -> pure (Left failure)
             Right prepared -> do
+              grStatus req Nothing "checking prerequisites"
               ready <- gcReady cfg
               grStatus req Nothing "waiting for an execution slot"
               pure $ case ready of

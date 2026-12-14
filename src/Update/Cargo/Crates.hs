@@ -54,7 +54,7 @@ module Update.Cargo.Crates
   )
 where
 
-import CLI.Jobs (PackSlot)
+import CLI.Jobs (PackSlot, cratesSlot)
 import Control.Exception (IOException, try)
 import Data.List (intercalate)
 import Data.Maybe (catMaybes, fromMaybe)
@@ -1005,7 +1005,7 @@ createArchiveAtomic :: Int -> PackSlot -> CommandRunner -> FilePath -> FilePath 
 createArchiveAtomic threads slot run stageDir =
   packTarXzAtomic
     run
-    slot
+    (cratesSlot slot)
     threads
     "cargo crates pack failed"
     Nothing

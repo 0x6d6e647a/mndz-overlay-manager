@@ -278,7 +278,7 @@ testSlotReleased = do
         assertEq "gate occupies the only slot" Nothing acquired
         pure passed
   h <- newGateScheduler (baseCfg [hkKey] (const []) run)
-  ghWireSlots h (signalQSem sem) (waitQSem sem)
+  ghWireSlots h (const (signalQSem sem)) (waitQSem sem)
   waitQSem sem
   assertEq "gate passes" passed =<< ghGate h (req hkKey)
   signalQSem sem
@@ -446,7 +446,7 @@ testGatePackExclusion = do
         assertEq "compression finished before the gate" (Just ()) stillPacking
         pure passed
   h <- newGateScheduler (baseCfg [] (const []) run)
-  ghWireSlots h (releaseReadyStep pool) (resumeCleanupStep pool)
+  ghWireSlots h (const (releaseReadyStep pool)) (resumeCleanupStep pool)
   let exec :: PackageKey -> IO a -> IO a
       exec key = withReadyStep pool (Just key) OrdinaryStep
   result <- timeout 5000000 $

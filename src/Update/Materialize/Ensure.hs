@@ -30,6 +30,7 @@ module Update.Materialize.Ensure
     readOverlayQlotFloor,
     readOverlayNodeGypFloor,
     ensureMaterializeImage,
+    newBuildObserver,
     ensureNodeGypBootstrap,
     ensureToolsImage,
     prunePreviousMaterializeImage,
@@ -40,6 +41,7 @@ module Update.Materialize.Ensure
   )
 where
 
+import CLI.Jobs (ImageReporter)
 import Control.Applicative ((<|>))
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
 import Control.Exception
@@ -52,6 +54,7 @@ import Control.Exception
   )
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
+import Data.Foldable (for_)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -66,6 +69,7 @@ import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.Posix.Unistd (SystemID (..), getSystemID)
 import Update.DiskSpace (DiskSpaceProbe)
+import Update.Materialize.BuildProgress (buildImage, newBuildObserver)
 import Update.Materialize.Floors
   ( NeededFloors,
     capOverlayAtoms,
@@ -99,7 +103,6 @@ import Update.Materialize.ImageOps
     baseMoved,
     buildBase,
     checkBaseFreshness,
-    docker,
     dockerIgnore,
     inspectImageId,
   )
@@ -171,6 +174,7 @@ ensuringMaterializeImageStatus = "ensuring materialize image"
 -- | Injectable production/test configuration for ensure.
 data EnsureConfig = EnsureConfig
   { ecRun :: CommandRunner,
+    ecProgress :: Maybe ImageReporter,
     ecProbe :: DiskSpaceProbe,
     ecOverlayRoot :: FilePath,
     ecSidecarDir :: FilePath,
@@ -194,6 +198,9 @@ data EnsureConfig = EnsureConfig
     -- Portage tools image).
     ecBuildLock :: MVar ()
   }
+
+progress :: EnsureConfig -> Int -> Int -> Text -> IO ()
+progress cfg done total action = for_ (ecProgress cfg) $ \report -> report done total action Nothing
 
 overrideUnusableMessage :: String -> Text
 overrideUnusableMessage image =
@@ -310,7 +317,7 @@ ensureMaterializeImage lock cfg needed
   | otherwise =
       ensureNeverRaises $
         case ecOverrideTag cfg of
-          Just tag -> inspectOnly cfg tag needed
+          Just tag -> inspectOnly cfg tag needed >>= finishInspection cfg
           Nothing -> ensureDefault lock cfg needed
 
 -- | Report a synchronous exception raised while ensuring (for example
@@ -331,8 +338,9 @@ ensureNodeGypBootstrap :: TreeLock -> EnsureConfig -> NeededFloors -> IO (Either
 ensureNodeGypBootstrap lock cfg needed =
   ensureNeverRaises $
     case ecOverrideTag cfg of
-      Just tag -> fmap (fmap (const tag)) (inspectOnly cfg tag needed)
+      Just tag -> fmap (fmap (const tag)) (inspectOnly cfg tag needed >>= finishInspection cfg)
       Nothing -> do
+        progress cfg 0 6 "inspecting image"
         current <- inspectImageId (ecRun cfg) defaultMaterializeImage
         side <- readSidecar (ecSidecarDir cfg)
         case (current, side) of
@@ -340,12 +348,17 @@ ensureNodeGypBootstrap lock cfg needed =
             | T.unpack (isId recorded) == iid,
               isGenerator recorded == materializeGeneratorId,
               floorsSatisfy (isSatisfies recorded) needed ->
-                pure (Right defaultMaterializeImage)
+                progress cfg 1 1 "image ready" >> pure (Right defaultMaterializeImage)
           _ -> do
             let tag = "mndz-overlay-manager/materialize-node-gyp:local"
             previous <- newMVar Nothing
             let bootstrap = cfg {ecSidecarDir = ecSidecarDir cfg </> "node-gyp-bootstrap", ecPrevImageId = previous}
             fmap (fmap (const tag)) (ensureDefaultTag tag lock bootstrap needed)
+
+finishInspection :: EnsureConfig -> Either Text EnsureOutcome -> IO (Either Text EnsureOutcome)
+finishInspection cfg result = do
+  for_ result $ \_ -> progress cfg 1 1 "override ready"
+  pure result
 
 inspectOnly ::
   EnsureConfig ->
@@ -353,6 +366,7 @@ inspectOnly ::
   NeededFloors ->
   IO (Either Text EnsureOutcome)
 inspectOnly cfg tag needed = do
+  progress cfg 0 1 "inspecting override"
   eId <- inspectImageId (ecRun cfg) tag
   case eId of
     Left _ -> pure (Left (overrideUnusableMessage tag))
@@ -376,9 +390,11 @@ ensureDefault = ensureDefaultTag defaultMaterializeImage
 
 ensureDefaultTag :: String -> TreeLock -> EnsureConfig -> NeededFloors -> IO (Either Text EnsureOutcome)
 ensureDefaultTag tag lock cfg needed = withMVar (ecBuildLock cfg) $ \() -> do
+  progress cfg 0 6 "inspecting image"
   let sidecarDir = ecSidecarDir cfg
   eId <- inspectImageId (ecRun cfg) tag
   mSide <- readSidecar sidecarDir
+  progress cfg 1 6 "checking base"
   base <- materializeBaseCheck cfg mSide
   case (eId, mSide) of
     (Right iid, Just side)
@@ -387,8 +403,10 @@ ensureDefaultTag tag lock cfg needed = withMVar (ecBuildLock cfg) $ \() -> do
         isGenerator side == materializeGeneratorId,
         not (baseMoved base) -> do
           recordBaseCheck sidecarDir side base
+          progress cfg 2 2 "reusing image"
           pure (Right EnsureSkipped)
-    _ ->
+    _ -> do
+      progress cfg 2 6 "resolving toolchains"
       case lookupRecipeArch (ecUname cfg) of
         Nothing ->
           pure (Left (ensureFailedMessage (unmappedArchMessage (ecUname cfg))))
@@ -415,6 +433,7 @@ ensureDefaultTag tag lock cfg needed = withMVar (ecBuildLock cfg) $ \() -> do
                   Left err ->
                     pure (Left (ensureFailedMessage err))
                   Right installs -> do
+                    progress cfg 3 6 "preparing recipe and disk"
                     eDisk <- imageDiskGate cfg (isFirstImage mSide eId)
                     case (eDisk, buildBase base (mSide >>= isStage3Digest) (mSide >>= isLastBaseCheck)) of
                       (Left err, _) -> pure (Left (ensureFailedMessage err))
@@ -500,11 +519,12 @@ buildAndRecord cfg tag oldId unioned arch (digest, lastCheck) installs = do
   -- Remember previous id before retag.
   modifyMVar (ecPrevImageId cfg) $ \cur ->
     pure (cur <|> oldId, ())
+  progress cfg 4 6 "building image"
   buildRes <-
-    docker
+    buildImage
       (ecRun cfg)
-      [ "build",
-        "-t",
+      (ecProgress cfg)
+      [ "-t",
         tag,
         "-f",
         dfPath,
@@ -521,6 +541,7 @@ buildAndRecord cfg tag oldId unioned arch (digest, lastCheck) installs = do
           ensureFailedMessage $
             T.pack (prStderr buildRes <> prStdout buildRes)
     else do
+      progress cfg 5 6 "recording image"
       eNewId <- inspectImageId (ecRun cfg) tag
       case eNewId of
         Left err -> pure (Left (ensureFailedMessage err))
@@ -543,6 +564,7 @@ buildAndRecord cfg tag oldId unioned arch (digest, lastCheck) installs = do
             (LBS.toStrict (encodeImageSidecar side))
           -- Keep the generated recipe next to image.json.
           TIO.writeFile dfPath dockerfile
+          progress cfg 6 6 "image ready"
           pure (Right EnsureBuilt)
 
 -- | After mutate: rmi the previous default-tag id if unused, then

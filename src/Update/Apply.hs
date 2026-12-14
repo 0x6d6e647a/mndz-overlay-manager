@@ -28,12 +28,13 @@ module Update.Apply
   )
 where
 
-import CLI.Jobs (ReadyPool, StepPriority (..), mapConcurrentlyN, releaseReadyStep, resumeCleanupStep, resumeReadyStep, withPackPool, withReadyStep, withReadyStepNotifying)
+import CLI.Jobs (ReadyPool, SharedWork (..), StepPriority (..), WaitReason (..), mapConcurrentlyN, releaseFor, releaseReadyStep, resumeCleanupStep, resumeReadyStep, withPackPool, withReadyStep, withReadyStepNotifying, withSharedStep)
 import CLI.Progress
   ( MultiHandle (..),
     ProgressConfig (..),
     mhStatus,
     mhWait,
+    withApplyProgress,
     withMultiProgress,
   )
 import Colog (logError, usingLoggerT)
@@ -82,7 +83,7 @@ import Update.AtomClosure
   )
 import Update.Check (PackageEntry (..))
 import Update.DiskSpace (AdmissionNode (..), copyWithDiskAdmission, diskBlockedOn, diskGateWait, reserveDistFetch, seedWithDiskAdmission, settleManifestFetch, withDiskUnit)
-import Update.Gate (GateHandle (..), md5CacheDependencies, md5CacheEntryPath)
+import Update.Gate (GateHandle (..), GateIdentity (..), md5CacheDependencies, md5CacheEntryPath)
 import Update.Gate.Staging (copyStagingFile)
 import Update.Git (GitOps (..))
 import Update.Go.Lanes (RuntimeLanePlan (..))
@@ -293,7 +294,9 @@ applyOverlayFromPlan pool pcfg env overlayRoot entries planResults prepare mutat
           nested <-
             if panelTotal <= 0 && not (meRunEnsure mutate)
               then pure []
-              else withMultiProgress pcfg "Updating packages" (max 1 panelTotal) $ \mh -> do
+              else withApplyProgress pool pcfg panelTotal $ \mh -> do
+                for_ readyWork $ \(e, _) ->
+                  mhWait mh (peKey e) "waiting for an execution slot"
                 for_ withheldKeep $ \(consumer, provider) ->
                   mhWait mh consumer ("waiting on " <> packageKeyText provider)
                 for_ ensureWork $ \(e, _) ->
@@ -542,10 +545,12 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
               let (ready, rest) = Map.partition (== key) pending
                in (rest, Map.keys ready)
             unless (null waiting) $ do
+              unless failed $ for_ waiting $ \consumer ->
+                mhWait mh consumer ("waiting for preparation after " <> packageKeyText key)
               blockOn [(NodePackage consumer, Set.empty) | consumer <- waiting]
               writeChan chan (SettleConsumers key waiting failed)
           outsideSlot action = mask $ \restore -> do
-            releaseReadyStep pool
+            releaseFor pool DiskSpace
             restore action
             resumeReadyStep pool
           -- Only take a lock while owning an execution slot. A contended
@@ -556,7 +561,7 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
                   tryTakeMVar lock >>= \case
                     Just () -> restore action `finally` putMVar lock ()
                     Nothing -> do
-                      bracket_ (releaseReadyStep pool) (resumeReadyStep pool) (restore (readMVar lock))
+                      bracket_ (releaseFor pool RepositoryLock) (resumeReadyStep pool) (restore (readMVar lock))
                       acquire
              in acquire
       case aeAtomClosure env of
@@ -565,7 +570,7 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
           for_ (aeDiskAdmission env) $ \admission ->
             wireAtomClosureDiskWait session (diskGateWait admission)
         Nothing -> pure ()
-      ghWireSlots (aeGate env) (releaseReadyStep pool) (resumeCleanupStep pool)
+      ghWireSlots (aeGate env) (\identity -> releaseFor pool (if identity == GatePrune then PruneGate else GatePrerequisite)) (resumeCleanupStep pool)
       for_ (aeDiskAdmission env) $ \admission ->
         ghWireDiskWait (aeGate env) (diskGateWait admission)
       remaining <- newIORef panelCount
@@ -704,7 +709,7 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
                   then cascade provider consumers
                   else do
                     results <-
-                      withReadyStep pool Nothing UnlocksWork $
+                      withSharedStep pool (PreparingConsumers provider) UnlocksWork $
                         pcStopStarting (aePublish env) >>= \case
                           Just cause -> pure [PlanHardFail consumer cause | consumer <- consumers]
                           Nothing -> prepare provider consumers mh
@@ -743,6 +748,7 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
                             when (key `elem` gateKeys) (settleFailedProvider key)
                             blockOn [(NodePackage key, Set.singleton NodeImage)]
                           Right _ -> pure ()
+                        mhWait mh key waitingOnMaterializeImage
                         putMVar pendingVar (Just gateResult)
                   else do
                     started <- startStep key (applyWithImage entry work)
@@ -787,6 +793,7 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
                   Left err -> failEnsureWork err
                   Right () -> do
                     releaseImageWaiters
+                    for_ ensureWork $ \(entry, _) -> mhWait mh (peKey entry) "waiting for an execution slot"
                     for_ ensureWork $ \(entry, work) -> writeChan chan (RunPackage entry work)
       inherit <- captureSpanContext (mhMetrics mh)
       -- An exception on either side cancels the other and reaches the caller,

@@ -25,7 +25,7 @@ where
 import CLI.Progress (MultiHandle (..), mhStatus)
 import Control.Concurrent.MVar (withMVar)
 import Control.Exception (IOException, try)
-import Control.Monad (filterM, void)
+import Control.Monad (filterM, void, when)
 import Data.Either (fromRight)
 import Data.Foldable (for_)
 import Data.IORef (atomicModifyIORef', readIORef)
@@ -195,6 +195,7 @@ runPreparedGate env root ctx candidate mode = do
       -- A unit with published assets is gated against its release.
       fromRelease = isJust first && published
       rows = aeMulti (unitEnv env ctx)
+  when (isJust first || ucIdentity ctx == GatePrune) (mhSteps rows key 0)
   mhStatus rows key (maybe smokeTestingStatus (const smokeTestingAgainStatus) first)
   registerInFlight env ctx
   for_ (aeDiskAdmission env) (`diskUnitStaged` key)
