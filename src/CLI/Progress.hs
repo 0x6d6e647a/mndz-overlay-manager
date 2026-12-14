@@ -62,8 +62,9 @@ import Data.Aeson ((.=))
 import Data.ByteString qualified as BS
 import Data.Char (GeneralCategory (..), generalCategory, isControl, ord, toUpper)
 import Data.Foldable (for_)
+import Data.Function (on)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (intercalate, sortOn)
+import Data.List (groupBy, intercalate, sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
@@ -775,8 +776,6 @@ renderTimedMulti now previous color dimensions tick displayKey grants MultiState
     rowKey key = displayKey key <> maybe "" ("-" <>) (Map.lookup key msVersions)
     baseRows = sortOn fst (map sharedRow shared <> [(jobState job, rowText tick (rowKey key) job) | (key, job) <- ordered])
     rows = [(st, r {rtAction = rtAction r <> maybe "" (((": " <>) . cleanText) . T.unpack) (rtDetail r)}) | (st, r) <- baseRows]
-    -- Widths come from every row of the group, before the viewport folds any.
-    layouts = Map.map (groupLayout width) (Map.fromListWith (flip (<>)) [(st, [r]) | (st, r) <- rows])
     started st row = case Map.lookup (rtKey row) previous of
       Just (old, action, at) | old == st && action == rtAction row -> at
       _ -> now
@@ -784,15 +783,31 @@ renderTimedMulti now previous color dimensions tick displayKey grants MultiState
       Nothing -> Map.empty
       Just _ -> Map.fromList [(rtKey r, entry st r) | (st, r) <- baseRows, st == Running || st == Waiting]
     entry st r = let at = started st r in at `seq` (st, rtAction r, at)
-    jobs = [(st, timedRow st r) | (st, r) <- rows]
-    timedRow st row =
-      let layout = Map.findWithDefault Unaligned st layouts
-          (shade, rendered) = renderRow layout width row
-          seconds = maybe 0 (\(_, _, at) -> (now - min now at) `div` 1000000000) (Map.lookup (rtKey row) current)
-          suffix = printf " %02d:%02d:%02d" (seconds `div` 3600) ((seconds `div` 60) `mod` 60) (seconds `mod` 60)
-       in case rendered of
-            [line] | seconds >= 30 && cells line + length suffix <= width -> (shade, [line <> suffix])
-            _ -> (shade, rendered)
+    -- Lay out each group at full width before appending timers or folding rows.
+    jobs = concatMap renderGroup (groupBy ((==) `on` fst) rows)
+    renderGroup group =
+      let layout = groupLayout width (map snd group)
+          timed =
+            [ (st, base, rowTimer st row ls)
+            | (st, row) <- group,
+              let base@(_, ls) = renderRow layout width row
+            ]
+          eligible = [timer | (_, _, Just timer) <- timed]
+          timerColumn = foldl' max 0 (map fst eligible) + length columnGap
+          timerWidth = foldl' max 0 [length duration | (_, duration) <- eligible]
+       in if timerColumn + timerWidth <= width
+            then [(st, appendTimer timerColumn base timer) | (st, base, timer) <- timed]
+            else [(st, base) | (st, base, _) <- timed]
+    rowTimer st row [line]
+      | Just (state, _, at) <- Map.lookup (rtKey row) current,
+        state == st,
+        let seconds = (now - min now at) `div` 1000000000,
+        seconds >= 30 =
+          Just (cells line, printf "%02d:%02d:%02d" (seconds `div` 3600) ((seconds `div` 60) `mod` 60) (seconds `mod` 60))
+    rowTimer _ _ _ = Nothing
+    appendTimer column (shade, [line]) (Just (prefixWidth, duration)) =
+      (shade, [line <> replicate (column - prefixWidth) ' ' <> duration])
+    appendTimer _ base _ = base
     renderLine (shade, line) = renderElement (maybeColor color shade (text line))
 
 data JobState = Running | Waiting | FailedState | SkippedState

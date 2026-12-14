@@ -309,6 +309,8 @@ unitTests =
       testCase "Resize multi" (testResize runMulti),
       testCase "Resize step" (testResize runStep),
       testCase "Apply clocks, suspension and distinct operations" testApplyTimers,
+      testCase "Apply timer columns align before height folding" testTimerColumns,
+      testCase "Apply timer columns fit or hide as a group" testTimerColumnFit,
       testCase "Plan Draw" testPlanDraw,
       testCase "Frame bytes are synchronized, hide the cursor, and keep the layout" testFrameBytes,
       testCase "Clear bytes show the cursor even for an empty band" testClearBytes,
@@ -1563,7 +1565,7 @@ testApplyTimers = do
   mhStatus unit key "compressing tarball"
   repeated <- readIORef ref
   let (_, same) = frame (360032 * second) running 120 (snapshot Packing) repeated
-  assertTrue "repeated status preserves time" ("2/9 00:00:30" `isInfixOf` same)
+  assertTrue "repeated status preserves time" ("2/9  00:00:30" `isInfixOf` same)
   mhWait mh key "waiting on dev/provider"
   mhStart mh key
   mhSteps mh key 5
@@ -1593,7 +1595,79 @@ testApplyTimers = do
       consumer = state {msJobs = Map.singleton key (JobWaiting "waiting on materialize image")}
       (before, _) = frame 0 Map.empty 120 (image Nothing) consumer
       (_, built) = frame (60 * second) before 120 (image (Just "installing packages")) consumer
-  assertTrue "live image detail preserves step count and action time" (all (`isInfixOf` built) ["RUNNING", "WAITING", "building image: installing packages", "4/6 00:01:00", "0/1 [", "1/2 jobs"])
+  assertTrue "live image detail preserves step count and action time" (all (`isInfixOf` built) ["RUNNING", "WAITING", "building image: installing packages", "4/6  00:01:00", "0/1 [", "1/2 jobs"])
+
+testTimerColumns :: IO ()
+testTimerColumns = do
+  let barless = "app/barless"
+      young = "app/young"
+      jobs =
+        Map.fromList
+          [ (barless, JobActive (ActiveJob 0 0 "installing 界界界界 alongside e\x0301")),
+            ("app/wrap", JobActive (ActiveJob 0 0 (T.replicate 100 "x"))),
+            ("app/wait-a", JobWaiting "waiting on disk"),
+            ("app/wait-b", JobWaiting "waiting on another package")
+          ]
+      draw now old height activeJobs =
+        let runningGrants = Map.fromList [(key, Executing) | key <- [barless, "app/wrap", young], Map.member key activeJobs]
+            grants = ReadySnapshot 5 (Map.size runningGrants + 1) 0 runningGrants [(ImageStage False 4 6 "build" Nothing, Executing)]
+            panel = MultiState "Updating" 5 0 activeJobs Map.empty Nothing Nothing
+         in renderTimedMulti now old ColorOff (Just (TerminalSize height 100)) 0 id (Just grants) panel
+      second = 1000000000
+      (initial, _) = draw 0 Map.empty 20 jobs
+      currentJobs = Map.insert young (JobActive (ActiveJob 0 0 "a longer action whose timer has yet to reach the threshold")) jobs
+      (_, untimed) = draw 0 Map.empty 20 currentJobs
+      (_, full) = draw (30 * second) initial 20 currentJobs
+      (_, folded) = draw (30 * second) initial 3 currentJobs
+      timer = "00:00:30"
+      imageKey = "materialize image"
+      column key = columnOf timer (progressRow key full)
+      afterBase key = Just (displayWidth (progressRow key untimed) + 2)
+      withoutTimedRows = filter (\line -> all (\key -> not (key `isInfixOf` line)) [imageKey, "app/barless", "app/wait-a", "app/wait-b"]) . lines
+  assertTrue "image row shows a step fraction" ("] 4/6" `isInfixOf` progressRow imageKey full)
+  assertEq "wide action places the RUNNING timer two cells after the longest row" (afterBase "app/barless") (column "app/barless")
+  assertEq "image and barless timers share a column" (column "app/barless") (column imageKey)
+  assertEq "WAITING column starts two cells after its own longest row" (afterBase "app/wait-b") (column "app/wait-a")
+  assertEq "WAITING timers share their column" (column "app/wait-a") (column "app/wait-b")
+  assertTrue "WAITING column differs from RUNNING column" (column "app/wait-b" /= column imageKey)
+  assertTrue "long action wraps" (any (isPrefixOf "  xxx") (lines untimed))
+  assertEq "young and wrapped rows carry no timer or padding" (withoutTimedRows untimed) (withoutTimedRows full)
+  assertTrue "widest RUNNING row is folded" ("Hidden:" `isInfixOf` folded && not ("app/barless" `isInfixOf` folded))
+  assertEq "folding retains the image timer column" (column imageKey) (columnOf timer (progressRow imageKey folded))
+
+testTimerColumnFit :: IO ()
+testTimerColumnFit = do
+  let oldKey = "app/older"
+      newKey = "app/newer"
+      initialJobs = Map.singleton oldKey (JobWaiting "waiting")
+      jobs = Map.insert newKey (JobWaiting "waiting on a much longer prerequisite") initialJobs
+      allJobs = Map.insert "app/work" (JobActive (ActiveJob 0 0 "work")) jobs
+      draw now old width activeJobs =
+        let grants = ReadySnapshot 3 1 0 (Map.singleton "app/work" Executing) []
+            panel = MultiState "Updating" 3 0 activeJobs Map.empty Nothing Nothing
+         in renderTimedMulti now old ColorOff (Just (TerminalSize 12 width)) 0 id (Just grants) panel
+      second = 1000000000
+      (initial, _) = draw 0 Map.empty 100 initialJobs
+      (started, _) = draw (359970 * second) initial 100 allJobs
+      (wideTimers, wide) = draw (360000 * second) started 100 allJobs
+      (_, untimed) = draw 0 Map.empty narrowWidth allJobs
+      (_, wideBase) = draw 0 Map.empty 100 allJobs
+      narrowWidth = displayWidth (progressRow "app/newer" wideBase) + 2 + length ("00:00:30" :: String)
+      (narrowTimers, narrow) = draw (360001 * second) wideTimers narrowWidth allJobs
+      (_, restored) = draw (360002 * second) narrowTimers 100 allJobs
+      waitRows = filter (isPrefixOf "WAITING") . lines
+  assertTrue "100-hour duration fits on its own shorter row" (displayWidth (progressRow "app/older" untimed) + 2 + length ("100:00:01" :: String) <= narrowWidth)
+  assertTrue "both durations are visible when wide" (all (`isInfixOf` wide) ["100:00:00", "00:00:30"])
+  assertEq "narrowing removes the whole WAITING column and preserves the base rows" (waitRows untimed) (waitRows narrow)
+  assertTrue "the RUNNING timer still fits independently" ("00:00:31" `isSuffixOf` progressRow "app/work" narrow)
+  let restoredOld = columnOf "100:00:02" (progressRow "app/older" restored)
+      restoredNew = columnOf "00:00:32" (progressRow "app/newer" restored)
+  assertEq "widening restores both current timers at the shared column" (Just (narrowWidth - 8), Just (narrowWidth - 8)) (restoredOld, restoredNew)
+
+progressRow :: String -> String -> String
+progressRow key frame = case filter (isInfixOf key) (lines frame) of
+  row : _ -> row
+  [] -> error ("missing progress row " <> key <> " in " <> show frame)
 
 testVersionLabels :: IO ()
 testVersionLabels = do
