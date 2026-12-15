@@ -12,9 +12,10 @@ module Smoke.Definitions
   )
 where
 
+import Control.Monad (unless)
 import Data.Aeson (Value (..), decodeStrict)
 import Data.Aeson.KeyMap qualified as KM
-import Data.Char (isSpace)
+import Data.Char (isDigit, isSpace)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
@@ -99,12 +100,9 @@ smokeDefinitions =
           { sdPackageUse = ["dev-util/claude-code cpu_flags_x86_avx cpu_flags_x86_avx2"]
           }
       ),
-      ( PackageKey "dev-util/grok-bot-bin",
-        smokeDef (filesExist ["/usr/bin/grok-bot", "/opt/Grok Bot/grok-bot"]) []
-          `withUse` (pulseaudioUse <> gtkStackUse <> xdgUtilsUse)
-      ),
+      (PackageKey "dev-util/grok-bot-bin", grokBotDef),
       (PackageKey "dev-util/kiro-cli-bin", smokeDef (versionCheck "kiro-cli" ["--version"]) []),
-      (PackageKey "dev-util/kiro-ide-bin", smokeDef (exactFirstLine "kiro" "{PV}") [] `withUse` (pulseaudioUse <> gtkStackUse)),
+      (PackageKey "dev-util/kiro-ide-bin", kiroIdeDef),
       (PackageKey "net-analyzer/witen-warden-bin", wardenDef)
     ]
       <> [(mkPackageKey cat name, craftAppDef name) | (cat, name) <- craftApps]
@@ -144,6 +142,94 @@ craftApps =
     ("media-video", "effectcraft"),
     ("media-video", "filmcraft")
   ]
+
+-- | Files, a loader trace of the binary itself, and a headless start. The
+-- trace runs the ELF, not the command, which may be a shell wrapper. The
+-- variable is set inside the script because a prefix run sets a command's
+-- environment pairs on its login shell, and the path goes through
+-- @$EPREFIX@ because shell text is not resolved. A trace exits 0 even when
+-- something is missing, so the output is the signal: a missing library and
+-- a missing symbol version both report @not found@.
+grokBotDef :: SmokeDef
+grokBotDef =
+  smokeDef
+    (filesExist ["/usr/bin/grok-bot", "/opt/Grok Bot/grok-bot"])
+    [ check
+        "loads"
+        ( step
+            (const (shell "LD_TRACE_LOADED_OBJECTS=1 \"${EPREFIX}/opt/Grok Bot/grok-bot\""))
+            (allOf [exitsWith 0, outputLacks "not found"])
+        )
+        [],
+      electronFonts ["grok-bot", "--version"]
+    ]
+    `withUse` (pulseaudioUse <> gtkStackUse <> xdgUtilsUse)
+
+-- | First line, a traced run that must read the installed update policy,
+-- and a headless start. @--list-extensions@ reads the policy without a
+-- display; @--version@ does not read it.
+kiroIdeDef :: SmokeDef
+kiroIdeDef =
+  ( smokeDef
+      (exactFirstLine "kiro" "{PV}")
+      [ check "policy" (step (const (shell kiroPolicyWorkload)) readsInstalledPolicy) [],
+        electronFonts ["kiro", "--verbose"]
+      ]
+  )
+    { sdExtraAtoms = ["dev-debug/strace"]
+    }
+    `withUse` (pulseaudioUse <> gtkStackUse)
+
+-- | Trace Kiro's file calls, one file per thread so no call is split into
+-- @unfinished@ and @resumed@ lines, and print every line that names a Kiro
+-- policy directory. The pattern has no leading slash so that it matches the
+-- host's directory and the prefix's alike. The exit status is Kiro's.
+kiroPolicyWorkload :: Text
+kiroPolicyWorkload =
+  T.unlines
+    [ "set -e",
+      "d=/home/smoke/kiro-policy",
+      "rm -rf \"$d\"",
+      "mkdir -p \"$d\"",
+      "rc=0",
+      "strace -f -ff -qq -e trace=%file -e signal=none -o \"$d/t\" kiro --list-extensions >/dev/null || rc=$?",
+      "grep -hF 'etc/kiro/' \"$d\"/t.* || true",
+      "exit \"$rc\""
+    ]
+
+-- | Kiro exits 0, and the trace opens @${EPREFIX}/etc/kiro/policy.json@
+-- with a file descriptor as the result. A prefix run must also leave the
+-- host's @/etc/kiro@ alone, except for @managed-settings.json@: Kiro
+-- hardcodes that path in a checksummed file too, and the package does not
+-- install it.
+readsInstalledPolicy :: Expect
+readsInstalledPolicy ctx o = do
+  exitsWith 0 ctx o
+  unless (any opened traced) $
+    Left ("trace has no successful open of " <> policy)
+  case filter hostAccess traced of
+    line : _ | not (T.null (ccEprefix ctx)) -> Left ("trace accesses the host's /etc/kiro: " <> line)
+    _ -> Right ()
+  where
+    traced = map T.strip (T.lines (oStdout o))
+    policy = ccEprefix ctx <> "/etc/kiro/policy.json"
+    hostAccess line = "\"/etc/kiro/" `T.isInfixOf` T.replace "\"/etc/kiro/managed-settings.json\"" "" line
+    opened line =
+      "openat(" `T.isInfixOf` line
+        && ("\"" <> policy <> "\"") `T.isInfixOf` line
+        && returnsFd line
+    returnsFd line = case T.breakOnEnd " = " line of
+      (before, fd) -> not (T.null before) && not (T.null fd) && T.all isDigit fd
+
+-- | @fonts@: a headless start reaches Chromium's display check, which comes
+-- after font setup, without a fontconfig error. Neither run has a display.
+-- The exit status differs between apps and is not checked.
+electronFonts :: [Text] -> Check
+electronFonts command =
+  check
+    "fonts"
+    (step (const (argv command)) (allOf [outputContains "Missing X server", outputLacks "Fontconfig error"]))
+    []
 
 -- | Gentoo's pulseaudio stack with the flags its @alsa-plugin@ path needs.
 pulseaudioUse :: [Text]
