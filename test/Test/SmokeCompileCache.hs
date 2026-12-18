@@ -5,10 +5,12 @@
 -- cleanup planner, and the helper container over scripted Docker fakes.
 module Test.SmokeCompileCache (tests) where
 
+import CLI.Jobs (GrantState (..), ReadySnapshot (..), SharedWork (..), SmokeStage (..), StepPriority (..), WaitReason (..), directSmokeSetup, newReadyPool, readySnapshot, scheduledSmokeSetup, withReadyStep)
 import Config.Types (defaultSmokeCompileCacheMaxSize)
 import Control.Concurrent (forkIO, threadDelay)
-import Control.Concurrent.Async (AsyncCancelled (..), cancel, waitCatch, withAsync)
+import Control.Concurrent.Async (AsyncCancelled (..), cancel, wait, waitCatch, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar)
+import Control.Concurrent.STM (atomically, check)
 import Control.Exception (fromException)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.List (isInfixOf)
@@ -16,6 +18,7 @@ import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
+import Metrics.Core (noopMetrics)
 import Smoke.CompileCache
 import Smoke.Type (SmokeType (..))
 import System.Directory (doesPathExist, findExecutable)
@@ -28,7 +31,7 @@ import System.Timeout (timeout)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase, testCaseInfo)
-import Update.FileLock (LockMode (..), acquireFileLock, releaseFileLock)
+import Update.FileLock (LockMode (..), acquireFileLock, releaseFileLock, tryAcquireFileLock, withFileLock)
 import Update.Process (ProcessMode (..), ProcessRequest (..), ProcessResult (..))
 import Update.Types (mkPackageKey)
 
@@ -67,6 +70,7 @@ tests =
           testCase "prepare: inspect, plan, apply" testPrepare,
           testCase "helper failure turns the cache off" testPrepareFails,
           testCase "cancel while the helper runs is not a failure" testPrepareCancelled,
+          testCase "update queues only after locking and releases on cancellation" testScheduledCache,
           testCase "held lock delays a second cleanup" testPrepareLock,
           testCase "opt-out runs no helper" testOptOut,
           testCase "reset with no compile cache" testResetNoCache
@@ -494,7 +498,7 @@ testPrepare :: IO ()
 testPrepare =
   withSystemTempDirectory "om-cc-prepare" $ \tmp -> do
     fake <- newFake (helperFake "pkg native 100 1794899000 dev-util/crush\npkg native 50 - dev-util/old\nfs 107374182400 214748364800\n")
-    r <- prepareCompileCache (prepareCfg fake (tmp </> "compile-cache.lock"))
+    r <- prepareCompileCache directSmokeSetup (prepareCfg fake (tmp </> "compile-cache.lock"))
     assertEq "cache on with the 3 GiB budget" (CacheOn (3 * gib)) (prUse r)
     assertEq "no warnings" [] (prWarnings r)
     assertEq "old package removed" (Just [("dev-util/old", RemovedNotInInventory)]) (cpRemoved <$> prPlan r)
@@ -512,7 +516,7 @@ testPrepareFails :: IO ()
 testPrepareFails =
   withSystemTempDirectory "om-cc-fail" $ \tmp -> do
     fake <- newFake (const (ProcessResult (ExitFailure 125) "" "docker: Error response from daemon: no such image\n"))
-    r <- prepareCompileCache (prepareCfg fake (tmp </> "compile-cache.lock"))
+    r <- prepareCompileCache directSmokeSetup (prepareCfg fake (tmp </> "compile-cache.lock"))
     assertEq "cache off" CacheOff (prUse r)
     case prWarnings r of
       [w] -> assertTrue "warning names the cause" ("no such image" `T.isInfixOf` w && "without the compile cache" `T.isInfixOf` w)
@@ -520,7 +524,7 @@ testPrepareFails =
     calls <- readIORef (fCalls fake)
     assertEq "no apply after a failed inspect" 1 (length calls)
     malformed <- newFake (helperFake "garbage\n")
-    r2 <- prepareCompileCache (prepareCfg malformed (tmp </> "compile-cache.lock"))
+    r2 <- prepareCompileCache directSmokeSetup (prepareCfg malformed (tmp </> "compile-cache.lock"))
     assertEq "malformed inspection turns the cache off" CacheOff (prUse r2)
 
 -- | A cancel that arrives while the helper container runs is rethrown, not
@@ -533,7 +537,7 @@ testPrepareCancelled =
     fake <- newFake (const (ok ""))
     let blocking _ = putMVar started () >> readMVar never
         cfg = (prepareCfg fake (tmp </> "compile-cache.lock")) {pcRun = blocking}
-    r <- timeout 2000000 $ withAsync (prepareCompileCache cfg) $ \a -> do
+    r <- timeout 2000000 $ withAsync (prepareCompileCache directSmokeSetup cfg) $ \a -> do
       takeMVar started
       cancel a
       waitCatch a
@@ -542,6 +546,65 @@ testPrepareCancelled =
       Just (Right res) -> assertFailure ("expected the cancel to be rethrown, got " <> show (prWarnings res))
       Just (Left e) -> assertEq "AsyncCancelled rethrown" (Just AsyncCancelled) (fromException e)
 
+testScheduledCache :: IO ()
+testScheduledCache =
+  withSystemTempDirectory "om-cc-scheduled" $ \tmp -> do
+    pool <- newReadyPool @Int noopMetrics 2
+    fake <- newFake (helperFake "fs 107374182400 214748364800\n")
+    observations <- newIORef []
+    let path = tmp </> "compile-cache.lock"
+        setup = scheduledSmokeSetup pool
+        snapshot = atomically (readySnapshot pool)
+        cache state = [(SmokePrerequisite MaintainCache, state)]
+        await state = atomically $ do
+          view <- readySnapshot pool
+          check (sharedGrants view == cache state)
+        lockHeld =
+          tryAcquireFileLock ExclusiveLock path >>= \case
+            Nothing -> pure True
+            Just lock -> False <$ releaseFileLock lock
+        helper request = do
+          held <- lockHeld
+          view <- snapshot
+          modifyIORef' observations (++ [(held, view)])
+          runFake fake request
+        cfg = (prepareCfg fake path) {pcRun = helper}
+        prepare = prepareCompileCache setup cfg
+        package key = withReadyStep pool (Just key) OrdinaryStep
+        full action = do
+          started <- newEmptyMVar
+          finish <- newEmptyMVar
+          withAsync (package 1 (putMVar started () >> takeMVar finish)) $ \first -> do
+            takeMVar started
+            package 2 action
+            putMVar finish ()
+            wait first
+        exercise = do
+          held <- acquireFileLock ExclusiveLock path
+          withAsync prepare $ \worker -> do
+            await (Released CompileCacheLock)
+            full $ do
+              assertEq "both jobs available during lock wait" 2 . jobsUsed =<< snapshot
+              releaseFileLock held
+              await AwaitExecution
+              assertEq "lock acquired before queuing" True =<< lockHeld
+              assertEq "no inspection before grant" [] =<< readIORef observations
+            result <- wait worker
+            assertEq "enabled" (CacheOn (3 * gib)) (prUse result)
+          seen <- readIORef observations
+          assertEq "inspect and apply under the lock and grant" (replicate 2 (True, cache Executing)) [(locked, sharedGrants view) | (locked, view) <- seen]
+          full $ do
+            withAsync prepare $ \pending -> do
+              await AwaitExecution
+              cancel pending
+            assertEq "cancel clears registration" [] . sharedGrants =<< snapshot
+            withFileLock ExclusiveLock path $ do
+              disabled <- prepareCompileCache setup cfg {pcEnabled = False}
+              assertEq "disabled bypasses both waits" (PrepareResult CacheOff Nothing []) disabled
+          assertEq "no extra helpers" seen =<< readIORef observations
+          assertEq "pool empty" (ReadySnapshot 2 0 0 Map.empty []) =<< snapshot
+    assertEq "cache handoff completes" (Just ()) =<< timeout 5000000 exercise
+
 testPrepareLock :: IO ()
 testPrepareLock =
   withSystemTempDirectory "om-cc-lock" $ \tmp -> do
@@ -549,7 +612,7 @@ testPrepareLock =
     held <- acquireFileLock ExclusiveLock lockPath
     fake <- newFake (helperFake "fs 107374182400 214748364800\n")
     done <- newEmptyMVar
-    _ <- forkIO (prepareCompileCache (prepareCfg fake lockPath) >>= putMVar done)
+    _ <- forkIO (prepareCompileCache directSmokeSetup (prepareCfg fake lockPath) >>= putMVar done)
     threadDelay 200000
     waiting <- readIORef (fCalls fake)
     assertEq "no helper while another cleanup holds the lock" 0 (length waiting)
@@ -563,7 +626,7 @@ testOptOut :: IO ()
 testOptOut =
   withSystemTempDirectory "om-cc-off" $ \tmp -> do
     fake <- newFake (const (ok ""))
-    r <- prepareCompileCache (prepareCfg fake (tmp </> "l")) {pcEnabled = False}
+    r <- prepareCompileCache directSmokeSetup (prepareCfg fake (tmp </> "l")) {pcEnabled = False}
     assertEq "off" (PrepareResult CacheOff Nothing []) r
     calls <- readIORef (fCalls fake)
     assertEq "no helper container" [] calls
@@ -572,7 +635,7 @@ testResetNoCache :: IO ()
 testResetNoCache =
   withSystemTempDirectory "om-cc-reset" $ \tmp -> do
     fake <- newFake (const (ok ""))
-    r <- prepareCompileCache (prepareCfg fake (tmp </> "l")) {pcEnabled = False, pcReset = ["dev-util/crush"]}
+    r <- prepareCompileCache directSmokeSetup (prepareCfg fake (tmp </> "l")) {pcEnabled = False, pcReset = ["dev-util/crush"]}
     assertEq "runs use no cache" CacheOff (prUse r)
     calls <- readIORef (fCalls fake)
     case calls of
@@ -582,7 +645,7 @@ testResetNoCache =
         assertTrue "no cleanup" (not ("find " `isInfixOf` scriptOf apply))
       other -> assertFailure ("expected one apply, got " <> show (length other))
     prefixOnly <- newFake (const (ok ""))
-    _ <- prepareCompileCache (prepareCfg prefixOnly (tmp </> "l")) {pcEnabled = False, pcReset = ["dev-util/crush"], pcTypes = [Prefix]}
+    _ <- prepareCompileCache directSmokeSetup (prepareCfg prefixOnly (tmp </> "l")) {pcEnabled = False, pcReset = ["dev-util/crush"], pcTypes = [Prefix]}
     pcalls <- readIORef (fCalls prefixOnly)
     case pcalls of
       [apply] -> do

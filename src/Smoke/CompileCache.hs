@@ -78,6 +78,7 @@ module Smoke.CompileCache
   )
 where
 
+import CLI.Jobs (SmokeSetup (..))
 import Control.Exception (SomeAsyncException, SomeException, bracket, catch, displayException, fromException, throwIO)
 import Data.Aeson (Key, Object, decodeStrict', withObject, (.!=), (.:), (.:?), (.=))
 import Data.Aeson.Types (Parser, parseMaybe)
@@ -957,8 +958,8 @@ data PrepareResult = PrepareResult
 -- | Before the first run, under the host lock: inspect, plan, and apply
 -- (cache on), or only delete the selected caches (@--reset-compile-cache@
 -- with the cache off). Any failure is a warning and turns the cache off.
-prepareCompileCache :: PrepareCfg -> IO PrepareResult
-prepareCompileCache cfg
+prepareCompileCache :: SmokeSetup -> PrepareCfg -> IO PrepareResult
+prepareCompileCache setup cfg
   | pcEnabled cfg = locked $ do
       inspected <- helper inspectScript
       case inspected >>= parseInspection of
@@ -996,7 +997,7 @@ prepareCompileCache cfg
     -- A failure turns the cache off; an interrupt or cancellation is not a
     -- failure and stops the command.
     locked act =
-      withFileLock ExclusiveLock (pcLockPath cfg) act `catch` \e -> do
+      runCacheMaintenance setup (withFileLock ExclusiveLock (pcLockPath cfg)) act `catch` \e -> do
         rethrowAsync e
         pure $
           if pcEnabled cfg

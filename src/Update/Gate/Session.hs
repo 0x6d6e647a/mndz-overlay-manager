@@ -17,6 +17,7 @@ module Update.Gate.Session
   )
 where
 
+import CLI.Jobs (SmokeSetup)
 import Control.Concurrent.Async (wait, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryReadMVar)
 import Control.Exception (IOException, SomeException, displayException, finally, try)
@@ -90,16 +91,17 @@ data GateSessionCfg = GateSessionCfg
 -- (and its snapshot) closes when @k@ returns or throws.
 withGateSession ::
   GateSessionCfg ->
+  SmokeSetup ->
   [PackageKey] ->
   (GateHandle -> IO (Maybe Text) -> IO a) ->
   IO a
-withGateSession cfg selected k = do
+withGateSession cfg setup selected k = do
   ready <- newEmptyMVar
   done <- newEmptyMVar
   let session = do
         r <-
           try @SomeException $
-            withSmokeSession allSmokeTypes (gscSmokeOps cfg) $ \cache -> do
+            withSmokeSession setup allSmokeTypes (gscSmokeOps cfg) $ \cache -> do
               putMVar ready (Right cache)
               takeMVar done
         case r of

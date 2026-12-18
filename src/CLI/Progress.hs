@@ -48,7 +48,7 @@ module CLI.Progress
   )
 where
 
-import CLI.Jobs (GrantState (..), ReadyPool, ReadySnapshot (..), SharedWork (..), WaitReason (..), readySnapshot)
+import CLI.Jobs (GrantState (..), ReadyPool, ReadySnapshot (..), SharedWork (..), SmokeStage (..), WaitReason (..), readySnapshot)
 import CLI.Parser (ColorMode (..))
 import Colog (LogAction, Message)
 import Control.Applicative ((<|>))
@@ -95,6 +95,7 @@ import Metrics.Core
     noopMetrics,
     withSpan,
   )
+import Smoke.Type (smokeTypeLabel)
 import System.IO (Handle, hFlush, hIsTerminalDevice, stderr)
 import Text.Printf (printf)
 import Update.Types (PackageKey, packageKeyText)
@@ -736,19 +737,28 @@ renderTimedMulti now previous color dimensions tick displayKey grants MultiState
     sharedOrder (owner, _) = case owner of
       MaterializeImage -> (False, Nothing)
       ImageStage {} -> (False, Nothing)
-      GateImage -> (True, Nothing)
+      SmokePrerequisite _ -> (True, Nothing)
       PreparingConsumers provider -> (True, Just provider)
+    smokeAction = \case
+      SweepContainers -> "removing stale containers"
+      SweepSnapshots -> "removing stale snapshots"
+      PrepareImage ty -> "preparing " <> smokeTypeLabel ty <> " smoke image"
+      CreateSnapshot -> "creating Gentoo tree snapshot"
+      SandboxProbe ty -> "probing " <> smokeTypeLabel ty <> " sandbox"
+      MaintainCache -> "maintaining compile cache"
     sharedRow (owner, grant) =
       let (name, action, doneSteps, totalSteps, detail) = case owner of
             PreparingConsumers provider -> ("consumers of " <> displayKey provider, "preparing", 0, 0, Nothing)
             MaterializeImage -> ("materialize image", "ensuring materialize image", 0, 0, Nothing)
             ImageStage bootstrap d t label info -> (if bootstrap then "node-gyp bootstrap image" else "materialize image", label, d, t, info)
-            GateImage -> ("smoke image", "preparing", 0, 0, Nothing)
+            SmokePrerequisite stage -> ("smoke prerequisites", smokeAction stage, 0, 0, Nothing)
           active = JobActive (ActiveJob totalSteps doneSteps action)
           job = case grant of
             _ | Just _ <- msStopping -> JobStopping "stopping"
             Executing -> active
             Packing -> active
+            Released CompileCacheLock -> JobWaiting (action <> ": waiting for compile-cache lock")
+            AwaitExecution | SmokePrerequisite _ <- owner -> JobWaiting (action <> ": waiting for an execution slot")
             _ -> awaiting
        in (jobState job, (rowText tick name job) {rtDetail = if isNothing msStopping then detail else Nothing})
     ordered = sortOn (\(key, job) -> (jobState job, displayKey key)) (Map.toList visibleJobs)

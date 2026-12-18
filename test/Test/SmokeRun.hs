@@ -5,6 +5,7 @@
 -- summary, exit decision, lock release, logs, and worktree state.
 module Test.SmokeRun (tests) where
 
+import CLI.Jobs (directSmokeSetup)
 import CLI.Parser (ColorMode (ColorOff))
 import CLI.Progress (MultiHandle (..), MultiState (..), mhStatus, multiHandle, renderMulti)
 import Control.Concurrent (forkIO, throwTo)
@@ -110,16 +111,17 @@ note t e = modifyIORef' (tEvents t) (++ [e])
 fakeOps :: Trace -> (SmokeRun -> IO RunResult) -> SmokeOps
 fakeOps t runOne =
   SmokeOps
-    { soSweep = note t "sweep",
+    { soSweepContainers = note t "containers",
+      soSweepSnapshots = note t "snapshots",
       soEnsureImage = \ty -> note t ("image " <> smokeTypeLabel ty) >> pure (Right ()),
-      soWithSnapshot = \k -> do
+      soWithSnapshot = \_ k -> do
         note t "snapshot"
         r <- k
         note t "snapshot removed"
         pure (Right r),
       soReleaseTree = note t "release",
       soProbe = \ty -> note t ("probe " <> smokeTypeLabel ty) >> pure (Right ()),
-      soPrepareCache = note t "compile cache" >> pure CacheOff,
+      soPrepareCache = \_ -> note t "compile cache" >> pure CacheOff,
       soRun = \_ _ ty run _ _ -> do
         note t ("run " <> ebuildVersion (srEbuild run) <> runSuffix ty)
         (`RunOutcome` Nothing) <$> runOne run,
@@ -266,7 +268,7 @@ testCacheReportLogged = withSystemTempDirectory "om-smoke-report" $ \tmp -> do
         _ -> CacheReport 0 1 0 0 Map.empty 0 Nothing
       ops =
         (fakeOps t (\_ -> pure RunPass))
-          { soPrepareCache = pure (CacheOn 1024),
+          { soPrepareCache = \_ -> pure (CacheOn 1024),
             soRun = \_ cache _ run _ _ -> do
               modifyIORef' used (++ [cache])
               pure (RunOutcome RunPass (Just (report run)))
@@ -315,7 +317,7 @@ testLockRelease =
     events <- readIORef (tEvents t)
     assertEq
       "order"
-      ["sweep", "image native", "snapshot", "release", "probe native", "compile cache", "run 2.9.8", "run 1.3.4", "run 1.3.4", "snapshot removed"]
+      ["containers", "snapshots", "image native", "snapshot", "release", "probe native", "compile cache", "run 2.9.8", "run 1.3.4", "run 1.3.4", "snapshot removed"]
       events
     seen <- readIORef exclusiveSeen
     assertTrue "a second resolver can take the exclusive lock during runs" (not (null seen) && and seen)
@@ -353,8 +355,8 @@ testInterruptedPrepare = withSystemTempDirectory "om-smoke-interrupt" $ \tmp -> 
           }
       ops =
         (fakeOps t (\_ -> pure RunPass))
-          { soPrepareCache = do
-              r <- prepareCompileCache prepare
+          { soPrepareCache = \setup -> do
+              r <- prepareCompileCache setup prepare
               mapM_ (soLogWarning (fakeOps t (\_ -> pure RunPass))) (prWarnings r)
               pure (prUse r)
           }
@@ -379,7 +381,7 @@ testSessionExecutor = withSystemTempDirectory "om-smoke-session" $ \tmp -> do
         | isJust (srCap run) = pure (RunFail FailBuild "Fetch failed" "/logs/beads/build.log")
         | otherwise = pure RunPass
       runs = [i | i@(PlannedRun _) <- items]
-  got <- withSmokeSession [Native] (fakeOps t runOne) $ \cache -> do
+  got <- withSmokeSession directSmokeSetup [Native] (fakeOps t runOne) $ \cache -> do
     note t "session open"
     mapM (runItem (fakeOps t runOne) defFor tmp cache Native) (take 2 runs)
   assertEq
@@ -389,7 +391,7 @@ testSessionExecutor = withSystemTempDirectory "om-smoke-session" $ \tmp -> do
   events <- readIORef (tEvents t)
   assertEq
     "one session around both runs"
-    ["sweep", "image native", "snapshot", "release", "probe native", "compile cache", "session open", "run 2.9.8", "run 1.3.4", "snapshot removed"]
+    ["containers", "snapshots", "image native", "snapshot", "release", "probe native", "compile cache", "session open", "run 2.9.8", "run 1.3.4", "snapshot removed"]
     events
   outLines <- readIORef (tLines t)
   assertEq "the executor prints no result line" [] outLines
@@ -446,12 +448,12 @@ testTwoTypesOrder :: IO ()
 testTwoTypesOrder = withSystemTempDirectory "om-smoke-types" $ \tmp -> do
   t <- newTrace
   let beadsOnly = [i | i <- items, case i of PlannedRun r -> ebuildPackage (srEbuild r) == "beads"; _ -> False]
-  got <- runSmoke noopMetrics 1 [Native, Prefix] (fakeOps t (\_ -> pure RunPass)) noopSmokeProgress defFor tmp beadsOnly
-  assertEq "summary" (Right (SmokeSummary 4 0 0)) got
+  got <- timeout 5000000 $ runSmoke noopMetrics 1 [Native, Prefix] (fakeOps t (\_ -> pure RunPass)) noopSmokeProgress defFor tmp beadsOnly
+  assertEq "summary" (Just (Right (SmokeSummary 4 0 0))) got
   events <- readIORef (tEvents t)
   assertEq
     "order"
-    ["sweep", "image native", "image prefix", "snapshot", "release", "probe native", "probe prefix", "compile cache", "run 1.3.4", "run 1.3.4 prefix", "run 1.3.4", "run 1.3.4 prefix", "snapshot removed"]
+    ["containers", "snapshots", "image native", "image prefix", "snapshot", "release", "probe native", "probe prefix", "compile cache", "run 1.3.4", "run 1.3.4 prefix", "run 1.3.4", "run 1.3.4 prefix", "snapshot removed"]
     events
   outLines <- readIORef (tLines t)
   assertEq

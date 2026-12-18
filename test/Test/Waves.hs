@@ -1118,12 +1118,13 @@ testBunGitMvOnlyGate =
 failingProbeOps :: SmokeOps
 failingProbeOps =
   SmokeOps
-    { soSweep = pure (),
+    { soSweepContainers = pure (),
+      soSweepSnapshots = pure (),
       soEnsureImage = \_ -> pure (Right ()),
-      soWithSnapshot = fmap Right,
+      soWithSnapshot = \_ -> fmap Right,
       soReleaseTree = pure (),
       soProbe = \_ -> pure (Left "Portage's sandboxes cannot be enforced on this host"),
-      soPrepareCache = pure CacheOff,
+      soPrepareCache = const (pure CacheOff),
       soRun = \_ _ _ _ _ _ -> error "no run after a failed probe",
       soEmit = \_ -> pure (),
       soLogFailure = \_ -> pure (),
@@ -1166,15 +1167,7 @@ testProbeFailsHeld =
               gscAroundWait = \_ _ act -> act
             }
     deps0 <- baseSpine overlay assets dist (commitRecorder ev) releaseMissing 2 preflightOk
-    let withSession ::
-          (IO (Either T.Text ()) -> IO (Either T.Text ())) ->
-          [PackageKey] ->
-          (GateHandle -> IO (Maybe T.Text) -> IO a) ->
-          IO a
-        withSession withImageSlot keys action =
-          let ops = gscSmokeOps session
-           in withGateSession session {gscSmokeOps = ops {soEnsureImage = withImageSlot . soEnsureImage ops}} keys action
-        deps = deps0 {usdWithGate = withSession, usdHeldRoot = held}
+    let deps = deps0 {usdWithGate = withGateSession session, usdHeldRoot = held}
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
       Left err -> assertFailure $ "spine failed: " <> T.unpack err

@@ -12,7 +12,7 @@ module Update.Spine
   )
 where
 
-import CLI.Jobs (ImageReporter, SharedWork (..), StepPriority (..), mapConcurrentlyKind, newPackSlot, newReadyPool, observeImage, packSlotWithMetrics, withReadyStep, withSharedStep)
+import CLI.Jobs (ImageReporter, SmokeSetup, StepPriority (..), mapConcurrentlyKind, newPackSlot, newReadyPool, observeImage, packSlotWithMetrics, scheduledSmokeSetup, withReadyStep)
 import CLI.Progress
   ( ProgressConfig (..),
     noopMultiHandle,
@@ -233,7 +233,7 @@ data UpdateSpineDeps = UpdateSpineDeps
     usdVerifyAsset :: Text -> FilePath -> PackageKey -> Text -> [Text] -> IO (Either (Text, Text) ()),
     -- | Run mutate with the smoke gate for these packages with work, and a
     -- check that returns why no further unit may start.
-    usdWithGate :: forall a. (IO (Either Text ()) -> IO (Either Text ())) -> [PackageKey] -> (GateHandle -> IO (Maybe Text) -> IO a) -> IO a,
+    usdWithGate :: forall a. SmokeSetup -> [PackageKey] -> (GateHandle -> IO (Maybe Text) -> IO a) -> IO a,
     -- | Smoke prerequisites (Docker 28, containerd store), checked before
     -- mutation when a unit has work.
     usdGatePrereqs :: IO (Either Text ()),
@@ -801,7 +801,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                                 closeStep = beginStep sd "closing the gate session" >>= writeIORef closing . Just
                             usdWithGate
                               deps
-                              (withSharedStep pool GateImage UnlocksWork)
+                              (scheduledSmokeSetup pool)
                               [k | PlanNeedsWork k _ <- planResults']
                               (\gate stop -> mutate gate stop `finally` closeStep)
                               `finally` (readIORef closing >>= traverse_ (endStep sd))

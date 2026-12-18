@@ -7,6 +7,7 @@ import CLI.Jobs
   ( GrantState (..),
     ReadySnapshot (..),
     SharedWork (..),
+    SmokeStage (..),
     WaitReason (..),
     mapConcurrentlyN,
     newWorkBudget,
@@ -53,7 +54,7 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (mapConcurrently, race, wait, withAsync)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryTakeMVar)
 import Control.Exception (IOException, SomeException, finally, throwIO, try)
-import Control.Monad (forever, replicateM_, unless, void, when)
+import Control.Monad (forM_, forever, replicateM_, unless, void, when)
 import Data.Aeson (eitherDecodeStrict')
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString qualified as BS
@@ -86,6 +87,7 @@ import Overlay.Version
     parseEbuildVersion,
     prettyVersion,
   )
+import Smoke.Type (SmokeType (..))
 import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute)
 import System.Exit (exitFailure)
 import System.FilePath (takeDirectory, (</>))
@@ -303,6 +305,7 @@ unitTests =
     [ testCase "Multi Progress State" testMultiProgressState,
       testCase "Header after Ctrl-C" testStopHeader,
       testCase "Rows change after Ctrl-C" testStopRows,
+      testCase "Smoke prerequisites track operations, waits, folding and shutdown" testSmokePrerequisites,
       testCase "Stopping takes precedence over suspended and shared grants" testStopGrants,
       testCase "Container removal is slow: the panel shows the step" testSlowRemovalPanel,
       testCase "Multi Progress Skip Vs Fail" testMultiProgressSkipVsFail,
@@ -1459,6 +1462,50 @@ testStopHeader = do
   mhWaitingOn mh (Just "Waiting on removing smoke container c for 12s.")
   waiting <- frame
   assertTrue "waiting-on line in the header" (any (isInfixOf "removing smoke container c for 12s") (take 3 waiting))
+
+testSmokePrerequisites :: IO ()
+testSmokePrerequisites = do
+  let panel = MultiState "Updating packages" 3 0 (Map.singleton "dev/failed" (JobFailed "failed build")) Map.empty Nothing Nothing
+      frame height state view = snd (renderTimedMulti 0 Map.empty ColorOff (Just (TerminalSize height 140)) 0 id (Just view) state)
+      draw = frame 12 panel
+      stage op grant = ReadySnapshot 2 (if grant == Executing then 1 else 0) 0 Map.empty [(SmokePrerequisite op, grant)]
+      label = "smoke prerequisites"
+      operations =
+        [ (SweepContainers, "removing stale containers"),
+          (SweepSnapshots, "removing stale snapshots"),
+          (PrepareImage Native, "preparing native smoke image"),
+          (PrepareImage Prefix, "preparing prefix smoke image"),
+          (CreateSnapshot, "creating Gentoo tree snapshot"),
+          (SandboxProbe Native, "probing native sandbox"),
+          (SandboxProbe Prefix, "probing prefix sandbox"),
+          (MaintainCache, "maintaining compile cache")
+        ]
+  forM_ operations $ \(op, action) -> do
+    let running = draw (stage op Executing)
+        waiting = draw (stage op AwaitExecution)
+    assertEq "single shared running row" 1 (length (filter (isInfixOf "RUNNING") (lines running)))
+    assertTrue action (all (`isInfixOf` progressRow label running) ["RUNNING", action])
+    assertTrue "one job" ("1/2 jobs | 0/1 pack" `isInfixOf` running)
+    assertTrue "operation retained while queued" (all (`isInfixOf` progressRow label waiting) ["WAITING", action, "waiting for an execution slot"])
+  let locked = stage MaintainCache (Released CompileCacheLock)
+      queued = stage MaintainCache AwaitExecution
+      stopped = frame 12 panel {msStopping = Just "Stopping"}
+  assertTrue "lock wait" ("maintaining compile cache: waiting for compile-cache lock" `isInfixOf` progressRow label (draw locked))
+  assertTrue "capacity replaces lock" (not ("compile-cache lock" `isInfixOf` draw queued))
+  forM_ [locked, queued] $ \view ->
+    assertTrue "no job while waiting" (all (`isInfixOf` draw view) ["WAITING", "0/2 jobs | 0/1 pack"])
+  forM_ [locked, queued, stage MaintainCache Executing] $ \view -> do
+    let row = progressRow label (stopped view)
+    assertTrue "stop wins" ("STOPPING" `isInfixOf` row && not (any (`isInfixOf` row) ["WAITING", "RUNNING", "cache"]))
+  let both = ReadySnapshot 2 2 0 Map.empty [(ImageStage True 4 6 "building image" Nothing, Executing), (SmokePrerequisite CreateSnapshot, Executing)]
+      folded = frame 4 panel both
+  assertTrue "bootstrap shown alongside snapshot" ("node-gyp bootstrap image" `isInfixOf` draw both && "creating Gentoo tree snapshot" `isInfixOf` draw both)
+  assertTrue "snapshot folded" ("Hidden:" `isInfixOf` folded && not (label `isInfixOf` folded))
+  forM_ [draw both, folded] $ \output ->
+    assertTrue "shared jobs leave outcomes alone" (all (`isInfixOf` output) ["Updating packages 1/3", "0 succeeded 0 skipped 1 failed | 2/2 jobs | 0/1 pack"])
+  let gate = ReadySnapshot 2 1 0 (Map.singleton "dev/gate" Executing) []
+      after = frame 12 panel {msJobs = Map.singleton "dev/gate" (JobActive (ActiveJob 0 0 "testing"))} gate
+  assertTrue "setup disappears before gates finish" ("dev/gate" `isInfixOf` after && not (label `isInfixOf` after))
 
 testStopGrants :: IO ()
 testStopGrants = do

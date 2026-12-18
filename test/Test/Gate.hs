@@ -3,10 +3,11 @@
 -- | Integration coverage for the @update@ smoke gate's overlay snapshot.
 module Test.Gate (tests) where
 
-import CLI.Jobs (StepPriority (OrdinaryStep), newPackSlot, newReadyPool, releaseReadyStep, resumeCleanupStep, withPackPool, withPackSlot, withReadyStep)
+import CLI.Jobs (GrantState (..), ReadySnapshot (..), SharedWork (..), SmokeStage (..), StepPriority (..), WaitReason (GatePrerequisite), directSmokeSetup, newPackSlot, newReadyPool, observeImage, readySnapshot, releaseFor, releaseReadyStep, resumeCleanupStep, scheduledSmokeSetup, withPackPool, withPackSlot, withReadyStep)
 import Control.Concurrent (forkIO, killThread, newQSem, signalQSem, threadDelay, waitQSem)
 import Control.Concurrent.Async (concurrently, mapConcurrently, wait, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)
+import Control.Concurrent.STM qualified as STM
 import Control.Exception (AsyncException (..), evaluate, throwIO, try)
 import Control.Monad (forM_, forever, void, when)
 import Data.Aeson (Value (..), eitherDecodeFileStrict, (.=))
@@ -30,6 +31,7 @@ import Smoke.Container (ExecUser (..), FailStage (..), FetchShimPaths (..), Over
 import Smoke.Definitions (lookupSmokeDef)
 import Smoke.Plan (HostCeilings (..), LaneRuntime (..), SmokeRun (..), runAtom, runLabel)
 import Smoke.Run (SmokeOps (..))
+import Smoke.Tree (SnapshotCfg (..), withSnapshot)
 import Smoke.Type (SmokeType (..))
 import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory, renameFile)
 import System.Exit (ExitCode (..))
@@ -115,6 +117,8 @@ tests =
           testCase "gate actions name type, stage, and lane" testGateActionLanes,
           testCase "gate actions omit an absent lane" testGateActionNoLane,
           testCase "prune gate rows follow each retained version" testGateActionPruneVersions,
+          testCase "one job passes from setup to a gate with a live snapshot" testSetupHandoff,
+          testCase "bootstrap and snapshot fill two jobs without indicators" testBootstrapSnapshot,
           testCase "both images and probes before the first gated run" testGateSessionBothTypes,
           testCase "an interrupt while the compile cache is prepared closes the session" testGateSessionInterruptedPrepare
         ]
@@ -565,12 +569,13 @@ unitCfg tmp repo arch seen =
 noOps :: SmokeOps
 noOps =
   SmokeOps
-    { soSweep = pure (),
+    { soSweepContainers = pure (),
+      soSweepSnapshots = pure (),
       soEnsureImage = \_ -> pure (Right ()),
-      soWithSnapshot = fmap Right,
+      soWithSnapshot = \_ -> fmap Right,
       soReleaseTree = pure (),
       soProbe = \_ -> pure (Right ()),
-      soPrepareCache = pure CacheOff,
+      soPrepareCache = const (pure CacheOff),
       soRun = \_ _ _ _ _ _ -> error "replaced by ugRun",
       soEmit = \_ -> pure (),
       soLogFailure = \_ -> pure (),
@@ -593,6 +598,7 @@ testUnitGateRuns = withDenoOverlay $ \tmp repo -> do
           gscDependencies = \_ -> pure (Right []),
           gscAroundWait = \_ _ act -> act
         }
+      directSmokeSetup
       [mkPackageKey "dev-lang" "deno-bin"]
       (\gate _ -> ghGate gate request)
   case got of
@@ -984,6 +990,80 @@ testGateActionPruneVersions =
       ["native smoke testing", "native smoke testing: dependencies", "prefix smoke testing", "prefix smoke testing: dependencies"]
       (map (T.stripEnd . T.takeWhile (/= '(') . snd) (take 4 seen))
 
+-- Exercise the production snapshot lifetime without a Docker daemon.
+snapshotOps :: IO () -> IO () -> SmokeOps
+snapshotOps creating removed =
+  noOps {soWithSnapshot = \setup action -> withSnapshot setup run cfg (const action)}
+  where
+    cfg = SnapshotCfg "gate" "1" "smoke" "/tree" plainTeardown
+    run request = do
+      case prMode request of
+        ShellCmd _ -> creating
+        ExecCmd "docker" ["rmi", _] -> removed
+        _ -> pure ()
+      pure (ProcessResult ExitSuccess "0" "")
+
+testSetupHandoff :: IO ()
+testSetupHandoff = forM_ [True, False] $ \probeOk -> do
+  pool <- newReadyPool noopMetrics 1
+  events <- newIORef []
+  let snapshot = STM.atomically (readySnapshot pool)
+      note name = modifyIORef' events (++ [name])
+      executing stage = do
+        view <- snapshot
+        assertEq "one setup grant" (1, 0, [(SmokePrerequisite stage, Executing)]) (jobsUsed view, packsUsed view, sharedGrants view)
+        note (show stage)
+      ops =
+        (snapshotOps (executing CreateSnapshot) (note "removed"))
+          { soSweepContainers = executing SweepContainers,
+            soSweepSnapshots = executing SweepSnapshots,
+            soEnsureImage = \ty -> executing (PrepareImage ty) >> pure (Right ()),
+            soProbe = \ty -> do
+              executing (SandboxProbe ty)
+              pure (if probeOk || ty == Native then Right () else Left "failed probe")
+          }
+      cfg =
+        GateSessionCfg
+          { gscSmokeOps = ops,
+            gscRunUnit = \_ _ -> do
+              assertEq "only the gate owns the job" (ReadySnapshot 1 1 0 (Map.singleton hkKey Executing) []) =<< snapshot
+              note "gate"
+              pure passed,
+            gscObservable = \_ _ -> pure ObserveAll,
+            gscDependencies = \_ -> pure (Right []),
+            gscAroundWait = \_ _ act -> act
+          }
+  result <- timeout 5000000 $ withGateSession cfg (scheduledSmokeSetup pool) [hkKey] $ \gate _ -> do
+    ghWireSlots gate (const (releaseFor pool GatePrerequisite)) (resumeCleanupStep pool)
+    withReadyStep pool (Just hkKey) OrdinaryStep (ghGate gate (req hkKey))
+  case result of
+    Just (GateFailed failure) | not probeOk -> assertTrue "probe failure reaches gate" ("failed probe" `T.isInfixOf` gfMessage failure)
+    _ -> assertEq "gate completes" (Just passed) result
+  let setup = [SweepContainers, SweepSnapshots, PrepareImage Native, PrepareImage Prefix, CreateSnapshot, SandboxProbe Native, SandboxProbe Prefix]
+  assertEq "snapshot outlives setup and the gate" (map show setup ++ ["gate" | probeOk] ++ ["removed"]) =<< readIORef events
+  assertEq "all grants released" (ReadySnapshot 1 0 0 Map.empty []) =<< snapshot
+
+testBootstrapSnapshot :: IO ()
+testBootstrapSnapshot = do
+  pool <- newReadyPool noopMetrics 2
+  importing <- newEmptyMVar
+  finish <- newEmptyMVar
+  let ops = snapshotOps (putMVar importing () >> takeMVar finish) (pure ())
+      snapshot = soWithSnapshot ops (scheduledSmokeSetup pool) (pure ())
+      bootstrap = withReadyStep pool Nothing UnlocksWork $ observeImage False pool True $ \_ ->
+        withAsync snapshot $ \worker -> do
+          takeMVar importing
+          withAsync (withReadyStep pool (Just hkKey) OrdinaryStep (pure ())) $ \third -> do
+            view <- STM.atomically $ do
+              state <- readySnapshot pool
+              STM.check (Map.member hkKey (packageGrants state))
+              pure state
+            assertEq "third step queued" (ReadySnapshot 2 2 0 (Map.singleton hkKey AwaitExecution) [(SmokePrerequisite CreateSnapshot, Executing)]) view
+            putMVar finish ()
+            wait third
+            wait worker
+  assertEq "third step admitted after import" (Just (Right ())) =<< timeout 5000000 bootstrap
+
 -- | A cold prefix image is built, and each type probed, before the first
 -- gated run; a failed prefix image fails the gate.
 testGateSessionBothTypes :: IO ()
@@ -1007,6 +1087,7 @@ testGateSessionBothTypes = do
             gscDependencies = \_ -> pure (Right []),
             gscAroundWait = \_ _ act -> act
           }
+        directSmokeSetup
         [mkPackageKey "dev-lang" "deno-bin"]
         (\gate _ -> ghGate gate ((req (mkPackageKey "dev-lang" "deno-bin")) {grIdentity = GatePV "2.9.3"}))
     seen <- readIORef events
@@ -1046,8 +1127,8 @@ testGateSessionInterruptedPrepare =
             }
         ops =
           noOps
-            { soPrepareCache = do
-                r <- prepareCompileCache prepare
+            { soPrepareCache = \setup -> do
+                r <- prepareCompileCache setup prepare
                 modifyIORef' warnings (<> prWarnings r)
                 pure (prUse r)
             }
@@ -1060,9 +1141,10 @@ testGateSessionInterruptedPrepare =
               gscAroundWait = \_ _ act -> act
             }
     result <- newEmptyMVar
+    pool <- newReadyPool @PackageKey noopMetrics 1
     worker <-
       forkIO $
-        try @AsyncException (withGateSession cfg [mkPackageKey "dev-lang" "deno-bin"] (\_ _ -> takeMVar started >> throwIO UserInterrupt))
+        try @AsyncException (withGateSession cfg (scheduledSmokeSetup pool) [mkPackageKey "dev-lang" "deno-bin"] (\_ _ -> takeMVar started >> throwIO UserInterrupt))
           >>= putMVar result
     keeper <- forkIO (forever (threadDelay 100000 >> evaluate worker))
     got <- timeout 2000000 (takeMVar result)
@@ -1075,3 +1157,4 @@ testGateSessionInterruptedPrepare =
       Just r -> assertEq "the interrupt comes back" (Left UserInterrupt :: Either AsyncException ()) r
     logged <- readIORef warnings
     assertEq "no compile-cache warning" [] logged
+    assertEq "interrupted setup releases its job" (ReadySnapshot 1 0 0 Map.empty []) =<< STM.atomically (readySnapshot pool)

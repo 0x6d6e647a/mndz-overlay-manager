@@ -21,7 +21,7 @@ import Build.Info
     flavorFromDefine,
     sha256File,
   )
-import CLI.Jobs (StepPriority (..), mapConcurrentlyKind, mapConcurrentlyN, newPackSlot, newReadyPool, withPackPool, withPackSlot, withReadyStep)
+import CLI.Jobs (StepPriority (..), directSmokeSetup, mapConcurrentlyKind, mapConcurrentlyN, newPackSlot, newReadyPool, withPackPool, withPackSlot, withReadyStep)
 import CLI.Parser (Command (..))
 import CLI.Parser qualified as Cmd
 import CLI.Progress
@@ -2392,6 +2392,7 @@ testCompileCacheOptOut =
     ((), evs) <- withRecorded $ \m -> do
       prepared <-
         prepareCompileCache
+          directSmokeSetup
           PrepareCfg
             { pcRun = run,
               pcTypes = [Native],

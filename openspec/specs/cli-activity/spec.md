@@ -415,7 +415,7 @@ Aggregate headers SHALL show the phase and finished/total. From the first skip o
 
 ### Requirement: Readable state and action rows
 
-During normal operation rows SHALL be grouped in RUNNING, WAITING, FAILED, SKIPPED order and alphabetized by package within each group. Each visible row SHALL show its state word, package, image or smoke item, action or reason, then its compact step bar and fraction when applicable. Running rows SHALL retain the spinner. A shared image row SHALL lead its state group. Elapsed time, when shown, follows the action and any step fraction.
+During normal operation rows SHALL be grouped in RUNNING, WAITING, FAILED, SKIPPED order and alphabetized by package within each group. Each visible row SHALL show its state word, package, shared operation or smoke item, action or reason, then its compact step bar and fraction when applicable. Running rows SHALL retain the spinner. A shared image row SHALL lead its state group. Elapsed time, when shown, follows the action and any step fraction.
 
 #### Scenario: Color disabled during a dependency wait
 
@@ -595,7 +595,7 @@ Multi-progress and sequential panels SHALL recover a single coherent live frame 
 
 ### Requirement: Update execution state and utilization
 
-With indicators enabled, update apply SHALL show used/total jobs and used/total pack when space permits. During normal operation each executing operation SHALL count once and appear as RUNNING subject to folding. Stop and hold states SHALL take precedence over grant and image activity. Only compression waits SHALL hold a job. No wait SHALL hold pack. The header and rows SHALL describe the same instant, including work hidden by folding. Package totals SHALL count only package outcomes.
+With indicators enabled, update apply SHALL show used/total jobs and used/total pack when space permits. During normal operation each executing operation SHALL count once and appear as RUNNING subject to folding. Stop and hold states SHALL take precedence over package and shared activity. Only compression waits SHALL hold a job. No wait SHALL hold pack. The header and rows SHALL describe the same instant, including work hidden by folding. Package totals SHALL count only package outcomes.
 
 #### Scenario: Full jobs capacity with an idle packer
 - **WHEN** two smoke steps hold both slots, three await execution
@@ -621,6 +621,28 @@ With indicators enabled, update apply SHALL show used/total jobs and used/total 
 - **WHEN** A compresses, B waits for compression and C awaits execution with two jobs
 - **THEN** the summary shows `2/2 jobs | 1/1 pack` when space permits, even when B is folded
 - **AND** when visible only A shows RUNNING, B shows WAITING for compression and C shows WAITING for execution. B counts once toward used jobs and zero toward used pack
+
+### Requirement: Shared smoke prerequisite progress during update
+
+With indicators enabled during normal update apply, the panel SHALL represent shared smoke setup with one `smoke prerequisites` row, subject to folding. It SHALL identify the current operation, including native or prefix where applicable, and show RUNNING during execution or WAITING with the current blocker. The same scheduling state SHALL determine utilization. Shared setup SHALL contribute no package outcomes or pack usage.
+
+#### Scenario: Snapshot and bootstrap run together
+
+- **WHEN** the only executing work with two jobs is a node-gyp bootstrap image build and a smoke tree snapshot
+- **THEN** the summary shows `2/2 jobs | 0/1 pack` when space permits, even if a row is folded
+- **AND** the visible smoke prerequisites row shows RUNNING and identifies Gentoo tree snapshot creation
+
+#### Scenario: Setup advances through operations
+
+- **WHEN** startup cleanup gives way to smoke image preparation, snapshot creation, sandbox probes and enabled cache maintenance
+- **THEN** the same row changes action at each stage without a duplicate smoke image row
+- **AND** the row disappears when setup ends even if package gates are still running
+
+#### Scenario: A blocker changes before execution
+
+- **WHEN** compile-cache maintenance waits for a lock and then for execution capacity
+- **THEN** the visible WAITING row keeps the operation name and replaces the lock reason with the execution slot reason
+- **AND** setup adds zero jobs during both waits and exactly one when the row becomes RUNNING
 
 ### Requirement: Suspended and successive operations
 

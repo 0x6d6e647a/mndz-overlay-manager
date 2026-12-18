@@ -36,7 +36,7 @@ module Smoke.Run
   )
 where
 
-import CLI.Jobs (mapConcurrentlyN)
+import CLI.Jobs (SmokeSetup (..), SmokeStage (..), directSmokeSetup, mapConcurrentlyN)
 import CLI.Progress (StepHandle (..), instrumentStepTransitions, noopStepHandle)
 import Control.Exception (SomeException, try)
 import Control.Monad (filterM, forM, forM_, join)
@@ -76,18 +76,19 @@ missingDefinitions lookupDef keys = [k | k <- keys, Nothing <- [lookupDef k]]
 
 data SmokeOps = SmokeOps
   { -- | Remove leftover containers and snapshots of dead commands.
-    soSweep :: IO (),
+    soSweepContainers :: IO (),
+    soSweepSnapshots :: IO (),
     -- | Build or reuse the image of one smoke type.
     soEnsureImage :: SmokeType -> IO (Either Text ()),
     -- | Snapshot the tree, run the continuation with it, and remove it.
-    soWithSnapshot :: forall a. IO a -> IO (Either Text a),
+    soWithSnapshot :: forall a. SmokeSetup -> IO a -> IO (Either Text a),
     -- | Release the shared tree lock (called once the snapshot exists).
     soReleaseTree :: IO (),
     -- | Sandbox probe in one smoke type's image.
     soProbe :: SmokeType -> IO (Either Text ()),
     -- | Clean, reset, and prepare the compile cache; decides whether the
     -- runs use it (never fails the command).
-    soPrepareCache :: IO CacheUse,
+    soPrepareCache :: SmokeSetup -> IO CacheUse,
     -- | One run in a fresh container, logs under the given directory.
     soRun :: (Text -> IO ()) -> CacheUse -> SmokeType -> SmokeRun -> SmokeDef -> FilePath -> IO RunOutcome,
     -- | Write one result line to stdout.
@@ -120,24 +121,25 @@ data SmokeSummary = SmokeSummary
 -- the continuation with the prepared cache use. The snapshot is removed when
 -- the continuation returns or throws. 'Left' is a failure before the
 -- continuation ran.
-withSmokeSession :: [SmokeType] -> SmokeOps -> (CacheUse -> IO a) -> IO (Either Text a)
-withSmokeSession types ops k = do
-  soSweep ops
-  image <- firstFailure (soEnsureImage ops) types
+withSmokeSession :: SmokeSetup -> [SmokeType] -> SmokeOps -> (CacheUse -> IO a) -> IO (Either Text a)
+withSmokeSession setup types ops k = do
+  runSmokeStage setup SweepContainers (soSweepContainers ops)
+  runSmokeStage setup SweepSnapshots (soSweepSnapshots ops)
+  image <- firstFailure PrepareImage (soEnsureImage ops) types
   case image of
     Left err -> pure (Left err)
     Right () -> do
-      result <- soWithSnapshot ops $ do
+      result <- soWithSnapshot ops setup $ do
         soReleaseTree ops
-        probe <- firstFailure (soProbe ops) types
+        probe <- firstFailure SandboxProbe (soProbe ops) types
         case probe of
           Left err -> pure (Left err)
-          Right () -> Right <$> (soPrepareCache ops >>= k)
+          Right () -> Right <$> (soPrepareCache ops setup >>= k)
       pure (join result)
   where
-    firstFailure step = \case
+    firstFailure stage step = \case
       [] -> pure (Right ())
-      t : rest -> step t >>= either (pure . Left) (const (firstFailure step rest))
+      t : rest -> runSmokeStage setup (stage t) (step t) >>= either (pure . Left) (const (firstFailure stage step rest))
 
 -- | Perform one planned item of one smoke type in an open session, logging
 -- its compile cache report. A run's logs go under @logsDir@.
@@ -182,7 +184,7 @@ runSmoke ::
   [PlannedItem] ->
   IO (Either Text SmokeSummary)
 runSmoke metrics jobs types ops progress defFor logsDir planned =
-  withSpan metrics "steps" [] $ withSmokeSession types ops $ \cache -> do
+  withSpan metrics "steps" [] $ withSmokeSession directSmokeSetup types ops $ \cache -> do
     createDirectoryIfMissing True logsDir
     let groups = groupBy ((==) `on` (key . snd . snd)) (zip [1 ..] items)
         runGroup = mapM (execute cache)

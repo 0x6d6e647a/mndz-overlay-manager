@@ -7,6 +7,8 @@ import CLI.Jobs
   ( GrantState (..),
     ReadySnapshot (..),
     SharedWork (..),
+    SmokeSetup (..),
+    SmokeStage (..),
     StepPriority (..),
     WaitReason (..),
     mapConcurrentlyN,
@@ -16,6 +18,7 @@ import CLI.Jobs
     readySnapshot,
     releaseReadyStep,
     resumeReadyStep,
+    scheduledSmokeSetup,
     withImageActivity,
     withPackPool,
     withPackSlot,
@@ -324,6 +327,7 @@ tests =
       testCase "Ready steps prioritize providers, preserve age and recover from cancellation" testReadyOrder,
       testCase "One-slot grant snapshots" (testGrantSnapshot 1),
       testCase "Two-slot grant snapshots" (testGrantSnapshot 2),
+      testCase "Smoke probes compete for fresh grants and cancel cleanly" testSmokeGrants,
       testCase "One consumer batch grant through image handoff" testSharedGrant,
       testCase "Pending pack retains job and package key" testReadyPack,
       testCase "Pack FIFO across provider, repeated archive and failed tar" (testPackOrder False),
@@ -564,6 +568,45 @@ testGrantSnapshot capacity = do
     await "owner" Packing
     cancel worker
   verify "cancelled pack releases both resources" 0 0 []
+
+testSmokeGrants :: IO ()
+testSmokeGrants = do
+  pool <- newReadyPool noopMetrics 1
+  order <- newIORef []
+  finishNative <- newEmptyMVar
+  finishProvider <- newEmptyMVar
+  let stage = runSmokeStage (scheduledSmokeSetup pool)
+      record name = modifyIORef' order (++ [name :: String])
+      probes = do
+        stage (SandboxProbe Native) (record "native" >> takeMVar finishNative)
+        stage (SandboxProbe Prefix) (record "prefix")
+      package key = withReadyStep pool (Just (key :: String))
+      await predicate = atomically (readySnapshot pool >>= check . predicate)
+      shared op state = await (elem (SmokePrerequisite op, state) . sharedGrants)
+      queued key = await ((== Just AwaitExecution) . Map.lookup key . packageGrants)
+      exercise = withAsync probes $ \smoke -> do
+        shared (SandboxProbe Native) Executing
+        withAsync (package "ordinary" OrdinaryStep (record "ordinary")) $ \ordinary -> do
+          queued "ordinary"
+          withAsync (package "provider" UnlocksWork (record "provider" >> takeMVar finishProvider)) $ \provider -> do
+            queued "provider"
+            putMVar finishNative ()
+            shared (SandboxProbe Prefix) AwaitExecution
+            putMVar finishProvider ()
+            mapM_ wait [provider, smoke, ordinary]
+      empty = assertEq "no stale steps" (ReadySnapshot 1 0 0 Map.empty []) =<< atomically (readySnapshot pool)
+  assertEq "probe handoff completes" (Right ()) =<< race (threadDelay 5000000) exercise
+  assertEq "oldest eligible provider, then probe before ordinary work" ["native", "provider", "prefix", "ordinary"] =<< readIORef order
+  empty
+  package "owner" OrdinaryStep $
+    withAsync (stage CreateSnapshot (pure ())) $ \pending -> do
+      shared CreateSnapshot AwaitExecution
+      cancel pending
+      assertEq "only the owner remains" (ReadySnapshot 1 1 0 (Map.singleton "owner" Executing) []) =<< atomically (readySnapshot pool)
+  withAsync (stage CreateSnapshot (takeMVar finishNative)) $ \running -> do
+    shared CreateSnapshot Executing
+    cancel running
+  empty
 
 testSharedGrant :: IO ()
 testSharedGrant = do

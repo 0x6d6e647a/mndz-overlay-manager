@@ -14,6 +14,10 @@ module CLI.Jobs
     StepPriority (..),
     newReadyPool,
     SharedWork (..),
+    SmokeStage (..),
+    SmokeSetup (..),
+    directSmokeSetup,
+    scheduledSmokeSetup,
     GrantState (..),
     ReadySnapshot (..),
     readySnapshot,
@@ -53,6 +57,7 @@ import Data.Maybe (fromMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Metrics.Core (Metrics (..), Outcome (..), captureSpanContext, noopMetrics, trySync, withSpan)
+import Smoke.Type (SmokeType)
 
 data StepPriority = UnlocksWork | OrdinaryStep
   deriving (Eq, Ord)
@@ -65,10 +70,19 @@ data StepState = Waiting StepPriority Integer QueueKind | PackingWait Integer Bo
 -- particular a batch must never reserve its provider's execution key.
 type ImageReporter = Int -> Int -> Text -> Maybe Text -> IO ()
 
-data SharedWork key = PreparingConsumers key | MaterializeImage | GateImage | ImageStage Bool Int Int Text (Maybe Text)
+data SmokeStage
+  = SweepContainers
+  | SweepSnapshots
+  | PrepareImage SmokeType
+  | CreateSnapshot
+  | SandboxProbe SmokeType
+  | MaintainCache
   deriving (Eq, Ord, Show)
 
-data WaitReason = DiskSpace | Dependency | GatePrerequisite | PruneGate | RepositoryLock
+data SharedWork key = PreparingConsumers key | MaterializeImage | SmokePrerequisite SmokeStage | ImageStage Bool Int Int Text (Maybe Text)
+  deriving (Eq, Ord, Show)
+
+data WaitReason = DiskSpace | Dependency | GatePrerequisite | PruneGate | RepositoryLock | CompileCacheLock
   deriving (Eq, Show)
 
 data GrantState = Executing | Packing | AwaitExecution | AwaitPrune | AwaitPack | AwaitCrates | Released WaitReason
@@ -164,6 +178,30 @@ observeImage True pool bootstrap action = withImageActivity pool $ do
 withSharedStep :: (Ord key) => ReadyPool key -> SharedWork key -> StepPriority -> IO a -> IO a
 withSharedStep pool owner priority = registerStep pool Nothing (Just owner) priority (pure ())
 
+-- Cache maintenance becomes eligible only inside its exclusive lock.
+data SmokeSetup = SmokeSetup
+  { runSmokeStage :: forall a. SmokeStage -> IO a -> IO a,
+    runCacheMaintenance :: forall a. (IO a -> IO a) -> IO a -> IO a
+  }
+
+directSmokeSetup :: SmokeSetup
+directSmokeSetup = SmokeSetup (const id) id
+
+scheduledSmokeSetup :: (Ord key) => ReadyPool key -> SmokeSetup
+scheduledSmokeSetup pool =
+  SmokeSetup
+    { runSmokeStage = \stage -> withSharedStep pool (SmokePrerequisite stage) UnlocksWork,
+      runCacheMaintenance = \withLock action -> do
+        self <- myThreadId
+        let waiting = Step Nothing (Just (SmokePrerequisite MaintainCache)) UnlocksWork False (Suspended CompileCacheLock)
+            register = atomically $ modifyTVar' (readySteps pool) (fmap (Map.insert self waiting))
+        bracket_ register (removeStep pool self) $
+          withLock (resumeReadyStep pool >> action)
+    }
+
+removeStep :: ReadyPool key -> ThreadId -> IO ()
+removeStep pool self = atomically $ modifyTVar' (readySteps pool) (fmap (Map.delete self))
+
 withReadyStep :: (Ord key) => ReadyPool key -> Maybe key -> StepPriority -> IO a -> IO a
 withReadyStep pool key priority = withReadyStepNotifying pool key priority (pure ())
 
@@ -174,12 +212,11 @@ withReadyStepNotifying pool key = registerStep pool key Nothing
 registerStep :: (Ord key) => ReadyPool key -> Maybe key -> Maybe (SharedWork key) -> StepPriority -> STM () -> IO a -> IO a
 registerStep pool key shared priority notify action = mask $ \restore -> do
   self <- myThreadId
-  let remove = atomically $ modifyTVar' (readySteps pool) (fmap (Map.delete self))
   atomically $ do
     modifyTVar' (readySteps pool) $ \(ticket, steps) ->
       (ticket + 1, Map.insert self (Step key shared priority False (Waiting priority ticket ExecutionQueue)) steps)
     notify
-  (grant pool self >> restore action) `finally` remove
+  (grant pool self >> restore action) `finally` removeStep pool self
 
 releaseReadyStep :: ReadyPool key -> IO ()
 releaseReadyStep pool = releaseFor pool Dependency

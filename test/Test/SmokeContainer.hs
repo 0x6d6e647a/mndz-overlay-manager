@@ -4,6 +4,7 @@
 -- adapter with scripted Docker fakes (no daemon).
 module Test.SmokeContainer (tests) where
 
+import CLI.Jobs (directSmokeSetup)
 import Control.Exception (ErrorCall (..), throwIO, try)
 import Control.Monad (forM_, when)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
@@ -241,7 +242,7 @@ tarOk = \case
 testSnapshotRemovedNormal :: IO ()
 testSnapshotRemovedNormal = do
   fake <- newFake tarOk
-  got <- withSnapshot (runFake fake) snapCfg (pure . length)
+  got <- withSnapshot directSmokeSetup (runFake fake) snapCfg (pure . length)
   assertTrue "ran" (either (const False) (> 0) got)
   calls <- dockerCalls fake
   assertEq "removed last" ["rmi", snapshotTag (scRunId snapCfg)] (last calls)
@@ -249,7 +250,7 @@ testSnapshotRemovedNormal = do
 testSnapshotRemovedException :: IO ()
 testSnapshotRemovedException = do
   fake <- newFake tarOk
-  r <- try @ErrorCall (withSnapshot (runFake fake) snapCfg (\_ -> throwIO (ErrorCall "boom")))
+  r <- try @ErrorCall (withSnapshot directSmokeSetup (runFake fake) snapCfg (\_ -> throwIO (ErrorCall "boom")))
   assertTrue "rethrown" (either (const True) (const False) r)
   calls <- dockerCalls fake
   assertTrue "removed" (["rmi", snapshotTag (scRunId snapCfg)] `elem` calls)
@@ -262,7 +263,7 @@ testSnapshotHurried = do
   setHurry sd
   let hurried = snapCfg {scTeardown = Teardown (guardTeardown sd)}
   fake <- newFake tarOk
-  got <- withSnapshot (runFake fake) hurried (pure . length)
+  got <- withSnapshot directSmokeSetup (runFake fake) hurried (pure . length)
   assertTrue "ran" (either (const False) (> 0) got)
   calls <- dockerCalls fake
   assertTrue "no rmi" (["rmi", snapshotTag (scRunId snapCfg)] `notElem` calls)

@@ -2,6 +2,7 @@
 
 module Main (main) where
 
+import CLI.Jobs (SmokeSetup)
 import CLI.Parser
   ( ColorMode,
     Counts (..),
@@ -1084,19 +1085,18 @@ smokeOpsFor ::
   SmokeOps
 smokeOpsFor rt senv prepareCfg releaseTree mount =
   SmokeOps
-    { soSweep = do
-        sweepStaleMaterializeSessions run isLiveOverlayManagerPid
-        sweepStaleSnapshots run isLiveOverlayManagerPid,
+    { soSweepContainers = sweepStaleMaterializeSessions run isLiveOverlayManagerPid,
+      soSweepSnapshots = sweepStaleSnapshots run isLiveOverlayManagerPid,
       soEnsureImage = \case
         Native -> withSpan m "smoke.image" [] (void <$> ensureSmokeImage (seImage senv))
         Prefix -> withSpan m "smoke.prefix-image" [] (void <$> ensurePrefixImage (sePrefixImage senv)),
-      soWithSnapshot = withSpan m "smoke.snapshot" [] . withSnapshot run (seSnapshot senv) . const,
+      soWithSnapshot = \setup -> withSpan m "smoke.snapshot" [] . withSnapshot setup run (seSnapshot senv) . const,
       soReleaseTree = releaseTree,
       soProbe = \case
         Native -> withSpan m "smoke.probe" [] (runSandboxProbe run (seContainer senv))
         Prefix -> withSpan m "smoke.prefix-probe" [] (runSandboxProbe run ((seContainer senv) {sccType = Prefix, sccImage = prefixImageTag})),
-      soPrepareCache = withSpan m "smoke.compile-cache" [] $ do
-        prepared <- prepareCompileCache prepareCfg
+      soPrepareCache = \setup -> withSpan m "smoke.compile-cache" [] $ do
+        prepared <- prepareCompileCache setup prepareCfg
         mapM_ (say logWarning) (prWarnings prepared)
         for_ (prPlan prepared) (recordCleanup m)
         pure (prUse prepared),
@@ -1172,11 +1172,11 @@ productionGateSession ::
   T.Text ->
   -- | @--no-compile-cache@
   Bool ->
-  (IO (Either T.Text ()) -> IO (Either T.Text ())) ->
+  SmokeSetup ->
   [PackageKey] ->
   (GateHandle -> IO (Maybe T.Text) -> IO a) ->
   IO a
-productionGateSession rt senv run overlay tree arch noCompileCache withImageSlot keys k = do
+productionGateSession rt senv run overlay tree arch noCompileCache setup keys k = do
   gateRoot <- rrPath <$> openRunRootWith (rtRunId rt <> "-gate")
   let workDir = gateRoot </> "gate"
   let prepareCfg = smokePrepareCfg senv allSmokeTypes (map packageKeyText keys) [] (not noCompileCache)
@@ -1196,7 +1196,7 @@ productionGateSession rt senv run overlay tree arch noCompileCache withImageSlot
           }
   withGateSession
     GateSessionCfg
-      { gscSmokeOps = ops {soEnsureImage = withImageSlot . soEnsureImage ops},
+      { gscSmokeOps = ops,
         gscRunUnit = runUnitGate unitCfg ops,
         gscObservable = unitObservable unitCfg,
         gscDependencies = \req -> case grIdentity req of
@@ -1208,6 +1208,7 @@ productionGateSession rt senv run overlay tree arch noCompileCache withImageSlot
               pure (Right (either (const []) md5CacheDependencies body)),
         gscAroundWait = gateWaitSpan (rtMetrics rt) (rtJobs rt)
       }
+    setup
     keys
     k
     `finally` try @IOException (removeDirectoryRecursive gateRoot)

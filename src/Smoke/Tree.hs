@@ -21,7 +21,8 @@ module Smoke.Tree
   )
 where
 
-import Control.Exception (SomeException, finally, try)
+import CLI.Jobs (SmokeSetup (..), SmokeStage (CreateSnapshot))
+import Control.Exception (SomeException, finally, mask, onException, try)
 import Control.Monad (forM_, void)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -151,12 +152,16 @@ removeImage run tag = void (try @SomeException (docker run ["rmi", tag]))
 
 -- | Snapshot, run the continuation with the tag, and remove the snapshot on
 -- return or exception.
-withSnapshot :: CommandRunner -> SnapshotCfg -> (String -> IO a) -> IO (Either Text a)
-withSnapshot run cfg k = do
-  created <- createSnapshot run cfg
+withSnapshot :: SmokeSetup -> CommandRunner -> SnapshotCfg -> (String -> IO a) -> IO (Either Text a)
+withSnapshot setup run cfg k = mask $ \restore -> do
+  -- Release the job before opening the session, but keep removal protected
+  -- across the handoff from a successful import to the continuation.
+  created <-
+    runSmokeStage setup CreateSnapshot $
+      restore (createSnapshot run cfg) `onException` removeSnapshot run cfg (snapshotTag (scRunId cfg))
   case created of
     Left err -> pure (Left err)
-    Right tag -> Right <$> (k tag `finally` removeSnapshot run cfg tag)
+    Right tag -> Right <$> (restore (k tag) `finally` removeSnapshot run cfg tag)
 
 -- | Remove snapshot images whose labeled pid is not a live overlay-manager.
 -- Best effort; never throws.
