@@ -34,7 +34,7 @@ import Config.Loader
     loadConfig,
     loadConfigAllowPlaintextToken,
   )
-import Config.Types (OverlayConfig (..))
+import Config.Types (CacheMaxSize, OverlayConfig (..))
 import Control.Concurrent.MVar (newMVar)
 import Control.Exception (IOException, bracket, finally, try)
 import Control.Monad (forM, unless, void, when)
@@ -74,16 +74,19 @@ import Process.Priority.Apply (applyCommandPriority, productionThreadOps)
 import Smoke.Ceilings (loadHostCeilings)
 import Smoke.Check (SmokeDef)
 import Smoke.CompileCache
-  ( CacheUse (..),
-    GoChecks,
+  ( CacheState,
+    CacheUse (..),
     HelperCfg (..),
     PrepareCfg (..),
     PrepareResult (..),
     compileCacheLockPath,
-    newGoChecks,
+    finishCache,
+    newCacheState,
     prepareCompileCache,
     recordCacheReport,
     recordCleanup,
+    rememberCleanup,
+    removalSummary,
     withPackageCache,
   )
 import Smoke.Container
@@ -114,9 +117,9 @@ import Smoke.Run
     SmokeSummary (..),
     missingDefinitions,
     pruneRunLogs,
+    reportSmokeSummary,
     runSmoke,
     smokeLogsRoot,
-    summaryLines,
     uncommittedPackages,
   )
 import Smoke.Tree (SnapshotCfg (..), dockerSafe, snapshotTag, sweepStaleSnapshots, withSnapshot)
@@ -215,7 +218,7 @@ import Update.Process.Docker
     sweepStaleMaterializeSessions,
     withToolsSession,
   )
-import Update.Shutdown (Shutdown, newShutdown, updateTeardown, withShutdownStep)
+import Update.Shutdown (Shutdown, newShutdown, pressCount, updateTeardown, withShutdownStep)
 import Update.Spine
   ( UpdateSpineDeps (..),
     UpdateSpineResult (..),
@@ -672,7 +675,7 @@ runUpdate rt0 refresh pkgArgs excludeArgs noCompileCache = do
                               key
                               pv
                               names,
-                          usdWithGate = productionGateSession rt senv run overlayAbs tree hostArch noCompileCache,
+                          usdWithGate = productionGateSession shutdown rt senv run overlayAbs tree hostArch noCompileCache,
                           usdGatePrereqs = do
                             pre <- smokePreflight findExecutable run overlayAbs
                             prefixArch <- prefixArchFor (gentooTreePath tree) uname
@@ -904,6 +907,7 @@ runSmokeCommand rt0 pkgArgs excludeArgs noCompileCache resetCompileCache types r
           (nubOrd [packageKeyText (srKey r) | PlannedRun r <- items])
           (if resetCompileCache then map packageKeyText keys else [])
           (not noCompileCache)
+      ops = smokeOpsFor rt senv prepareCfg (pure False) (releaseGentooTree tree) (WorktreeMount overlay)
       logsDir = seLogsDir senv
       defFor key = case lookupSmokeDef key of
         Just d -> d
@@ -915,7 +919,7 @@ runSmokeCommand rt0 pkgArgs excludeArgs noCompileCache resetCompileCache types r
           m
           (rtJobs rt)
           types
-          (smokeOpsFor rt senv prepareCfg (releaseGentooTree tree) (WorktreeMount overlay)) {soEmit = emit}
+          ops {soEmit = emit}
           SmokeProgress
             { smokeStarted = \key -> mhStart mh key >> mhStatus mh key "starting",
               smokeStage = mhStatus mh,
@@ -934,9 +938,7 @@ runSmokeCommand rt0 pkgArgs excludeArgs noCompileCache resetCompileCache types r
         setCount m "runs.passed" (ssPassed summary)
         setCount m "runs.failed" (ssFailed summary)
         setCount m "runs.skipped" (ssSkipped summary)
-      let lines_ = summaryLines summary logsDir dirty
-          report = if ssFailed summary > 0 || not (null dirty) then logWarning else logInfo
-      mapM_ report lines_
+      liftIO (reportSmokeSummary ops summary logsDir dirty)
       when (ssFailed summary > 0) $ liftIO (exitWith (ExitFailure 1))
 
 -- | Command-scoped smoke settings shared by @smoke@ and @update@'s gate.
@@ -948,8 +950,8 @@ data SmokeEnv = SmokeEnv
     seLogsDir :: FilePath,
     seCacheDir :: FilePath,
     seHelper :: HelperCfg,
-    seMaxCacheSize :: Integer,
-    seGoChecks :: GoChecks
+    seMaxCacheSize :: CacheMaxSize,
+    seCacheState :: CacheState
   }
 
 -- | Container and snapshot removal that @update@'s second stop press skips.
@@ -986,7 +988,7 @@ mkSmokeEnv rt cfg run overlay tree ebuilds priority mLatch token resetPrefix = d
   uid <- getRealUserID
   pid <- getProcessID
   uname <- hostMachineArch
-  goChecks <- newGoChecks
+  cacheState <- newCacheState
   latch <- maybe newGitHubLatch pure mLatch
   let say f = usingLoggerT (rtLogger rt) . f
   pure
@@ -1053,7 +1055,7 @@ mkSmokeEnv rt cfg run overlay tree ebuilds priority mLatch token resetPrefix = d
         seCacheDir = cacheDir,
         seHelper = HelperCfg {hcImage = smokeImageTag, hcPrefixUid = checkUidFor (fromIntegral uid), hcRunId = rtRunId rt, hcCliPid = show pid},
         seMaxCacheSize = smokeCompileCacheMaxSize cfg,
-        seGoChecks = goChecks
+        seCacheState = cacheState
       }
 
 -- | Compile cache preparation for these selected packages and smoke types.
@@ -1080,10 +1082,11 @@ smokeOpsFor ::
   CountedRuntime ->
   SmokeEnv ->
   PrepareCfg ->
+  IO Bool ->
   IO () ->
   OverlayMount ->
   SmokeOps
-smokeOpsFor rt senv prepareCfg releaseTree mount =
+smokeOpsFor rt senv prepareCfg stopped releaseTree mount =
   SmokeOps
     { soSweepContainers = sweepStaleMaterializeSessions run isLiveOverlayManagerPid,
       soSweepSnapshots = sweepStaleSnapshots run isLiveOverlayManagerPid,
@@ -1098,8 +1101,12 @@ smokeOpsFor rt senv prepareCfg releaseTree mount =
       soPrepareCache = \setup -> withSpan m "smoke.compile-cache" [] $ do
         prepared <- prepareCompileCache setup prepareCfg
         mapM_ (say logWarning) (prWarnings prepared)
-        for_ (prPlan prepared) (recordCleanup m)
+        for_ (prPlan prepared) $ \plan -> do
+          for_ (removalSummary plan) (say logWarning)
+          rememberCleanup (seCacheState senv) plan
+          recordCleanup m plan
         pure (prUse prepared),
+      soFinishCache = finishCache m (seCacheState senv) (seCacheDir senv) (pcNow prepareCfg) stopped (say logWarning),
       soRun = smokeRunIn rt senv mount . const,
       soEmit = emitSmokeLine,
       soLogFailure = say logError,
@@ -1147,7 +1154,7 @@ smokeRunIn rt senv mount progress cache ty smokeRun def dir =
       Right _ ->
         withPackageCache (usingLoggerT (rtLogger rt) . logInfo) (seCacheDir senv) cache ty (srKey smokeRun) $
           withSmokeContainer m productionCgroupRoots run runCfg smokeRun $ \session ->
-            performRun session runCfg (seGoChecks senv) (srKey smokeRun) def smokeRun dir (progress (runAtom smokeRun))
+            performRun session runCfg (seCacheState senv) (srKey smokeRun) def smokeRun dir (progress (runAtom smokeRun))
     case r of
       Right res -> do
         for_ (roCache res) (recordCacheReport m (runAtom smokeRun))
@@ -1164,6 +1171,7 @@ smokeRunIn rt senv mount progress cache ty smokeRun def dir =
 -- | The smoke gate of an @update@ run: the session opens concurrently with
 -- the first units; each unit is run against its overlay snapshot.
 productionGateSession ::
+  Shutdown ->
   CountedRuntime ->
   SmokeEnv ->
   CommandRunner ->
@@ -1176,11 +1184,11 @@ productionGateSession ::
   [PackageKey] ->
   (GateHandle -> IO (Maybe T.Text) -> IO a) ->
   IO a
-productionGateSession rt senv run overlay tree arch noCompileCache setup keys k = do
+productionGateSession shutdown rt senv run overlay tree arch noCompileCache setup keys k = do
   gateRoot <- rrPath <$> openRunRootWith (rtRunId rt <> "-gate")
   let workDir = gateRoot </> "gate"
   let prepareCfg = smokePrepareCfg senv allSmokeTypes (map packageKeyText keys) [] (not noCompileCache)
-      ops = smokeOpsFor rt senv prepareCfg (pure ()) (WorktreeMount overlay)
+      ops = smokeOpsFor rt senv prepareCfg ((> 0) <$> pressCount shutdown) (pure ()) (WorktreeMount overlay)
       unitCfg =
         UnitGateCfg
           { ugRunner = run,

@@ -6,22 +6,24 @@
 module Test.SmokeCompileCache (tests) where
 
 import CLI.Jobs (GrantState (..), ReadySnapshot (..), SharedWork (..), SmokeStage (..), StepPriority (..), WaitReason (..), directSmokeSetup, newReadyPool, readySnapshot, scheduledSmokeSetup, withReadyStep)
-import Config.Types (defaultSmokeCompileCacheMaxSize)
+import Config.Types (CacheMaxSize (..), defaultSmokeCompileCacheMaxSize)
 import Control.Concurrent (forkIO, threadDelay)
-import Control.Concurrent.Async (AsyncCancelled (..), cancel, wait, waitCatch, withAsync)
+import Control.Concurrent.Async (AsyncCancelled (..), cancel, mapConcurrently, wait, waitCatch, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Concurrent.STM (atomically, check)
-import Control.Exception (fromException)
-import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Control.Exception (AsyncException (..), fromException, throwIO, try)
+import Control.Monad (forM_)
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.List (isInfixOf)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Metrics.Core (noopMetrics)
 import Smoke.CompileCache
 import Smoke.Type (SmokeType (..))
-import System.Directory (doesPathExist, findExecutable)
+import System.Directory (createDirectoryIfMissing, doesPathExist, findExecutable)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
@@ -56,6 +58,11 @@ tests =
           testCase "over budget: least recently used first" testPlanOverBudget,
           testCase "concurrent command's cache is kept" testPlanConcurrent,
           testCase "little free space" testPlanLittleSpace,
+          testCase "history and command protection" testHistory,
+          testCase "removal and override messages" testMessages,
+          testCase "recommendations and thresholds" testAdvice,
+          testCase "delivery and cooldown" testDelivery,
+          testCase "isolated volume lifecycle" testVolume,
           testCase "default budget" testPlanDefaultBudget,
           testCase "per-package sccache limit" testSccacheSize,
           testCase "reset one package" testPlanReset,
@@ -154,7 +161,7 @@ testInspectParse = do
       parseInspection "pkg native 1024 1794900000 dev-util/crush\npkg native 2048 - dev-util/beads\npkg prefix 512 - dev-util/crush\n\nfs 4000 8000\n"
   assertEq
     "entries of both volumes"
-    [CacheEntry Native "dev-util/crush" 1024 (Just 1794900000), CacheEntry Native "dev-util/beads" 2048 Nothing, CacheEntry Prefix "dev-util/crush" 512 Nothing]
+    [CacheEntry Native "dev-util/crush" (Live 1024) (Just 1794900000) Nothing, CacheEntry Native "dev-util/beads" (Live 2048) Nothing Nothing, CacheEntry Prefix "dev-util/crush" (Live 512) Nothing Nothing]
     (inEntries insp)
   assertTrue "inspection walks both volumes" ("cd /cache\n" `T.isInfixOf` inspectScript && "cd /cache-prefix\n" `T.isInfixOf` inspectScript)
   assertEq "available" 4000 (inAvailable insp)
@@ -168,6 +175,10 @@ testInspectMalformed = do
   _ <- assertLeft "bad size" (parseInspection "pkg native big - dev-util/crush\nfs 1 2\n")
   _ <- assertLeft "key without category" (parseInspection "pkg native 1 - crush\nfs 1 2\n")
   _ <- assertLeft "unknown volume" (parseInspection "pkg chroot 1 - dev-util/crush\nfs 1 2\n")
+  forM_ ["-1 20 10", "30 20 10", "10 x 3", "10 20 -1", "10 20", "10 20 3 extra"] $ \fields -> do
+    _ <- assertLeft "invalid history" (parseInspection ("removed native " <> fields <> " - dev-util/hk\nfs 1 2\n"))
+    pure ()
+  _ <- assertLeft "duplicate history" (parseInspection "removed native 1 2 3 - dev-util/hk\npkg native 3 1 dev-util/hk\nfs 1 2\n")
   _ <- assertLeft "no filesystem line" (parseInspection "pkg native 1 - dev-util/crush\n")
   pure ()
 
@@ -185,7 +196,10 @@ entry :: Text -> Integer -> Maybe Integer -> CacheEntry
 entry = entryOf Native
 
 entryOf :: SmokeType -> Text -> Integer -> Maybe Integer -> CacheEntry
-entryOf ty key size age = CacheEntry ty key size (fmap (now -) age)
+entryOf ty key size age = CacheEntry ty key (Live size) (fmap (now -) age) Nothing
+
+history :: SmokeType -> Text -> Integer -> Integer -> Integer -> CacheEntry
+history ty k n used removed = (entryOf ty k 0 (Just used)) {ceContents = Evicted (now - removed) n}
 
 input :: [CacheEntry] -> CleanupInput
 input es =
@@ -195,7 +209,7 @@ input es =
       ciSelected = [],
       ciReset = [],
       ciNow = now,
-      ciMaxSize = 3 * gib,
+      ciMaxSize = CacheBytes (3 * gib),
       ciInspection = Inspection es (100 * gib) (200 * gib)
     }
 
@@ -204,7 +218,7 @@ testPlanNotInInventory = do
   let plan = planCleanup (input [entry "dev-util/old" 10 (Just hour), entry "dev-util/crush" 10 (Just hour)])
   assertEq "removed" [("dev-util/old", RemovedNotInInventory)] (cpRemoved plan)
   assertEq "applied" [(Native, "dev-util/old")] (apRemove (cpApply plan))
-  assertTrue "prunes kept caches" (apPrune (cpApply plan))
+  assertEq "prunes kept caches" [Native] (apPrune (cpApply plan))
 
 testPlanIdle :: IO ()
 testPlanIdle = do
@@ -257,12 +271,32 @@ testPlanLittleSpace = do
   assertEq "budget is total + available - 2 GiB" half (cpBudget plan)
   assertEq "least recently used removed" [("dev-util/crush", RemovedOverBudget)] (cpRemoved plan)
   assertTrue "at least 2 GiB free after" (gib + half + (cpSizeBefore plan - cpSizeAfter plan) >= 2 * gib)
-  assertEq "floored at zero" 0 (effectiveBudget (3 * gib) 0 gib)
+  assertEq "floored at zero" 0 (cpBudget (planCleanup (input []) {ciInspection = Inspection [] gib (10 * gib)}))
 
 testPlanDefaultBudget :: IO ()
 testPlanDefaultBudget = do
   assertEq "max size when space allows" (3 * gib) (cpBudget (planCleanup (input [])))
-  assertEq "default 24 GiB when space allows" (24 * gib) (cpBudget (planCleanup (input []) {ciMaxSize = defaultSmokeCompileCacheMaxSize}))
+  let decide policy capacity free es = cpDecision (planCleanup (input es) {ciMaxSize = policy, ciInspection = Inspection es free capacity})
+      auto free live past =
+        decide
+          defaultSmokeCompileCacheMaxSize
+          (100 * gib)
+          (free * gib)
+          [entry "dev-util/hk" (live * gib) (Just day), history Prefix "dev-util/hk" (past * gib) (14 * day) day]
+      baseline = auto 60 20 10
+      high = auto 54 40 20
+      low = auto 20 30 0
+  assertEq "half filesystem" (50 * gib, "half-filesystem") (bEffective baseline, bBound baseline)
+  assertEq "headroom includes evictions" (66 * gib, "recent-use") (bEffective high, bBound high)
+  assertEq "free space" (26 * gib, "free-space") (bEffective low, bBound low)
+  let explicit = decide (CacheBytes (48 * gib)) (100 * gib) (20 * gib) [entry "dev-util/hk" (30 * gib) (Just day)]
+  assertEq "explicit tie" (48 * gib, 26 * gib, "size") (bEffective explicit, bAuto explicit, bBound explicit)
+  assertEq "previous policy" (24 * gib) (bEffective (decide (CacheBytes (24 * gib)) (100 * gib) (60 * gib) []))
+  let large = decide CacheAuto (300 * gib + 1) (200 * gib) [entry "dev-util/hk" 1 (Just day)]
+  assertEq "round reserve and demand up, baseline down" (30 * gib + 1, 2, 150 * gib) (bReserve large, bTarget large, bEffective large)
+  assertEq "target tie" "half-filesystem" (bBound (decide CacheAuto (110 * gib) (50 * gib) [entry "dev-util/hk" (50 * gib) (Just day)]))
+  assertEq "zero floor" 0 (bEffective (decide CacheAuto (10 * gib) gib []))
+  assertTrue "positive encodings even at zero" ("max_size = 1Ki" `T.isInfixOf` ccacheConf nativeCacheLayout 0 && "MNDZ_SCCACHE_SIZE=\"1M\"" `elem` cacheMakeConfLines nativeCacheLayout 0 Nothing)
   assertEq "ccache per package capped at 1 GiB" gib (packageCcacheSize (3 * gib))
   assertEq "ccache per package within a small budget" (gib `div` 2) (packageCcacheSize (gib `div` 2))
 
@@ -355,7 +389,7 @@ testPlanCreate = do
             { ciSelected = ["dev-util/crush", "dev-util/beads"]
             }
   assertEq "missing directory created" [(Native, "dev-util/beads")] (apCreate (cpApply plan))
-  assertEq "every selected cache marked used" [(Native, "dev-util/crush"), (Native, "dev-util/beads")] (apStamp (cpApply plan))
+  assertEq "every selected cache prepared" [(Native, "dev-util/crush"), (Native, "dev-util/beads")] (apStamp (cpApply plan))
 
 -- | Both volumes count against one budget, least recently used first
 -- across them.
@@ -373,7 +407,7 @@ testPlanBothVolumes = do
             { ciTypes = [Native, Prefix]
             }
   assertEq "oldest across both volumes" [("prefix:dev-util/crush", RemovedOverBudget)] (cpRemoved plan)
-  assertEq "applied to the prefix volume" [(Prefix, "dev-util/crush")] (apRemove (cpApply plan))
+  assertEq "applied to the prefix volume" [(Prefix, "dev-util/crush")] [k | (k, _, _, _) <- apEvict (cpApply plan)]
   assertEq "before" (4 * gib) (cpSizeBefore plan)
   assertEq "after" (3 * gib) (cpSizeAfter plan)
 
@@ -421,17 +455,17 @@ testHelperArgs = do
 
 testApplyScript :: IO ()
 testApplyScript = do
-  let s = applyScript 1000 (Apply [(Native, "dev-util/old")] [(Native, "dev-util/crush")] [(Native, "dev-util/crush")] True)
+  let s = applyScript 1000 (Apply [(Native, "dev-util/old")] [] [(Native, "dev-util/crush")] [(Native, "dev-util/crush")] [Native])
   mapM_
     (\needle -> assertTrue ("apply has " <> T.unpack needle) (needle `T.isInfixOf` s))
     [ "rm -rf -- '/cache/dev-util/old'",
       "install -d -o root -g root -m 0755 -- '/cache/dev-util' '/cache/dev-util/crush'",
       "for s in ccache go autoconf zig sccache; do install -d -o root -g portage -m 2775 -- '/cache/dev-util/crush'/$s; done",
-      "date +%s > '/cache/dev-util/crush/.last-used'",
+      "date +%s > '/cache/dev-util/crush/.prepared'",
       "find /cache -path '/cache/*/*/go/??/*' -type f -name '*-[ad]' -mmin +43200 -delete",
       "find /cache -path '/cache/*/*/zig/*' -type f -mmin +43200 -delete"
     ]
-  let existing = applyScript 1000 (Apply [] [] [(Native, "dev-util/beads")] False)
+  let existing = applyScript 1000 (Apply [] [] [] [(Native, "dev-util/beads")] [])
   assertTrue
     "an existing cache gains missing subdirectories"
     ("for s in ccache go autoconf zig sccache; do install -d -o root -g portage -m 2775 -- '/cache/dev-util/beads'/$s; done" `T.isInfixOf` existing)
@@ -439,14 +473,14 @@ testApplyScript = do
   assertEq
     "a created package gets its subdirectories once"
     1
-    (length (filter ("for s in " `T.isPrefixOf`) (T.lines (applyScript 1000 (Apply [] [(Native, "dev-util/crush")] [(Native, "dev-util/crush")] False)))))
-  let prefix = applyScript 1000 (Apply [] [(Prefix, "dev-util/crush")] [(Prefix, "dev-util/crush")] True)
+    (length (filter ("for s in " `T.isPrefixOf`) (T.lines (applyScript 1000 (Apply [] [] [(Native, "dev-util/crush")] [(Native, "dev-util/crush")] [])))))
+  let prefix = applyScript 1000 (Apply [] [] [(Prefix, "dev-util/crush")] [(Prefix, "dev-util/crush")] [Prefix])
   assertTrue
     "prefix caches belong to the prefix owner"
     ("for s in ccache go autoconf zig sccache; do install -d -o 1000 -g 1000 -m 2775 -- '/cache-prefix/dev-util/crush'/$s; done" `T.isInfixOf` prefix)
   assertTrue "prefix volume pruned" ("find /cache-prefix -path '/cache-prefix/*/*/go/??/*'" `T.isInfixOf` prefix)
   assertTrue "native volume untouched" (not ("/cache/" `T.isInfixOf` prefix))
-  let resetOnly = applyScript 1000 (Apply [(Native, "dev-util/crush")] [] [] False)
+  let resetOnly = applyScript 1000 (Apply [(Native, "dev-util/crush")] [] [] [] [])
   assertTrue "reset removes" ("rm -rf -- '/cache/dev-util/crush'" `T.isInfixOf` resetOnly)
   assertTrue "reset does not prune" (not ("find " `T.isInfixOf` resetOnly))
   assertTrue "reset creates nothing" (not ("install " `T.isInfixOf` resetOnly))
@@ -484,7 +518,7 @@ prepareCfg fake lockPath =
       pcHelper = helperCfg,
       pcLockPath = lockPath,
       pcNow = pure now,
-      pcMaxSize = 3 * gib,
+      pcMaxSize = CacheBytes (3 * gib),
       pcInventory = ["dev-util/crush", "dev-util/beads"],
       pcSelected = ["dev-util/crush"],
       pcReset = [],
@@ -509,7 +543,7 @@ testPrepare =
         assertTrue "inspect lists packages and free space" ("df -B1" `isInfixOf` scriptOf inspect)
         assertTrue "apply removes the old package" ("rm -rf -- '/cache/dev-util/old'" `isInfixOf` scriptOf apply)
         assertTrue "apply keeps crush" (not ("rm -rf -- '/cache/dev-util/crush'" `isInfixOf` scriptOf apply))
-        assertTrue "apply marks crush used" ("date +%s > '/cache/dev-util/crush/.last-used'" `isInfixOf` scriptOf apply)
+        assertTrue "apply protects crush" ("date +%s > '/cache/dev-util/crush/.prepared'" `isInfixOf` scriptOf apply)
       other -> assertFailure ("expected inspect and apply, got " <> show (length other))
 
 testPrepareFails :: IO ()
@@ -712,15 +746,15 @@ testReport = do
         "ccache cache_miss\t73\nccache direct_cache_hit\t17\nccache preprocessed_cache_hit\t16\n\
         \ccache local_storage_hit\t33\ngo-before 839\ngo-after 851\n"
       r = parseReport out (Just ("go1.27.3", TrimOk))
-  assertEq "report" (CacheReport 33 73 0 0 Map.empty 12 (Just ("go1.27.3", TrimOk))) r
+  assertEq "report" (CacheReport 33 73 0 0 Map.empty 12 (Just ("go1.27.3", TrimOk)) Nothing False) r
   assertEq
     "line"
     "compile cache: ccache 33 hits, 73 misses; rust 0/0; go cache +12 entries; go trim check ok (go1.27.3)"
     (reportLine r)
-  assertEq "missing counters are zero" (CacheReport 0 0 0 0 Map.empty 0 Nothing) (parseReport "" Nothing)
+  assertEq "missing counters are zero" (CacheReport 0 0 0 0 Map.empty 0 Nothing Nothing False) (parseReport "" Nothing)
   assertTrue
     "script prints each stats file after a marker"
-    ("for f in /var/tmp/mndz-sccache-stats/*.json; do [ -f \"$f\" ] || continue; printf 'sccache-stats %s\\n' \"${f##*/}\"; cat \"$f\"; echo; done" `T.isInfixOf` reportScript)
+    ("for f in /var/tmp/mndz-sccache-stats/*.json; do [ -f \"$f\" ] || continue; printf 'sccache-stats %s\\n' \"${f##*/}\"; cat \"$f\"; echo; done" `T.isInfixOf` reportScript True)
 
 -- | Shaped like sccache 0.20.1 @--show-stats --stats-format json@.
 sccacheJson :: Int -> Int -> Text -> Text
@@ -749,6 +783,9 @@ testReportRust = do
           <> sccacheJson 3 1 "\"crate-type (bin)\":1"
           <> "\n"
       r = parseReport out Nothing
+  assertEq "zero measured before Rust stats" (Just 0) (crCacheBytes (parseReport ("cache-bytes 0\n" <> out) Nothing))
+  assertEq "unreadable" Nothing (crCacheBytes (parseReport ("cache-bytes ?\n" <> out) Nothing))
+  assertTrue "no size probe when disabled" (not ("du -sb" `T.isInfixOf` reportScript False))
   assertEq "rust hits" 83 (crRustHits r)
   assertEq "rust misses" 13 (crRustMisses r)
   assertEq "not cached by reason" (Map.fromList [("crate-type (bin)", 63), ("crate-type (proc-macro)", 4)]) (crRustNotCached r)
@@ -770,9 +807,9 @@ testReportRustInvalid = do
 
 testReportWarning :: IO ()
 testReportWarning = do
-  assertEq "ok has no warning" Nothing (reportWarning (CacheReport 0 0 0 0 Map.empty 0 (Just ("go1.27.3", TrimOk))))
-  assertEq "inconclusive has no warning" Nothing (reportWarning (CacheReport 0 0 0 0 Map.empty 0 (Just ("go1.27.3", TrimInconclusive))))
-  case reportWarning (CacheReport 0 0 0 0 Map.empty 0 (Just ("go1.28.0", TrimFail))) of
+  assertEq "ok has no warning" Nothing (reportWarning (CacheReport 0 0 0 0 Map.empty 0 (Just ("go1.27.3", TrimOk)) Nothing False))
+  assertEq "inconclusive has no warning" Nothing (reportWarning (CacheReport 0 0 0 0 Map.empty 0 (Just ("go1.27.3", TrimInconclusive)) Nothing False))
+  case reportWarning (CacheReport 0 0 0 0 Map.empty 0 (Just ("go1.28.0", TrimFail)) Nothing False) of
     Just w -> assertTrue "names the version" ("not suppressed for go1.28.0" `T.isInfixOf` w)
     Nothing -> assertFailure "expected a warning"
 
@@ -781,3 +818,185 @@ isSub needle hay = any (\t -> take (length needle) t == needle) (tailsOf hay)
   where
     tailsOf [] = [[]]
     tailsOf xs@(_ : rest) = xs : tailsOf rest
+
+testHistory :: IO ()
+testHistory = do
+  let key = "dev-util/hk"
+      old = history Native key (3 * gib) (13 * day) day
+      ci = (input [old]) {ciSelected = [key], ciMaxSize = CacheBytes 0}
+      plan = planCleanup ci
+      later = planCleanup ci {ciNow = now + 2 * day}
+  assertEq "logical size and former demand" (0, 0, 3 * gib) (cpSizeBefore plan, cpSizeAfter plan, bDemand (cpDecision plan))
+  assertEq "age of last use determines demand" (0, [key]) (bDemand (cpDecision later), cpCandidates later)
+  forM_ [ci {ciReset = [key]}, ci {ciInventory = []}, ci {ciNow = now + 18 * day}] $ \expired -> do
+    let gone = planCleanup expired
+    assertEq "history removed, never charged again" ([(Native, key)], [], Nothing, [], 0) (apRemove (cpApply gone), cpRemoved gone, removalSummary gone, cpCandidates gone, bDemand (cpDecision gone))
+  let dolt = "dev-db/dolt"
+      held = "dev-util/beads"
+      es = [entryOf ty k gib (Just (5 * day)) | ty <- [Native, Prefix], k <- [dolt, held]] <> [entry key gib (Just day)]
+      gate = planCleanup (input es) {ciTypes = [Native, Prefix], ciInventory = [key, dolt, held], ciSelected = [dolt, held]}
+  assertEq "both types, including held" [dolt, held, "prefix:" <> dolt, "prefix:" <> held] (cpProtected gate)
+  assertEq "24h boundary" [(key, RemovedOverBudget)] (cpRemoved gate)
+  assertTrue "protected excess" (maybe False ("protected for this command" `T.isInfixOf`) (cpWarning gate))
+  let single = planCleanup (input [entry key (4 * gib) (Just day), entryOf Prefix key gib (Just day)]) {ciTypes = [Prefix]}
+  assertEq "one volume evicted" ([("prefix:" <> key, RemovedOverBudget)], 4 * gib) (cpRemoved single, cpSizeAfter single)
+  assertTrue "unselected excess" (maybe False ("unselected volume" `T.isInfixOf`) (cpWarning single))
+  let pending = (entry key gib Nothing) {cePrepared = Just now}
+      waiting = (input [pending]) {ciMaxSize = CacheBytes 0}
+  assertEq "waiting, no demand" ([], 0) (cpRemoved (planCleanup waiting), bDemand (cpDecision (planCleanup waiting)))
+  assertEq "pending expires" [(key, RemovedIdle)] (cpRemoved (planCleanup waiting {ciNow = now + day}))
+  assertEq "selected stale still expires" [(key, RemovedIdle)] (cpRemoved (planCleanup (input [entry key gib (Just (31 * day))]) {ciSelected = [key]}))
+
+testMessages :: IO ()
+testMessages = withSystemTempDirectory "om-messages" $ \tmp -> do
+  let es = [entry "dev-util/hk" (177 * gib `div` 10 + 1) (Just day), entry "dev-util/beads" gib Nothing, entry "dev-util/old" gib Nothing, entry "dev-util/crush" gib (Just day)]
+      plan = planCleanup (input es) {ciReset = ["dev-util/crush"]}
+      summary = fromMaybe "" (removalSummary plan)
+  forM_ ["4 caches", "20.7 GiB", "1 reset", "1 outside inventory", "1 idle", "1 for budget", "17.7 GiB", "budget 3 GiB", "1d ago", "kept 0 B"] $ \part ->
+    assertTrue (T.unpack summary) (part `T.isInfixOf` summary)
+  let keys = ["cat/p" <> T.pack (show i) | i <- [1 .. 33 :: Int]]
+      bytes = 177 * gib `div` 330 + 1
+      bulk = [entry k bytes (Just day) | k <- keys] <> [entry "cat/kept" (24 * gib) (Just hour)]
+      line = removalSummary (planCleanup (input bulk) {ciInventory = "cat/kept" : keys, ciMaxSize = CacheBytes (24 * gib)})
+  assertTrue "one line for 33 caches" (maybe False (\l -> all (`T.isInfixOf` l) ["33 caches", "17.7 GiB", "budget 24 GiB", "kept 24 GiB"]) line)
+  fake <- newFake (helperFake "fs 53687091200 107374182400\n")
+  let prepare n enabled = prWarnings <$> prepareCompileCache directSmokeSetup (prepareCfg fake (tmp </> "lock")) {pcMaxSize = CacheBytes (n * gib), pcEnabled = enabled}
+  first <- prepare 80 True
+  assertEq "override repeats" first =<< prepare 80 True
+  assertTrue "clamped override" (case first of [l] -> all (`T.isInfixOf` l) ["80 GiB", "48 GiB", "26 GiB", "2 GiB", "\"auto\""]; _ -> False)
+  assertEq "equal" [] =<< prepare 26 True
+  assertEq "disabled" [] =<< prepare 80 False
+  spacious <- newFake (helperFake "fs 107374182400 107374182400\n")
+  enabled <- prepareCompileCache directSmokeSetup (prepareCfg spacious (tmp </> "lock")) {pcMaxSize = CacheBytes (80 * gib)}
+  assertEq "unclamped override" (CacheOn (80 * gib)) (prUse enabled)
+  assertTrue "comparison even without removals" (case prWarnings enabled of [l] -> "50 GiB" `T.isInfixOf` l && not ("effective budget" `T.isInfixOf` l); _ -> False)
+
+-- Run real helper bodies with the two mount points under a disposable
+-- directory. Only install's ownership flags need emulating without root.
+testVolume :: IO ()
+testVolume = withSystemTempDirectory "om-volumes" $ \tmp -> do
+  let path ty = tmp </> (if ty == Native then "cache" else "cache-prefix") </> "dev-util/hk"
+      types = [Native, Prefix]
+      run script = do
+        let body = "set -eu\ninstall() { for arg do case \"$arg\" in /*) mkdir -p -- \"$arg\";; esac; done; }\ndate() { echo 1794900000; }\n" <> T.replace "/cache" (T.pack tmp <> "/cache") script
+        (code, out, err) <- readCreateProcessWithExitCode (proc "sh" ["-s"]) (T.unpack body)
+        assertEq err ExitSuccess code
+        pure out
+      inspect = run inspectScript >>= assertRight "inspect fixture" . parseInspection . T.pack
+      apply = run . applyScript 1000 . cpApply
+      plan insp selected = planCleanup (input []) {ciInspection = insp, ciTypes = types, ciMaxSize = CacheBytes 0, ciSelected = selected}
+  forM_ types $ \ty -> do
+    createDirectoryIfMissing True (path ty </> "go")
+    writeFile (path ty </> "go/data") "payload"
+    writeFile (path ty </> ".last-used") (show (now - 2 * day))
+  before <- inspect
+  let evict = plan before []
+  _ <- apply evict
+  marked <- inspect
+  let prepare = plan marked ["dev-util/hk"]
+  assertEq "both selected markers" ["dev-util/hk", "prefix:dev-util/hk"] (cpCandidates prepare)
+  assertEq "preserves demand" (cpSizeBefore evict) (bDemand (cpDecision prepare))
+  _ <- apply prepare
+  pending <- inspect
+  assertEq "no refreshed use" (replicate 2 (Just (now - 2 * day))) (map ceLastUsed (inEntries pending))
+  assertEq "held candidates still there" (cpCandidates prepare) (cpCandidates (plan pending ["dev-util/hk"]))
+  assertEq "no double eviction" ([], 0) (cpRemoved (plan pending []), cpSizeBefore (plan pending []))
+  state <- newCacheState
+  let start ty = withPackageCache (const (pure ())) tmp (CacheOn 0) ty (mkPackageKey "dev-util" "hk") $ do
+        out <- run (T.replace compileCacheDir (if ty == Native then "/cache/dev-util/hk" else "/cache-prefix/dev-util/hk") cacheStartScript)
+        observeStart state out
+  claims <- mapConcurrently start (concat (replicate 4 types))
+  assertEq "only two claims across eight starts" 2 (length (filter id claims))
+  live <- inspect
+  assertEq "both now live" (replicate 2 (Just now)) (map ceLastUsed (inEntries live))
+  assertEq "concurrent cleanup keeps both" [] (cpRemoved (plan live []))
+  let stale = ["go/ab/entry-a", "go/cd/entry-d", "zig/objects/old"]
+  forM_ types $ \ty -> do
+    forM_ ["go/ab", "go/cd", "zig/objects"] $ \dir -> createDirectoryIfMissing True (path ty </> dir)
+    forM_ stale $ \file -> writeFile (path ty </> file) "stale"
+    writeFile (path ty </> "zig/fresh") "new"
+  _ <- run "touch -d '31 days ago' /cache*/dev-util/hk/go/??/entry-* /cache*/dev-util/hk/zig/objects/old"
+  _ <- apply (planCleanup (input []) {ciInspection = live, ciTypes = [Prefix]})
+  forM_ stale $ \file -> do
+    assertEq "stale prefix data pruned" False =<< doesPathExist (path Prefix </> file)
+    assertEq "other volume untouched by pruning" True =<< doesPathExist (path Native </> file)
+  assertEq "fresh data kept" True =<< doesPathExist (path Prefix </> "zig/fresh")
+  forM_ [14 * day, 14 * day + 1] $ \age -> do
+    writeFile (path Native </> ".removed") (unwords (map show [now - 20 * day, now - age, 123]) <> "\n")
+    assertEq "inclusive eviction window" (age == 14 * day) =<< start Native
+    assertEq "consumed even if expired" False =<< doesPathExist (path Native </> ".removed")
+  writeFile (path Native </> ".removed") "bad\n"
+  invalid <- run inspectScript
+  _ <- assertLeft "malformed marker" (parseInspection (T.pack invalid))
+  fake <- newFake (const (ok ""))
+  let reset =
+        (prepareCfg fake (tmp </> "maintenance"))
+          { pcEnabled = False,
+            pcReset = ["dev-util/hk"],
+            pcRun = \req -> case prMode req of
+              ExecCmd _ args -> ok <$> run (T.pack (scriptOf args))
+              _ -> assertFailure "expected docker exec"
+          }
+  result <- prepareCompileCache directSmokeSetup reset
+  assertEq "off reset" [] (prWarnings result)
+  assertEq "history cleared with caching off" False =<< doesPathExist (path Native)
+  assertEq "other volume untouched" True =<< doesPathExist (path Prefix)
+
+advicePlan :: Integer -> Integer -> Integer -> CleanupPlan
+advicePlan demand budget space =
+  let es = [entry "dev-util/hk" (demand * gib) (Just (7 * day))]
+   in planCleanup (input es) {ciMaxSize = CacheBytes (budget * gib), ciInspection = Inspection es ((space + 24 - demand) * gib) (128 * gib)}
+
+testAdvice :: IO ()
+testAdvice = do
+  let half = gib `div` 2
+      withAge age = planCleanup (input [entry "dev-util/hk" half (Just (7 * day)), entry "dev-util/beads" half (Just age)]) {ciMaxSize = CacheBytes 0}
+  assertEq "two half GiB removals" (Just Automatic) (adviceFor (withAge (7 * day)) 0)
+  assertEq "one too old" Nothing (adviceFor (withAge (7 * day + 1)) 0)
+  assertEq "raw demand fits despite headroom" Nothing (adviceFor (advicePlan 76 80 94) 1)
+  assertEq "unrounded target" (Just Automatic) (adviceFor (advicePlan 70 24 77) 0)
+  assertEq "partial" (Just (Increase (80 * gib))) (adviceFor (advicePlan 76 24 81) 0)
+  assertEq "no increase" (Just FreeSpace) (adviceFor (advicePlan 30 26 26) 0)
+  let historyOnly = planCleanup (input [history Native "dev-util/hk" (4 * gib) (10 * day) day]) {ciSelected = ["dev-util/hk"]}
+  assertEq "held" Nothing (adviceFor historyOnly 0)
+  assertEq "actual re-creation" (Just Automatic) (adviceFor historyOnly 1)
+  assertEq "ordinary turnover" Nothing (adviceFor (planCleanup (input [entry "dev-util/old" (8 * gib) (Just day)]) {ciMaxSize = CacheBytes 0}) 0)
+
+testDelivery :: IO ()
+testDelivery = withSystemTempDirectory "om-advice" $ \tmp -> do
+  logs <- newIORef []
+  let record line = atomicModifyIORef' logs (\ls -> (line : ls, ()))
+      deliver dir t plan stop say = do
+        state <- newCacheState
+        rememberCleanup state plan
+        finishCache noopMetrics state dir (pure (now + t)) stop say
+      send t plan = deliver tmp t plan (pure False) record
+      count n = assertEq "deliveries" n . length =<< readIORef logs
+      eighty = advicePlan 76 24 81
+      hundred = advicePlan 92 24 100
+      limited = advicePlan 30 26 26
+  deliver tmp 0 eighty (pure True) record
+  interrupted <- try @AsyncException (deliver tmp 0 eighty (pure False) (const (throwIO UserInterrupt)))
+  assertEq "cancellation propagates" (Left UserInterrupt) interrupted
+  assertEq "no stamp before dispatch" False =<< doesPathExist (tmp </> "compile-cache-advice")
+  _ <- mapConcurrently (\_ -> send 0 eighty) [1 .. 4 :: Int]
+  count 1
+  send hour (advicePlan 90 24 96)
+  count 1
+  send (3 * hour) hundred
+  count 2
+  send (day + 3 * hour - 1) limited
+  count 2
+  send (day + 3 * hour) limited
+  count 3
+  send (day + 4 * hour) hundred
+  count 3
+  linesSeen <- readIORef logs
+  let combined = T.unlines linesSeen
+  forM_ ["24 GiB", "76 GiB", "7d ago", "re-creations 0", "\"80GiB\"", "\"100GiB\"", "move Docker data", "24 GiB reserve"] $ \part ->
+    assertTrue (T.unpack part) (part `T.isInfixOf` combined)
+  let bad = tmp </> "bad"
+  createDirectoryIfMissing True (bad </> "compile-cache-advice")
+  deliver bad 0 eighty (pure False) record
+  assertTrue "stamp errors are diagnostic" . any ("advice stamp" `T.isInfixOf`) =<< readIORef logs
+  assertEq "warning despite stamp error" 2 . length . filter ("\"80GiB\"" `T.isInfixOf`) =<< readIORef logs

@@ -185,6 +185,7 @@ library
       , Paths_mndz_overlay_manager
       , Portage.MakeOpts
       , Process.Hangup
+      , Smoke.CompileCache.Plan
       , Smoke.Prefix.Embed
       , Smoke.Runtime
       , Update.Adequacy

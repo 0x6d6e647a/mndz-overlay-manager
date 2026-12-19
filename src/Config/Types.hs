@@ -7,6 +7,7 @@ module Config.Types
     parseCheckCacheTtl,
     defaultGentooTreeMaxAge,
     defaultMaterializeBaseCheckInterval,
+    CacheMaxSize (..),
     defaultSmokeCompileCacheMaxSize,
     defaultSmokeImageRefreshInterval,
     parseByteSizeFor,
@@ -64,9 +65,15 @@ defaultMaterializeBaseCheckInterval = 3 * 24 * 60 * 60
 defaultSmokeImageRefreshInterval :: NominalDiffTime
 defaultSmokeImageRefreshInterval = 7 * 24 * 60 * 60
 
--- | Default when @smoke-compile-cache-max-size@ is omitted: 24 GiB.
-defaultSmokeCompileCacheMaxSize :: Integer
-defaultSmokeCompileCacheMaxSize = 24 * 1024 * 1024 * 1024
+data CacheMaxSize = CacheAuto | CacheBytes Integer
+  deriving (Eq, Show)
+
+defaultSmokeCompileCacheMaxSize :: CacheMaxSize
+defaultSmokeCompileCacheMaxSize = CacheAuto
+
+parseCacheMaxSize :: Text -> Either String CacheMaxSize
+parseCacheMaxSize "auto" = Right CacheAuto
+parseCacheMaxSize raw = CacheBytes <$> parseByteSizeFor "smoke-compile-cache-max-size" raw
 
 -- | Byte-size parser: a non-negative integer with an optional
 -- case-insensitive @KiB@, @MiB@, or @GiB@ suffix (for example @3GiB@,
@@ -160,8 +167,8 @@ data OverlayConfig = OverlayConfig
     gentooTreeMaxAge :: NominalDiffTime,
     -- | Materialize stage3 base check interval (default 3d).
     materializeBaseCheckInterval :: NominalDiffTime,
-    -- | Smoke compile cache size budget in bytes (default 24 GiB).
-    smokeCompileCacheMaxSize :: Integer,
+    -- | Smoke compile cache size policy across both volumes.
+    smokeCompileCacheMaxSize :: CacheMaxSize,
     -- | Longest use of a smoke image before it is refreshed against the
     -- current tree (default 7d): the native smoke image and the prefix
     -- image's refresh layer.
@@ -199,7 +206,7 @@ instance FromValue OverlayConfig where
         <*> durationKey "gentoo-tree-max-age" defaultGentooTreeMaxAge
         <*> durationKey "materialize-base-check-interval" defaultMaterializeBaseCheckInterval
         <*> ( fromMaybe defaultSmokeCompileCacheMaxSize
-                <$> optKeyOf "smoke-compile-cache-max-size" (fromValue >=> either fail pure . parseByteSizeFor "smoke-compile-cache-max-size")
+                <$> optKeyOf "smoke-compile-cache-max-size" (fromValue >=> either fail pure . parseCacheMaxSize)
             )
         <*> durationKey "smoke-image-refresh-interval" defaultSmokeImageRefreshInterval
         <*> priorityKeys

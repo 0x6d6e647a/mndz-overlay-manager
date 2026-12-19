@@ -7,7 +7,9 @@ module Test.SmokeRun (tests) where
 
 import CLI.Jobs (directSmokeSetup)
 import CLI.Parser (ColorMode (ColorOff))
-import CLI.Progress (MultiHandle (..), MultiState (..), mhStatus, multiHandle, renderMulti)
+import CLI.Progress (MultiHandle (..), MultiState (..), mhStatus, mkProgressConfig, multiHandle, pcHandle, renderMulti, withSmokeProgress)
+import Colog (LogAction (..))
+import Config.Types (CacheMaxSize (..))
 import Control.Concurrent (forkIO, throwTo)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)
 import Control.Exception (AsyncException (..), SomeException, try)
@@ -20,12 +22,14 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (addUTCTime, getCurrentTime)
+import Logging.Bootstrap (mkLogHold)
 import Metrics.Core (noopMetrics)
 import Metrics.Recorder (RunEnd (..), classifyRunEnd)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (parseEbuildVersion)
 import Smoke.Check (SmokeDef, prefixUnsupported)
 import Smoke.CompileCache (CacheReport (..), CacheUse (..), HelperCfg (..), PrepareCfg (..), PrepareResult (..), TrimCheck (..), prepareCompileCache)
+import Smoke.CompileCache qualified as CC
 import Smoke.Container (FailStage (..), RunOutcome (..), RunResult (..), runLogDir)
 import Smoke.Definitions (lookupSmokeDef, smokeDefinitions)
 import Smoke.Plan (HostCeilings (..), LaneRuntime (..), PackageInput (..), PlannedItem (..), RuntimeCap (..), SmokeRun (..), planSmokeRuns)
@@ -39,6 +43,7 @@ import Smoke.Run
     missingDefinitions,
     noopSmokeProgress,
     pruneRunLogs,
+    reportSmokeSummary,
     resultLine,
     runItem,
     runSmoke,
@@ -48,7 +53,9 @@ import Smoke.Run
   )
 import Smoke.Type (SmokeType (..), smokeTypeLabel)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, setModificationTime)
+import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
+import System.IO (IOMode (..), withFile)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
 import System.Timeout (timeout)
@@ -56,7 +63,7 @@ import Test.Assert (assertEq, assertTrue)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.FileLock (LockMode (..), acquireFileLock, releaseFileLock)
-import Update.Process (productionCommandRunner)
+import Update.Process (ProcessResult (..), productionCommandRunner)
 import Update.Runtime.Ceilings (KeywordTier (..))
 import Update.Types (EcosystemSpec (..), PackageKey (..), UpdateTechnique (..), mkPackageKey)
 
@@ -72,6 +79,7 @@ tests =
       testCase "prefix-unsupported skips without a container" testPrefixUnsupported,
       testCase "parallel packages preserve per-package PV and lane order" testParallelPackages,
       testCase "tree lock is released before the first run" testLockRelease,
+      testCase "advice after failed smoke summary with and without progress" testSmokeAdvice,
       testCase "compile cache report is logged, stdout unchanged" testCacheReportLogged,
       testCase "probe failure stops before any run" testProbeFails,
       testCase "Ctrl-C while the compile cache is prepared stops the command" testInterruptedPrepare,
@@ -128,6 +136,7 @@ fakeOps t runOne =
       soEmit = \l -> modifyIORef' (tLines t) (++ [l]),
       soLogFailure = \e -> modifyIORef' (tErrors t) (++ [e]),
       soLogWarning = \e -> modifyIORef' (tErrors t) (++ ["warning: " <> e]),
+      soFinishCache = pure (),
       soLogInfo = \e -> modifyIORef' (tErrors t) (++ ["info: " <> e])
     }
 
@@ -264,8 +273,8 @@ testCacheReportLogged = withSystemTempDirectory "om-smoke-report" $ \tmp -> do
   t <- newTrace
   used <- newIORef []
   let report run = case srCap run of
-        Just cap | capTier cap == Plain -> CacheReport 3 4 7 1 Map.empty 12 (Just ("go1.27.3", TrimFail))
-        _ -> CacheReport 0 1 0 0 Map.empty 0 Nothing
+        Just cap | capTier cap == Plain -> CacheReport 3 4 7 1 Map.empty 12 (Just ("go1.27.3", TrimFail)) Nothing False
+        _ -> CacheReport 0 1 0 0 Map.empty 0 Nothing Nothing False
       ops =
         (fakeOps t (\_ -> pure RunPass))
           { soPrepareCache = \_ -> pure (CacheOn 1024),
@@ -347,7 +356,7 @@ testInterruptedPrepare = withSystemTempDirectory "om-smoke-interrupt" $ \tmp -> 
             pcHelper = HelperCfg {hcImage = "smoke:local", hcPrefixUid = 1000, hcRunId = "r1", hcCliPid = "1"},
             pcLockPath = tmp </> "compile-cache.lock",
             pcNow = pure 0,
-            pcMaxSize = 1024,
+            pcMaxSize = CacheBytes 1024,
             pcInventory = ["dev-util/beads"],
             pcSelected = ["dev-util/beads"],
             pcReset = [],
@@ -525,3 +534,35 @@ testPrefixUnsupported = withSystemTempDirectory "om-smoke-unsupported" $ \tmp ->
     outLines
   events <- readIORef (tEvents t)
   assertEq "only the native run used a container" ["run 2.9.8"] (filter ("run " `T.isPrefixOf`) events)
+
+testSmokeAdvice :: IO ()
+testSmokeAdvice = forM_ [True, False] $ \enabled ->
+  withSystemTempDirectory "om-smoke-advice" $ \tmp -> withFile (tmp </> "panel") WriteMode $ \h -> do
+    t <- newTrace
+    hold <- mkLogHold
+    cfg <- mkProgressConfig enabled ColorOff hold (LogAction (const (pure ())))
+    state <- CC.newCacheState
+    let base = fakeOps t (const (pure (RunFail FailBuild "failure" "build.log")))
+        runner _ = note t "helper" >> pure (ProcessResult ExitSuccess "pkg native 1073741824 1000 dev-util/hk\nfs 64424509440 107374182400\n" "")
+        prep = PrepareCfg runner [Native] (HelperCfg "image" 1000 "r" "1") (CC.compileCacheLockPath tmp) (pure 100000) (CacheBytes 0) ["dev-util/hk", "dev-util/beads", "dev-lang/deno-bin"] ["dev-util/beads", "dev-lang/deno-bin"] [] True
+        ops =
+          base
+            { soPrepareCache = \setup -> do
+                result <- prepareCompileCache setup prep
+                mapM_ (CC.rememberCleanup state) (prPlan result)
+                pure (prUse result),
+              soFinishCache = CC.finishCache noopMetrics state tmp (pcNow prep) (pure False) (soLogWarning base)
+            }
+    result <- withSmokeProgress cfg {pcHandle = h} (length items) (soEmit ops) $ \_ emit ->
+      runSmoke noopMetrics 1 [Native] ops {soEmit = emit} noopSmokeProgress defFor tmp items
+    before <- readIORef (tLines t)
+    assertEq "stdout flushed" (length items) (length before)
+    case result of
+      Left err -> assertFailure (T.unpack err)
+      Right summary -> reportSmokeSummary ops summary tmp []
+    assertEq "stdout unchanged" before =<< readIORef (tLines t)
+    assertEq "one inspection and application for all lanes" 2 . length . filter (== "helper") =<< readIORef (tEvents t)
+    logs <- readIORef (tErrors t)
+    case reverse logs of
+      advice : summary : _ -> assertTrue "after summary" ("warning: smoke: " `T.isPrefixOf` summary && "warning: compile cache budget" `T.isPrefixOf` advice)
+      _ -> assertFailure "missing summary or advice"

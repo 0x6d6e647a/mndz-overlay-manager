@@ -25,6 +25,7 @@ module Smoke.Run
     typedAtom,
     resultLine,
     summaryLines,
+    reportSmokeSummary,
 
     -- * Logs
     smokeLogsRoot,
@@ -89,6 +90,7 @@ data SmokeOps = SmokeOps
     -- | Clean, reset, and prepare the compile cache; decides whether the
     -- runs use it (never fails the command).
     soPrepareCache :: SmokeSetup -> IO CacheUse,
+    soFinishCache :: IO (),
     -- | One run in a fresh container, logs under the given directory.
     soRun :: (Text -> IO ()) -> CacheUse -> SmokeType -> SmokeRun -> SmokeDef -> FilePath -> IO RunOutcome,
     -- | Write one result line to stdout.
@@ -254,6 +256,13 @@ resultLine ty item outcome =
     Passed -> "pass"
     Skipped reason -> "skip: " <> reason
     Failed stage _ _ -> "fail: " <> stage
+
+-- | Called once the progress panel has closed, before any failure exit.
+reportSmokeSummary :: SmokeOps -> SmokeSummary -> FilePath -> [PackageKey] -> IO ()
+reportSmokeSummary ops summary dir dirty = do
+  let report = if ssFailed summary > 0 || not (null dirty) then soLogWarning ops else soLogInfo ops
+  mapM_ report (summaryLines summary dir dirty)
+  soFinishCache ops
 
 -- | Summary log lines: counts and the log directory, then each package
 -- tested with uncommitted changes.

@@ -1129,6 +1129,7 @@ failingProbeOps =
       soEmit = \_ -> pure (),
       soLogFailure = \_ -> pure (),
       soLogWarning = \_ -> pure (),
+      soFinishCache = pure (),
       soLogInfo = \_ -> pure ()
     }
 

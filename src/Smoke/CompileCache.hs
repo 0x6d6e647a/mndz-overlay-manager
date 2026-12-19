@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | The smoke compile cache: one Docker volume holding a directory per
+-- | The smoke compile cache: one Docker volume per type holding a directory per
 -- @category/package@, mounted into that package's run containers through a
 -- volume subpath. This module renders the Portage and ccache files that
 -- point builds at it, the Go trim suppression check, the helper scripts
@@ -35,9 +35,14 @@ module Smoke.CompileCache
     parseTrimCheck,
     renderTrimCheck,
     goVersionScript,
-    GoChecks,
-    newGoChecks,
     claimGoCheck,
+
+    -- * Command state and first use
+    CacheState,
+    newCacheState,
+    rememberCleanup,
+    observeStart,
+    cacheStartScript,
 
     -- * Configure failures
     configureCacheNote,
@@ -63,7 +68,11 @@ module Smoke.CompileCache
     Apply (..),
     CleanupPlan (..),
     planCleanup,
-    effectiveBudget,
+    Budget (..),
+    Contents (..),
+    cpBudget,
+    cpRemoved,
+    removalSummary,
     packageCcacheSize,
     packageSccacheSize,
 
@@ -75,19 +84,27 @@ module Smoke.CompileCache
     PrepareResult (..),
     prepareCompileCache,
     recordCleanup,
+
+    -- * Completion advice
+    finishCache,
+    adviceFor,
+    Recommendation (..),
   )
 where
 
 import CLI.Jobs (SmokeSetup (..))
-import Control.Exception (SomeAsyncException, SomeException, bracket, catch, displayException, fromException, throwIO)
-import Data.Aeson (Key, Object, decodeStrict', withObject, (.!=), (.:), (.:?), (.=))
+import Config.Types (CacheMaxSize)
+import Control.Exception (IOException, SomeAsyncException, SomeException, bracket, catch, displayException, fromException, throwIO, try)
+import Control.Monad (unless)
+import Data.Aeson (Key, Object, decodeStrict', encode, object, withObject, (.!=), (.:), (.:?), (.=))
 import Data.Aeson.Types (Parser, parseMaybe)
+import Data.ByteString qualified as BS
+import Data.ByteString.Lazy qualified as LBS
 import Data.Either (lefts, rights)
-import Data.IORef (IORef, atomicModifyIORef', newIORef)
-import Data.List (sortOn)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, mapMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -95,12 +112,17 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Read qualified as TR
 import Metrics.Core (Metrics (..), SpanId (..))
+import Smoke.CompileCache.Plan
 import Smoke.Prefix.Recipe (prefixEprefix, prefixOwner, prefixRustcWrapper, prefixSccacheBinary)
 import Smoke.Recipe (rustcWrapper, sccacheBinary)
 import Smoke.Tree (shellQuote)
 import Smoke.Type (SmokeType (..), allSmokeTypes, smokeTypeLabel)
+import System.Directory (renameFile)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
+import System.IO (hClose)
+import System.IO.Error (isDoesNotExistError)
+import System.IO.Temp (withTempFile)
 import Update.FileLock (LockMode (..), acquireFileLock, releaseFileLock, tryAcquireFileLock, withFileLock)
 import Update.Process
   ( CommandRunner,
@@ -188,15 +210,9 @@ data CacheUse
   | CacheOn Integer
   deriving (Eq, Show)
 
-gib :: Integer
-gib = 1024 * 1024 * 1024
-
 -- | Cache subdirectories of each package directory.
 cacheSubdirs :: [Text]
 cacheSubdirs = ["ccache", "go", "autoconf", "zig", "sccache"]
-
-day :: Integer
-day = 24 * 60 * 60
 
 ------------------------------------------------------------------------
 -- Run configuration
@@ -396,15 +412,33 @@ portageBashrc layout =
 
 -- | Root setup commands: the configure marker and sccache statistics
 -- directories and the empty stats log (all writable by Portage's build
--- user), the cache's last-used time, and the Go entry count before the run.
+-- user), and the Go entry count before the run.
 cacheSetupLines :: CacheLayout -> [Text]
 cacheSetupLines layout =
   [ "install -d -m 2775 -o root -g " <> clBuildGroup layout <> " " <> confcacheMarkerDir,
     "install -d -m 2775 -o root -g " <> clBuildGroup layout <> " " <> sccacheStatsDir,
     "install -m 0664 -o root -g " <> clBuildGroup layout <> " /dev/null " <> ccacheStatsLog,
-    "date +%s > " <> compileCacheDir <> "/.last-used",
     goEntryCount <> " > " <> goEntriesBeforeFile
   ]
+
+-- | Last operation of root setup, inside the package/type lock. Publish
+-- the new use before dropping history, including history too old to count.
+cacheStartScript :: Text
+cacheStartScript =
+  T.unlines
+    [ "d=" <> compileCacheDir,
+      "now=$(date +%s)",
+      "recent=0",
+      "if [ -f \"$d/.removed\" ]; then",
+      "  read -r used removed bytes < \"$d/.removed\"",
+      "  case \"$removed\" in ''|*[!0-9]*) exit 1;; esac",
+      "  if [ \"$removed\" -ge \"$((now - " <> tshow (14 * day) <> "))\" ]; then recent=1; fi",
+      "fi",
+      "printf '%s\\n' \"$now\" > \"$d/.last-used.tmp\"",
+      "mv -f -- \"$d/.last-used.tmp\" \"$d/.last-used\"",
+      "rm -f -- \"$d/.removed\"",
+      "printf 'mndz-cache-recreated %s\\n' \"$recent\""
+    ]
 
 goEntryCount :: Text
 goEntryCount =
@@ -500,16 +534,29 @@ goTrimCheckScript =
 goVersionScript :: String
 goVersionScript = "command -v go >/dev/null 2>&1 && GOTOOLCHAIN=local go env GOVERSION || true"
 
--- | Go versions already checked in this command.
-newtype GoChecks = GoChecks (IORef (Set Text))
+-- | Shared by all lanes and gates of one command, including without metrics.
+data CacheState = CacheState
+  { checkedVersions :: IORef (Set Text),
+    startupPlan :: IORef (Maybe CleanupPlan),
+    recreations :: IORef Int
+  }
 
-newGoChecks :: IO GoChecks
-newGoChecks = GoChecks <$> newIORef Set.empty
+newCacheState :: IO CacheState
+newCacheState = CacheState <$> newIORef Set.empty <*> newIORef Nothing <*> newIORef 0
+
+rememberCleanup :: CacheState -> CleanupPlan -> IO ()
+rememberCleanup state = writeIORef (startupPlan state) . Just
+
+observeStart :: CacheState -> String -> IO Bool
+observeStart state out
+  | "mndz-cache-recreated 1" `elem` lines out =
+      atomicModifyIORef' (recreations state) (\n -> (n + 1, True))
+  | otherwise = pure False
 
 -- | 'True' the first time a version is claimed in this command.
-claimGoCheck :: GoChecks -> Text -> IO Bool
-claimGoCheck (GoChecks ref) v =
-  atomicModifyIORef' ref (\s -> (Set.insert v s, not (Set.member v s)))
+claimGoCheck :: CacheState -> Text -> IO Bool
+claimGoCheck state v =
+  atomicModifyIORef' (checkedVersions state) (\s -> (Set.insert v s, not (Set.member v s)))
 
 ------------------------------------------------------------------------
 -- Configure failures
@@ -537,7 +584,9 @@ data CacheReport = CacheReport
     -- | Go cache entries added by the run.
     crGoAdded :: Int,
     -- | Go version and result, when this run checked trimming.
-    crTrimCheck :: Maybe (Text, TrimCheck)
+    crTrimCheck :: Maybe (Text, TrimCheck),
+    crCacheBytes :: Maybe Integer,
+    crRecreated :: Bool
   }
   deriving (Eq, Show)
 
@@ -548,14 +597,16 @@ sccacheStatsMarker = "sccache-stats"
 -- | Prints ccache's per-run counters (from the stats log), the Go entry
 -- counts before and after the run, then each saved sccache statistics
 -- file after a marker line.
-reportScript :: Text
-reportScript =
-  T.unlines
+reportScript :: Bool -> Text
+reportScript recording =
+  T.unlines $
     [ "CCACHE_CONFIGPATH=" <> ccacheConfPath <> " CCACHE_STATSLOG=" <> ccacheStatsLog <> " ccache --print-log-stats 2>/dev/null | sed 's/^/ccache /'",
       "printf 'go-before %s\\n' \"$(cat " <> goEntriesBeforeFile <> " 2>/dev/null || echo 0)\"",
-      "printf 'go-after %s\\n' \"$(" <> goEntryCount <> ")\"",
-      "for f in " <> sccacheStatsDir <> "/*.json; do [ -f \"$f\" ] || continue; printf '" <> sccacheStatsMarker <> " %s\\n' \"${f##*/}\"; cat \"$f\"; echo; done"
+      "printf 'go-after %s\\n' \"$(" <> goEntryCount <> ")\""
     ]
+      <> ["if size=$(du -sb -- " <> compileCacheDir <> " 2>/dev/null); then printf 'cache-bytes %s\\n' \"${size%%[[:space:]]*}\"; fi" | recording]
+      <> [ "for f in " <> sccacheStatsDir <> "/*.json; do [ -f \"$f\" ] || continue; printf '" <> sccacheStatsMarker <> " %s\\n' \"${f##*/}\"; cat \"$f\"; echo; done"
+         ]
 
 -- | Lenient: missing counters are 0, and a missing or unparsable sccache
 -- statistics file counts as zero.
@@ -568,7 +619,9 @@ parseReport out trim =
       crRustMisses = sum [m | (_, m, _) <- sccache],
       crRustNotCached = Map.unionsWith (+) [n | (_, _, n) <- sccache],
       crGoAdded = max 0 (field ["go-after"] - field ["go-before"]),
-      crTrimCheck = trim
+      crTrimCheck = trim,
+      crCacheBytes = lookup ["cache-bytes"] (values rows),
+      crRecreated = False
     }
   where
     (counters, statsSections) = break isMarker (T.lines out)
@@ -578,7 +631,8 @@ parseReport out trim =
       _ : rest -> let (body, next) = break isMarker rest in body : sections next
       [] -> []
     rows = map T.words counters
-    field key = fromMaybe 0 (lookup key [(init ws, n) | ws@(_ : _ : _) <- rows, Right (n, "") <- [TR.decimal (last ws)]])
+    values rs = [(init ws, n) | ws@(_ : _ : _) <- rs, Right (n, "") <- [TR.decimal (last ws)]]
+    field key = fromMaybe 0 (lookup key (values rows))
     ccache name = field ["ccache", name]
 
 -- | Rust hits, Rust misses, and not-cached counts of one
@@ -642,8 +696,11 @@ recordCacheReport m atom r = do
       "rust_hits" .= crRustHits r,
       "rust_misses" .= crRustMisses r,
       "rust_not_cached" .= crRustNotCached r,
-      "go_entries_added" .= crGoAdded r
+      "go_entries_added" .= crGoAdded r,
+      "cache_bytes" .= crCacheBytes r,
+      "recreated" .= crRecreated r
     ]
+      <> ["cache_bytes_error" .= ("post-run du -sb measurement unavailable" :: Text) | Nothing <- [crCacheBytes r]]
       <> concat
         [ ["go_trim_check" .= renderTrimCheck c, "go_version" .= v]
         | Just (v, c) <- [crTrimCheck r]
@@ -652,34 +709,14 @@ recordCacheReport m atom r = do
 ------------------------------------------------------------------------
 -- Inspection
 
-data CacheEntry = CacheEntry
-  { -- | The volume: the smoke type's compile cache.
-    ceType :: SmokeType,
-    -- | @category/package@.
-    ceKey :: Text,
-    ceSize :: Integer,
-    -- | Epoch seconds from @.last-used@; 'Nothing' counts as never used.
-    ceLastUsed :: Maybe Integer
-  }
-  deriving (Eq, Show)
-
-data Inspection = Inspection
-  { inEntries :: [CacheEntry],
-    -- | Available and total bytes of the filesystem holding the volume.
-    inAvailable :: Integer,
-    inTotal :: Integer
-  }
-  deriving (Eq, Show)
-
 -- | Mount point of a type's volume in the helper container.
 helperRoot :: SmokeType -> Text
 helperRoot = \case
   Native -> "/cache"
   Prefix -> "/cache-prefix"
 
--- | Prints @pkg \<type\> \<bytes\> \<last-used|-\> \<category/package\>@ per
--- package of both volumes and one @fs \<available\> \<total\>@ line for
--- the filesystem holding them.
+-- | Read the marker as a single snapshot. A concurrent start publishes
+-- .last-used before unlinking .removed, so a lost race falls back to live data.
 inspectScript :: Text
 inspectScript =
   T.unlines $
@@ -689,9 +726,20 @@ inspectScript =
             "for d in */*/; do",
             "\t[ -d \"$d\" ] || continue",
             "\td=${d%/}",
-            "\tsize=$(du -sb -- \"$d\" | cut -f1)",
-            "\tused=$(cat -- \"$d/.last-used\" 2>/dev/null | tr -cd 0-9)",
-            "\tprintf 'pkg " <> smokeTypeLabel ty <> " %s %s %s\\n' \"$size\" \"${used:--}\" \"$d\"",
+            "\tprepared=-",
+            "\tif [ -f \"$d/.prepared\" ]; then prepared=$(cat -- \"$d/.prepared\"); fi",
+            "\tif [ -f \"$d/.removed\" ]; then",
+            "\t\tif marker=$(cat -- \"$d/.removed\"); then",
+            "\t\t\tprintf 'removed " <> smokeTypeLabel ty <> " %s %s %s\\n' \"$marker\" \"$prepared\" \"$d\"",
+            "\t\t\tcontinue",
+            "\t\tfi",
+            "\t\t[ ! -e \"$d/.removed\" ] || exit 1",
+            "\tfi",
+            "\tsize=$(du -sb -- \"$d\")",
+            "\tsize=${size%%[[:space:]]*}",
+            "\tused=-",
+            "\tif [ -f \"$d/.last-used\" ]; then used=$(cat -- \"$d/.last-used\"); fi",
+            "\tprintf 'pkg " <> smokeTypeLabel ty <> " %s %s %s %s\\n' \"$size\" \"$used\" \"$prepared\" \"$d\"",
             "done"
           ]
         | ty <- allSmokeTypes
@@ -701,82 +749,45 @@ inspectScript =
 parseInspection :: Text -> Either Text Inspection
 parseInspection out = do
   parsed <- traverse parseLine (filter (not . T.null . T.strip) (T.lines out))
+  let entries = lefts parsed
   case rights parsed of
-    [(avail, total)] -> Right (Inspection (lefts parsed) avail total)
+    [(avail, total)]
+      | Set.size (Set.fromList (map cacheKey entries)) == length entries -> Right (Inspection entries avail total)
+      | otherwise -> Left "duplicate compile cache entry"
     _ -> Left "compile cache inspection printed no single filesystem line"
   where
     parseLine l = case T.words l of
-      ["pkg", label, size, used, key]
-        | Just ty <- lookup label [(smokeTypeLabel t, t) | t <- allSmokeTypes],
-          Just s <- nat size,
-          Just u <- if used == "-" then Just Nothing else Just <$> nat used,
-          [_, _] <- T.splitOn "/" key ->
-            Right (Left (CacheEntry ty key s u))
+      ["pkg", label, size, used, key] -> live label size used "-" key
+      ["pkg", label, size, used, prepared, key] -> live label size used prepared key
+      ["removed", label, used, removed, size, prepared, key]
+        | Just u <- nat used,
+          Just t <- nat removed,
+          Just n <- nat size,
+          t >= u ->
+            entry label key (Evicted t n) (Just u) prepared
       ["fs", avail, total]
         | Just a <- nat avail, Just t <- nat total -> Right (Right (a, t))
-      _ -> Left ("unexpected compile cache inspection line: " <> l)
+      _ -> bad
+      where
+        bad = Left ("unexpected compile cache inspection line: " <> l)
+        live label size used prepared key
+          | Just s <- nat size, Just u <- stamp used = entry label key (Live s) u prepared
+          | otherwise = bad
+        entry label key contents used prepared
+          | Just ty <- lookup label [(smokeTypeLabel t, t) | t <- allSmokeTypes],
+            Just pending <- stamp prepared,
+            [cat, pkg] <- T.splitOn "/" key,
+            all (\k -> k `notElem` ["", ".", ".."]) [cat, pkg] =
+              Right (Left (CacheEntry ty key contents used pending))
+          | otherwise = bad
+    stamp "-" = Just Nothing
+    stamp t = Just <$> nat t
     nat t = case TR.decimal t of
       Right (n, "") -> Just n
       _ -> Nothing
 
 ------------------------------------------------------------------------
 -- Cleanup planning
-
-data RemovalReason
-  = RemovedReset
-  | RemovedNotInInventory
-  | RemovedIdle
-  | RemovedOverBudget
-  deriving (Eq, Show)
-
-data CleanupInput = CleanupInput
-  { -- | Smoke types this command runs; only their volumes are changed.
-    ciTypes :: [SmokeType],
-    -- | Every overlay @category/package@.
-    ciInventory :: [Text],
-    -- | Packages this command will run.
-    ciSelected :: [Text],
-    -- | Packages whose caches @--reset-compile-cache@ deletes.
-    ciReset :: [Text],
-    -- | Epoch seconds.
-    ciNow :: Integer,
-    -- | @smoke-compile-cache-max-size@.
-    ciMaxSize :: Integer,
-    ciInspection :: Inspection
-  }
-  deriving (Eq, Show)
-
--- | What the apply helper does, in order: remove package directories,
--- create missing ones, write @.last-used@ (so a concurrent cleanup keeps
--- them until the runs start), and prune old Go and Zig entries.
-data Apply = Apply
-  { apRemove :: [(SmokeType, Text)],
-    apCreate :: [(SmokeType, Text)],
-    apStamp :: [(SmokeType, Text)],
-    apPrune :: Bool
-  }
-  deriving (Eq, Show)
-
-data CleanupPlan = CleanupPlan
-  { -- | Removed caches: @category/package@ in the native volume,
-    -- @prefix:category/package@ in the prefix volume.
-    cpRemoved :: [(Text, RemovalReason)],
-    cpApply :: Apply,
-    cpBudget :: Integer,
-    cpSizeBefore :: Integer,
-    cpSizeAfter :: Integer,
-    -- | Set when only caches used within 24 hours keep the total over budget.
-    cpWarning :: Maybe Text
-  }
-  deriving (Eq, Show)
-
--- | Bytes always left free on the volume's filesystem.
-freeReserve :: Integer
-freeReserve = 2 * gib
-
--- | @min(max-size, total + available − 2 GiB)@, floored at 0.
-effectiveBudget :: Integer -> Integer -> Integer -> Integer
-effectiveBudget maxSize total available = max 0 (min maxSize (total + available - freeReserve))
 
 -- | ccache limit per package: @min(1 GiB, budget)@.
 packageCcacheSize :: Integer -> Integer
@@ -785,63 +796,6 @@ packageCcacheSize = min gib
 -- | sccache limit per package: @min(4 GiB, budget)@.
 packageSccacheSize :: Integer -> Integer
 packageSccacheSize = min (4 * gib)
-
--- | Remove, in order: reset packages; packages not in the inventory;
--- caches unused for 30 days; then least recently used caches until the
--- total of both volumes fits the effective budget, never one used within 24
--- hours. Only the volumes of the command's types are changed.
-planCleanup :: CleanupInput -> CleanupPlan
-planCleanup ci =
-  CleanupPlan
-    { cpRemoved = [(entryLabel (ceType e, ceKey e), why) | (e, why) <- removedE],
-      cpApply =
-        Apply
-          { apRemove = [(ceType e, ceKey e) | (e, _) <- removedE],
-            apCreate = [(t, k) | t <- ciTypes ci, k <- ciSelected ci, (t, k) `notElem` [(ceType e, ceKey e) | e <- kept]],
-            apStamp = [(t, k) | t <- ciTypes ci, k <- ciSelected ci],
-            apPrune = True
-          },
-      cpBudget = budget,
-      cpSizeBefore = before,
-      cpSizeAfter = after,
-      cpWarning =
-        if after > budget
-          then
-            Just
-              ( "compile cache uses "
-                  <> tshow after
-                  <> " bytes, over its budget of "
-                  <> tshow budget
-                  <> ", but every remaining cache was used within the last 24 hours"
-              )
-          else Nothing
-    }
-  where
-    insp = ciInspection ci
-    -- Caches of other types count against the budget but are kept.
-    (entries, fixed) = partitionOn ((`elem` ciTypes ci) . ceType) (inEntries insp)
-    fixedSize = sum (map ceSize fixed)
-    before = sum (map ceSize entries) + fixedSize
-    budget = effectiveBudget (ciMaxSize ci) before (inAvailable insp)
-    recent e = maybe False (\t -> ciNow ci - t < day) (ceLastUsed e)
-    idle e = maybe True (\t -> ciNow ci - t > 30 * day) (ceLastUsed e)
-    (resetE, rest1) = partitionOn ((`elem` ciReset ci) . ceKey) entries
-    (goneE, rest2) = partitionOn ((`notElem` ciInventory ci) . ceKey) rest1
-    (idleE, rest3) = partitionOn idle rest2
-    lru = sortOn (\e -> (ceLastUsed e, ceKey e)) (filter (not . recent) rest3)
-    overE = evict (sum (map ceSize rest3) + fixedSize) lru
-    evict _ [] = []
-    evict total (e : es)
-      | total <= budget = []
-      | otherwise = e : evict (total - ceSize e) es
-    removedE =
-      [(e, RemovedReset) | e <- resetE]
-        <> [(e, RemovedNotInInventory) | e <- goneE]
-        <> [(e, RemovedIdle) | e <- idleE]
-        <> [(e, RemovedOverBudget) | e <- overE]
-    kept = [e | e <- rest3, (ceType e, ceKey e) `notElem` [(ceType o, ceKey o) | o <- overE]]
-    after = sum (map ceSize kept) + fixedSize
-    partitionOn p xs = (filter p xs, filter (not . p) xs)
 
 ------------------------------------------------------------------------
 -- Helper container
@@ -896,22 +850,26 @@ applyScript prefixUid ap =
         [ ["rm -rf -- " <> q (dir e), "rmdir -- " <> q (categoryDir e) <> " 2>/dev/null || true"]
         | e <- apRemove ap
         ]
+      <> concat
+        [ [ "d=" <> q (dir e),
+            "printf '%s\\n' '" <> T.unwords (map tshow [used, removed, size]) <> "' > \"$d/.removed.tmp\"",
+            "find \"$d\" -mindepth 1 -maxdepth 1 ! -name .last-used ! -name .removed.tmp -exec rm -rf -- {} +",
+            "mv -f -- \"$d/.removed.tmp\" \"$d/.removed\""
+          ]
+        | (e, used, removed, size) <- apEvict ap
+        ]
       <> ["install -d -o root -g root -m 0755 -- " <> q (categoryDir e) <> " " <> q (dir e) | e <- apCreate ap]
       <> [ "for s in " <> T.unwords cacheSubdirs <> "; do install -d -o " <> owner t <> " -m 2775 -- " <> q (dir e) <> "/$s; done"
          | e@(t, _) <- apCreate ap <> filter (`notElem` apCreate ap) (apStamp ap)
          ]
-      <> ["date +%s > " <> q (dir e <> "/.last-used") | e <- apStamp ap]
-      <> ( if apPrune ap
-             then
-               concat
-                 [ [ "find " <> root <> " -path '" <> root <> "/*/*/go/??/*' -type f -name '*-[ad]' -mmin +43200 -delete",
-                     "find " <> root <> " -path '" <> root <> "/*/*/zig/*' -type f -mmin +43200 -delete"
-                   ]
-                 | t <- nubTypes (map fst (apStamp ap <> apCreate ap)),
-                   let root = helperRoot t
-                 ]
-             else []
-         )
+      <> ["date +%s > " <> q (dir e <> "/.prepared") | e <- apStamp ap]
+      <> concat
+        [ [ "find " <> root <> " -path '" <> root <> "/*/*/go/??/*' -type f -name '*-[ad]' -mmin +43200 -delete",
+            "find " <> root <> " -path '" <> root <> "/*/*/zig/*' -type f -mmin +43200 -delete"
+          ]
+        | t <- apPrune ap,
+          let root = helperRoot t
+        ]
   where
     q = T.pack . shellQuote . T.unpack
     dir (t, k) = helperRoot t <> "/" <> k
@@ -919,14 +877,6 @@ applyScript prefixUid ap =
     owner = \case
       Native -> "root -g portage"
       Prefix -> tshow prefixUid <> " -g " <> tshow prefixUid
-    nubTypes ts = [t | t <- allSmokeTypes, t `elem` ts]
-
--- | @category/package@ for the native volume, @prefix:category/package@ for
--- the prefix volume.
-entryLabel :: (SmokeType, Text) -> Text
-entryLabel = \case
-  (Native, k) -> k
-  (Prefix, k) -> smokeTypeLabel Prefix <> ":" <> k
 
 data PrepareCfg = PrepareCfg
   { pcRun :: CommandRunner,
@@ -936,7 +886,7 @@ data PrepareCfg = PrepareCfg
     pcLockPath :: FilePath,
     -- | Epoch seconds.
     pcNow :: IO Integer,
-    pcMaxSize :: Integer,
+    pcMaxSize :: CacheMaxSize,
     pcInventory :: [Text],
     -- | Packages with runs in this command.
     pcSelected :: [Text],
@@ -984,10 +934,10 @@ prepareCompileCache setup cfg
               PrepareResult
                 { prUse = CacheOn (cpBudget plan),
                   prPlan = Just plan,
-                  prWarnings = maybeToList (cpWarning plan)
+                  prWarnings = catMaybes [cpWarning plan, overrideWarning (cpDecision plan)]
                 }
   | not (null (pcReset cfg)) = locked $ do
-      applied <- helper (applyScript (hcPrefixUid (pcHelper cfg)) (Apply [(t, k) | t <- pcTypes cfg, k <- pcReset cfg] [] [] False))
+      applied <- helper (applyScript (hcPrefixUid (pcHelper cfg)) (Apply [(t, k) | t <- pcTypes cfg, k <- pcReset cfg] [] [] [] []))
       pure $ case applied of
         Left err -> PrepareResult CacheOff Nothing ["could not reset the compile cache: " <> err]
         Right _ -> PrepareResult CacheOff Nothing []
@@ -1038,8 +988,7 @@ rethrowAsync e = case fromException e :: Maybe SomeAsyncException of
   Just _ -> throwIO e
   Nothing -> pure ()
 
--- | @compile-cache.cleanup@ event: sizes before and after, the budget, and
--- the removed packages.
+-- | Candidates here are deliberately distinct from actual starts.
 recordCleanup :: Metrics -> CleanupPlan -> IO ()
 recordCleanup m plan =
   mEvent
@@ -1048,11 +997,88 @@ recordCleanup m plan =
     [ "size_before" .= cpSizeBefore plan,
       "size_after" .= cpSizeAfter plan,
       "budget" .= cpBudget plan,
-      "packages_removed" .= length (cpRemoved plan),
-      "removed" .= map fst (cpRemoved plan)
+      "packages_removed" .= length (cpDetails plan),
+      "removed" .= map rmCache (cpDetails plan),
+      "budget_mode" .= maybe ("auto" :: Text) (const "size") (bConfigured b),
+      "max_size" .= bConfigured b,
+      "auto_budget" .= bAuto b,
+      "budget_bound" .= bBound b,
+      "fs_size" .= bCapacity b,
+      "fs_available" .= bAvailable b,
+      "free_reserve" .= bReserve b,
+      "recent_use_14d" .= bDemand b,
+      "suggested_max_size" .= suggestedSize b,
+      "removed_detail" .= map detail (cpDetails plan),
+      "removed_for_budget_bytes" .= sum (map rmBytes over),
+      "newest_removed_age_s" .= newestAge over,
+      "recreated" .= cpCandidates plan,
+      "kept_for_command" .= cpProtected plan
     ]
+  where
+    b = cpDecision plan
+    over = budgetRemovals plan
+    detail r = object ["cache" .= rmCache r, "reason" .= reasonLabel (rmReason r), "bytes" .= rmBytes r, "last_used_age_s" .= rmAge r]
 
-------------------------------------------------------------------------
+type Stamp = (Integer, Maybe Integer)
 
-tshow :: (Show a) => a -> Text
-tshow = T.pack . show
+repeatDue :: Stamp -> Stamp -> Bool
+repeatDue (previous, old) (now, new) =
+  now - previous >= day || case (old, new) of
+    (Just a, Just b) -> 4 * b >= 5 * a
+    _ -> False
+
+-- | On normal command completion only. No job slot is held while waiting
+-- for the maintenance lock. Recheck stop presses immediately before logging.
+finishCache :: Metrics -> CacheState -> FilePath -> IO Integer -> IO Bool -> (Text -> IO ()) -> IO ()
+finishCache metrics state dir clock stopped warn = do
+  snapshot <- readIORef (startupPlan state)
+  case snapshot of
+    Nothing -> pure ()
+    Just plan -> do
+      count <- readIORef (recreations state)
+      let choice = adviceFor plan count
+          record :: Text -> IO ()
+          record outcome =
+            mEvent
+              metrics
+              "compile-cache.advice"
+              ["recreated" .= count, "recommendation" .= fmap recommendationText choice, "outcome" .= outcome]
+      interrupted <- stopped
+      unless interrupted $ case choice of
+        Nothing -> record "not-due"
+        Just suggestion -> do
+          let comparison = case suggestion of
+                Automatic -> Just (bAuto (cpDecision plan))
+                Increase n -> Just n
+                FreeSpace -> Nothing
+              deliver = do
+                previous <- readStamp
+                now <- clock
+                let stamp = (now, comparison)
+                stop <- stopped
+                unless stop $
+                  if maybe True (`repeatDue` stamp) previous
+                    then do
+                      warn (adviceLine plan count suggestion)
+                      writeStamp stamp `catch` diagnostic
+                      record "logged"
+                    else record "repeated"
+          withFileLock ExclusiveLock (compileCacheLockPath dir) deliver `catch` diagnostic
+  where
+    path = dir </> "compile-cache-advice"
+    diagnostic :: IOException -> IO ()
+    diagnostic e = warn ("compile cache advice stamp: " <> T.pack (displayException e))
+    readStamp :: IO (Maybe Stamp)
+    readStamp = do
+      result <- try (BS.readFile path) -- allow-non-ebuild: advice stamp
+      case result of
+        Left e
+          | isDoesNotExistError e -> pure Nothing
+          | otherwise -> diagnostic e >> pure Nothing
+        Right bytes -> case decodeStrict' bytes of
+          Just stamp@(t, n) | t >= 0 && maybe True (> 0) n -> pure (Just stamp)
+          _ -> warn "invalid compile cache advice stamp" >> pure Nothing
+    writeStamp stamp = withTempFile dir "compile-cache-advice.tmp" $ \tmp h -> do
+      LBS.hPut h (encode stamp)
+      hClose h
+      renameFile tmp path -- allow-non-ebuild: advice stamp

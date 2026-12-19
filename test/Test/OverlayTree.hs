@@ -125,7 +125,9 @@ strictIo :: FilePath -> Bool
 strictIo path =
   strictLock path
     || path
-      `elem` [ "src/Update/Check.hs",
+      `elem` [ -- Only the annotated read and atomic replacement of the advice stamp.
+               "src/Smoke/CompileCache.hs",
+               "src/Update/Check.hs",
                "src/Update/CheckCache.hs",
                "src/Update/Md5Cache.hs",
                "src/Update/Runtime/Ceilings.hs"

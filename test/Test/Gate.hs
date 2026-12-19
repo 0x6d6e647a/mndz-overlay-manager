@@ -4,6 +4,7 @@
 module Test.Gate (tests) where
 
 import CLI.Jobs (GrantState (..), ReadySnapshot (..), SharedWork (..), SmokeStage (..), StepPriority (..), WaitReason (GatePrerequisite), directSmokeSetup, newPackSlot, newReadyPool, observeImage, readySnapshot, releaseFor, releaseReadyStep, resumeCleanupStep, scheduledSmokeSetup, withPackPool, withPackSlot, withReadyStep)
+import Config.Types (CacheMaxSize (..))
 import Control.Concurrent (forkIO, killThread, newQSem, signalQSem, threadDelay, waitQSem)
 import Control.Concurrent.Async (concurrently, mapConcurrently, wait, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)
@@ -26,7 +27,8 @@ import Overlay.Types (Ebuild (..))
 import Overlay.Version (parseEbuildVersion)
 import Process.Priority (defaultEffectivePriority)
 import Smoke.Check (argv, check, exitsWith, prefixUnsupported, smokeDef, step)
-import Smoke.CompileCache (CacheUse (..), HelperCfg (..), PrepareCfg (..), PrepareResult (..), newGoChecks, prepareCompileCache)
+import Smoke.CompileCache (CacheUse (..), HelperCfg (..), PrepareCfg (..), PrepareResult (..), newCacheState, prepareCompileCache)
+import Smoke.CompileCache qualified as CC
 import Smoke.Container (ExecUser (..), FailStage (..), FetchShimPaths (..), OverlayMount (..), RunOutcome (..), RunResult (..), SmokeContainerCfg (..), SmokeSession (..), StagedFetch (..), fetchShimScript, performRun, smokeCreateArgs)
 import Smoke.Definitions (lookupSmokeDef)
 import Smoke.Plan (HostCeilings (..), LaneRuntime (..), SmokeRun (..), runAtom, runLabel)
@@ -61,6 +63,7 @@ import Update.Gate.Staging (buildStagingDir, copyStagingFile)
 import Update.Git (OverlayCandidate (..), captureOverlayCandidate, gitRevParseHead, rebaseOverlayCandidate)
 import Update.Held (GateRunRecord (..), HeldInput (..), HeldMeta (..), HeldReason (..), captureHeld)
 import Update.Process (ProcessMode (..), ProcessRequest (..), ProcessResult (..), plainTeardown, productionCommandRunner)
+import Update.Shutdown (StopSignal (..), newShutdown, pressCount, registerPress)
 import Update.Types (EcosystemSpec (..), PackageKey, UpdateTechnique (..), mkPackageKey, packageKeyText)
 
 tests :: TestTree
@@ -120,6 +123,7 @@ tests =
           testCase "one job passes from setup to a gate with a live snapshot" testSetupHandoff,
           testCase "bootstrap and snapshot fill two jobs without indicators" testBootstrapSnapshot,
           testCase "both images and probes before the first gated run" testGateSessionBothTypes,
+          testCase "cache advice at gate close respects stop presses" testGateAdvice,
           testCase "an interrupt while the compile cache is prepared closes the session" testGateSessionInterruptedPrepare
         ]
     ]
@@ -580,6 +584,7 @@ noOps =
       soEmit = \_ -> pure (),
       soLogFailure = \_ -> pure (),
       soLogWarning = \_ -> pure (),
+      soFinishCache = pure (),
       soLogInfo = \_ -> pure ()
     }
 
@@ -742,7 +747,8 @@ testHeldDiagnostic =
     let bad = ProcessResult (ExitFailure 1) "" (T.unpack body)
         session =
           SmokeSession
-            { ssName = "fixture",
+            { ssRecording = False,
+              ssName = "fixture",
               ssSetup = const (pure ok),
               ssNetwork = const (pure (Right ())),
               ssExec = \user request -> pure $ case (user, prMode request) of
@@ -751,13 +757,13 @@ testHeldDiagnostic =
                 _ -> ok
             }
     seen <- newIORef []
-    goChecks <- newGoChecks
+    cacheState <- newCacheState
     let config =
           (unitCfg tmp repo "amd64" seen)
             { ugDefinition = const (Just (smokeDef (check "registry" (step (const (argv ["autolith", "registry"])) (exitsWith 0)) []) [])),
               ugRun = \mount progress cache _ run def dir ->
                 let container = SmokeContainerCfg "fixture" "1" "image" "snapshot" mount Nothing 1000 1 [] cache defaultEffectivePriority Native "" plainTeardown
-                 in performRun session container goChecks key def run dir (progress "deno")
+                 in performRun session container cacheState key def run dir (progress "deno")
             }
     result <- runUnitGate config noOps CacheOff (req key) {grIdentity = GatePV "2.9.3"}
     case result of
@@ -1119,7 +1125,7 @@ testGateSessionInterruptedPrepare =
               pcHelper = HelperCfg {hcImage = "smoke:local", hcPrefixUid = 1000, hcRunId = "r1", hcCliPid = "1"},
               pcLockPath = tmp </> "compile-cache.lock",
               pcNow = pure 0,
-              pcMaxSize = 1024,
+              pcMaxSize = CacheBytes 1024,
               pcInventory = ["dev-lang/deno-bin"],
               pcSelected = ["dev-lang/deno-bin"],
               pcReset = [],
@@ -1127,7 +1133,8 @@ testGateSessionInterruptedPrepare =
             }
         ops =
           noOps
-            { soPrepareCache = \setup -> do
+            { soFinishCache = assertFailure "interrupted command reached advice",
+              soPrepareCache = \setup -> do
                 r <- prepareCompileCache setup prepare
                 modifyIORef' warnings (<> prWarnings r)
                 pure (prUse r)
@@ -1158,3 +1165,46 @@ testGateSessionInterruptedPrepare =
     logged <- readIORef warnings
     assertEq "no compile-cache warning" [] logged
     assertEq "interrupted setup releases its job" (ReadySnapshot 1 0 0 Map.empty []) =<< STM.atomically (readySnapshot pool)
+
+testGateAdvice :: IO ()
+testGateAdvice = forM_ [False, True] $ \stop ->
+  withSystemTempDirectory "om-gate-advice" $ \tmp -> do
+    shutdown <- newShutdown
+    state <- newCacheState
+    events <- newIORef []
+    let note line = modifyIORef' events (<> [line])
+        runner _ = note "helper" >> pure (ProcessResult ExitSuccess "removed native 1000 50000 123 - dev-util/hk\nremoved prefix 1000 50000 123 - dev-util/hk\nfs 64424509440 107374182400\n" "")
+        prep = PrepareCfg runner [Native, Prefix] (HelperCfg "image" 1000 "r" "1") (CC.compileCacheLockPath tmp) (pure 100000) (CacheBytes 0) ["dev-util/hk"] ["dev-util/hk"] [] True
+        ops =
+          noOps
+            { soPrepareCache = \setup -> do
+                result <- prepareCompileCache setup prep
+                mapM_ (CC.rememberCleanup state) (prPlan result)
+                pure (prUse result),
+              soFinishCache = CC.finishCache noopMetrics state tmp (pcNow prep) ((> 0) <$> pressCount shutdown) note
+            }
+        failure = GateFailed (GateFailure HeldGate "build failed" [] [])
+        cfg =
+          GateSessionCfg
+            { gscSmokeOps = ops,
+              gscRunUnit = \cache _ -> do
+                assertEq "cache prepared" (CacheOn 0) cache
+                void (CC.observeStart state "mndz-cache-recreated 1")
+                pure failure,
+              gscObservable = \_ _ -> pure ObserveAll,
+              gscDependencies = const (pure (Right [])),
+              gscAroundWait = \_ _ act -> act
+            }
+    withGateSession cfg directSmokeSetup [hkKey] $ \gate _ -> do
+      assertEq "ordinary failure" failure =<< ghGate gate (req hkKey)
+      note "gate returned"
+      when stop (void (registerPress shutdown SigInt))
+    observed <- readIORef events
+    assertEq "one startup pass" ["helper", "helper", "gate returned"] (take 3 observed)
+    if stop
+      then do
+        assertEq "no warning" [] (drop 3 observed)
+        assertEq "no cooldown" False =<< doesFileExist (tmp </> "compile-cache-advice")
+      else case drop 3 observed of
+        [line] -> assertTrue "actual count, not two candidates" (all (`T.isInfixOf` line) ["recent re-creations 1", "removed 0 B", "\"auto\""])
+        _ -> assertFailure "missing advice after gate close"

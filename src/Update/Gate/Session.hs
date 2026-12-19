@@ -18,7 +18,7 @@ module Update.Gate.Session
 where
 
 import CLI.Jobs (SmokeSetup)
-import Control.Concurrent.Async (wait, withAsync)
+import Control.Concurrent.Async (waitCatch, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryReadMVar)
 import Control.Exception (IOException, SomeException, displayException, finally, try)
 import Control.Monad (void, when)
@@ -130,7 +130,8 @@ withGateSession cfg setup selected k = do
     -- setup when @k@ throws otherwise waits on @done@ forever, and so does
     -- the uninterruptible cancel of 'withAsync'.
     result <- k gate stop `finally` tryPutMVar done ()
-    _ <- try @SomeException (wait running)
+    _ <- waitCatch running
+    soFinishCache (gscSmokeOps cfg)
     pure result
 
 -- | Attribute gate waits to execution capacity or the provider dependency.

@@ -104,13 +104,14 @@ import Smoke.Check
   )
 import Smoke.CompileCache
   ( CacheLayout (..),
-    CacheReport,
+    CacheReport (..),
+    CacheState,
     CacheUse (..),
-    GoChecks,
     TrimCheck,
     cacheLayoutFor,
     cacheMakeConfLines,
     cacheSetupLines,
+    cacheStartScript,
     ccacheConf,
     ccacheConfPath,
     claimGoCheck,
@@ -119,6 +120,7 @@ import Smoke.CompileCache
     configureCacheNote,
     goTrimCheckScript,
     goVersionScript,
+    observeStart,
     parseReport,
     parseTrimCheck,
     portageBashrc,
@@ -369,7 +371,7 @@ portageConfigFiles run extraAccepts uses =
 
 -- | Root script: write the configuration, append to @make.conf@, and create
 -- the check user with @uid@. With the compile cache on, it also writes the
--- ccache configuration and the bashrc hooks, and marks the cache used.
+-- ccache configuration and the bashrc hooks.
 setupScript :: Int -> Int -> CacheUse -> SmokeRun -> [Text] -> [Text] -> Text
 setupScript uid jobs cache run extraAccepts uses =
   T.unlines $
@@ -445,6 +447,7 @@ runSetupScript cfg def run =
     <> T.unlines (maybe [] (fetchShimSetupLines (sccType cfg) fetchShimPaths) (stagedFetchOf cfg))
     -- The time directory is set only while metrics are recording.
     <> T.unlines (if isJust (sccTimeDir cfg) then diskHookSetupLines (cacheLayoutFor (sccType cfg)) else [])
+    <> (case sccCache cfg of CacheOff -> ""; CacheOn _ -> cacheStartScript)
 
 ------------------------------------------------------------------------
 -- Disk measurements
@@ -712,6 +715,7 @@ data ExecUser = AsRoot | AsCheckUser | AsPrefixOwner
 
 data SmokeSession = SmokeSession
   { ssName :: String,
+    ssRecording :: Bool,
     -- | Run a workload request in the container at the effective priority.
     ssExec :: ExecUser -> ProcessRequest -> IO ProcessResult,
     -- | Run the root setup script, without the priority prelude (the
@@ -785,6 +789,7 @@ withSmokeContainer m roots run cfg smokeRun k = do
           let session =
                 SmokeSession
                   { ssName = name,
+                    ssRecording = mEnabled m,
                     ssExec = execIn (sccPriority cfg) name,
                     ssSetup = execIn defaultEffectivePriority name AsRoot,
                     ssNetwork = network name
@@ -876,27 +881,31 @@ runLogDir logsRoot ty run = logsRoot </> (runSlug run <> "-" <> T.unpack (smokeT
 performRun ::
   SmokeSession ->
   SmokeContainerCfg ->
-  GoChecks ->
+  CacheState ->
   PackageKey ->
   SmokeDef ->
   SmokeRun ->
   FilePath ->
   (Text -> IO ()) ->
   IO RunOutcome
-performRun session cfg goChecks key def run logDir progress = do
+performRun session cfg cacheState key def run logDir progress = do
   createDirectoryIfMissing True logDir
   progress "dependencies"
   setup <- logged "setup" . ssSetup session $ request (ExecCmd "sh" ["-s"]) Nothing (T.unpack (runSetupScript cfg def run))
   case setup of
     Left (why, file) -> pure (RunOutcome (RunFail FailDependencies ("container setup failed: " <> why) file) Nothing)
-    Right () -> do
+    Right out -> do
+      recreated <- case sccCache cfg of
+        CacheOff -> pure False
+        CacheOn _ -> observeStart cacheState out
       trimRef <- newIORef Nothing
       result <- afterSetup trimRef
       report <- case sccCache cfg of
         CacheOff -> pure Nothing
         CacheOn _ -> do
-          res <- rootSh reportScript
-          Just . parseReport (T.pack (prStdout res)) <$> readIORef trimRef
+          res <- rootSh (reportScript (ssRecording session))
+          trim <- readIORef trimRef
+          pure (Just (parseReport (T.pack (prStdout res)) trim) {crRecreated = recreated})
       pure (RunOutcome result report)
   where
     runtimeLog = logDir </> "runtime.log"
@@ -981,7 +990,7 @@ performRun session cfg goChecks key def run logDir progress = do
               <> map T.unpack gs
           )
     request mode env stdin = ProcessRequest {prMode = mode, prCwd = Nothing, prEnv = env, prStdin = stdin, prMeasure = Timed}
-    step label user mode env stdin = logged label (ssExec session user (request mode env stdin))
+    step label user mode env stdin = void <$> logged label (ssExec session user (request mode env stdin))
     -- Run, write the output to @label.log@, and classify the exit.
     logged label exec = do
       let file = logDir </> (label <> ".log")
@@ -991,7 +1000,7 @@ performRun session cfg goChecks key def run logDir progress = do
       TIO.writeFile file output
       pure $
         if prExitCode res == ExitSuccess
-          then Right ()
+          then Right (prStdout res)
           else Left (exitText (prExitCode res) <> diskError <> tailNote res, file)
     emerge label args env = case (sccType cfg, args) of
       (_, []) -> pure (Right ())
@@ -1031,7 +1040,7 @@ performRun session cfg goChecks key def run logDir progress = do
         found <- rootSh (T.pack goVersionScript)
         let version = T.strip (T.pack (prStdout found))
         when (prExitCode found == ExitSuccess && not (T.null version)) $ do
-          first <- claimGoCheck goChecks version
+          first <- claimGoCheck cacheState version
           when first $ do
             progress "go trim check"
             let (trimArgv, trimEnv) = inPrefixEnv [("TMPDIR", "/var/tmp")] ["sh", "-s"]

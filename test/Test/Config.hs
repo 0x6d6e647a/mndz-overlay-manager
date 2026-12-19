@@ -38,7 +38,7 @@ import Config.Loader
     loadConfig,
     loadConfigAllowPlaintextToken,
   )
-import Config.Types (CheckCacheTtl (..), CountSettings (..), OverlayConfig (..), defaultCheckCacheTtl, defaultGentooTreeMaxAge, defaultMaterializeBaseCheckInterval, defaultSmokeCompileCacheMaxSize, defaultSmokeImageRefreshInterval, noCountSettings, parseByteSizeFor, parseCheckCacheTtl)
+import Config.Types (CacheMaxSize (..), CheckCacheTtl (..), CountSettings (..), OverlayConfig (..), defaultCheckCacheTtl, defaultGentooTreeMaxAge, defaultMaterializeBaseCheckInterval, defaultSmokeCompileCacheMaxSize, defaultSmokeImageRefreshInterval, noCountSettings, parseByteSizeFor, parseCheckCacheTtl)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (mapConcurrently, race)
 import Control.Concurrent.MVar (MVar, newMVar)
@@ -570,11 +570,13 @@ testConfigCompileCacheMaxSize =
           loadConfig (Just path)
         key = "smoke-compile-cache-max-size"
     dflt <- assertRight "omitted" =<< load "d.toml" ""
-    assertEq "default 24GiB" (24 * 1024 * 1024 * 1024) (smokeCompileCacheMaxSize dflt)
+    assertEq "omitted uses automatic sizing" CacheAuto (smokeCompileCacheMaxSize dflt)
     assertEq "default constant" defaultSmokeCompileCacheMaxSize (smokeCompileCacheMaxSize dflt)
-    set <- assertRight "512MiB" =<< load "s.toml" (key <> " = \"512MiB\"\n")
-    assertEq "512MiB" (512 * 1024 * 1024) (smokeCompileCacheMaxSize set)
-    forM_ [("lots", "lots"), ("neg", "-5MiB")] $ \(name, val) -> do
+    forM_ [("auto", CacheAuto), ("0", CacheBytes 0), ("13", CacheBytes 13), ("2kib", CacheBytes 2048), ("512MiB", CacheBytes (512 * 1024 * 1024)), ("24GiB", CacheBytes (24 * 1024 * 1024 * 1024))] $ \(val, expected) -> do
+      set <- assertRight (T.unpack val) =<< load "s.toml" (key <> " = \"" <> val <> "\"\n")
+      assertEq "size policy" expected (smokeCompileCacheMaxSize set)
+    _ <- assertLeft "unquoted number" =<< load "number.toml" (key <> " = 12\n")
+    forM_ [("lots", "lots"), ("neg", "-5MiB"), ("empty", ""), ("suffix", "3GB")] $ \(name, val) -> do
       err <- assertLeft (name <> " rejected") =<< load (name <> ".toml") (key <> " = \"" <> val <> "\"\n")
       case err of
         DecodeError msg -> assertTrue "error names the key" (key `T.isInfixOf` T.pack msg)

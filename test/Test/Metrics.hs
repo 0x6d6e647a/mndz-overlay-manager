@@ -37,7 +37,7 @@ import CLI.Progress
     withStepProgress,
   )
 import Colog (LogAction (..), Message, Msg (..), logWarning, usingLoggerT)
-import Config.Types (CheckCacheTtl (..), CountSettings (..), noCountSettings)
+import Config.Types (CacheMaxSize (..), CheckCacheTtl (..), CountSettings (..), noCountSettings)
 import Control.Concurrent (forkIO, threadDelay, throwTo)
 import Control.Concurrent.Async (cancel, mapConcurrently, wait, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)
@@ -124,19 +124,24 @@ import Overlay.Version (parseEbuildVersion)
 import Process.Priority (EffectivePriority (..), IoPriority (..), defaultEffectivePriority)
 import Smoke.Check (argv, check, exitsWith, smokeDef, step)
 import Smoke.CompileCache
-  ( Apply (..),
+  ( CacheEntry (..),
     CacheReport (..),
     CacheUse (..),
-    CleanupPlan (..),
+    CleanupInput (..),
+    Contents (..),
     HelperCfg (..),
+    Inspection (..),
     PrepareCfg (..),
     PrepareResult (..),
-    RemovalReason (..),
     TrimCheck (..),
-    newGoChecks,
+    finishCache,
+    newCacheState,
+    observeStart,
+    planCleanup,
     prepareCompileCache,
     recordCacheReport,
     recordCleanup,
+    rememberCleanup,
   )
 import Smoke.Container
   ( DiskReport (..),
@@ -306,6 +311,7 @@ unitTests =
           testCase "smoke compile cache: run statistics" testCompileCacheRunStats,
           testCase "smoke compile cache: failed trim check is recorded" testCompileCacheTrimFail,
           testCase "smoke compile cache: cleanup sizes and removals" testCompileCacheCleanup,
+          testCase "smoke compile cache: automatic budget, candidates and advice outcomes" testCacheAdvice,
           testCase "smoke compile cache: opt-out records nothing" testCompileCacheOptOut,
           testCase "cgroup snapshot from fixture proc and sysfs" testCgroupSnapshot,
           testCase "cgroup snapshot records the reason when a file is missing" testCgroupMissing
@@ -2337,7 +2343,7 @@ testCompileCacheRunStats :: IO ()
 testCompileCacheRunStats = do
   ((), evs) <- withRecorded $ \m ->
     withSpan m "smoke.run" [] $
-      recordCacheReport m "dev-util/crush-0.101.0" (CacheReport 33 73 5 2 (Map.fromList [("crate-type (bin)", 3)]) 12 Nothing)
+      recordCacheReport m "dev-util/crush-0.101.0" (CacheReport 33 73 5 2 (Map.fromList [("crate-type (bin)", 3)]) 12 Nothing (Just 0) True)
   runSpan <- firstId "smoke.run" evs
   case compileCacheEvents evs of
     [e] -> do
@@ -2351,29 +2357,28 @@ testCompileCacheRunStats = do
       assertEq "rust misses" (Just (Number 2)) (field "rust_misses" e)
       assertEq "rust not cached" (Just (object ["crate-type (bin)" .= (3 :: Int)])) (field "rust_not_cached" e)
       assertEq "no trim check" Nothing (field "go_trim_check" e)
+      assertEq "zero measured" (Just (Number 0)) (field "cache_bytes" e)
+      assertEq "no diagnostic" Nothing (field "cache_bytes_error" e)
+      assertEq "actual" (Just (Bool True)) (field "recreated" e)
     other -> assertFailure ("expected one compile-cache event, got " <> show (length other))
 
 testCompileCacheTrimFail :: IO ()
 testCompileCacheTrimFail = do
   ((), evs) <- withRecorded $ \m ->
-    recordCacheReport m "dev-util/crush-0.101.0" (CacheReport 0 0 0 0 Map.empty 0 (Just ("go1.28.0", TrimFail)))
+    recordCacheReport m "dev-util/crush-0.101.0" (CacheReport 0 0 0 0 Map.empty 0 (Just ("go1.28.0", TrimFail)) Nothing False)
   case compileCacheEvents evs of
     [e] -> do
+      assertEq "unavailable" (Just Null) (field "cache_bytes" e)
+      assertTrue "reason" (case field "cache_bytes_error" e of Just (String reason) -> not (T.null reason); _ -> False)
+      assertEq "no eviction" (Just (Bool False)) (field "recreated" e)
       assertEq "result" (Just (String "fail")) (field "go_trim_check" e)
       assertEq "go version" (Just (String "go1.28.0")) (field "go_version" e)
     other -> assertFailure ("expected one compile-cache event, got " <> show (length other))
 
 testCompileCacheCleanup :: IO ()
 testCompileCacheCleanup = do
-  let plan =
-        CleanupPlan
-          { cpRemoved = [("dev-util/old", RemovedNotInInventory), ("dev-util/beads", RemovedOverBudget)],
-            cpApply = Apply [(Native, "dev-util/old"), (Native, "dev-util/beads")] [] [] True,
-            cpBudget = 300,
-            cpSizeBefore = 400,
-            cpSizeAfter = 250,
-            cpWarning = Nothing
-          }
+  let es = [CacheEntry Native "dev-util/old" (Live 50) Nothing Nothing, CacheEntry Prefix "dev-util/beads" (Live 100) (Just 1000) Nothing, CacheEntry Native "dev-util/hk" (Live 250) (Just 2000) Nothing]
+      plan = planCleanup (CleanupInput [Native, Prefix] ["dev-util/beads", "dev-util/hk"] [] [] 100000 (CacheBytes 300) (Inspection es 60000000000 100000000000))
   ((), evs) <- withRecorded (`recordCleanup` plan)
   case compileCacheEvents evs of
     [e] -> do
@@ -2381,6 +2386,9 @@ testCompileCacheCleanup = do
       assertEq "before" (Just (Number 400)) (field "size_before" e)
       assertEq "after" (Just (Number 250)) (field "size_after" e)
       assertEq "removed count" (Just (Number 2)) (field "packages_removed" e)
+      let detail :: T.Text -> T.Text -> Integer -> Value -> Value
+          detail name reason bytes age = object ["cache" .= name, "reason" .= reason, "bytes" .= bytes, "last_used_age_s" .= age]
+      forM_ [("budget_mode", String "size"), ("max_size", Number 300), ("budget", Number 300), ("budget_bound", String "size"), ("auto_budget", Number (60000000400 - 24 * 1073741824)), ("fs_size", Number 100000000000), ("fs_available", Number 60000000000), ("free_reserve", Number 2147483648), ("recent_use_14d", Number 350), ("suggested_max_size", Null), ("removed_for_budget_bytes", Number 100), ("newest_removed_age_s", Number 99000), ("removed", toJSON (["dev-util/old", "prefix:dev-util/beads"] :: [T.Text])), ("removed_detail", toJSON [detail "dev-util/old" "outside inventory" 50 Null, detail "prefix:dev-util/beads" "budget" 100 (Number 99000)])] $ \(k, value) -> assertEq (T.unpack k) (Just value) (field k e)
     other -> assertFailure ("expected one cleanup event, got " <> show (length other))
 
 -- | With @--no-compile-cache@ the preparation has no plan and runs return
@@ -2399,14 +2407,15 @@ testCompileCacheOptOut =
               pcHelper = HelperCfg "mndz-overlay-manager/smoke:local" 1000 "r1" "4242",
               pcLockPath = tmp </> "compile-cache.lock",
               pcNow = pure 0,
-              pcMaxSize = 1,
+              pcMaxSize = CacheBytes 1,
               pcInventory = ["dev-util/crush"],
               pcSelected = ["dev-util/crush"],
               pcReset = [],
               pcEnabled = False
             }
       mapM_ (recordCleanup m) (prPlan prepared)
-      checks <- newGoChecks
+      checks <- newCacheState
+      finishCache m checks tmp (pure 0) (pure False) (const (assertFailure "advice while disabled"))
       r <-
         withSmokeContainer m (CgroupRoots "/nonexistent" "/nonexistent") run (smokeCfg Nothing) smokeRun $ \session ->
           performRun session (smokeCfg Nothing) checks (srKey smokeRun) (smokeDef (check "v" (step (const (argv ["true"])) (exitsWith 0)) []) []) smokeRun (tmp </> "logs") (\_ -> pure ())
@@ -2414,3 +2423,37 @@ testCompileCacheOptOut =
         Right o -> mapM_ (recordCacheReport m "dev-util/crush-0.101.0") (roCache o)
         Left err -> assertFailure (T.unpack err)
     assertEq "no compile cache events" 0 (length (compileCacheEvents evs))
+
+testCacheAdvice :: IO ()
+testCacheAdvice = withSystemTempDirectory "om-cache-events" $ \tmp -> do
+  let gib = 1073741824
+      k = "dev-db/dolt"
+      es = [CacheEntry Native k (Live (30 * gib)) (Just 100000) Nothing, CacheEntry Prefix k (Evicted 99000 (46 * gib)) (Just 50000) Nothing]
+      plan mode space = planCleanup (CleanupInput [Native, Prefix] [k] [k] [] 100000 mode (Inspection es (space * gib) (100 * gib)))
+      auto = plan CacheAuto 20
+      partial = plan (CacheBytes (24 * gib)) 75
+      complete m p starts stopped = do
+        state <- newCacheState
+        rememberCleanup state p
+        forM_ starts $ \flag -> void (observeStart state ("mndz-cache-recreated " <> flag))
+        finishCache m state tmp (pure 100000) (pure stopped) (const (pure ()))
+  ((), evs) <- withRecorded $ \m -> do
+    recordCleanup m auto
+    complete m auto [] False
+    recordCleanup m partial
+    complete m partial ["1", "0", "1", "0"] True
+    complete m partial ["1", "0", "1", "0"] False
+    complete m partial ["1"] False
+  case compileCacheEvents evs of
+    [cleanup, held, explicit, logged, repeated] -> do
+      let bytes n = toJSON (n * gib)
+          labels ks = toJSON (ks :: [T.Text])
+      forM_ [("budget_mode", String "auto"), ("max_size", Null), ("budget_bound", String "free-space"), ("budget", bytes 26), ("auto_budget", bytes 26), ("free_reserve", bytes 24), ("recent_use_14d", bytes 76), ("suggested_max_size", Null), ("newest_removed_age_s", Null), ("recreated", labels ["prefix:dev-db/dolt"]), ("kept_for_command", labels [k])] $ \(name, value) ->
+        assertEq (T.unpack name) (Just value) (field name cleanup)
+      assertEq "partial suggestion" (Just (bytes 80)) (field "suggested_max_size" explicit)
+      forM_ [(held, "not-due", 0, Null), (logged, "logged", 2, String "80GiB"), (repeated, "repeated", 1, String "80GiB")] $ \(e, outcome, count, choice) -> do
+        assertEq "separate event" "compile-cache.advice" (evKind e)
+        assertEq "outcome" (Just (String outcome)) (field "outcome" e)
+        assertEq "actual starts" (Just count) (intField "recreated" e)
+        assertEq "advice" (Just choice) (field "recommendation" e)
+    other -> assertFailure ("unexpected compile cache events " <> show other)

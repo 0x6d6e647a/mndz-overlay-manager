@@ -37,10 +37,11 @@ import Smoke.CompileCache
   ( CacheReport (..),
     CacheUse (..),
     TrimCheck (..),
+    cacheStartScript,
     configureCacheNote,
     goTrimCheckScript,
     nativeCacheLayout,
-    newGoChecks,
+    newCacheState,
     portageBashrc,
     reportScript,
   )
@@ -659,7 +660,7 @@ testEmergeArgv = do
 -- | 'performRun' with a fresh trim-check state, result only.
 runPlain :: SmokeSession -> SmokeContainerCfg -> PackageKey -> SmokeDef -> SmokeRun -> FilePath -> (Text -> IO ()) -> IO RunResult
 runPlain session c key def run dir progress = do
-  checks <- newGoChecks
+  checks <- newCacheState
   roResult <$> performRun session c checks key def run dir progress
 
 okOutcome :: ProcessResult
@@ -679,7 +680,8 @@ scriptedSession respond = do
         pure (fromMaybe (ok "") (respond (user, req)))
       session =
         SmokeSession
-          { ssName = "c",
+          { ssRecording = False,
+            ssName = "c",
             ssExec = exec,
             ssSetup = exec AsRoot,
             ssNetwork = \_ -> pure (Right ())
@@ -971,7 +973,6 @@ testCacheSetupPlain = do
       "> '/etc/mndz-ccache.conf'",
       "max_size = 1048576Ki",
       "> '/etc/portage/bashrc'",
-      "date +%s > /var/cache/mndz-compile/.last-used",
       "> /var/tmp/mndz-go-entries-before",
       "install -m 0664 -o root -g portage /dev/null /var/tmp/mndz-ccache-stats.log",
       "install -d -m 2775 -o root -g portage /var/tmp/mndz-confcache-used",
@@ -1023,7 +1024,7 @@ testTrimCheckOnce :: IO ()
 testTrimCheckOnce =
   withSystemTempDirectory "om-smoke-trim" $ \tmp -> do
     (session, seen) <- goSession "ok"
-    checks <- newGoChecks
+    checks <- newCacheState
     o1 <- performRun session cacheCfg checks (srKey crushPlain) defOneCheck crushPlain (tmp </> "plain") (\_ -> pure ())
     o2 <- performRun session cacheCfg checks (srKey crushTilde) defOneCheck crushTilde (tmp </> "tilde") (\_ -> pure ())
     reqs <- seen
@@ -1046,7 +1047,7 @@ testTrimCheckFail :: IO ()
 testTrimCheckFail =
   withSystemTempDirectory "om-smoke-trim" $ \tmp -> do
     (session, _) <- goSession "fail"
-    checks <- newGoChecks
+    checks <- newCacheState
     o <- performRun session cacheCfg checks (srKey crushPlain) defOneCheck crushPlain tmp (\_ -> pure ())
     assertEq "run still passes" RunPass (roResult o)
     assertEq "failure reported" (Just (Just ("go1.27.3", TrimFail))) (crTrimCheck <$> roCache o)
@@ -1057,7 +1058,7 @@ testTrimCheckNoGo :: IO ()
 testTrimCheckNoGo =
   withSystemTempDirectory "om-smoke-trim" $ \tmp -> do
     (session, seen) <- scriptedSession (const Nothing)
-    checks <- newGoChecks
+    checks <- newCacheState
     o <- performRun session cacheCfg checks (srKey crushPlain) defOneCheck crushPlain tmp (\_ -> pure ())
     reqs <- seen
     assertEq "no check" 0 (trimChecks reqs)
@@ -1078,10 +1079,11 @@ testConfigureNote =
           ExecCmd "sh" ["-c", s] | "mndz-confcache-used" `isInfixOf` s -> Just (ok markers)
           _ -> Nothing
     (session, _) <- failingDeps "dev-libs_foo\n"
-    checks <- newGoChecks
-    o <- performRun session cacheCfg checks (srKey crushPlain) defOneCheck crushPlain (tmp </> "a") (\_ -> pure ())
+    checks <- newCacheState
+    o <- performRun session {ssSetup = const (pure (ok "mndz-cache-recreated 1\n"))} cacheCfg checks (srKey crushPlain) defOneCheck crushPlain (tmp </> "a") (\_ -> pure ())
     case roResult o of
       RunFail FailDependencies why _ -> do
+        assertEq "re-creation survives failure" (Just True) (crRecreated <$> roCache o)
         assertTrue "names the configure cache" (configureCacheNote `T.isInfixOf` why)
         assertTrue "names --no-compile-cache" ("--no-compile-cache" `T.isInfixOf` why)
       other -> assertFailure ("expected a dependencies failure, got " <> show other)
@@ -1101,18 +1103,24 @@ testReportCollected =
   withSystemTempDirectory "om-smoke-report" $ \tmp -> do
     let respond (_, req) = case prMode req of
           ExecCmd "sh" ["-c", s]
-            | s == T.unpack reportScript ->
+            | s == T.unpack (reportScript True) -> Just (ok "cache-bytes 4294967297\n")
+            | s == T.unpack (reportScript False) ->
                 Just (ok "ccache direct_cache_hit\t5\nccache preprocessed_cache_hit\t1\nccache cache_miss\t2\ngo-before 10\ngo-after 14\n")
           _ -> Nothing
     (session, _) <- scriptedSession respond
-    checks <- newGoChecks
+    checks <- newCacheState
     on <- performRun session cacheCfg checks (srKey crushPlain) defOneCheck crushPlain (tmp </> "on") (\_ -> pure ())
-    assertEq "report" (Just (CacheReport 6 2 0 0 Map.empty 4 Nothing)) (roCache on)
+    assertEq "report" (Just (CacheReport 6 2 0 0 Map.empty 4 Nothing Nothing False)) (roCache on)
+    recorded <- performRun session {ssRecording = True} cacheCfg checks (srKey crushTilde) defOneCheck crushTilde (tmp </> "recorded") (\_ -> pure ())
+    assertEq "size when recording" (Just 4294967297) (roCache recorded >>= crCacheBytes)
+    forM_ [Native, Prefix] $ \ty -> do
+      assertTrue "use is the final setup operation" (cacheStartScript `T.isSuffixOf` runSetupScript cacheCfg {sccType = ty} defOneCheck crushPlain)
+      assertTrue "disabled skips use" (not (".removed" `T.isInfixOf` runSetupScript cfg {sccType = ty} defOneCheck crushPlain))
     (offSession, offSeen) <- scriptedSession respond
     off <- performRun offSession cfg checks (srKey crushPlain) defOneCheck crushPlain (tmp </> "off") (\_ -> pure ())
     assertEq "no report with the cache off" Nothing (roCache off)
     reqs <- offSeen
-    assertTrue "no statistics collected" (null [() | (_, ProcessRequest {prMode = ExecCmd "sh" ["-c", s]}) <- reqs, s == T.unpack reportScript])
+    assertTrue "no statistics collected" (null [() | (_, ProcessRequest {prMode = ExecCmd "sh" ["-c", s]}) <- reqs, s == T.unpack (reportScript False)])
     assertTrue "no go version probe" (null [() | (_, ProcessRequest {prMode = ExecCmd "sh" ["-c", s]}) <- reqs, "GOVERSION" `isInfixOf` s])
 
 ------------------------------------------------------------------------
