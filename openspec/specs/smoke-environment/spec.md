@@ -256,12 +256,12 @@ A container SHALL be attached to a network during its emerge steps and during th
 
 ### Requirement: Compile cache volume is kept by eclean
 
-`eclean` SHALL NOT remove or prune `mndz-smoke-compile-cache` or `mndz-smoke-prefix-compile-cache`. Removing a whole volume SHALL be a manual operator action.
+`eclean` SHALL NOT remove or prune `mndz-smoke-compile-cache`. Removing a whole volume SHALL be a manual operator action.
 
 #### Scenario: Eclean leaves the volume
 
 - **WHEN** the operator runs `eclean`
-- **THEN** `mndz-smoke-compile-cache`, `mndz-smoke-prefix-compile-cache`, and their contents are unchanged
+- **THEN** `mndz-smoke-compile-cache` and its contents are unchanged
 
 ### Requirement: Per-run keyword discovery
 

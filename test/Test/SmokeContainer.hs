@@ -42,6 +42,7 @@ import Smoke.CompileCache
     goTrimCheckScript,
     nativeCacheLayout,
     newCacheState,
+    newCacheStateWithWarning,
     portageBashrc,
     reportScript,
   )
@@ -157,6 +158,8 @@ tests =
       testGroup
         "compile cache"
         [ testCase "create argv: cache on and off" testCreateArgsCache,
+          testCase "retry missing package subpaths once" testCacheRetry,
+          testCase "prefix fallback and shared reports" testPrefixReports,
           testCase "setup: plain-lane Go run" testCacheSetupPlain,
           testCase "setup: tilde-lane and unlabeled runs" testCacheSetupLanes,
           testCase "setup: cache off" testCacheSetupOff,
@@ -948,15 +951,53 @@ testCreateArgsCache :: IO ()
 testCreateArgsCache = do
   let on = smokeCreateArgs cacheCfg crushTilde
       off = smokeCreateArgs cfg crushTilde
-  assertTrue
-    "package subpath mount"
-    (isSub ["--mount", "type=volume,src=mndz-smoke-compile-cache,dst=/var/cache/mndz-compile,volume-subpath=dev-util/crush"] on)
-  assertEq "one mount more" (length (filter (== "--mount") off) + 1) (length (filter (== "--mount") on))
-  assertTrue "off has no compile cache mount" (not (any ("mndz-smoke-compile-cache" `isInfixOf`) off))
+  let mounts = filter (isInfixOf "mndz-smoke-compile-cache")
+      mount target part = "type=volume,src=mndz-smoke-compile-cache,dst=" <> target <> ",volume-subpath=dev-util/crush/" <> part
+      private = mount "/var/cache/mndz-compile"
+      meta = mount "/root/mndz-compile-meta" "meta"
+  assertEq "native cache, parent first" [private "native", meta, mount "/var/cache/mndz-compile/go" "shared/go", mount "/var/cache/mndz-compile/sccache" "shared/sccache"] (mounts on)
+  assertEq "prefix cache" [private "prefix", meta, mount "/root/mndz-compile-shared" "shared"] (mounts (smokeCreateArgs prefixCfg {sccCache = CacheOn gib} crushTilde))
+  assertEq "off has no cache mount" [] (mounts (off <> smokeCreateArgs prefixCfg crushTilde))
+  assertTrue "metadata isolated from build writes" (not (T.isInfixOf "/root/mndz-compile-meta" (portageBashrc nativeCacheLayout)) && T.isPrefixOf "d=/root/mndz-compile-meta\n" cacheStartScript)
   assertEq "still one capability" 1 (length (filter (== "--cap-add") on))
   assertTrue "still SYS_ADMIN" (isSub ["--cap-add", "SYS_ADMIN"] on)
   assertTrue "still no seccomp option" (not (any ("seccomp" `isInfixOf`) on))
   assertTrue "still no privileged" ("--privileged" `notElem` on)
+
+testCacheRetry :: IO ()
+testCacheRetry = forM_ [True, False] $ \succeed -> do
+  fake <- newFake (const Nothing)
+  let missing = "mounting volume-subpath dev-util/crush/meta: no such file or directory"
+      runner req = do
+        previous <- dockerCalls fake
+        result <- runFake fake req
+        case prMode req of
+          ExecCmd "docker" ("create" : _) | null previous || not succeed -> pure (failWith 125 missing)
+          _ -> pure result
+  outcome <- withSmokeContainer noopMetrics noRoots runner cacheCfg crushTilde (const (pure ()))
+  assertEq "create result" (if succeed then Right () else Left ("could not create smoke container: " <> T.pack missing)) outcome
+  calls <- dockerCalls fake
+  assertEq "exactly one retry" 2 (length [() | ("create" : _) <- calls])
+  case [last args | ("run" : args) <- calls] of
+    [repair] -> assertTrue "only repair this package" ("dev-util/crush/meta/.prepared" `isInfixOf` repair && not ("rm -rf" `isInfixOf` repair))
+    _ -> assertFailure "expected one repair"
+
+testPrefixReports :: IO ()
+testPrefixReports = withSystemTempDirectory "om-prefix-sharing" $ \tmp ->
+  forM_ [True, False] $ \shared -> do
+    warnings <- newIORef []
+    state <- newCacheStateWithWarning (\line -> modifyIORef' warnings (<> [line]))
+    let marker = if shared then "mndz-cache-shared\n" else "mndz-cache-private mount denied\n"
+    (session, seen) <- scriptedSession $ \(_, req) -> case prMode req of
+      ExecCmd "sh" ["-s"] -> Just (ok marker)
+      _ -> Nothing
+    forM_ [crushPlain, crushTilde, crushPlain] $ \run -> do
+      outcome <- performRun session prefixCfg {sccCache = CacheOn gib} state (srKey run) defOneCheck run tmp (const (pure ()))
+      assertEq "build unchanged" RunPass (roResult outcome)
+      assertEq "reported store" (Just shared) (crShared <$> roCache outcome)
+    scripts <- seen
+    assertEq "skip binds after failure" (if shared then 3 else 1) (length [() | (_, req) <- scripts, "X-mount.idmap" `isInfixOf` prStdin req])
+    assertEq "warn once" ["prefix runs use private Go and Rust results: mount denied" | not shared] =<< readIORef warnings
 
 testCacheSetupPlain :: IO ()
 testCacheSetupPlain = do
@@ -1110,7 +1151,7 @@ testReportCollected =
     (session, _) <- scriptedSession respond
     checks <- newCacheState
     on <- performRun session cacheCfg checks (srKey crushPlain) defOneCheck crushPlain (tmp </> "on") (\_ -> pure ())
-    assertEq "report" (Just (CacheReport 6 2 0 0 Map.empty 4 Nothing Nothing False)) (roCache on)
+    assertEq "report" (Just (CacheReport 6 2 0 0 Map.empty 4 Nothing Nothing False True)) (roCache on)
     recorded <- performRun session {ssRecording = True} cacheCfg checks (srKey crushTilde) defOneCheck crushTilde (tmp </> "recorded") (\_ -> pure ())
     assertEq "size when recording" (Just 4294967297) (roCache recorded >>= crCacheBytes)
     forM_ [Native, Prefix] $ \ty -> do
@@ -1143,8 +1184,6 @@ testPrefixCreateArgs = do
   assertTrue "tree at the same path" (isSub ["--mount", "type=image,source=mndz-overlay-manager/smoke-tree:r1,target=/var/db/repos/gentoo"] args)
   assertTrue "overlay at the same path" (any ("dst=/var/db/repos/mndz,readonly" `isInfixOf`) args)
   assertTrue "native has no prefix volume" (not (any ("mndz-smoke-prefix-binpkgs" `isInfixOf`) native))
-  let cached = smokeCreateArgs prefixCfg {sccCache = CacheOn gib} crushTilde
-  assertTrue "prefix compile cache volume" (isSub ["--mount", "type=volume,src=mndz-smoke-prefix-compile-cache,dst=/var/cache/mndz-compile,volume-subpath=dev-util/crush"] cached)
 
 testPrefixSetupScript :: IO ()
 testPrefixSetupScript = do
@@ -1178,6 +1217,12 @@ testPrefixSetupScript = do
 
 testPrefixSetupCache :: IO ()
 testPrefixSetupCache = do
+  forM_ [CacheOff, CacheOn gib] $ \mode -> do
+    let scriptFor c = runSetupScript c {sccCache = mode} defOneCheck crushTilde
+    forM_ ["CFLAGS=\"-O2 -pipe\"", "CXXFLAGS=\"${CFLAGS}\"", "CPPFLAGS=\"${CPPFLAGS} -DMNDZ_SMOKE_PREFIX=1\"", "CGO_CPPFLAGS=\"${CGO_CPPFLAGS} -DMNDZ_SMOKE_PREFIX=1\""] $ \flag -> do
+      assertEq "one prefix flag" 1 (T.count flag (scriptFor prefixCfg))
+      assertEq "no native override" 0 (T.count flag (scriptFor cfg))
+
   let script = runSetupScript prefixCfg {sccCache = CacheOn gib} defOneCheck crushTilde
   mapM_
     (\needle -> assertTrue ("prefix cache setup has " <> T.unpack needle) (needle `T.isInfixOf` script))
@@ -1187,6 +1232,8 @@ testPrefixSetupCache = do
       "/home/prefix/gentoo/opt/mndz-compile/bin/mndz-rustc-wrapper",
       "install -d -m 2775 -o root -g prefix /var/tmp/mndz-confcache-used"
     ]
+  let (beforeCount, afterCount) = T.breakOn "find /var/cache/mndz-compile/go" script
+  assertTrue "binds and unmount before Go baseline and stamp" (all (`T.isInfixOf` beforeCount) ["install -m 0700 -o 0 -g 0 /home/prefix/gentoo/bin/mount", "b:250:$owner:1 b:0:0:1", "umount \"$stage\""] && T.isInfixOf cacheStartScript afterCount)
   assertTrue "ccache config not chowned under /etc" (not ("chown -R prefix: '/etc'" `T.isInfixOf` script))
 
 testPrefixEmergeAsOwner :: IO ()

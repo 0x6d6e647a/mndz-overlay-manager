@@ -81,7 +81,7 @@ import Smoke.CompileCache
     PrepareResult (..),
     compileCacheLockPath,
     finishCache,
-    newCacheState,
+    newCacheStateWithWarning,
     prepareCompileCache,
     recordCacheReport,
     recordCleanup,
@@ -988,7 +988,7 @@ mkSmokeEnv rt cfg run overlay tree ebuilds priority mLatch token resetPrefix = d
   uid <- getRealUserID
   pid <- getProcessID
   uname <- hostMachineArch
-  cacheState <- newCacheState
+  cacheState <- newCacheStateWithWarning (usingLoggerT (rtLogger rt) . logWarning)
   latch <- maybe newGitHubLatch pure mLatch
   let say f = usingLoggerT (rtLogger rt) . f
   pure
@@ -1099,7 +1099,7 @@ smokeOpsFor rt senv prepareCfg stopped releaseTree mount =
         Native -> withSpan m "smoke.probe" [] (runSandboxProbe run (seContainer senv))
         Prefix -> withSpan m "smoke.prefix-probe" [] (runSandboxProbe run ((seContainer senv) {sccType = Prefix, sccImage = prefixImageTag})),
       soPrepareCache = \setup -> withSpan m "smoke.compile-cache" [] $ do
-        prepared <- prepareCompileCache setup prepareCfg
+        prepared <- prepareCompileCache setup (say logWarning) prepareCfg
         mapM_ (say logWarning) (prWarnings prepared)
         for_ (prPlan prepared) $ \plan -> do
           for_ (removalSummary plan) (say logWarning)
@@ -1152,7 +1152,7 @@ smokeRunIn rt senv mount progress cache ty smokeRun def dir =
     r <- case toolchain of
       Left err -> pure (Left err)
       Right _ ->
-        withPackageCache (usingLoggerT (rtLogger rt) . logInfo) (seCacheDir senv) cache ty (srKey smokeRun) $
+        withPackageCache (usingLoggerT (rtLogger rt) . logInfo) (seCacheDir senv) cache (srKey smokeRun) $
           withSmokeContainer m productionCgroupRoots run runCfg smokeRun $ \session ->
             performRun session runCfg (seCacheState senv) (srKey smokeRun) def smokeRun dir (progress (runAtom smokeRun))
     case r of

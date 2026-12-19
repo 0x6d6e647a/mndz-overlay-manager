@@ -485,14 +485,14 @@ smokeParser =
       ( long "no-compile-cache"
           <> help
             "Run without the per-package compile cache: no cache volume is \
-            \mounted, ccache is off, and the Go, configure, and Zig caches \
+            \mounted, ccache and sccache are off, and the Go, configure, and Zig caches \
             \stay at Portage's per-build defaults"
       )
     <*> switch
       ( long "reset-compile-cache"
           <> help
-            "Delete the selected packages' compile caches before their runs \
-            \(other packages' caches are kept)"
+            "Clear both types' compile caches for the selected packages before \
+            \their runs, even when --type selects only one type"
       )
     <*> option
       (eitherReader parseSmokeTypes)
@@ -532,11 +532,11 @@ smokeInfo =
             \[prefix]. The first prefix image build bootstraps the prefix and \
             \can take several hours; --reset-prefix-image forces a fresh \
             \prefix bootstrap. \
-            \Builds reuse the package's compile cache (ccache, Go, configure, \
-            \and Zig results) in the Docker volumes mndz-smoke-compile-cache \
-            \and mndz-smoke-prefix-compile-cache; \
+            \Both types use the Docker volume mndz-smoke-compile-cache. \
+            \They share Go and Rust results when possible and keep ccache, \
+            \configure and Zig results separate. \
             \--no-compile-cache runs without it and --reset-compile-cache \
-            \empties it for the selected packages first. \
+            \clears both types for the selected packages first. \
             \Needs Docker Engine 28.0 or newer with the containerd image store. "
               <> excludeFooter
               <> globalsFooter

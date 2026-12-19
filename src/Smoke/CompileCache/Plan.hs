@@ -9,33 +9,24 @@ import Data.Maybe (mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import Smoke.Type (SmokeType (..))
 
 gib, day :: Integer
 gib = 1024 * 1024 * 1024
 day = 24 * 60 * 60
 
-type CacheKey = (SmokeType, Text)
-
-entryLabel :: CacheKey -> Text
-entryLabel (Native, k) = k
-entryLabel (Prefix, k) = "prefix:" <> k
+type CacheKey = Text
 
 -- | A marker remembers the old size but stores no live cache bytes.
 data Contents = Live Integer | Evicted Integer Integer
   deriving (Eq, Show)
 
 data CacheEntry = CacheEntry
-  { ceType :: SmokeType,
-    ceKey :: Text,
+  { ceKey :: CacheKey,
     ceContents :: Contents,
     ceLastUsed :: Maybe Integer,
     cePrepared :: Maybe Integer
   }
   deriving (Eq, Show)
-
-cacheKey :: CacheEntry -> CacheKey
-cacheKey e = (ceType e, ceKey e)
 
 liveSize :: CacheEntry -> Integer
 liveSize e = case ceContents e of
@@ -50,8 +41,7 @@ data Inspection = Inspection
   deriving (Eq, Show)
 
 data CleanupInput = CleanupInput
-  { ciTypes :: [SmokeType],
-    ciInventory :: [Text],
+  { ciInventory :: [Text],
     ciSelected :: [Text],
     ciReset :: [Text],
     ciNow :: Integer,
@@ -127,7 +117,7 @@ data Apply = Apply
     apEvict :: [(CacheKey, Integer, Integer, Integer)],
     apCreate :: [CacheKey],
     apStamp :: [CacheKey],
-    apPrune :: [SmokeType]
+    apPrune :: Bool
   }
   deriving (Eq, Show)
 
@@ -150,40 +140,43 @@ cpRemoved :: CleanupPlan -> [(Text, RemovalReason)]
 cpRemoved plan = [(rmCache r, rmReason r) | r <- cpDetails plan]
 
 planCleanup :: CleanupInput -> CleanupPlan
-planCleanup ci =
+planCleanup = planWithBusy Set.empty
+
+-- Busy packages outside inventory stay charged, but cannot be removed.
+planWithBusy :: Set.Set CacheKey -> CleanupInput -> CleanupPlan
+planWithBusy busy ci =
   CleanupPlan
-    { cpDetails = [Removal (label e) why n (age <$> ceLastUsed e) | (e, why) <- removed, Live n <- [ceContents e]],
+    { cpDetails = [Removal (ceKey e) why n (age <$> ceLastUsed e) | (e, why) <- removed, Live n <- [ceContents e]],
       cpApply =
         Apply
-          { apRemove = map cacheKey (reset <> gone <> expired),
-            apEvict = [(cacheKey e, used, now, liveSize e) | e <- evicted, Just used <- [ceLastUsed e]],
+          { apRemove = map ceKey (reset <> gone <> expired),
+            apEvict = [(ceKey e, used, now, liveSize e) | e <- evicted, Just used <- [ceLastUsed e]],
             apCreate = filter (`Set.notMember` keptKeys) planned,
             apStamp = planned,
-            apPrune = ciTypes ci
+            apPrune = True
           },
       cpDecision = decision,
       cpSizeBefore = before,
       cpSizeAfter = after,
-      cpProtected = [label e | e <- kept, selected e, Live _ <- [ceContents e]],
-      cpCandidates = [label e | e <- kept, selected e, Evicted t _ <- [ceContents e], age t <= 14 * day],
+      cpProtected = [ceKey e | e <- kept, selected e, Live _ <- [ceContents e]],
+      cpCandidates = [ceKey e | e <- kept, selected e, Evicted t _ <- [ceContents e], age t <= 14 * day],
       cpWarning = if after > budget then Just excess else Nothing
     }
   where
     now = ciNow ci
     age t = max 0 (now - t)
-    label = entryLabel . cacheKey
     inventory = Set.fromList (ciInventory ci)
-    planned = [(t, k) | t <- ciTypes ci, k <- ciSelected ci]
+    planned = ciSelected ci
     plannedKeys = Set.fromList planned
-    selected e = cacheKey e `Set.member` plannedKeys
-    (entries, fixed) = partition ((`elem` ciTypes ci) . ceType) (inEntries (ciInspection ci))
+    selected e = ceKey e `Set.member` plannedKeys
+    (entries, fixed) = partition ((`Set.notMember` busy) . ceKey) (inEntries (ciInspection ci))
     total = sum . map liveSize
     before = total entries + total fixed
     decision = budgetFor ci before demand
     budget = bEffective decision
     (reset, rest) = partition ((`elem` ciReset ci) . ceKey) entries
     (gone, current) = partition ((`Set.notMember` inventory) . ceKey) rest
-    demand = sum [size (ceContents e) | e <- current <> fixed, ceKey e `Set.member` inventory, Just t <- [ceLastUsed e], age t <= 14 * day]
+    demand = sum [size (ceContents e) | e <- current, Just t <- [ceLastUsed e], age t <= 14 * day]
     size (Live n) = n
     size (Evicted _ n) = n
     fresh = maybe False ((< day) . age)
@@ -201,9 +194,9 @@ planCleanup ci =
       | n <= budget = []
       | otherwise = e : evict (n - liveSize e) es
     removed = [(e, why) | (es, why) <- [(reset, RemovedReset), (gone, RemovedNotInInventory), (expired, RemovedIdle), (evicted, RemovedOverBudget)], e <- es]
-    evictedKeys = Set.fromList (map cacheKey evicted)
-    kept = filter ((`Set.notMember` evictedKeys) . cacheKey) retained
-    keptKeys = Set.fromList (map cacheKey kept)
+    evictedKeys = Set.fromList (map ceKey evicted)
+    kept = filter ((`Set.notMember` evictedKeys) . ceKey) retained
+    keptKeys = Set.fromList (map ceKey kept)
     after = total kept + total fixed
     contributes f = any (\e -> liveSize e > 0 && f e) kept
     excess =
@@ -217,7 +210,7 @@ planCleanup ci =
           ( ["use within 24 hours" | contributes recent]
               <> ["preparation within 24 hours" | contributes pending]
               <> ["caches protected for this command" | contributes selected]
-              <> ["an unselected volume" | total fixed > 0]
+              <> ["packages in use by another command" | total fixed > 0]
           )
 
 budgetRemovals :: CleanupPlan -> [Removal]

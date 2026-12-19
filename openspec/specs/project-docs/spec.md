@@ -682,7 +682,7 @@ Operator documentation and release notes SHALL describe immediate command-specif
 - what the prefix type checks: a RAP Gentoo Prefix on CentOS 7;
 - the prefix image tag, its bootstrap and refresh layers, and that the first build takes hours;
 - `--reset-prefix-image`, prefix-unsupported skips, and the supported architectures;
-- the volumes `mndz-smoke-prefix-binpkgs` and `mndz-smoke-prefix-compile-cache`;
+- `mndz-smoke-prefix-binpkgs` and the retired `mndz-smoke-prefix-compile-cache`;
 - the stale bootstrap pin warning.
 
 #### Scenario: Operator sees the stale-pin warning
@@ -756,3 +756,17 @@ The run-metrics section of `README.md` SHALL name the `interrupt` event and the 
 
 - **WHEN** an operator reads the run-metrics section of `README.md`
 - **THEN** it names the `interrupt` event and the `shutdown` values `complete`, `skipped-cleanup` and `abandoned`
+
+### Requirement: README documents the shared compile cache layout
+
+`README.md` SHALL document that both smoke types use `mndz-smoke-compile-cache`, which parts of a package's cache are shared and which are per type, the prefix's private fallback, that `--reset-compile-cache` resets both types, the layout version and that older builds must not use a converted volume, that `mndz-smoke-prefix-compile-cache` is retired, and that prefix builds use the profile's compiler flags once.
+
+#### Scenario: Operator upgrades from per-type volumes
+
+- **WHEN** an operator reads `README.md` after the first command emptied the compile cache for the new layout
+- **THEN** it explains that every package cache starts empty once, that older builds must not be run against the volume, and that `mndz-smoke-prefix-compile-cache` can be removed
+
+#### Scenario: Operator sees the fallback warning
+
+- **WHEN** an operator reads `README.md` after a command warned that prefix runs use private Go and Rust results
+- **THEN** it explains what the shared results need from the host and that runs still pass or fail as before

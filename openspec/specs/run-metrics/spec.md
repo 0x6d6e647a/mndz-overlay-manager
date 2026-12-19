@@ -497,9 +497,9 @@ While recording, each successful cache cleanup for `smoke` or `update` SHALL emi
 
 #### Scenario: Explicit budget and removals
 
-- **WHEN** a configured size limits cleanup and a prefix cache is evicted for budget
+- **WHEN** a configured size limits cleanup and a package cache is evicted for budget
 - **THEN** `budget_mode` is `size`, `max_size` holds the configured bytes and `budget_bound` is `size`
-- **AND** `removed` retains the `prefix:` label and `removed_detail` gives each cache's label, reason, bytes and last-use age in seconds when known
+- **AND** `removed` labels the cache `category/package`, without a smoke type, and `removed_detail` gives each cache's label, reason, bytes and last-use age in seconds when known
 - **AND** `removed_for_budget_bytes` and `newest_removed_age_s` describe only budget removals
 
 #### Scenario: Prepared cache never used
@@ -678,3 +678,17 @@ Recorded update pack waits SHALL retain their duration, kind and capacity and di
 
 - **WHEN** a contended wait is cancelled and the final memory reading is unavailable
 - **THEN** the wait ends with its cancellation outcome and missing reading, preserving any entry reading
+
+### Requirement: Runs record whether they used the shared results
+
+When recording, each smoke run that used the compile cache SHALL record in its `compile-cache` event, as `shared`, whether it used the package's shared Go and Rust results.
+
+#### Scenario: Prefix run with private results
+
+- **WHEN** a recorded prefix run keeps its Go and Rust results privately because the shared results are unavailable
+- **THEN** its `compile-cache` event records `shared` as false
+
+#### Scenario: Runs using the shared results
+
+- **WHEN** a recorded native run and a recorded prefix run both use the package's shared results
+- **THEN** both `compile-cache` events record `shared` as true

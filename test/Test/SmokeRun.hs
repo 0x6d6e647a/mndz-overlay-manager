@@ -79,6 +79,7 @@ tests =
       testCase "prefix-unsupported skips without a container" testPrefixUnsupported,
       testCase "parallel packages preserve per-package PV and lane order" testParallelPackages,
       testCase "tree lock is released before the first run" testLockRelease,
+      testCase "cross-type cache cleanup and prefix fallback" testSharing,
       testCase "advice after failed smoke summary with and without progress" testSmokeAdvice,
       testCase "compile cache report is logged, stdout unchanged" testCacheReportLogged,
       testCase "probe failure stops before any run" testProbeFails,
@@ -273,8 +274,8 @@ testCacheReportLogged = withSystemTempDirectory "om-smoke-report" $ \tmp -> do
   t <- newTrace
   used <- newIORef []
   let report run = case srCap run of
-        Just cap | capTier cap == Plain -> CacheReport 3 4 7 1 Map.empty 12 (Just ("go1.27.3", TrimFail)) Nothing False
-        _ -> CacheReport 0 1 0 0 Map.empty 0 Nothing Nothing False
+        Just cap | capTier cap == Plain -> CacheReport 3 4 7 1 Map.empty 12 (Just ("go1.27.3", TrimFail)) Nothing False True
+        _ -> CacheReport 0 1 0 0 Map.empty 0 Nothing Nothing False True
       ops =
         (fakeOps t (\_ -> pure RunPass))
           { soPrepareCache = \_ -> pure (CacheOn 1024),
@@ -365,7 +366,7 @@ testInterruptedPrepare = withSystemTempDirectory "om-smoke-interrupt" $ \tmp -> 
       ops =
         (fakeOps t (\_ -> pure RunPass))
           { soPrepareCache = \setup -> do
-              r <- prepareCompileCache setup prepare
+              r <- prepareCompileCache setup (const (pure ())) prepare
               mapM_ (soLogWarning (fakeOps t (\_ -> pure RunPass))) (prWarnings r)
               pure (prUse r)
           }
@@ -543,12 +544,12 @@ testSmokeAdvice = forM_ [True, False] $ \enabled ->
     cfg <- mkProgressConfig enabled ColorOff hold (LogAction (const (pure ())))
     state <- CC.newCacheState
     let base = fakeOps t (const (pure (RunFail FailBuild "failure" "build.log")))
-        runner _ = note t "helper" >> pure (ProcessResult ExitSuccess "pkg native 1073741824 1000 dev-util/hk\nfs 64424509440 107374182400\n" "")
+        runner _ = note t "helper" >> pure (ProcessResult ExitSuccess "pkg 1073741824 1000 dev-util/hk\nfs 64424509440 107374182400\n" "")
         prep = PrepareCfg runner [Native] (HelperCfg "image" 1000 "r" "1") (CC.compileCacheLockPath tmp) (pure 100000) (CacheBytes 0) ["dev-util/hk", "dev-util/beads", "dev-lang/deno-bin"] ["dev-util/beads", "dev-lang/deno-bin"] [] True
         ops =
           base
             { soPrepareCache = \setup -> do
-                result <- prepareCompileCache setup prep
+                result <- prepareCompileCache setup (const (pure ())) prep
                 mapM_ (CC.rememberCleanup state) (prPlan result)
                 pure (prUse result),
               soFinishCache = CC.finishCache noopMetrics state tmp (pcNow prep) (pure False) (soLogWarning base)
@@ -566,3 +567,29 @@ testSmokeAdvice = forM_ [True, False] $ \enabled ->
     case reverse logs of
       advice : summary : _ -> assertTrue "after summary" ("warning: smoke: " `T.isPrefixOf` summary && "warning: compile cache budget" `T.isPrefixOf` advice)
       _ -> assertFailure "missing summary or advice"
+
+testSharing :: IO ()
+testSharing = withSystemTempDirectory "om-smoke-sharing" $ \tmp -> do
+  t <- newTrace
+  let base = fakeOps t (const (pure RunPass))
+      runner _ = note t "helper" >> pure (ProcessResult ExitSuccess "converted\nfs 64424509440 107374182400\n" "")
+      selected = ["dev-util/beads", "dev-lang/deno-bin"]
+      prep = PrepareCfg runner [Native, Prefix] (HelperCfg "image" 1000 "r" "1") (CC.compileCacheLockPath tmp) (pure 100000) CacheAuto selected selected [] True
+  state <- CC.newCacheStateWithWarning (soLogWarning base)
+  let ops =
+        base
+          { soPrepareCache = \setup -> prUse <$> prepareCompileCache setup (soLogWarning base) prep,
+            soRun = \_ cache ty run _ _ -> CC.withPackageCache (note t) tmp cache (srKey run) $ do
+              (_, shared) <- CC.withCacheSetup state ty cache $ \attempt -> do
+                when attempt (note t "bind")
+                pure (Right "mndz-cache-private unsupported\n")
+              assertEq "only native shares" (ty == Native) shared
+              pure (RunOutcome RunPass Nothing)
+          }
+  outcome <- runSmoke noopMetrics 1 [Native, Prefix] ops noopSmokeProgress defFor tmp items
+  assertEq "all builds pass" (Right 6) (ssPassed <$> outcome)
+  events <- readIORef (tEvents t)
+  assertEq "one cleanup and one bind attempt" ["helper", "helper", "bind"] (filter (\x -> x == "helper" || x == "bind") events)
+  logs <- readIORef (tErrors t)
+  assertEq "one conversion" 1 (length (filter (T.isPrefixOf "warning: compile cache emptied for a new layout") logs))
+  assertEq "one fallback" ["warning: prefix runs use private Go and Rust results: unsupported"] (filter (T.isInfixOf "private Go") logs)

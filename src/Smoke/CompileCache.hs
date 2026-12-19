@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | The smoke compile cache: one Docker volume per type holding a directory per
+-- | The smoke compile cache: one Docker volume holding a directory per
 -- @category/package@, mounted into that package's run containers through a
 -- volume subpath. This module renders the Portage and ccache files that
 -- point builds at it, the Go trim suppression check, the helper scripts
@@ -9,11 +9,11 @@
 module Smoke.CompileCache
   ( -- * Layout
     compileCacheVolume,
-    prefixCompileCacheVolume,
-    compileCacheVolumeFor,
     compileCacheDir,
     compileCacheLockPath,
-    compileCacheMount,
+    compileCacheMounts,
+    cacheMetaDir,
+    prefixBindScript,
     CacheUse (..),
     packageCacheLockPath,
     withPackageCache,
@@ -40,6 +40,8 @@ module Smoke.CompileCache
     -- * Command state and first use
     CacheState,
     newCacheState,
+    newCacheStateWithWarning,
+    withCacheSetup,
     rememberCleanup,
     observeStart,
     cacheStartScript,
@@ -94,14 +96,16 @@ where
 
 import CLI.Jobs (SmokeSetup (..))
 import Config.Types (CacheMaxSize)
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
 import Control.Exception (IOException, SomeAsyncException, SomeException, bracket, catch, displayException, fromException, throwIO, try)
-import Control.Monad (unless)
+import Control.Monad (join, unless, void, when)
 import Data.Aeson (Key, Object, decodeStrict', encode, object, withObject, (.!=), (.:), (.:?), (.=))
 import Data.Aeson.Types (Parser, parseMaybe)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.Either (lefts, rights)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.List (find)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe, mapMaybe)
@@ -119,7 +123,7 @@ import Smoke.Tree (shellQuote)
 import Smoke.Type (SmokeType (..), allSmokeTypes, smokeTypeLabel)
 import System.Directory (renameFile)
 import System.Exit (ExitCode (..))
-import System.FilePath ((</>))
+import System.FilePath (takeDirectory, (</>))
 import System.IO (hClose)
 import System.IO.Error (isDoesNotExistError)
 import System.IO.Temp (withTempFile)
@@ -145,15 +149,6 @@ import Update.Types (PackageKey, packageKeyText)
 compileCacheVolume :: String
 compileCacheVolume = "mndz-smoke-compile-cache"
 
-prefixCompileCacheVolume :: String
-prefixCompileCacheVolume = "mndz-smoke-prefix-compile-cache"
-
--- | Each smoke type has its own compile cache volume.
-compileCacheVolumeFor :: SmokeType -> String
-compileCacheVolumeFor = \case
-  Native -> compileCacheVolume
-  Prefix -> prefixCompileCacheVolume
-
 -- | Where a run container sees its package's cache.
 compileCacheDir :: Text
 compileCacheDir = "/var/cache/mndz-compile"
@@ -162,45 +157,47 @@ compileCacheDir = "/var/cache/mndz-compile"
 compileCacheLockPath :: FilePath -> FilePath
 compileCacheLockPath smokeCacheDir = smokeCacheDir </> "compile-cache.lock"
 
--- | Host lock of one package's cache of one type, held by the run using it:
--- @\<smoke cache\>/compile-cache.d/\<category\>/\<package\>.lock@ (native)
--- or @compile-cache-prefix.d/…@ (prefix).
-packageCacheLockPath :: FilePath -> SmokeType -> PackageKey -> FilePath
-packageCacheLockPath smokeCacheDir ty key =
-  smokeCacheDir </> dir </> (T.unpack (packageKeyText key) <> ".lock")
-  where
-    dir = case ty of
-      Native -> "compile-cache.d"
-      Prefix -> "compile-cache-prefix.d"
+-- | One lock across types, lanes, gates and destructive maintenance.
+packageCacheLockPath :: FilePath -> Text -> FilePath
+packageCacheLockPath dir key =
+  dir </> "compile-cache.d" </> (T.unpack key <> ".lock")
 
--- | Run @act@ (one run) holding its package's cache lock of the run's type
--- when the cache is on, so two runs never share a package cache, also
--- across commands. When another holder has it, @say@ gets a waiting message
--- before blocking.
-withPackageCache :: (Text -> IO ()) -> FilePath -> CacheUse -> SmokeType -> PackageKey -> IO a -> IO a
-withPackageCache _ _ CacheOff _ _ act = act
-withPackageCache say smokeCacheDir (CacheOn _) ty key act =
+waitingMessage :: Text -> Text
+waitingMessage key = "waiting for the compile cache of " <> key <> ", in use by another command"
+
+withPackageCache :: (Text -> IO ()) -> FilePath -> CacheUse -> PackageKey -> IO a -> IO a
+withPackageCache _ _ CacheOff _ act = act
+withPackageCache say dir (CacheOn _) key act =
   bracket acquire releaseFileLock (const act)
   where
-    path = packageCacheLockPath smokeCacheDir ty key
+    label = packageKeyText key
+    path = packageCacheLockPath dir label
     acquire = do
       held <- tryAcquireFileLock ExclusiveLock path
       case held of
         Just lock -> pure lock
-        Nothing -> do
-          say ("waiting for the " <> typeWord ty <> "compile cache of " <> packageKeyText key <> ", in use by another command")
-          acquireFileLock ExclusiveLock path
+        Nothing -> say (waitingMessage label) >> acquireFileLock ExclusiveLock path
 
--- | @--mount@ value for a run of @key@: only that package's subdirectory of
--- the type's volume.
-compileCacheMount :: SmokeType -> PackageKey -> String
-compileCacheMount ty key =
-  "type=volume,src="
-    <> compileCacheVolumeFor ty
-    <> ",dst="
-    <> T.unpack compileCacheDir
-    <> ",volume-subpath="
-    <> T.unpack (packageKeyText key)
+cacheMetaDir, stageDir :: Text
+cacheMetaDir = "/root/mndz-compile-meta"
+stageDir = "/root/mndz-compile-shared"
+
+-- | Parent first. Only the two shared stores overlay native's private mount.
+compileCacheMounts :: SmokeType -> PackageKey -> [String]
+compileCacheMounts ty key =
+  mount (smokeTypeLabel ty) compileCacheDir
+    : mount "meta" cacheMetaDir
+    : case ty of
+      Native -> [mount ("shared/" <> store) (compileCacheDir <> "/" <> store) | store <- ["go", "sccache"]]
+      Prefix -> [mount "shared" stageDir]
+  where
+    mount part dst =
+      "type=volume,src="
+        <> compileCacheVolume
+        <> ",dst="
+        <> T.unpack dst
+        <> ",volume-subpath="
+        <> T.unpack (packageKeyText key <> "/" <> part)
 
 -- | Whether a command's runs use the cache, and the effective budget
 -- (bytes) when they do; each package's ccache and sccache limits derive
@@ -209,10 +206,6 @@ data CacheUse
   = CacheOff
   | CacheOn Integer
   deriving (Eq, Show)
-
--- | Cache subdirectories of each package directory.
-cacheSubdirs :: [Text]
-cacheSubdirs = ["ccache", "go", "autoconf", "zig", "sccache"]
 
 ------------------------------------------------------------------------
 -- Run configuration
@@ -248,12 +241,6 @@ cacheLayoutFor :: SmokeType -> CacheLayout
 cacheLayoutFor = \case
   Native -> nativeCacheLayout
   Prefix -> prefixCacheLayout
-
--- | @""@ for native and @"prefix "@ for prefix, in messages.
-typeWord :: SmokeType -> Text
-typeWord = \case
-  Native -> ""
-  Prefix -> smokeTypeLabel Prefix <> " "
 
 ccacheConfPath :: Text
 ccacheConfPath = "/etc/mndz-ccache.conf"
@@ -410,9 +397,40 @@ portageBashrc layout =
       "post_src_install() { mndz_sccache_stats; }"
     ]
 
--- | Root setup commands: the configure marker and sccache statistics
--- directories and the empty stats log (all writable by Portage's build
--- user), and the Go entry count before the run.
+-- | Use the prefix's modern mount without its setuid bit. Keep track of
+-- successful binds in this shell so a failed second bind can undo the first.
+prefixBindScript :: Bool -> Text
+prefixBindScript attempt =
+  T.unlines $
+    ["stage=" <> stageDir]
+      <> ( if attempt
+             then
+               [ "target=" <> compileCacheDir,
+                 "owner=$(id -u " <> prefixOwner <> ")",
+                 "bind_store() {",
+                 "  if [ \"$owner\" = 250 ]; then",
+                 "    /root/mndz-mount --bind \"$stage/$1\" \"$target/$1\"",
+                 "  else",
+                 "    /root/mndz-mount -o \"bind,X-mount.idmap=b:250:$owner:1 b:0:0:1\" \"$stage/$1\" \"$target/$1\"",
+                 "  fi",
+                 "}",
+                 "if cause=$(install -m 0700 -o 0 -g 0 " <> prefixEprefix <> "/bin/mount /root/mndz-mount 2>&1) &&",
+                 "   cause=$(bind_store go 2>&1); then",
+                 "  if cause=$(bind_store sccache 2>&1); then",
+                 "    echo mndz-cache-shared",
+                 "  else",
+                 "    umount \"$target/go\"",
+                 "    printf 'mndz-cache-private %s\\n' \"$cause\"",
+                 "  fi",
+                 "else",
+                 "  printf 'mndz-cache-private %s\\n' \"$cause\"",
+                 "fi"
+               ]
+             else ["echo mndz-cache-private"]
+         )
+      <> ["umount \"$stage\""]
+
+-- | Root setup commands for writable statistics and the Go baseline.
 cacheSetupLines :: CacheLayout -> [Text]
 cacheSetupLines layout =
   [ "install -d -m 2775 -o root -g " <> clBuildGroup layout <> " " <> confcacheMarkerDir,
@@ -421,12 +439,12 @@ cacheSetupLines layout =
     goEntryCount <> " > " <> goEntriesBeforeFile
   ]
 
--- | Last operation of root setup, inside the package/type lock. Publish
+-- | Last operation of root setup, inside the package lock. Publish
 -- the new use before dropping history, including history too old to count.
 cacheStartScript :: Text
 cacheStartScript =
   T.unlines
-    [ "d=" <> compileCacheDir,
+    [ "d=" <> cacheMetaDir,
       "now=$(date +%s)",
       "recent=0",
       "if [ -f \"$d/.removed\" ]; then",
@@ -538,11 +556,51 @@ goVersionScript = "command -v go >/dev/null 2>&1 && GOTOOLCHAIN=local go env GOV
 data CacheState = CacheState
   { checkedVersions :: IORef (Set Text),
     startupPlan :: IORef (Maybe CleanupPlan),
-    recreations :: IORef Int
+    recreations :: IORef Int,
+    prefixSharing :: MVar (Maybe Bool),
+    cacheWarning :: Text -> IO ()
   }
 
 newCacheState :: IO CacheState
-newCacheState = CacheState <$> newIORef Set.empty <*> newIORef Nothing <*> newIORef 0
+newCacheState = newCacheStateWithWarning (const (pure ()))
+
+newCacheStateWithWarning :: (Text -> IO ()) -> IO CacheState
+newCacheStateWithWarning warn = CacheState <$> newIORef Set.empty <*> newIORef Nothing <*> newIORef 0 <*> newMVar Nothing <*> pure warn
+
+-- | Only the first prefix setup decides whether to keep trying the binds.
+-- Return later setup actions from the lock so different packages can run
+-- concurrently. A later bind failure also switches the command to private.
+withCacheSetup :: CacheState -> SmokeType -> CacheUse -> (Bool -> IO (Either e String)) -> IO (Either e String, Bool)
+withCacheSetup state Prefix (CacheOn _) setup =
+  join $ modifyMVar sharing $ \case
+    Nothing -> do
+      result <- setup True
+      case result of
+        Left _ -> pure (Nothing, pure (result, False))
+        Right out -> do
+          shared <- outcome out
+          pure (Just shared, pure (result, shared))
+    decided@(Just attempt) -> pure (decided, later attempt)
+  where
+    sharing = prefixSharing state
+    outcome out
+      | "mndz-cache-shared" `elem` lines out = pure True
+      | otherwise = do
+          let reasons = mapMaybe (T.stripPrefix "mndz-cache-private ") (T.lines (T.pack out))
+              cause = fromMaybe "mount failed" (find (not . T.null) reasons)
+          cacheWarning state ("prefix runs use private Go and Rust results: " <> cause)
+          pure False
+    later attempt = do
+      result <- setup attempt
+      case result of
+        Right out | attempt && "mndz-cache-shared" `notElem` lines out ->
+          modifyMVar sharing $ \current -> do
+            when (current == Just True) (void (outcome out))
+            pure (Just False, (result, False))
+        _ -> pure (result, attempt)
+withCacheSetup _ ty cache setup = do
+  result <- setup False
+  pure (result, ty == Native && cache /= CacheOff)
 
 rememberCleanup :: CacheState -> CleanupPlan -> IO ()
 rememberCleanup state = writeIORef (startupPlan state) . Just
@@ -586,7 +644,8 @@ data CacheReport = CacheReport
     -- | Go version and result, when this run checked trimming.
     crTrimCheck :: Maybe (Text, TrimCheck),
     crCacheBytes :: Maybe Integer,
-    crRecreated :: Bool
+    crRecreated :: Bool,
+    crShared :: Bool
   }
   deriving (Eq, Show)
 
@@ -621,7 +680,8 @@ parseReport out trim =
       crGoAdded = max 0 (field ["go-after"] - field ["go-before"]),
       crTrimCheck = trim,
       crCacheBytes = lookup ["cache-bytes"] (values rows),
-      crRecreated = False
+      crRecreated = False,
+      crShared = False
     }
   where
     (counters, statsSections) = break isMarker (T.lines out)
@@ -698,7 +758,8 @@ recordCacheReport m atom r = do
       "rust_not_cached" .= crRustNotCached r,
       "go_entries_added" .= crGoAdded r,
       "cache_bytes" .= crCacheBytes r,
-      "recreated" .= crRecreated r
+      "recreated" .= crRecreated r,
+      "shared" .= crShared r
     ]
       <> ["cache_bytes_error" .= ("post-run du -sb measurement unavailable" :: Text) | Nothing <- [crCacheBytes r]]
       <> concat
@@ -709,42 +770,50 @@ recordCacheReport m atom r = do
 ------------------------------------------------------------------------
 -- Inspection
 
--- | Mount point of a type's volume in the helper container.
-helperRoot :: SmokeType -> Text
-helperRoot = \case
-  Native -> "/cache"
-  Prefix -> "/cache-prefix"
+-- | Refuse a newer layout even during an explicit, cache-disabled reset.
+checkLayout :: [Text]
+checkLayout =
+  [ "if [ -e /cache/.layout ] || [ -L /cache/.layout ]; then",
+    "  if [ ! -f /cache/.layout ] || [ -L /cache/.layout ] || ! printf '2\\n' | cmp -s - /cache/.layout; then",
+    "    echo 'unknown compile cache layout' >&2; exit 42",
+    "  fi",
+    "fi"
+  ]
 
 -- | Read the marker as a single snapshot. A concurrent start publishes
 -- .last-used before unlinking .removed, so a lost race falls back to live data.
 inspectScript :: Text
 inspectScript =
   T.unlines $
-    ["set -eu"]
-      <> concat
-        [ [ "cd " <> helperRoot ty,
-            "for d in */*/; do",
-            "\t[ -d \"$d\" ] || continue",
-            "\td=${d%/}",
-            "\tprepared=-",
-            "\tif [ -f \"$d/.prepared\" ]; then prepared=$(cat -- \"$d/.prepared\"); fi",
-            "\tif [ -f \"$d/.removed\" ]; then",
-            "\t\tif marker=$(cat -- \"$d/.removed\"); then",
-            "\t\t\tprintf 'removed " <> smokeTypeLabel ty <> " %s %s %s\\n' \"$marker\" \"$prepared\" \"$d\"",
-            "\t\t\tcontinue",
-            "\t\tfi",
-            "\t\t[ ! -e \"$d/.removed\" ] || exit 1",
-            "\tfi",
-            "\tsize=$(du -sb -- \"$d\")",
-            "\tsize=${size%%[[:space:]]*}",
-            "\tused=-",
-            "\tif [ -f \"$d/.last-used\" ]; then used=$(cat -- \"$d/.last-used\"); fi",
-            "\tprintf 'pkg " <> smokeTypeLabel ty <> " %s %s %s %s\\n' \"$size\" \"$used\" \"$prepared\" \"$d\"",
-            "done"
-          ]
-        | ty <- allSmokeTypes
-        ]
-      <> ["df -B1 --output=avail,size /cache | tail -n 1 | { read -r avail total; printf 'fs %s %s\\n' \"$avail\" \"$total\"; }"]
+    ["set -eu", "cd /cache"]
+      <> checkLayout
+      <> [ "if [ ! -e .layout ]; then",
+           "  if [ -n \"$(find . -mindepth 1 -maxdepth 1 -print -quit)\" ]; then",
+           "    find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +",
+           "    echo converted",
+           "  fi",
+           "  (umask 077; printf '2\\n' > .layout)",
+           "fi",
+           "for d in */*; do",
+           "  [ -d \"$d\" ] || continue",
+           "  meta=$d/meta",
+           "  prepared=-",
+           "  if [ -f \"$meta/.prepared\" ]; then prepared=$(cat -- \"$meta/.prepared\"); fi",
+           "  if [ -f \"$meta/.removed\" ]; then",
+           "    if marker=$(cat -- \"$meta/.removed\"); then",
+           "      printf 'removed %s %s %s\\n' \"$marker\" \"$prepared\" \"$d\"",
+           "      continue",
+           "    fi",
+           "    [ ! -e \"$meta/.removed\" ] || exit 1",
+           "  fi",
+           "  size=$(du -sb -- \"$d\")",
+           "  size=${size%%[[:space:]]*}",
+           "  used=-",
+           "  if [ -f \"$meta/.last-used\" ]; then used=$(cat -- \"$meta/.last-used\"); fi",
+           "  printf 'pkg %s %s %s %s\\n' \"$size\" \"$used\" \"$prepared\" \"$d\"",
+           "done",
+           "df -B1 --output=avail,size /cache | tail -n 1 | { read -r avail total; printf 'fs %s %s\\n' \"$avail\" \"$total\"; }"
+         ]
 
 parseInspection :: Text -> Either Text Inspection
 parseInspection out = do
@@ -752,33 +821,32 @@ parseInspection out = do
   let entries = lefts parsed
   case rights parsed of
     [(avail, total)]
-      | Set.size (Set.fromList (map cacheKey entries)) == length entries -> Right (Inspection entries avail total)
+      | Set.size (Set.fromList (map ceKey entries)) == length entries -> Right (Inspection entries avail total)
       | otherwise -> Left "duplicate compile cache entry"
     _ -> Left "compile cache inspection printed no single filesystem line"
   where
     parseLine l = case T.words l of
-      ["pkg", label, size, used, key] -> live label size used "-" key
-      ["pkg", label, size, used, prepared, key] -> live label size used prepared key
-      ["removed", label, used, removed, size, prepared, key]
+      ["pkg", size, used, key] -> live size used "-" key
+      ["pkg", size, used, prepared, key] -> live size used prepared key
+      ["removed", used, removed, size, prepared, key]
         | Just u <- nat used,
           Just t <- nat removed,
           Just n <- nat size,
           t >= u ->
-            entry label key (Evicted t n) (Just u) prepared
+            entry key (Evicted t n) (Just u) prepared
       ["fs", avail, total]
         | Just a <- nat avail, Just t <- nat total -> Right (Right (a, t))
       _ -> bad
       where
         bad = Left ("unexpected compile cache inspection line: " <> l)
-        live label size used prepared key
-          | Just s <- nat size, Just u <- stamp used = entry label key (Live s) u prepared
+        live size used prepared key
+          | Just s <- nat size, Just u <- stamp used = entry key (Live s) u prepared
           | otherwise = bad
-        entry label key contents used prepared
-          | Just ty <- lookup label [(smokeTypeLabel t, t) | t <- allSmokeTypes],
-            Just pending <- stamp prepared,
+        entry key contents used prepared
+          | Just pending <- stamp prepared,
             [cat, pkg] <- T.splitOn "/" key,
             all (\k -> k `notElem` ["", ".", ".."]) [cat, pkg] =
-              Right (Left (CacheEntry ty key contents used pending))
+              Right (Left (CacheEntry key contents used pending))
           | otherwise = bad
     stamp "-" = Just Nothing
     stamp t = Just <$> nat t
@@ -804,7 +872,7 @@ data HelperCfg = HelperCfg
   { -- | Image the helper runs in: the native smoke image, or the prefix
     -- image when the command runs no native type.
     hcImage :: String,
-    -- | Owner of the prefix volume's cache directories (the prefix owner).
+    -- | Owner of the prefix's private cache directories (the prefix owner).
     hcPrefixUid :: Int,
     hcRunId :: String,
     hcCliPid :: String
@@ -812,7 +880,7 @@ data HelperCfg = HelperCfg
   deriving (Eq, Show)
 
 -- | @docker run@ argv (no @docker@ binary): root, no network, the whole
--- native volume at @/cache@ and prefix volume at @/cache-prefix@, the smoke
+-- volume at @/cache@, the smoke
 -- container labels, and only @script@.
 helperArgs :: HelperCfg -> Text -> [String]
 helperArgs cfg script =
@@ -828,55 +896,64 @@ helperArgs cfg script =
     materializePidLabelKey <> "=" <> hcCliPid cfg,
     "--mount",
     "type=volume,src=" <> compileCacheVolume <> ",dst=/cache",
-    "--mount",
-    "type=volume,src=" <> prefixCompileCacheVolume <> ",dst=/cache-prefix",
     hcImage cfg,
     "sh",
     "-c",
     T.unpack script
   ]
 
--- | The apply helper's script. Package directories are root:root 0755 and
--- their cache subdirectories writable by the type's builds (root:portage
--- 2775 natively, owned by the prefix owner in the prefix volume), so a
--- build writes only its caches and never @.last-used@. Every created or
--- stamped package gets any missing cache subdirectory, so older caches gain
--- new ones. @prefixUid@ is the prefix owner's uid.
+-- | Numeric ids work in either image, including one with no portage group.
 applyScript :: Int -> Apply -> Text
 applyScript prefixUid ap =
   T.unlines $
     ["set -eu", "cd /"]
+      <> checkLayout
       <> concat
         [ ["rm -rf -- " <> q (dir e), "rmdir -- " <> q (categoryDir e) <> " 2>/dev/null || true"]
         | e <- apRemove ap
         ]
       <> concat
         [ [ "d=" <> q (dir e),
-            "printf '%s\\n' '" <> T.unwords (map tshow [used, removed, size]) <> "' > \"$d/.removed.tmp\"",
-            "find \"$d\" -mindepth 1 -maxdepth 1 ! -name .last-used ! -name .removed.tmp -exec rm -rf -- {} +",
-            "mv -f -- \"$d/.removed.tmp\" \"$d/.removed\""
+            "printf '%s\\n' '" <> T.unwords (map tshow [used, removed, size]) <> "' > \"$d/meta/.removed.tmp\"",
+            "find \"$d\" -mindepth 1 -maxdepth 1 ! -name meta -exec rm -rf -- {} +",
+            "rm -f -- \"$d/meta/.prepared\"",
+            "mv -f -- \"$d/meta/.removed.tmp\" \"$d/meta/.removed\""
           ]
         | (e, used, removed, size) <- apEvict ap
         ]
-      <> ["install -d -o root -g root -m 0755 -- " <> q (categoryDir e) <> " " <> q (dir e) | e <- apCreate ap]
-      <> [ "for s in " <> T.unwords cacheSubdirs <> "; do install -d -o " <> owner t <> " -m 2775 -- " <> q (dir e) <> "/$s; done"
-         | e@(t, _) <- apCreate ap <> filter (`notElem` apCreate ap) (apStamp ap)
-         ]
-      <> ["date +%s > " <> q (dir e <> "/.prepared") | e <- apStamp ap]
+      <> ["install -d -o 0 -g 0 -m 0755 -- " <> q (categoryDir e) <> " " <> q (dir e) | e <- apCreate ap]
       <> concat
-        [ [ "find " <> root <> " -path '" <> root <> "/*/*/go/??/*' -type f -name '*-[ad]' -mmin +43200 -delete",
-            "find " <> root <> " -path '" <> root <> "/*/*/zig/*' -type f -mmin +43200 -delete"
+        [ [ "d=" <> q (dir e),
+            "install -d -o 0 -g 0 -m 0755 -- \"$d/meta\"",
+            "install -d -o 0 -g 250 -m 2775 -- \"$d/shared\" \"$d/shared/go\" \"$d/shared/sccache\"",
+            "for s in '' /ccache /go /autoconf /zig /sccache; do",
+            "  install -d -o 0 -g 250 -m 2775 -- \"$d/native$s\"",
+            "  install -d -o " <> uid <> " -g " <> uid <> " -m 2775 -- \"$d/prefix$s\"",
+            "done"
           ]
-        | t <- apPrune ap,
-          let root = helperRoot t
+        | e <- Set.toList (Set.fromList (apCreate ap <> apStamp ap))
         ]
+      <> ["date +%s > " <> q (dir e <> "/meta/.prepared") | e <- apStamp ap]
+      <> if apPrune ap
+        then
+          [ "for d in /cache/*/*; do",
+            "  [ -d \"$d\" ] || continue",
+            "  for store in shared/go prefix/go; do",
+            "    [ -d \"$d/$store\" ] || continue",
+            "    find \"$d/$store\" -path \"$d/$store/??/*\" -type f -name '*-[ad]' -mmin +43200 -delete",
+            "  done",
+            "  for store in native/zig prefix/zig prefix/sccache; do",
+            "    [ -d \"$d/$store\" ] || continue",
+            "    find \"$d/$store\" -type f -mmin +43200 -delete",
+            "  done",
+            "done"
+          ]
+        else []
   where
     q = T.pack . shellQuote . T.unpack
-    dir (t, k) = helperRoot t <> "/" <> k
-    categoryDir (t, k) = helperRoot t <> "/" <> T.takeWhile (/= '/') k
-    owner = \case
-      Native -> "root -g portage"
-      Prefix -> tshow prefixUid <> " -g " <> tshow prefixUid
+    dir k = "/cache/" <> k
+    categoryDir k = "/cache/" <> T.takeWhile (/= '/') k
+    uid = tshow prefixUid
 
 data PrepareCfg = PrepareCfg
   { pcRun :: CommandRunner,
@@ -908,51 +985,71 @@ data PrepareResult = PrepareResult
 -- | Before the first run, under the host lock: inspect, plan, and apply
 -- (cache on), or only delete the selected caches (@--reset-compile-cache@
 -- with the cache off). Any failure is a warning and turns the cache off.
-prepareCompileCache :: SmokeSetup -> PrepareCfg -> IO PrepareResult
-prepareCompileCache setup cfg
-  | pcEnabled cfg = locked $ do
-      inspected <- helper inspectScript
-      case inspected >>= parseInspection of
-        Left err -> pure (off ("could not inspect the compile cache: " <> err))
-        Right insp -> do
-          now <- pcNow cfg
-          let plan =
-                planCleanup
-                  CleanupInput
-                    { ciTypes = pcTypes cfg,
-                      ciInventory = pcInventory cfg,
-                      ciSelected = pcSelected cfg,
-                      ciReset = pcReset cfg,
-                      ciNow = now,
-                      ciMaxSize = pcMaxSize cfg,
-                      ciInspection = insp
-                    }
-          applied <- helper (applyScript (hcPrefixUid (pcHelper cfg)) (cpApply plan))
-          pure $ case applied of
-            Left err -> off ("could not clean the compile cache: " <> err)
-            Right _ ->
-              PrepareResult
-                { prUse = CacheOn (cpBudget plan),
-                  prPlan = Just plan,
-                  prWarnings = catMaybes [cpWarning plan, overrideWarning (cpDecision plan)]
-                }
-  | not (null (pcReset cfg)) = locked $ do
-      applied <- helper (applyScript (hcPrefixUid (pcHelper cfg)) (Apply [(t, k) | t <- pcTypes cfg, k <- pcReset cfg] [] [] [] []))
-      pure $ case applied of
-        Left err -> PrepareResult CacheOff Nothing ["could not reset the compile cache: " <> err]
-        Right _ -> PrepareResult CacheOff Nothing []
-  | otherwise = pure (PrepareResult CacheOff Nothing [])
-  where
-    off why = PrepareResult CacheOff Nothing ["running without the compile cache: " <> why]
-    -- A failure turns the cache off; an interrupt or cancellation is not a
-    -- failure and stops the command.
-    locked act =
-      runCacheMaintenance setup (withFileLock ExclusiveLock (pcLockPath cfg)) act `catch` \e -> do
+prepareCompileCache :: SmokeSetup -> (Text -> IO ()) -> PrepareCfg -> IO PrepareResult
+prepareCompileCache setup say cfg
+  | not (pcEnabled cfg) && null resets = pure disabled
+  | otherwise =
+      loop Nothing `catch` \e -> do
         rethrowAsync e
-        pure $
-          if pcEnabled cfg
-            then off (T.pack (displayException e))
-            else PrepareResult CacheOff Nothing ["could not reset the compile cache: " <> T.pack (displayException e)]
+        pure (off (T.pack (displayException e)))
+  where
+    disabled = PrepareResult CacheOff Nothing []
+    off why = disabled {prWarnings = [if pcEnabled cfg then "running without the compile cache: " <> why else "could not reset the compile cache: " <> why]}
+    resets = Set.fromList (pcReset cfg)
+    inventory = Set.fromList (pcInventory cfg)
+    lockPath = packageCacheLockPath (takeDirectory (pcLockPath cfg))
+    maintain = runCacheMaintenance setup (withFileLock ExclusiveLock (pcLockPath cfg))
+    -- The only blocking package acquisition is outside maintenance. Release
+    -- even the previously waited-for lock before waiting for a different one.
+    loop held = do
+      result <- case held of
+        Nothing -> maintain (inspect Nothing)
+        Just key -> withFileLock ExclusiveLock (lockPath key) (maintain (inspect held))
+      case result of
+        Right prepared -> pure prepared
+        Left key -> say (waitingMessage key) >> loop (Just key)
+
+    inspect held
+      | not (pcEnabled cfg) = withLocks held (Set.toList resets) Set.empty $ \_ ->
+          apply Nothing (Apply (pcReset cfg) [] [] [] False)
+      | otherwise = do
+          inspected <- helper inspectScript
+          parsed <- case inspected of
+            Right out | Just rest <- T.stripPrefix "converted\n" out -> do
+              say "compile cache emptied for a new layout. Every package cache starts empty. The unused prefix volume can be removed with docker volume rm mndz-smoke-prefix-compile-cache"
+              pure (parseInspection rest)
+            _ -> pure (inspected >>= parseInspection)
+          case parsed of
+            Left err -> pure (Right (off ("could not inspect the compile cache: " <> err)))
+            Right insp -> do
+              let gone = Set.fromList (map ceKey (inEntries insp)) `Set.difference` inventory
+              withLocks held (Set.toList (resets <> gone)) Set.empty $ \busy -> do
+                now <- pcNow cfg
+                let plan = planWithBusy busy (CleanupInput (pcInventory cfg) (pcSelected cfg) (pcReset cfg) now (pcMaxSize cfg) insp)
+                apply (Just plan) (cpApply plan)
+
+    withLocks _ [] busy act = act busy
+    withLocks held (key : keys) busy act
+      | held == Just key = next busy
+      | otherwise = bracket (tryAcquireFileLock ExclusiveLock (lockPath key)) (mapM_ releaseFileLock) $ \case
+          Just _ -> next busy
+          Nothing
+            | Set.member key resets -> pure (Left key)
+            | otherwise -> next (Set.insert key busy)
+      where
+        next skipped = withLocks held keys skipped act
+
+    apply plan changes = do
+      applied <- helper (applyScript (hcPrefixUid (pcHelper cfg)) changes)
+      case applied of
+        Left err -> pure (Right (off ("could not clean the compile cache: " <> err)))
+        Right _ -> do
+          when (not (Set.null resets) && pcTypes cfg /= allSmokeTypes) $
+            say "compile cache reset covered both types (native and prefix)"
+          pure . Right $ case plan of
+            Nothing -> disabled
+            Just p -> PrepareResult (CacheOn (cpBudget p)) plan (catMaybes [cpWarning p, overrideWarning (cpDecision p)])
+
     helper script = do
       res <-
         ( Right

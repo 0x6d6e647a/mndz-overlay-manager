@@ -103,11 +103,14 @@ import Smoke.Check
     runChecks,
   )
 import Smoke.CompileCache
-  ( CacheLayout (..),
+  ( Apply (..),
+    CacheLayout (..),
     CacheReport (..),
     CacheState,
     CacheUse (..),
+    HelperCfg (..),
     TrimCheck,
+    applyScript,
     cacheLayoutFor,
     cacheMakeConfLines,
     cacheSetupLines,
@@ -115,16 +118,20 @@ import Smoke.CompileCache
     ccacheConf,
     ccacheConfPath,
     claimGoCheck,
-    compileCacheMount,
+    compileCacheMounts,
+    compileCacheVolume,
     confcacheMarkerScript,
     configureCacheNote,
     goTrimCheckScript,
     goVersionScript,
+    helperArgs,
     observeStart,
     parseReport,
     parseTrimCheck,
     portageBashrc,
+    prefixBindScript,
     reportScript,
+    withCacheSetup,
   )
 import Smoke.Plan
   ( RuntimeCap (..),
@@ -282,7 +289,7 @@ tierSlug = \case
 
 -- | @docker create@ argv (no @docker@ binary). @SYS_ADMIN@ is the only added
 -- capability; no token, GPG, or SSH variable is passed. With the compile
--- cache on, the package's part of the type's cache volume is mounted. A
+-- cache on, the package's private and shared cache is mounted. A
 -- prefix run mounts the prefix binary-package volume instead of the native
 -- one and shares the distfiles volume.
 smokeCreateArgs :: SmokeContainerCfg -> SmokeRun -> [String]
@@ -309,7 +316,7 @@ smokeCreateArgs cfg run =
          "--mount",
          "type=volume,src=" <> smokeDistfilesVolume <> ",dst=/var/cache/distfiles"
        ]
-    <> concat [["--mount", compileCacheMount (sccType cfg) (srKey run)] | CacheOn _ <- [sccCache cfg]]
+    <> concat [["--mount", mount] | CacheOn _ <- [sccCache cfg], mount <- compileCacheMounts (sccType cfg) (srKey run)]
     <> concat [["--mount", "type=bind,src=" <> d <> ",dst=" <> d] | Just d <- [sccTimeDir cfg]]
     <> [sccImage cfg, "sleep", "infinity"]
 
@@ -337,6 +344,10 @@ prefixMakeConfLines :: Text -> Int -> CacheUse -> SmokeRun -> [Text]
 prefixMakeConfLines toolchain jobs cache run =
   [ "FEATURES=\"${FEATURES} buildpkg -sandbox network-sandbox ipc-sandbox pid-sandbox" <> (case cache of CacheOn _ -> " ccache"; CacheOff -> "") <> "\"",
     "ACCEPT_LICENSE=\"*\"",
+    "CFLAGS=\"-O2 -pipe\"",
+    "CXXFLAGS=\"${CFLAGS}\"",
+    "CPPFLAGS=\"${CPPFLAGS} -DMNDZ_SMOKE_PREFIX=1\"",
+    "CGO_CPPFLAGS=\"${CGO_CPPFLAGS} -DMNDZ_SMOKE_PREFIX=1\"",
     "PKGDIR=\"" <> prefixBinpkgsRoot <> "/" <> toolchain <> "\"",
     "DISTDIR=\"/var/cache/distfiles\"",
     "MAKEOPTS=\"-j" <> tshow jobs <> " -l" <> tshow (jobs + 1) <> "\""
@@ -397,8 +408,8 @@ setupScript uid jobs cache run extraAccepts uses =
 -- recently used other one), a distfiles volume the owner can write, the
 -- package step's empty @DISTDIR@, the compile cache files of the prefix
 -- layout, and a check user other than the owner.
-prefixSetupScript :: Int -> Text -> Int -> CacheUse -> SmokeRun -> [Text] -> [Text] -> Text
-prefixSetupScript checkUid toolchain jobs cache run extraAccepts uses =
+prefixSetupScript :: Bool -> Int -> Text -> Int -> CacheUse -> SmokeRun -> [Text] -> [Text] -> Text
+prefixSetupScript attempt checkUid toolchain jobs cache run extraAccepts uses =
   T.unlines $
     ["set -eu"]
       <> concatMap writeFile' ([(T.unpack prefixEprefix <> path, body) | (path, body) <- portageConfigFiles run extraAccepts uses] <> cacheFiles)
@@ -419,7 +430,7 @@ prefixSetupScript checkUid toolchain jobs cache run extraAccepts uses =
            "find /var/cache/distfiles -maxdepth 1 -type f -name '.*' -exec chown " <> prefixOwner <> ": {} +",
            "install -d -o " <> prefixOwner <> " -g " <> prefixOwner <> " " <> T.pack smokeDistDir
          ]
-      <> (case cache of CacheOn _ -> cacheSetupLines (cacheLayoutFor Prefix); CacheOff -> [])
+      <> (case cache of CacheOn _ -> prefixBindScript attempt : cacheSetupLines (cacheLayoutFor Prefix); CacheOff -> [])
       <> ["useradd --create-home --uid " <> tshow checkUid <> " --user-group " <> T.pack checkUser]
   where
     pkgdir = prefixBinpkgsRoot <> "/" <> toolchain
@@ -438,11 +449,14 @@ prefixSetupScript checkUid toolchain jobs cache run extraAccepts uses =
 -- change applies), 'setupScript', then the fetch shim when the run has
 -- staged distfiles.
 runSetupScript :: SmokeContainerCfg -> SmokeDef -> SmokeRun -> Text
-runSetupScript cfg def run =
+runSetupScript = setupWithSharing True
+
+setupWithSharing :: Bool -> SmokeContainerCfg -> SmokeDef -> SmokeRun -> Text
+setupWithSharing attempt cfg def run =
   T.unlines (maybe [] pure (priorityToolCheck (sccPriority cfg)))
     <> ( case sccType cfg of
            Native -> setupScript (checkUidFor (sccOperatorUid cfg)) (sccJobs cfg) (sccCache cfg) run (sdAcceptKeywords def) (sdPackageUse def)
-           Prefix -> prefixSetupScript (prefixCheckUidFor (sccOperatorUid cfg)) (sccPrefixToolchain cfg) (sccJobs cfg) (sccCache cfg) run (sdAcceptKeywords def) (sdPackageUse def)
+           Prefix -> prefixSetupScript attempt (prefixCheckUidFor (sccOperatorUid cfg)) (sccPrefixToolchain cfg) (sccJobs cfg) (sccCache cfg) run (sdAcceptKeywords def) (sdPackageUse def)
        )
     <> T.unlines (maybe [] (fetchShimSetupLines (sccType cfg) fetchShimPaths) (stagedFetchOf cfg))
     -- The time directory is set only while metrics are recording.
@@ -775,7 +789,24 @@ withSmokeContainer m roots run cfg smokeRun k = do
   let name = smokeContainerName cfg smokeRun
       recording = mEnabled m && isJust (sccTimeDir cfg)
   withSpan m "container.session" ["container" .= name, "image" .= sccImage cfg] $ do
-    let create = either (Left . ("could not create smoke container: " <>)) (const (Right ())) <$> dockerE Lifecycle run (smokeCreateArgs cfg smokeRun)
+    let createOnce = dockerE Lifecycle run (smokeCreateArgs cfg smokeRun)
+        create = do
+          first <- createOnce
+          result <- case first of
+            Left err
+              | CacheOn _ <- sccCache cfg,
+                missingCachePath err -> do
+                  -- The caller still holds the package lock. Another command
+                  -- may have reset this package after our startup preparation.
+                  let key = packageKeyText (srKey smokeRun)
+                      helper = HelperCfg (sccImage cfg) (checkUidFor (sccOperatorUid cfg)) (sccRunId cfg) (sccCliPid cfg)
+                      repair = applyScript (hcPrefixUid helper) (Apply [] [] [key] [key] False)
+                  repaired <- dockerE Timed run (helperArgs helper repair)
+                  case repaired of
+                    Right _ -> createOnce
+                    Left why -> pure (Left (err <> " (cache repair failed: " <> why <> ")"))
+            _ -> pure first
+          pure (either (Left . ("could not create smoke container: " <>)) (const (Right ())) result)
         start = either (Left . ("could not start smoke container: " <>)) (const (Right ())) <$> dockerE Timed run ["start", name]
     withPackageContainer m (sccTeardown cfg) ("removing smoke container " <> T.pack name) create start (dockerE Timed run ["rm", "-f", name]) $ do
       ready <- waitUntilRunning run name
@@ -799,6 +830,11 @@ withSmokeContainer m roots run cfg smokeRun k = do
               when recording (recordDisk name)
               snapshotContainer m roots name mCgroup
   where
+    missingCachePath err =
+      let msg = T.toLower err
+          mentions = any (`T.isInfixOf` msg)
+       in mentions ["no such file or directory", "does not exist", "not found", "missing"]
+            && mentions [T.pack compileCacheVolume, "volume-subpath", "volume subpath", "volume sub-path"]
     execIn priority name user req =
       case (mEnabled m, sccTimeDir cfg) of
         (True, Just dir) ->
@@ -891,7 +927,8 @@ performRun ::
 performRun session cfg cacheState key def run logDir progress = do
   createDirectoryIfMissing True logDir
   progress "dependencies"
-  setup <- logged "setup" . ssSetup session $ request (ExecCmd "sh" ["-s"]) Nothing (T.unpack (runSetupScript cfg def run))
+  (setup, shared) <- withCacheSetup cacheState (sccType cfg) (sccCache cfg) $ \attempt ->
+    logged "setup" . ssSetup session $ request (ExecCmd "sh" ["-s"]) Nothing (T.unpack (setupWithSharing attempt cfg def run))
   case setup of
     Left (why, file) -> pure (RunOutcome (RunFail FailDependencies ("container setup failed: " <> why) file) Nothing)
     Right out -> do
@@ -905,7 +942,7 @@ performRun session cfg cacheState key def run logDir progress = do
         CacheOn _ -> do
           res <- rootSh (reportScript (ssRecording session))
           trim <- readIORef trimRef
-          pure (Just (parseReport (T.pack (prStdout res)) trim) {crRecreated = recreated})
+          pure (Just (parseReport (T.pack (prStdout res)) trim) {crRecreated = recreated, crShared = shared})
       pure (RunOutcome result report)
   where
     runtimeLog = logDir </> "runtime.log"

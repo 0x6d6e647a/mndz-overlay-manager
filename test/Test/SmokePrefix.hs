@@ -16,6 +16,7 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime (..), addUTCTime, fromGregorian)
 import Network.HTTP.Client (requestHeaders)
+import Smoke.CompileCache (prefixBindScript)
 import Smoke.Prefix.Data
 import Smoke.Prefix.Image
 import Smoke.Prefix.Recipe
@@ -55,7 +56,8 @@ tests =
         ],
       testGroup
         "recipe"
-        [ testCase "ccache stage: pinned tarball, static build" testRecipeCcacheStage,
+        [ testCase "shared cache binds and rollback" testBinds,
+          testCase "ccache stage: pinned tarball, static build" testRecipeCcacheStage,
           testCase "bootstrap: base, repos, owner, pinned and patched script" testRecipeBootstrapStage,
           testCase "bootstrap RUN: caches, tree, ccache binary in one step" testRecipeBootstrapRun,
           testCase "bootstrap script: trap before wrapping, cleanup on exit" testBootstrapScriptCleanup,
@@ -926,3 +928,23 @@ testCachesExportFails = withEnv $ \env -> do
   assertTrue "previous copy kept" =<< doesFileExist old
   warns <- readIORef (eWarns env)
   assertTrue "warned with the log" (any ("could not save the prefix build caches" `T.isInfixOf`) warns)
+
+testBinds :: IO ()
+testBinds = forM_ ["250", "1000"] $ \uid ->
+  forM_ ["none", "go", "sccache"] $ \failAt -> do
+    let script =
+          T.unlines
+            [ "set -eu",
+              "id() { echo " <> uid <> "; }",
+              "install() { :; }",
+              "umount() { echo unmount \"$1\"; }",
+              "bind() { echo \"$@\" >&3; case \"$*\" in */" <> failAt <> ") echo denied >&2; return 1;; esac; }",
+              "exec 3>&1",
+              T.replace "/root/mndz-mount" "bind" (prefixBindScript True)
+            ]
+    (code, out, err) <- readProcessWithExitCode "sh" ["-s"] (T.unpack script)
+    assertEq err ExitSuccess code
+    assertTrue "plain bind or idmap" ((if uid == "250" then "--bind" else "X-mount.idmap=b:250:1000:1 b:0:0:1") `isInfixOf` out)
+    assertEq "unwind only successful first bind" (failAt == "sccache") ("unmount /var/cache/mndz-compile/go" `isInfixOf` out)
+    assertTrue "reported outcome" ((if failAt == "none" then "mndz-cache-shared" else "mndz-cache-private denied") `isInfixOf` out)
+    assertEq "always drop staging" "unmount /root/mndz-compile-shared" (last (lines out))

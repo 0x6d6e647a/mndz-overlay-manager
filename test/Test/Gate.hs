@@ -123,6 +123,7 @@ tests =
           testCase "one job passes from setup to a gate with a live snapshot" testSetupHandoff,
           testCase "bootstrap and snapshot fill two jobs without indicators" testBootstrapSnapshot,
           testCase "both images and probes before the first gated run" testGateSessionBothTypes,
+          testCase "reset waits outside maintenance and job slot" testResetWait,
           testCase "cache advice at gate close respects stop presses" testGateAdvice,
           testCase "an interrupt while the compile cache is prepared closes the session" testGateSessionInterruptedPrepare
         ]
@@ -1135,7 +1136,7 @@ testGateSessionInterruptedPrepare =
           noOps
             { soFinishCache = assertFailure "interrupted command reached advice",
               soPrepareCache = \setup -> do
-                r <- prepareCompileCache setup prepare
+                r <- prepareCompileCache setup (const (pure ())) prepare
                 modifyIORef' warnings (<> prWarnings r)
                 pure (prUse r)
             }
@@ -1170,15 +1171,16 @@ testGateAdvice :: IO ()
 testGateAdvice = forM_ [False, True] $ \stop ->
   withSystemTempDirectory "om-gate-advice" $ \tmp -> do
     shutdown <- newShutdown
-    state <- newCacheState
+    warnings <- newIORef []
+    state <- CC.newCacheStateWithWarning (\l -> modifyIORef' warnings (<> [l]))
     events <- newIORef []
     let note line = modifyIORef' events (<> [line])
-        runner _ = note "helper" >> pure (ProcessResult ExitSuccess "removed native 1000 50000 123 - dev-util/hk\nremoved prefix 1000 50000 123 - dev-util/hk\nfs 64424509440 107374182400\n" "")
+        runner _ = note "helper" >> pure (ProcessResult ExitSuccess "removed 1000 50000 123 - dev-util/hk\nfs 64424509440 107374182400\n" "")
         prep = PrepareCfg runner [Native, Prefix] (HelperCfg "image" 1000 "r" "1") (CC.compileCacheLockPath tmp) (pure 100000) (CacheBytes 0) ["dev-util/hk"] ["dev-util/hk"] [] True
         ops =
           noOps
             { soPrepareCache = \setup -> do
-                result <- prepareCompileCache setup prep
+                result <- prepareCompileCache setup (const (pure ())) prep
                 mapM_ (CC.rememberCleanup state) (prPlan result)
                 pure (prUse result),
               soFinishCache = CC.finishCache noopMetrics state tmp (pcNow prep) ((> 0) <$> pressCount shutdown) note
@@ -1189,6 +1191,12 @@ testGateAdvice = forM_ [False, True] $ \stop ->
             { gscSmokeOps = ops,
               gscRunUnit = \cache _ -> do
                 assertEq "cache prepared" (CacheOn 0) cache
+                forM_ [Native, Prefix, Native, Prefix] $ \ty ->
+                  CC.withPackageCache note tmp cache hkKey $ do
+                    (_, shared) <- CC.withCacheSetup state ty cache $ \attempt -> do
+                      when attempt (note "bind")
+                      pure (Right "mndz-cache-private unsupported\n")
+                    assertEq "native shares, prefix private" (ty == Native) shared
                 void (CC.observeStart state "mndz-cache-recreated 1")
                 pure failure,
               gscObservable = \_ _ -> pure ObserveAll,
@@ -1200,11 +1208,50 @@ testGateAdvice = forM_ [False, True] $ \stop ->
       note "gate returned"
       when stop (void (registerPress shutdown SigInt))
     observed <- readIORef events
-    assertEq "one startup pass" ["helper", "helper", "gate returned"] (take 3 observed)
+    assertEq "one startup pass and one bind attempt" ["helper", "helper", "bind", "gate returned"] (take 4 observed)
+    assertEq "one warning" ["prefix runs use private Go and Rust results: unsupported"] =<< readIORef warnings
     if stop
       then do
-        assertEq "no warning" [] (drop 3 observed)
+        assertEq "no warning" [] (drop 4 observed)
         assertEq "no cooldown" False =<< doesFileExist (tmp </> "compile-cache-advice")
-      else case drop 3 observed of
-        [line] -> assertTrue "actual count, not two candidates" (all (`T.isInfixOf` line) ["recent re-creations 1", "removed 0 B", "\"auto\""])
+      else case drop 4 observed of
+        [line] -> assertTrue "actual re-creation count" (all (`T.isInfixOf` line) ["recent re-creations 1", "removed 0 B", "\"auto\""])
         _ -> assertFailure "missing advice after gate close"
+
+testResetWait :: IO ()
+testResetWait = withSystemTempDirectory "om-gate-reset" $ \tmp -> do
+  pool <- newReadyPool @PackageKey noopMetrics 1
+  started <- newEmptyMVar
+  release <- newEmptyMVar
+  waiting <- newEmptyMVar
+  events <- newIORef []
+  let setup = scheduledSmokeSetup pool
+      note e = modifyIORef' events (<> [e])
+      runner request = case prMode request of
+        ExecCmd "docker" args | "du -sb" `isInfixOf` last args -> do
+          note "inspect"
+          pure (ProcessResult ExitSuccess "pkg 100 99999 - dev-util/hk\nfs 64424509440 107374182400\n" "")
+        ExecCmd "docker" args -> do
+          note (if "rm -rf -- '/cache/dev-util/hk'" `isInfixOf` last args then "reset" else "apply")
+          pure (ProcessResult ExitSuccess "" "")
+        _ -> assertFailure "expected helper"
+      key = packageKeyText hkKey
+      cfg = PrepareCfg runner [Prefix] (HelperCfg "image" 1000 "r" "1") (CC.compileCacheLockPath tmp) (pure 100000) CacheAuto [key] [key] [key] True
+      native = CC.withPackageCache note tmp (CacheOn 1) hkKey (putMVar started () >> takeMVar release)
+      reset = do
+        result <- prepareCompileCache setup (\line -> when (T.isPrefixOf "waiting" line) (putMVar waiting line)) cfg
+        assertEq "reset applied" (Just [(key, CC.RemovedReset)]) (CC.cpRemoved <$> prPlan result)
+        CC.withPackageCache (const (pure ())) tmp (prUse result) hkKey (note "prefix")
+      exercise = withAsync native $ \gate -> do
+        takeMVar started
+        withAsync reset $ \pending -> do
+          assertEq "wait logged" "waiting for the compile cache of dev-util/hk, in use by another command" =<< takeMVar waiting
+          assertEq "job released" (ReadySnapshot 1 0 0 Map.empty []) =<< STM.atomically (readySnapshot pool)
+          other <- prepareCompileCache setup note cfg {pcReset = [], pcInventory = [packageKeyText codexKey], pcSelected = [packageKeyText codexKey]}
+          assertEq "busy inventory removal deferred and still counted" (Just ([], 100)) ((\p -> (CC.cpRemoved p, CC.cpSizeAfter p)) <$> prPlan other)
+          withReadyStep pool (Just codexKey) OrdinaryStep (CC.withPackageCache note tmp (prUse other) codexKey (note "other"))
+          putMVar release ()
+          wait gate
+          wait pending
+  assertEq "no deadlock" (Just ()) =<< timeout 5000000 exercise
+  assertEq "inspect again and delete before the prefix run" ["inspect", "inspect", "apply", "other", "inspect", "reset", "prefix"] =<< readIORef events

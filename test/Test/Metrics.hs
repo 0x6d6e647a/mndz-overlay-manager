@@ -2343,7 +2343,7 @@ testCompileCacheRunStats :: IO ()
 testCompileCacheRunStats = do
   ((), evs) <- withRecorded $ \m ->
     withSpan m "smoke.run" [] $
-      recordCacheReport m "dev-util/crush-0.101.0" (CacheReport 33 73 5 2 (Map.fromList [("crate-type (bin)", 3)]) 12 Nothing (Just 0) True)
+      recordCacheReport m "dev-util/crush-0.101.0" (CacheReport 33 73 5 2 (Map.fromList [("crate-type (bin)", 3)]) 12 Nothing (Just 0) True True)
   runSpan <- firstId "smoke.run" evs
   case compileCacheEvents evs of
     [e] -> do
@@ -2359,17 +2359,19 @@ testCompileCacheRunStats = do
       assertEq "no trim check" Nothing (field "go_trim_check" e)
       assertEq "zero measured" (Just (Number 0)) (field "cache_bytes" e)
       assertEq "no diagnostic" Nothing (field "cache_bytes_error" e)
+      assertEq "shared results" (Just (Bool True)) (field "shared" e)
       assertEq "actual" (Just (Bool True)) (field "recreated" e)
     other -> assertFailure ("expected one compile-cache event, got " <> show (length other))
 
 testCompileCacheTrimFail :: IO ()
 testCompileCacheTrimFail = do
   ((), evs) <- withRecorded $ \m ->
-    recordCacheReport m "dev-util/crush-0.101.0" (CacheReport 0 0 0 0 Map.empty 0 (Just ("go1.28.0", TrimFail)) Nothing False)
+    recordCacheReport m "dev-util/crush-0.101.0" (CacheReport 0 0 0 0 Map.empty 0 (Just ("go1.28.0", TrimFail)) Nothing False False)
   case compileCacheEvents evs of
     [e] -> do
       assertEq "unavailable" (Just Null) (field "cache_bytes" e)
       assertTrue "reason" (case field "cache_bytes_error" e of Just (String reason) -> not (T.null reason); _ -> False)
+      assertEq "private results" (Just (Bool False)) (field "shared" e)
       assertEq "no eviction" (Just (Bool False)) (field "recreated" e)
       assertEq "result" (Just (String "fail")) (field "go_trim_check" e)
       assertEq "go version" (Just (String "go1.28.0")) (field "go_version" e)
@@ -2377,8 +2379,8 @@ testCompileCacheTrimFail = do
 
 testCompileCacheCleanup :: IO ()
 testCompileCacheCleanup = do
-  let es = [CacheEntry Native "dev-util/old" (Live 50) Nothing Nothing, CacheEntry Prefix "dev-util/beads" (Live 100) (Just 1000) Nothing, CacheEntry Native "dev-util/hk" (Live 250) (Just 2000) Nothing]
-      plan = planCleanup (CleanupInput [Native, Prefix] ["dev-util/beads", "dev-util/hk"] [] [] 100000 (CacheBytes 300) (Inspection es 60000000000 100000000000))
+  let es = [CacheEntry "dev-util/old" (Live 50) Nothing Nothing, CacheEntry "dev-util/beads" (Live 100) (Just 1000) Nothing, CacheEntry "dev-util/hk" (Live 250) (Just 2000) Nothing]
+      plan = planCleanup (CleanupInput ["dev-util/beads", "dev-util/hk"] [] [] 100000 (CacheBytes 300) (Inspection es 60000000000 100000000000))
   ((), evs) <- withRecorded (`recordCleanup` plan)
   case compileCacheEvents evs of
     [e] -> do
@@ -2388,7 +2390,7 @@ testCompileCacheCleanup = do
       assertEq "removed count" (Just (Number 2)) (field "packages_removed" e)
       let detail :: T.Text -> T.Text -> Integer -> Value -> Value
           detail name reason bytes age = object ["cache" .= name, "reason" .= reason, "bytes" .= bytes, "last_used_age_s" .= age]
-      forM_ [("budget_mode", String "size"), ("max_size", Number 300), ("budget", Number 300), ("budget_bound", String "size"), ("auto_budget", Number (60000000400 - 24 * 1073741824)), ("fs_size", Number 100000000000), ("fs_available", Number 60000000000), ("free_reserve", Number 2147483648), ("recent_use_14d", Number 350), ("suggested_max_size", Null), ("removed_for_budget_bytes", Number 100), ("newest_removed_age_s", Number 99000), ("removed", toJSON (["dev-util/old", "prefix:dev-util/beads"] :: [T.Text])), ("removed_detail", toJSON [detail "dev-util/old" "outside inventory" 50 Null, detail "prefix:dev-util/beads" "budget" 100 (Number 99000)])] $ \(k, value) -> assertEq (T.unpack k) (Just value) (field k e)
+      forM_ [("budget_mode", String "size"), ("max_size", Number 300), ("budget", Number 300), ("budget_bound", String "size"), ("auto_budget", Number (60000000400 - 24 * 1073741824)), ("fs_size", Number 100000000000), ("fs_available", Number 60000000000), ("free_reserve", Number 2147483648), ("recent_use_14d", Number 350), ("suggested_max_size", Null), ("removed_for_budget_bytes", Number 100), ("newest_removed_age_s", Number 99000), ("removed", toJSON (["dev-util/old", "dev-util/beads"] :: [T.Text])), ("removed_detail", toJSON [detail "dev-util/old" "outside inventory" 50 Null, detail "dev-util/beads" "budget" 100 (Number 99000)])] $ \(k, value) -> assertEq (T.unpack k) (Just value) (field k e)
     other -> assertFailure ("expected one cleanup event, got " <> show (length other))
 
 -- | With @--no-compile-cache@ the preparation has no plan and runs return
@@ -2401,6 +2403,7 @@ testCompileCacheOptOut =
       prepared <-
         prepareCompileCache
           directSmokeSetup
+          (const (pure ()))
           PrepareCfg
             { pcRun = run,
               pcTypes = [Native],
@@ -2428,8 +2431,8 @@ testCacheAdvice :: IO ()
 testCacheAdvice = withSystemTempDirectory "om-cache-events" $ \tmp -> do
   let gib = 1073741824
       k = "dev-db/dolt"
-      es = [CacheEntry Native k (Live (30 * gib)) (Just 100000) Nothing, CacheEntry Prefix k (Evicted 99000 (46 * gib)) (Just 50000) Nothing]
-      plan mode space = planCleanup (CleanupInput [Native, Prefix] [k] [k] [] 100000 mode (Inspection es (space * gib) (100 * gib)))
+      es = [CacheEntry k (Live (30 * gib)) (Just 100000) Nothing, CacheEntry "dev-util/hk" (Evicted 99000 (46 * gib)) (Just 50000) Nothing]
+      plan mode space = planCleanup (CleanupInput [k, "dev-util/hk"] [k, "dev-util/hk"] [] 100000 mode (Inspection es (space * gib) (100 * gib)))
       auto = plan CacheAuto 20
       partial = plan (CacheBytes (24 * gib)) 75
       complete m p starts stopped = do
@@ -2448,7 +2451,7 @@ testCacheAdvice = withSystemTempDirectory "om-cache-events" $ \tmp -> do
     [cleanup, held, explicit, logged, repeated] -> do
       let bytes n = toJSON (n * gib)
           labels ks = toJSON (ks :: [T.Text])
-      forM_ [("budget_mode", String "auto"), ("max_size", Null), ("budget_bound", String "free-space"), ("budget", bytes 26), ("auto_budget", bytes 26), ("free_reserve", bytes 24), ("recent_use_14d", bytes 76), ("suggested_max_size", Null), ("newest_removed_age_s", Null), ("recreated", labels ["prefix:dev-db/dolt"]), ("kept_for_command", labels [k])] $ \(name, value) ->
+      forM_ [("budget_mode", String "auto"), ("max_size", Null), ("budget_bound", String "free-space"), ("budget", bytes 26), ("auto_budget", bytes 26), ("free_reserve", bytes 24), ("recent_use_14d", bytes 76), ("suggested_max_size", Null), ("newest_removed_age_s", Null), ("recreated", labels ["dev-util/hk"]), ("kept_for_command", labels [k])] $ \(name, value) ->
         assertEq (T.unpack name) (Just value) (field name cleanup)
       assertEq "partial suggestion" (Just (bytes 80)) (field "suggested_max_size" explicit)
       forM_ [(held, "not-due", 0, Null), (logged, "logged", 2, String "80GiB"), (repeated, "repeated", 1, String "80GiB")] $ \(e, outcome, count, choice) -> do
