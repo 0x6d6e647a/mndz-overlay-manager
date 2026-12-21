@@ -74,7 +74,7 @@ A **compile-pin** Bun package is a `DepsAndAssets Bun` package whose overlay ebu
 #### Scenario: Opencode compile uses versioned bun
 
 - **WHEN** `src_compile` runs for `dev-util/opencode` whose exact pin is `1.4.2`
-- **THEN** the compile invokes `bun-1.4.2 --bun` with `build.ts --single --skip-install --skip-ripgrep` (and optional `--skip-web-ui` when `-webui`)
+- **THEN** the compile invokes `bun-1.4.2 --bun` with `build.ts --single --skip-install --skip-ripgrep` and includes `--skip-web-ui` for headless builds
 
 ### Requirement: Compile-pin ebuild invokes bun-exact after apply rewrite
 
@@ -241,9 +241,29 @@ For `dev-util/opencode` full-path materialization of PV, after a successful imag
 - **WHEN** the manager packs an InstallTree deps tarball for opencode
 - **THEN** the pack process uses `XZ_OPT` containing `-T` equal to the resolved `--xz-threads` value and `-9e` (hermetic-asset-materialize)
 
+### Requirement: Opencode web UI availability by package version
+
+The `dev-util/opencode` ebuild for PV 2.5.1 SHALL declare `+webui` and honor both settings. For PVs from 2.6.0 onward, the ebuild SHALL omit `webui` from effective `IUSE` and build headless with `--skip-web-ui` without requiring a Rune Web bundle. The policy SHALL follow the target PV when `update` copies a donor ebuild.
+
+#### Scenario: Revision preserves the working UI
+
+- **WHEN** Portage reads the metadata for `opencode-2.5.1-r1`
+- **THEN** the web UI is enabled by default and the operator can disable it
+
+#### Scenario: Bump crosses the Rune Web boundary
+
+- **WHEN** `update` generates an opencode 2.6.0 or later ebuild from the 2.5.1 revision
+- **THEN** the generated package metadata has no `webui` flag
+- **AND** the default compile succeeds under `network-sandbox` with only the source and InstallTree distfiles
+
+#### Scenario: Subsequent bumps remain headless
+
+- **WHEN** `update` generates a newer opencode ebuild from a headless 2.6.0 or later donor
+- **THEN** the resulting ebuild still omits `webui` from effective `IUSE` and passes `--skip-web-ui`
+
 ### Requirement: Opencode Portage compile is offline for dependency install
 
-The overlay ebuild contract for `dev-util/opencode` SHALL unpack the InstallTree deps tarball onto the source tree (`${S}`) and SHALL NOT run `bun install` (or equivalent registry install) during Portage phases that run under `network-sandbox`. Compile SHALL `cd` to `packages/cli` and SHALL use the preinstalled tree with `bun-<exact> --bun ./script/build.ts --single --skip-install` (and optional `--skip-web-ui` when `-webui`), where `<exact>` is the compile-pin bun-bin PV. Compile SHALL export `OPENCODE_VERSION` to the package PV, `OPENCODE_CHANNEL=prod`, and `NODE_OPTIONS=--max-old-space-size=4096`. Compile MAY set `OPENCODE_DISABLE_MODELS_FETCH=1` for the Portage phase. Compile SHALL NOT require `MODELS_DEV_API_JSON` or a models distfile. The program’s published deps asset and ebuild contract together SHALL make emerge succeed without compile-time access to npm registry or GitHub for dependency resolution.
+The overlay ebuild contract for `dev-util/opencode` SHALL unpack the InstallTree deps tarball onto the source tree (`${S}`) and SHALL NOT run `bun install` (or equivalent registry install) during Portage phases that run under `network-sandbox`. Compile SHALL `cd` to `packages/cli` and SHALL use the preinstalled tree with `bun-<exact> --bun ./script/build.ts --single --skip-install --skip-ripgrep`, where `<exact>` is the compile-pin bun-bin PV. Compile SHALL export `OPENCODE_VERSION` to the package PV, `OPENCODE_CHANNEL=prod`, and `NODE_OPTIONS=--max-old-space-size=4096`. Compile MAY set `OPENCODE_DISABLE_MODELS_FETCH=1` for the Portage phase. Compile SHALL NOT require `MODELS_DEV_API_JSON` or a models distfile. The program’s published deps asset and ebuild contract together SHALL make emerge succeed without compile-time access to npm registry or GitHub for dependency resolution.
 
 #### Scenario: No bun install in compile
 
@@ -252,13 +272,15 @@ The overlay ebuild contract for `dev-util/opencode` SHALL unpack the InstallTree
 
 #### Scenario: Build uses skip-install
 
-- **WHEN** `src_compile` runs for opencode with `+webui` and exact pin `1.4.2`
-- **THEN** the compile `cd`s to `packages/cli` and invokes `bun-1.4.2` with `build.ts --single --skip-install` against the unpacked install tree
+- **WHEN** `src_compile` runs for opencode 2.5.1 with its default `+webui` and exact pin `1.4.4`
+- **THEN** the compile `cd`s to `packages/cli` and invokes `bun-1.4.4` with `build.ts --single --skip-install` against the unpacked install tree
+- **AND** the build omits `--skip-web-ui` and embeds the browser application
 
 #### Scenario: Skip web UI flag
 
-- **WHEN** `src_compile` runs for opencode with `-webui` and exact pin `1.4.2`
-- **THEN** the compile passes `--skip-web-ui` (not `--skip-embed-web-ui`)
+- **WHEN** `src_compile` runs for opencode 2.5.1 with `-webui` and exact pin `1.4.4`
+- **THEN** the compile passes `--skip-web-ui` and builds without the browser application
+- **AND** the invocation omits the obsolete `--skip-embed-web-ui` option
 
 ### Requirement: Opencode Portage install preserves Bun-compiled binary and sandbox-safe completions
 
@@ -296,8 +318,13 @@ The `dev-util/opencode` ebuild SHALL build without downloading or embedding a ri
 
 #### Scenario: Both web UI settings skip ripgrep
 
-- **WHEN** opencode is compiled with `USE=webui` or with `USE=-webui`
+- **WHEN** opencode 2.5.1 is compiled with `USE=webui` or with `USE=-webui`
 - **THEN** the `build.ts` invocation includes `--skip-ripgrep`
+
+#### Scenario: Headless releases skip ripgrep
+
+- **WHEN** opencode 2.6.0 or later is compiled without a `webui` flag
+- **THEN** the same `build.ts` invocation includes `--skip-ripgrep` and `--skip-web-ui`
 
 #### Scenario: Version bump keeps the flag
 
