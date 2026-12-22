@@ -1433,6 +1433,7 @@ emitReport report = do
           <> " > "
           <> prettyVersion remote
           <> ")"
+    U.SkippedUnsupported _ -> pure ()
     U.Unconfigured ->
       logWarning $
         packageKeyText (reportKey report)
@@ -1442,13 +1443,11 @@ emitReport report = do
         packageKeyText (reportKey report)
           <> ": "
           <> err
-  case reportWarning report of
-    Nothing -> pure ()
-    Just err ->
-      logWarning $
-        packageKeyText (reportKey report)
-          <> ": "
-          <> err
+  for_ (reportWarnings report) $ \err ->
+    logWarning $
+      packageKeyText (reportKey report)
+        <> ": "
+        <> err
 
 loadConfigOrDie :: (WithLog env Message m, MonadIO m) => Maybe FilePath -> m OverlayConfig
 loadConfigOrDie override = do

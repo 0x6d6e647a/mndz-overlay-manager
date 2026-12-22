@@ -20,6 +20,7 @@ import Update.Types
     EcosystemSpec (..),
     PackageKey (..),
     PackagePolicy (..),
+    ReleaseChannel (..),
     UpdateSource (..),
     UpdateTechnique (..),
     splitPackageKey,
@@ -58,6 +59,27 @@ hardcodedPolicies =
             }
         )
         GitMvAndManifest,
+      channelPolicy
+        "dev-util/claude-code-bin"
+        [ ReleaseChannel
+            { rcLabel = "latest",
+              rcSource = claudeCodeFeed "latest"
+            },
+          ReleaseChannel
+            { rcLabel = "stable",
+              rcSource = claudeCodeFeed "stable"
+            }
+        ],
+      policy
+        "sec-keys/openpgp-keys-anthropic-claude-code"
+        ( Http
+            { httpPrimary = "https://downloads.claude.ai/keys/claude-code.asc",
+              httpFallback = Nothing
+            }
+        )
+        ( Unsupported
+            "Anthropic publishes the signing key at an unversioned URL; a key change is a manual bump"
+        ),
       policy
         "dev-util/kiro-cli-bin"
         ( HttpJson
@@ -274,9 +296,27 @@ hardcodedPolicies =
         PackagePolicy
           { policySource = src,
             policyTechnique = tech,
-            policyLaneArches = arches
+            policyLaneArches = arches,
+            policyChannels = []
           }
       )
+    -- The default (first) channel's source is the policy source.
+    channelPolicy key chans =
+      ( PackageKey key,
+        PackagePolicy
+          { policySource = case chans of
+              c : _ -> rcSource c
+              [] -> Http {httpPrimary = "", httpFallback = Nothing},
+            policyTechnique = GitMvAndManifest,
+            policyLaneArches = [],
+            policyChannels = chans
+          }
+      )
+    claudeCodeFeed channel =
+      Http
+        { httpPrimary = "https://downloads.claude.ai/claude-code-releases/" <> channel,
+          httpFallback = Nothing
+        }
 
 lookupPolicy :: PackageKey -> Maybe PackagePolicy
 lookupPolicy = (`Map.lookup` hardcodedPolicies)

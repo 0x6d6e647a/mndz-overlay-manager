@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE StrictData #-}
 
@@ -8,6 +9,11 @@ module Update.Check
     checkOverlayWithDepsPlan,
     checkPackage,
     checkPackageDeps,
+    ChannelCheck (..),
+    ChannelWork (..),
+    channelWork,
+    checkChannels,
+    readKeepPVs,
     contentFixPVs,
     assessOverlayContent,
     productionFetcherWithLatch,
@@ -51,15 +57,26 @@ import Update.Adequacy
   )
 import Update.AtomClosure (committedKeepPVs, keepPVsForProvider)
 import Update.Cargo.Msrv (parseRustMinVerFromEbuild)
+import Update.Channels
+  ( ChannelPlan (..),
+    ChannelTarget (..),
+    channelAheadWarning,
+    channelOutdatedLines,
+    channelRemovals,
+    planChannels,
+  )
 import Update.CheckCache
   ( CheckCacheHandle,
     cachedCargoPlanUsable,
+    computeChannelsFingerprint,
     computeFingerprint,
     computeFingerprintFromDir,
+    lookupChannelTargets,
     lookupDeps,
     lookupLatest,
     recordFetch,
     recordHit,
+    storeChannelTargets,
     storeDeps,
     storeLatest,
   )
@@ -103,7 +120,7 @@ import Update.Go.Plan
 import Update.Hardcoded (lookupLaneArches, lookupPolicy)
 import Update.Http (fetchHttpJsonWith, fetchHttpWith, newMetricsManager)
 import Update.Npm (fetchNpmWith)
-import Update.OverlayTree (InTree, readEbuild, withNewTreeLock)
+import Update.OverlayTree (InTree, ObserveOverlay, readEbuild, withNewTreeLock)
 import Update.OverlayWaves
   ( OverlayCeilingPlan (..),
     computeOverlayProviderFingerprint,
@@ -128,6 +145,7 @@ import Update.Types
     OutdatedLine (..),
     PackageKey (..),
     PackagePolicy (..),
+    ReleaseChannel (..),
     UpdateReport (..),
     UpdateSource (..),
     UpdateStatus (..),
@@ -218,16 +236,25 @@ checkOne mh fetch depsOps cache byPkg checkSet entry = do
   mhStart mh key
   let locals = Map.findWithDefault [] key byPkg
   report <- case lookupPolicy key of
-    Just (PackagePolicy src (DepsAndAssets eco) _) ->
+    Just PackagePolicy {policyTechnique = Unsupported reason} ->
+      pure (mkReport key (SkippedUnsupported reason))
+    Just (PackagePolicy src (DepsAndAssets eco) _ _) ->
       checkPackageDeps mh fetch depsOps cache entry locals src eco checkSet
+    Just PackagePolicy {policyTechnique = GitMvAndManifest, policyChannels = chans@(_ : _)} -> do
+      mhStatus mh key "fetching"
+      reportFromChannelCheck key
+        <$> checkChannels withNewTreeLock fetch (dpoOverlayRoot depsOps) cache entry locals chans
     _ -> do
       mhStatus mh key "fetching"
       checkPackage fetch cache entry locals
   case reportStatus report of
     Outdated _ -> mhSuccess mh key
-    Ok _ -> mhSuccess mh key
+    Ok _
+      | null (reportWarnings report) -> mhSuccess mh key
+      | otherwise -> mhFail mh key "ahead of upstream"
     Ahead _ _ -> mhFail mh key "ahead of upstream"
     Unconfigured -> mhFail mh key "unconfigured"
+    SkippedUnsupported _ -> mhSkip mh key "unsupported"
     FetchError err -> mhFail mh key err
   pure report
 
@@ -271,6 +298,107 @@ checkPackage fetch cache entry locals = do
             Right remote -> do
               storeLatest cache key fp remote
               pure (mkReport key (statusFromCompare local remote))
+
+-- | A channel package's fetched targets, plan and removal versions.
+data ChannelCheck = ChannelCheck
+  { chkTargets :: [ChannelTarget],
+    chkPlan :: ChannelPlan,
+    -- | Extras the overlay keep-set does not hold, ascending.
+    chkRemovals :: [EbuildVersion],
+    -- | The keep-set could not be read; no removal is listed.
+    chkKeepError :: Maybe Text
+  }
+
+-- | What @update@ makes of a channel check.
+data ChannelWork
+  = ChannelsCurrent
+  | -- | Nothing else to do and the keep-set could not be read.
+    ChannelsKeepFailed Text
+  | -- | A channel line or a removal.
+    ChannelsNeedWork
+  deriving (Eq, Show)
+
+channelWork :: ChannelCheck -> ChannelWork
+channelWork chk
+  | not (null (cpLines (chkPlan chk))) || not (null (chkRemovals chk)) = ChannelsNeedWork
+  | Just err <- chkKeepError chk = ChannelsKeepFailed err
+  | otherwise = ChannelsCurrent
+
+-- | Fetch (or reuse from the check cache) every channel's target and plan
+-- the package. A failed channel fails the whole package; nothing is
+-- stored then.
+checkChannels ::
+  ObserveOverlay ->
+  Fetcher ->
+  -- | Overlay root for the keep-set read.
+  Maybe FilePath ->
+  CheckCacheHandle ->
+  PackageEntry ->
+  [Ebuild] ->
+  [ReleaseChannel] ->
+  IO (Either Text ChannelCheck)
+checkChannels observe fetch mOverlayRoot cache entry locals chans = do
+  let key = peKey entry
+      ebuilds = if null locals then syntheticLocals entry else locals
+  fp <- observe $ \tree -> computeChannelsFingerprint tree chans ebuilds
+  mCached <- lookupChannelTargets cache key fp
+  eTargets <- case mCached of
+    Just pvs
+      | map fst pvs == map rcLabel chans -> do
+          recordHit cache
+          pure (Right [ChannelTarget lab pv | (lab, pv) <- pvs])
+    _ -> do
+      recordFetch cache
+      fetched <- mapM fetchOne chans
+      case sequence fetched of
+        Left err -> pure (Left err)
+        Right ts -> do
+          storeChannelTargets cache key fp [(ctLabel t, ctTarget t) | t <- ts]
+          pure (Right ts)
+  case eTargets of
+    Left err -> pure (Left err)
+    Right ts ->
+      case planChannels ts (localNonLivePVs ebuilds) of
+        Left err -> pure (Left err)
+        Right plan
+          | null (cpExtras plan) -> pure (Right (ChannelCheck ts plan [] Nothing))
+          | otherwise -> do
+              eKeep <- readKeepPVs mOverlayRoot key (cpPlanned plan)
+              pure . Right $ case eKeep of
+                Left err -> ChannelCheck ts plan [] (Just err)
+                Right keep -> ChannelCheck ts plan (channelRemovals plan keep) Nothing
+  where
+    fetchOne c = do
+      r <- fetch (rcSource c)
+      pure $ case r of
+        Left err -> Left (rcLabel c <> " channel: " <> err)
+        Right pv -> Right (ChannelTarget (rcLabel c) pv)
+
+-- | Labelled lines, then removal lines; one warning per ahead channel.
+reportFromChannelCheck :: PackageKey -> Either Text ChannelCheck -> UpdateReport
+reportFromChannelCheck key = \case
+  Left err -> mkReport key (FetchError err)
+  Right chk ->
+    let plan = chkPlan chk
+        gaps =
+          [ OutdatedLine
+              { olFrom = from,
+                olTo = to,
+                olLabel = Just lab,
+                olAssetsReusable = False
+              }
+          | (lab, from, to) <- channelOutdatedLines plan
+          ]
+        lines_ = gaps <> map OutdatedRemoval (chkRemovals chk)
+        warnings = map channelAheadWarning (cpAhead plan)
+        newest = case cpServing plan of
+          (_, pv) : _ -> pv
+          [] -> Raw ""
+     in case (lines_, chkKeepError chk) of
+          ([], Just err) -> mkReport key (FetchError err)
+          ([], Nothing) -> (mkReport key (Ok newest)) {reportWarnings = warnings}
+          (ls, mErr) ->
+            (mkReport key (Outdated ls)) {reportWarnings = warnings <> maybe [] pure mErr}
 
 -- | Runtime-lane outdated check for DepsAndAssets packages.
 -- @checkSet@ is this @outdated@ invocation's package keys. A ceiling
@@ -597,22 +725,25 @@ removalOutcome depsOps key localPVs plan =
    in if null extras
         then pure (Right [])
         else do
-          eKeep <- case dpoOverlayRoot depsOps of
-            Nothing ->
-              pure
-                ( Left
-                    "could not read ebuild keep-set: overlay root is not configured"
-                )
-            Just overlayRoot -> do
-              let run = productionCommandRunner
-              committed <- isGitWorkTree run overlayRoot
-              if committed
-                then committedKeepPVs run overlayRoot key (glpUniquePVs plan)
-                else withNewTreeLock $ \tree -> keepPVsForProvider Nothing tree overlayRoot key (glpUniquePVs plan)
+          eKeep <- readKeepPVs (dpoOverlayRoot depsOps) key (glpUniquePVs plan)
           pure $ case eKeep of
             Left err -> Left err
             Right keep ->
               Right (map OutdatedRemoval (removalPVs extras keep))
+
+-- | The package's on-disk versions the overlay keeps beside the planned
+-- set: committed overlay atoms in a Git work tree, else the work tree's.
+readKeepPVs :: Maybe FilePath -> PackageKey -> [EbuildVersion] -> IO (Either Text [EbuildVersion])
+readKeepPVs mOverlayRoot key planned =
+  case mOverlayRoot of
+    Nothing ->
+      pure (Left "could not read ebuild keep-set: overlay root is not configured")
+    Just overlayRoot -> do
+      let run = productionCommandRunner
+      committed <- isGitWorkTree run overlayRoot
+      if committed
+        then committedKeepPVs run overlayRoot key planned
+        else withNewTreeLock $ \tree -> keepPVsForProvider Nothing tree overlayRoot key planned
 
 removalPVs :: [EbuildVersion] -> [EbuildVersion] -> [EbuildVersion]
 removalPVs extras keep =
@@ -656,14 +787,14 @@ applyRemovalOutcome base outcome mNote =
           UpdateReport
             { reportKey = key,
               reportStatus = FetchError err,
-              reportWarning = Nothing
+              reportWarnings = []
             }
         ([], Nothing) -> base
         (ls, w) ->
           UpdateReport
             { reportKey = key,
               reportStatus = Outdated ls,
-              reportWarning = w
+              reportWarnings = maybe [] pure w
             }
 
 failClosed :: PackageKey -> PackageKey -> UpdateReport
@@ -675,7 +806,7 @@ mkReport key status =
   UpdateReport
     { reportKey = key,
       reportStatus = status,
-      reportWarning = Nothing
+      reportWarnings = []
     }
 
 depsPlanProgress :: MultiHandle PackageKey -> PackageKey -> EcosystemSpec -> PlanProgress

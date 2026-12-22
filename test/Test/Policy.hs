@@ -82,7 +82,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (testCase)
+import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
   ( ApplyEnv (..),
     EbuildRunner,
@@ -291,6 +291,7 @@ import Update.Types
     OutdatedLine (..),
     PackageKey (..),
     PackagePolicy (..),
+    ReleaseChannel (..),
     SuccessLine (..),
     UpdateReport (..),
     UpdateSource (..),
@@ -318,6 +319,8 @@ tests =
       testCase "Hardcoded Warden" testHardcodedWarden,
       testCase "Hardcoded Kiro" testHardcodedKiro,
       testCase "Hardcoded Kiro IDE" testHardcodedKiroIde,
+      testCase "Hardcoded Claude Code" testHardcodedClaudeCode,
+      testCase "Hardcoded Anthropic key" testHardcodedAnthropicKey,
       testCase "Policy Classification" testPolicyClassification,
       testCase "Codex as MCP policy" testCodexAsMcpPolicy,
       testCase "cmake-language-server policy" testCmakeLanguageServerPolicy,
@@ -408,7 +411,7 @@ testCraftAppTargets = do
       let key = PackageKey (cat <> "/" <> pn)
           tech = DepsAndAssets (Cargo Nothing (Just ("apps/" <> T.unpack pn)) CargoGitTag)
       case lookupPolicy key of
-        Just (PackagePolicy (GitHub "storytold" name "v") gotTech gotArches)
+        Just (PackagePolicy (GitHub "storytold" name "v") gotTech gotArches [])
           | name == pn && gotTech == tech && gotArches == arches ->
               pure ()
         other -> do
@@ -504,7 +507,7 @@ testHardcodedGrokBot = do
       x64 = "https://api2.cursor.sh/updates/api/download/stable/linux-x64/sand"
       arm = "https://api2.cursor.sh/updates/api/download/stable/linux-arm64/sand"
   case lookupPolicy key of
-    Just (PackagePolicy (HttpJson urls "version") GitMvAndManifest []) ->
+    Just (PackagePolicy (HttpJson urls "version") GitMvAndManifest [] []) ->
       assertEq "feeds" [x64, arm] urls
     other -> do
       hPutStrLn stderr $ "grok-bot policy: " <> show other
@@ -516,7 +519,7 @@ testHardcodedWarden = do
   let key = PackageKey "net-analyzer/witen-warden-bin"
       primary = "https://www.witenlabs.com/api/releases/warden/version"
   case lookupPolicy key of
-    Just (PackagePolicy (Http url Nothing) GitMvAndManifest []) ->
+    Just (PackagePolicy (Http url Nothing) GitMvAndManifest [] []) ->
       assertEq "primary" primary url
     other -> do
       hPutStrLn stderr $ "warden policy: " <> show other
@@ -528,7 +531,7 @@ testHardcodedKiro = do
   let key = PackageKey "dev-util/kiro-cli-bin"
       url = "https://desktop-release.q.us-east-1.amazonaws.com/latest/manifest.json"
   case lookupPolicy key of
-    Just (PackagePolicy (HttpJson [gotUrl] "version") GitMvAndManifest []) ->
+    Just (PackagePolicy (HttpJson [gotUrl] "version") GitMvAndManifest [] []) ->
       assertEq "manifest" url gotUrl
     other -> do
       hPutStrLn stderr $ "kiro policy: " <> show other
@@ -562,13 +565,59 @@ testHardcodedKiro = do
       hPutStrLn stderr $ "pv token: " <> show other
       exitFailure
 
+-- | Qualified and bare names select the key; a version token selects nothing.
+assertSelectsWithoutVersion :: PackageKey -> T.Text -> T.Text -> IO ()
+assertSelectsWithoutVersion key pn pv = do
+  let entry =
+        PackageEntry
+          { peKey = key,
+            pePN = pn,
+            peLocal = parseEbuildVersion pv,
+            pePath = "/overlay/" <> T.unpack (packageKeyText key) <> "/" <> T.unpack pn <> "-" <> T.unpack pv <> ".ebuild"
+          }
+      inventory = [entry]
+  assertEq "qualified" (Right [key]) (resolveTargets inventory [packageKeyText key])
+  assertEq "bare" (Right [key]) (resolveTargets inventory [pn])
+  assertEq "version token" (Left [UnknownPackage pv]) (resolveTargets inventory [pv])
+  assertEq "pv token" (Left [UnknownPackage (pn <> "-" <> pv)]) (resolveTargets inventory [pn <> "-" <> pv])
+
+testHardcodedClaudeCode :: IO ()
+testHardcodedClaudeCode = do
+  let key = PackageKey "dev-util/claude-code-bin"
+      latest = Http "https://downloads.claude.ai/claude-code-releases/latest" Nothing
+      stable = Http "https://downloads.claude.ai/claude-code-releases/stable" Nothing
+  case lookupPolicy key of
+    Just policy -> do
+      assertEq "technique" GitMvAndManifest (policyTechnique policy)
+      assertEq
+        "channels in order"
+        [ReleaseChannel "latest" latest, ReleaseChannel "stable" stable]
+        (policyChannels policy)
+      assertEq "default source is latest" latest (policySource policy)
+      assertEq "allowlist" [] (policyLaneArches policy)
+    Nothing -> assertFailure "claude-code-bin has no policy"
+  assertEq "allowlist lookup" [] (lookupLaneArches key)
+  assertEq "resolve map only" (lookupHardcoded key) (resolveSource key)
+  assertSelectsWithoutVersion key "claude-code-bin" "2.1.355"
+
+testHardcodedAnthropicKey :: IO ()
+testHardcodedAnthropicKey = do
+  let key = PackageKey "sec-keys/openpgp-keys-anthropic-claude-code"
+  case lookupPolicy key of
+    Just (PackagePolicy src (Unsupported reason) [] []) -> do
+      assertEq "key URL" (Http "https://downloads.claude.ai/keys/claude-code.asc" Nothing) src
+      assertTrue "names the unversioned URL" ("unversioned URL" `T.isInfixOf` reason)
+      assertTrue "names the manual bump" ("manual bump" `T.isInfixOf` reason)
+    other -> assertFailure ("anthropic key policy: " <> show other)
+  assertSelectsWithoutVersion key "openpgp-keys-anthropic-claude-code" "20260401"
+
 testHardcodedKiroIde :: IO ()
 testHardcodedKiroIde = do
   let key = PackageKey "dev-util/kiro-ide-bin"
       x64 = "https://prod.download.desktop.kiro.dev/stable/metadata-linux-x64-stable.json"
       arm = "https://prod.download.desktop.kiro.dev/stable/metadata-linux-arm64-stable.json"
   case lookupPolicy key of
-    Just (PackagePolicy (HttpJson urls "currentRelease") GitMvAndManifest []) ->
+    Just (PackagePolicy (HttpJson urls "currentRelease") GitMvAndManifest [] []) ->
       assertEq "feeds" [x64, arm] urls
     other -> do
       hPutStrLn stderr $ "kiro ide policy: " <> show other
@@ -605,7 +654,7 @@ testHardcodedKiroIde = do
 testPolicyClassification :: IO ()
 testPolicyClassification = do
   case lookupPolicy (PackageKey "dev-util/opencode") of
-    Just (PackagePolicy (GitHub "anomalyco" "opencode" "v") (DepsAndAssets Bun) []) ->
+    Just (PackagePolicy (GitHub "anomalyco" "opencode" "v") (DepsAndAssets Bun) [] []) ->
       pure ()
     other -> do
       hPutStrLn stderr $ "opencode technique: " <> show other
@@ -616,18 +665,18 @@ testPolicyClassification = do
       hPutStrLn stderr $ "opencode-bin should be absent: " <> show other
       exitFailure
   case lookupPolicy (PackageKey "dev-util/mise") of
-    Just (PackagePolicy (GitHub "jdx" "mise" "v") (DepsAndAssets (Cargo Nothing Nothing CargoGitTag)) []) ->
+    Just (PackagePolicy (GitHub "jdx" "mise" "v") (DepsAndAssets (Cargo Nothing Nothing CargoGitTag)) [] []) ->
       pure ()
     other -> do
       hPutStrLn stderr $ "mise technique: " <> show other
       exitFailure
   case lookupPolicy (PackageKey "dev-util/hk") of
-    Just (PackagePolicy _ (DepsAndAssets (Cargo Nothing Nothing CargoGitTag)) []) -> pure ()
+    Just (PackagePolicy _ (DepsAndAssets (Cargo Nothing Nothing CargoGitTag)) [] []) -> pure ()
     other -> do
       hPutStrLn stderr $ "hk technique: " <> show other
       exitFailure
   case lookupPolicy (PackageKey "dev-util/usage") of
-    Just (PackagePolicy _ (DepsAndAssets (Cargo Nothing (Just "cli") CargoGitTag)) []) -> pure ()
+    Just (PackagePolicy _ (DepsAndAssets (Cargo Nothing (Just "cli") CargoGitTag)) [] []) -> pure ()
     other -> do
       hPutStrLn stderr $ "usage technique: " <> show other
       exitFailure
@@ -636,6 +685,7 @@ testPolicyClassification = do
       ( PackagePolicy
           (GitHub "8051enthusiast" "biodiff" "v")
           (DepsAndAssets (Cargo Nothing Nothing CargoCratesIo))
+          []
           []
         ) ->
         pure ()
@@ -647,6 +697,7 @@ testPolicyClassification = do
       ( PackagePolicy
           (GitHub "taiki-e" "cargo-llvm-cov" "v")
           (DepsAndAssets (Cargo Nothing Nothing CargoGitTagGenerateLock))
+          []
           []
         ) ->
         pure ()
@@ -663,6 +714,7 @@ testPolicyClassification = do
           (GitHub "kbknapp" "cargo-outdated" "v")
           (DepsAndAssets (Cargo Nothing Nothing CargoCratesIo))
           []
+          []
         ) ->
         pure ()
     other -> do
@@ -677,6 +729,7 @@ testPolicyClassification = do
       ( PackagePolicy
           (GitHub "nabijaczleweli" "cargo-update" "v")
           (DepsAndAssets (Cargo Nothing Nothing CargoCratesIo))
+          []
           []
         ) ->
         pure ()
@@ -693,6 +746,7 @@ testPolicyClassification = do
           (GitHub "mozilla" "sccache" "v")
           (DepsAndAssets (Cargo Nothing Nothing CargoCratesIo))
           ["amd64", "arm64", "ppc64", "loong"]
+          []
         ) ->
         pure ()
     other -> do
@@ -708,6 +762,7 @@ testPolicyClassification = do
           (GitHub "openai" "codex" "rust-v")
           (DepsAndAssets (Cargo (Just "codex-rs") (Just "codex-rs/cli") CargoGitTag))
           ["amd64"]
+          []
         ) ->
         pure ()
     other -> do
@@ -718,6 +773,7 @@ testPolicyClassification = do
       ( PackagePolicy
           (GitHub "luciusmagn" "autolith" "v")
           (DepsAndAssets Sbcl)
+          []
           []
         ) ->
         pure ()
@@ -730,6 +786,7 @@ testPolicyClassification = do
           (GitHub "fukamachi" "qlot" "")
           GitMvAndManifest
           []
+          []
         ) ->
         pure ()
     other -> do
@@ -741,6 +798,7 @@ testPolicyClassification = do
           (Npm "node-gyp")
           (DepsAndAssets NpmEco)
           []
+          []
         ) ->
         pure ()
     other -> do
@@ -748,17 +806,17 @@ testPolicyClassification = do
       exitFailure
   assertEq "unmapped" Nothing (lookupPolicy (PackageKey "dev-lang/haskell"))
   case lookupPolicy (PackageKey "dev-lang/bun-bin") of
-    Just (PackagePolicy (GitHub "oven-sh" "bun" "bun-v") GitMvAndManifest []) -> pure ()
+    Just (PackagePolicy (GitHub "oven-sh" "bun" "bun-v") GitMvAndManifest [] []) -> pure ()
     other -> do
       hPutStrLn stderr $ "bun policy: " <> show other
       exitFailure
   case lookupPolicy (PackageKey "dev-db/dolt") of
-    Just (PackagePolicy _ (DepsAndAssets (Go (Just "go"))) []) -> pure ()
+    Just (PackagePolicy _ (DepsAndAssets (Go (Just "go"))) [] []) -> pure ()
     other -> do
       hPutStrLn stderr $ "dolt technique: " <> show other
       exitFailure
   case lookupPolicy (PackageKey "dev-util/beads") of
-    Just (PackagePolicy _ (DepsAndAssets (Go Nothing)) []) -> pure ()
+    Just (PackagePolicy _ (DepsAndAssets (Go Nothing)) [] []) -> pure ()
     other -> do
       hPutStrLn stderr $ "beads technique: " <> show other
       exitFailure
@@ -767,6 +825,7 @@ testPolicyClassification = do
       ( PackagePolicy
           (GitHub "gastownhall" "gastown" "v")
           (DepsAndAssets (Go Nothing))
+          []
           []
         ) ->
         pure ()
@@ -779,6 +838,7 @@ testPolicyClassification = do
           (GitHub "dgraph-io" "badger" "v")
           (DepsAndAssets (Go Nothing))
           []
+          []
         ) ->
         pure ()
     other -> do
@@ -790,6 +850,7 @@ testPolicyClassification = do
           (GitHub "lenny-ts" "caddy-analyzer" "v")
           (DepsAndAssets (Go Nothing))
           ["amd64", "arm", "arm64"]
+          []
         ) ->
         pure ()
     other -> do
@@ -811,6 +872,7 @@ testPolicyClassification = do
           (GitHub "storytold" "photocraft" "v")
           (DepsAndAssets (Cargo Nothing (Just "apps/photocraft") CargoGitTag))
           arches
+          []
         )
         | arches == photocraftArches ->
             pure ()
@@ -835,6 +897,7 @@ testPolicyClassification = do
       ( PackagePolicy
           (GitHub "storytold" "craft-fonts" "v")
           (Unsupported reason)
+          []
           []
         )
         | reason == fontsReason ->
@@ -879,12 +942,12 @@ testPolicyClassification = do
       hPutStrLn stderr $ "craft-fonts plan: " <> show other
       exitFailure
   case lookupPolicy (PackageKey "dev-util/openspec") of
-    Just (PackagePolicy (Npm "@fission-ai/openspec") (DepsAndAssets NpmEco) []) -> pure ()
+    Just (PackagePolicy (Npm "@fission-ai/openspec") (DepsAndAssets NpmEco) [] []) -> pure ()
     other -> do
       hPutStrLn stderr $ "openspec technique: " <> show other
       exitFailure
   case lookupPolicy (PackageKey "dev-util/rulesync") of
-    Just (PackagePolicy (Npm "rulesync") (DepsAndAssets NpmEco) []) -> pure ()
+    Just (PackagePolicy (Npm "rulesync") (DepsAndAssets NpmEco) [] []) -> pure ()
     other -> do
       hPutStrLn stderr $ "rulesync technique: " <> show other
       exitFailure
@@ -894,6 +957,7 @@ testPolicyClassification = do
           (Npm "@agentclientprotocol/claude-agent-acp")
           (DepsAndAssets NpmEco)
           ["amd64"]
+          []
         ) ->
         pure ()
     other -> do
@@ -905,13 +969,14 @@ testPolicyClassification = do
           (Npm "@agentclientprotocol/codex-acp")
           (DepsAndAssets NpmEco)
           ["amd64"]
+          []
         ) ->
         pure ()
     other -> do
       hPutStrLn stderr $ "codex-acp technique: " <> show other
       exitFailure
   case lookupPolicy (PackageKey "dev-util/ralph-tui") of
-    Just (PackagePolicy _ (DepsAndAssets Bun) []) -> pure ()
+    Just (PackagePolicy _ (DepsAndAssets Bun) [] []) -> pure ()
     other -> do
       hPutStrLn stderr $ "ralph-tui technique: " <> show other
       exitFailure
@@ -921,7 +986,7 @@ testCodexAsMcpPolicy = do
   let key = PackageKey "dev-util/codex-as-mcp"
       tech = DepsAndAssets (Uv Nothing)
   case lookupPolicy key of
-    Just (PackagePolicy (GitHub "kky42" "codex-as-mcp" "v") gotTech [])
+    Just (PackagePolicy (GitHub "kky42" "codex-as-mcp" "v") gotTech [] [])
       | gotTech == tech ->
           pure ()
     other -> do
@@ -965,7 +1030,7 @@ testCmakeLanguageServerPolicy = do
   let key = PackageKey "dev-util/cmake-language-server"
       tech = DepsAndAssets (Pdm Nothing)
   case lookupPolicy key of
-    Just (PackagePolicy (GitHub "regen100" "cmake-language-server" "v") gotTech [])
+    Just (PackagePolicy (GitHub "regen100" "cmake-language-server" "v") gotTech [] [])
       | gotTech == tech ->
           pure ()
     other -> do

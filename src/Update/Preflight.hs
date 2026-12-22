@@ -229,6 +229,10 @@ buildGitMvUnitPlans overlayRoot distDir planResults =
       ( \case
           PlanNeedsWork key PlannedGitMv {} ->
             gitMvUnit overlayRoot distDir key
+          -- Channel units run one after another; each fetches about one
+          -- version's distfiles.
+          PlanNeedsWork key PlannedChannels {} ->
+            gitMvUnit overlayRoot distDir key
           _ -> pure Nothing
       )
       planResults

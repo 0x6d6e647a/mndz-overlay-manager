@@ -65,10 +65,15 @@ import Update.Assets.Release
     findAssetByName,
   )
 import Update.Assets.Verify (assetsDownloadPrefix)
+import Update.Channels (ChannelPlan, ChannelTarget)
 import Update.Check
-  ( ContentAssessment (..),
+  ( ChannelCheck (..),
+    ChannelWork (..),
+    ContentAssessment (..),
     PackageEntry (..),
     assessOverlayContent,
+    channelWork,
+    checkChannels,
     checkPackage,
     contentFixPVs,
   )
@@ -138,6 +143,7 @@ import Update.Types
     OutdatedLine (..),
     PackageKey (..),
     PackagePolicy (..),
+    ReleaseChannel,
     UpdateReport (..),
     UpdateSource (..),
     UpdateStatus (..),
@@ -172,6 +178,12 @@ data PlannedWork
         pdForceFull :: [EbuildVersion],
         -- | Working plan used hypothetical provider-at-remote ceilings.
         pdHypoProvider :: Maybe (PackageKey, EbuildVersion)
+      }
+  | -- | A GitMvAndManifest package with release channels.
+    PlannedChannels
+      { pchTargets :: [ChannelTarget],
+        pchPlan :: ChannelPlan,
+        pchLocalPVs :: [EbuildVersion]
       }
   deriving (Eq, Show)
 
@@ -271,8 +283,11 @@ planPackage env byPkg entry =
             PlanSoftSkip
               (peKey entry)
               ("unsupported update technique: " <> reason)
-        GitMvAndManifest ->
-          planGitMv env entry (Map.findWithDefault [] (peKey entry) byPkg)
+        GitMvAndManifest
+          | chans@(_ : _) <- policyChannels policy ->
+              planChannelPackage env entry (Map.findWithDefault [] (peKey entry) byPkg) chans
+          | otherwise ->
+              planGitMv env entry (Map.findWithDefault [] (peKey entry) byPkg)
         DepsAndAssets eco ->
           planDeps
             env
@@ -290,6 +305,7 @@ planGitMv env entry locals = do
   pure $ case reportStatus report of
     FetchError err -> PlanHardFail key ("fetch failed: " <> err)
     Unconfigured -> PlanSoftSkip key "no hardcoded policy for package"
+    SkippedUnsupported reason -> PlanSoftSkip key ("unsupported update technique: " <> reason)
     Ok _ -> PlanSoftSkip key "already at latest upstream version"
     Ahead _ _ -> PlanSoftSkip key "already at latest upstream version"
     Outdated lines_ ->
@@ -297,6 +313,35 @@ planGitMv env entry locals = do
         (OutdatedLine {olTo = to} : _) ->
           PlanNeedsWork key (PlannedGitMv to)
         _ -> PlanSoftSkip key "already at latest upstream version"
+
+-- | Check every channel (check cache first). Needs work when the plan has
+-- a channel line or a removal.
+planChannelPackage :: PlanEnv -> PackageEntry -> [Ebuild] -> [ReleaseChannel] -> IO PackagePlanResult
+planChannelPackage env entry locals chans = do
+  let key = peKey entry
+  mhStatus (peMulti env) key "fetching"
+  checked <-
+    checkChannels
+      (peObserveTree env)
+      (peFetcher env)
+      (dpoOverlayRoot (peDepsPlanOps env))
+      (peCheckCache env)
+      entry
+      locals
+      chans
+  pure $ case checked of
+    Left err -> PlanHardFail key ("fetch failed: " <> err)
+    Right chk -> case channelWork chk of
+      ChannelsCurrent -> PlanSoftSkip key "already at every release channel's version"
+      ChannelsKeepFailed err -> PlanHardFail key err
+      ChannelsNeedWork ->
+        PlanNeedsWork
+          key
+          PlannedChannels
+            { pchTargets = chkTargets chk,
+              pchPlan = chkPlan chk,
+              pchLocalPVs = localNonLivePVs locals
+            }
 
 planDeps ::
   PlanEnv ->
@@ -727,6 +772,7 @@ classifyOne releaseOps owner repo overlayRoot distDir = \case
   PlanNeedsWork key (PlannedGitMv {}) ->
     -- GitMv is not release-classified; pure dist estimate is applied later.
     pure (ClassifyOk key [])
+  PlanNeedsWork key (PlannedChannels {}) -> pure (ClassifyOk key [])
   PlanNeedsWork key work@PlannedDeps {} ->
     case splitPackageKey key of
       Just (_cat, pn) ->
@@ -757,6 +803,7 @@ classifyPackageUnits ::
 classifyPackageUnits releaseOps owner repo overlayRoot distDir key pn work =
   case work of
     PlannedGitMv {} -> pure (ClassifyOk key [])
+    PlannedChannels {} -> pure (ClassifyOk key [])
     PlannedDeps eco _src plan localPVs contentFix forceFull _hypo -> do
       let needPVs = missingTargets localPVs plan <> contentFix
           pkgDir = case splitPackageKey key of

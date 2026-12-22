@@ -311,6 +311,8 @@ For a package with technique `GitMvAndManifest` that is outdated, the apply proc
 
 When the ebuild filename changes, staged paths SHALL include at least: the **old** ebuild path (so the deletion is recorded), the **new** ebuild path, the package `Manifest`, and the affected `metadata/md5-cache/` paths for that package. Staging only the new ebuild and Manifest without the old path or without cache paths after a successful egencache is insufficient. Other ebuild versions in the same directory that were not selected as newest SHALL be left in place and SHALL NOT be staged by this update except as required for shared Manifest/cache package regeneration side effects already covered by package-scoped egencache path inclusion.
 
+A `GitMvAndManifest` package whose policy names release channels SHALL instead be applied as specified by `release-channels`: one unit per channel line, each keeping steps (2) and (5) through (9), and a prune unit for leftover versions.
+
 #### Scenario: Rename and manifest for new PV
 
 - **WHEN** newest local ebuild is `deno-bin-2.9.2.ebuild` and remote PV is `2.9.3`
@@ -347,6 +349,12 @@ When the ebuild filename changes, staged paths SHALL include at least: the **old
 
 - **WHEN** the package would be updated but md5-cache is missing for a non-live ebuild
 - **THEN** the unit hard-fails without renaming the ebuild
+
+#### Scenario: Channel package is not renamed newest-only
+
+- **WHEN** `dev-util/claude-code-bin` holds `2.1.354` and `2.1.345`, and both channels have moved
+- **THEN** `update` applies one `latest` unit and one `stable` unit as specified by `release-channels`
+- **AND** each unit's commit message names its own target version
 
 ### Requirement: Grok Bot GitMv rewrites the commit pin
 
@@ -410,7 +418,7 @@ A `GitMvAndManifest` apply for `dev-util/kiro-ide-bin` SHALL rename the newest e
 
 ### Requirement: Dirty involved paths block package update
 
-Before mutating an apply unit, the program SHALL check that the unit’s involved paths are clean relative to git HEAD (not modified or staged with uncommitted changes). For `GitMvAndManifest`, involved paths are the newest ebuild file and the package `Manifest`. For each `DepsAndAssets` planned PV unit, involved paths are the template or target ebuild path for that PV and the package `Manifest`. If any involved path is dirty, the unit SHALL hard-fail without mutating. Dirtiness of unrelated paths SHALL NOT fail the unit. After a prior unit in the same package has successfully committed, dirt from that unit SHALL NOT remain uncommitted and therefore SHALL NOT cause the next unit’s dirty check to fail solely due to that prior unit’s work.
+Before mutating an apply unit, the program SHALL check that the unit’s involved paths are clean relative to git HEAD (not modified or staged with uncommitted changes). For `GitMvAndManifest`, involved paths are the newest ebuild file and the package `Manifest`, except that a channel unit's involved paths are those `release-channels` names. For each `DepsAndAssets` planned PV unit, involved paths are the template or target ebuild path for that PV and the package `Manifest`. If any involved path is dirty, the unit SHALL hard-fail without mutating. Dirtiness of unrelated paths SHALL NOT fail the unit. After a prior unit in the same package has successfully committed, dirt from that unit SHALL NOT remain uncommitted and therefore SHALL NOT cause the next unit’s dirty check to fail solely due to that prior unit’s work.
 
 #### Scenario: Dirty Manifest fails package
 
@@ -426,6 +434,11 @@ Before mutating an apply unit, the program SHALL check that the unit’s involve
 
 - **WHEN** a DepsAndAssets package materializes planned PV `0.82.0` successfully (including its signed overlay commit) and then materializes planned PV `0.84.0` on a tree with no foreign dirt
 - **THEN** the dirty check for `0.84.0` passes even though `0.82.0` updated the shared `Manifest` earlier in the same `update` run
+
+#### Scenario: Prior channel unit does not dirty-fail the next
+
+- **WHEN** the `latest` unit of `dev-util/claude-code-bin` commits and the `stable` unit starts on a tree with no foreign dirt
+- **THEN** the `stable` unit's dirty check passes
 
 ### Requirement: Parallel work then serial signed commits
 
@@ -942,3 +955,38 @@ When the final image cannot be built because a failed image provider left change
 
 - **WHEN** node-gyp's gate fails and its hold rolls it back to `HEAD`
 - **THEN** units waiting for the final image are not failed because of node-gyp
+
+### Requirement: claude-code-bin policy entry
+
+The canonical hardcoded policy map SHALL include `dev-util/claude-code-bin` with technique `GitMvAndManifest`, the `latest` and `stable` release channels specified by `update-source`, and an empty arch allowlist. The package SHALL NOT be an overlay wait-edge provider and SHALL NOT be emerged by the materialize image.
+
+#### Scenario: Policy resolution
+
+- **WHEN** policy is resolved for `dev-util/claude-code-bin`
+- **THEN** the technique is `GitMvAndManifest` with channels `latest` then `stable`
+- **AND** the arch allowlist is empty
+
+#### Scenario: Target does not select a version
+
+- **WHEN** `outdated` or `update` selects `dev-util/claude-code-bin`, or the unambiguous bare name `claude-code-bin`
+- **THEN** both tokens resolve to the same inventory key
+- **AND** the target versions come from the channel feeds, not from a supplied version
+
+### Requirement: Claude Code channel units copy the ebuild body
+
+A channel unit for `dev-util/claude-code-bin` SHALL write the new ebuild with the newest local ebuild's body unchanged. `SRC_URI` templates, `IUSE`, `REQUIRED_USE`, dependencies, the drop-in and the prefix wrapper SHALL be unchanged aside from `${PV}` expansion at build time.
+
+#### Scenario: Bump keeps the CDN templates
+
+- **WHEN** apply writes `claude-code-bin-2.1.355.ebuild` from `claude-code-bin-2.1.354.ebuild`
+- **THEN** the two files have identical bodies
+
+### Requirement: Anthropic key package policy entry
+
+The canonical hardcoded policy map SHALL include `sec-keys/openpgp-keys-anthropic-claude-code` with technique `Unsupported` and a reason saying that Anthropic publishes the key at an unversioned URL and that a key change is a manual bump. `update` SHALL soft-skip the package with that reason and leave its ebuild in place.
+
+#### Scenario: update soft-skips
+
+- **WHEN** `update` selects `sec-keys/openpgp-keys-anthropic-claude-code`
+- **THEN** the package is soft-skipped with the unsupported reason
+- **AND** the ebuild filename stays `openpgp-keys-anthropic-claude-code-20260401.ebuild`

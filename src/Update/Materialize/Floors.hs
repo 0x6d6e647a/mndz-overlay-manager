@@ -34,6 +34,7 @@ import Update.Apply.Plan
     PlannedWork (..),
     planResultKey,
   )
+import Update.Channels (ChannelPlan (..))
 import Update.DiskSpace (MaterializeClass (..))
 import Update.Go.Lanes
   ( CargoTagFloorSnapshot (..),
@@ -257,9 +258,11 @@ plannedNewestVersion key planResults =
   where
     newest = \case
       PlannedGitMv remote -> Just (renderPV remote)
-      PlannedDeps {pdPlan = plan} -> case glpUniquePVs plan of
-        [] -> Nothing
-        (p : ps) -> Just (renderPV (foldl' newer p ps))
+      PlannedDeps {pdPlan = plan} -> newestOf (glpUniquePVs plan)
+      PlannedChannels {pchPlan = plan} -> newestOf (cpPlanned plan)
+    newestOf = \case
+      [] -> Nothing
+      (p : ps) -> Just (renderPV (foldl' newer p ps))
     newer a b = case comparePV a b of
       Just LT -> b
       _ -> a

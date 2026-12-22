@@ -94,12 +94,9 @@ smokeDefinitions =
       (PackageKey "dev-util/codex", codexDef),
       (PackageKey "dev-util/codex-acp", smokeDef (exactFirstLine "codex-acp" "@agentclientprotocol/codex-acp {PV}") []),
       (PackageKey "dev-util/codex-as-mcp", smokeDef (helpCheck "/usr/bin/codex-as-mcp") []),
-      ( PackageKey "dev-util/claude-agent-acp",
-        -- dev-util/claude-code requires AVX and AVX2 on amd64.
-        (smokeDef (exactFirstLine "claude-agent-acp" "{PV}") [])
-          { sdPackageUse = ["dev-util/claude-code cpu_flags_x86_avx cpu_flags_x86_avx2"]
-          }
-      ),
+      (PackageKey "dev-util/claude-agent-acp", claudeAgentAcpDef),
+      (PackageKey "dev-util/claude-code-bin", claudeCodeDef),
+      (PackageKey "sec-keys/openpgp-keys-anthropic-claude-code", anthropicKeyDef),
       (PackageKey "dev-util/grok-bot-bin", grokBotDef),
       (PackageKey "dev-util/kiro-cli-bin", kiroCliDef),
       (PackageKey "dev-util/kiro-ide-bin", kiroIdeDef),
@@ -362,6 +359,297 @@ electronFonts command =
     "fonts"
     (step (const (argv command)) (allOf [outputContains "Missing X server", outputLacks "Fontconfig error"]))
     []
+
+-- | The x86-64-v2 flags claude-code-bin's @REQUIRED_USE@ lists on amd64.
+claudeCodeCpuUse :: Text
+claudeCodeCpuUse = "dev-util/claude-code-bin cpu_flags_x86_popcnt cpu_flags_x86_sse3 cpu_flags_x86_ssse3 cpu_flags_x86_sse4_1 cpu_flags_x86_sse4_2"
+
+-- | Version, the two update guards, the binary and its loader, the system
+-- ripgrep, and whether Anthropic's published key still matches the key
+-- package. @verify-sig@ makes every run check the signed checksums of the
+-- exact downloads it installs.
+claudeCodeDef :: SmokeDef
+claudeCodeDef =
+  smokeDef
+    (exactFirstLine "claude" "{PV} (Claude Code)")
+    [ check
+        "doctor"
+        ( step
+            (const (argv ["claude", "doctor"]))
+            (allOf [exitsWith 0, outputContains "Auto-updates: disabled (set by env: DISABLE_UPDATES)", outputContains "No installation issues found."])
+        )
+        [],
+      check
+        "update-guard"
+        (step (const (shell claudeUpdateGuardWorkload)) (allOf [exitsWith 0, outputContains "disabled by your administrator"]))
+        [],
+      check "loads" (step (shell . claudeLoadsWorkload) claudeLoads) [],
+      check "search" (step (const (argv ["claude", "doctor"])) searchesWithSystemRg) [],
+      networked (check "key-current" (step (const (shell claudeKeyCurrentWorkload)) keyMatchesPackage) [])
+    ]
+    `withUse` [claudeCodeCpuUse <> " verify-sig"]
+
+-- | @claude update@ under the guard, then neither of the paths a native
+-- install would write. The exit status is the update's.
+claudeUpdateGuardWorkload :: Text
+claudeUpdateGuardWorkload =
+  T.unlines
+    [ "claude update",
+      "rc=$?",
+      "for p in \"$HOME/.local/bin/claude\" \"$HOME/.local/share/claude\"; do",
+      "  if [ -e \"$p\" ]; then echo \"claude update wrote $p\" >&2; exit 1; fi",
+      "done",
+      "exit \"$rc\""
+    ]
+
+-- | A loader trace of the installed ELF. A native install has no wrapper
+-- directory; a prefix install's command is the wrapper, not the ELF.
+claudeLoadsWorkload :: CheckCtx -> Text
+claudeLoadsWorkload ctx
+  | T.null (ccEprefix ctx) =
+      T.unlines
+        [ "if [ -e \"${EPREFIX}/usr/libexec/claude-code-bin\" ]; then",
+          "  echo \"native install has ${EPREFIX}/usr/libexec/claude-code-bin\" >&2",
+          "  exit 1",
+          "fi",
+          "LD_TRACE_LOADED_OBJECTS=1 \"${EPREFIX}/usr/bin/claude\""
+        ]
+  | otherwise =
+      T.unlines
+        [ "w=\"${EPREFIX}/usr/bin/claude\"",
+          "if [ \"$(head -c 4 \"$w\")\" = \"$(printf '\\177ELF')\" ]; then",
+          "  echo \"$w is an ELF file, not the wrapper\" >&2",
+          "  exit 1",
+          "fi",
+          "LD_TRACE_LOADED_OBJECTS=1 \"${EPREFIX}/usr/libexec/claude-code-bin/claude\""
+        ]
+
+-- | The trace exits 0 without a missing library. In a prefix every path
+-- it loads, the loader included, is under @${EPREFIX}@.
+claudeLoads :: Expect
+claudeLoads ctx o = do
+  allOf [exitsWith 0, outputLacks "not found"] ctx o
+  unless (T.null prefix) $
+    case [w | w <- T.words (oStdout o), "/" `T.isPrefixOf` w, not ((prefix <> "/") `T.isPrefixOf` w)] of
+      outside : _ -> Left ("the binary loads " <> outside <> " from outside the prefix")
+      [] -> Right ()
+  where
+    prefix = ccEprefix ctx
+
+-- | The @Search:@ line of @claude doctor@ names the system @rg@. The status
+-- word on that line varies, so only the path is read.
+searchesWithSystemRg :: Expect
+searchesWithSystemRg ctx o = do
+  exitsWith 0 ctx o
+  case filter ("Search:" `T.isInfixOf`) (T.lines (oStdout o <> "\n" <> oStderr o)) of
+    [] -> Left "claude doctor printed no Search: line"
+    line : _
+      | "bundled" `T.isInfixOf` T.toLower line -> Left ("search uses the bundled ripgrep: " <> T.strip line)
+      | rg `T.isInfixOf` line -> Right ()
+      | otherwise -> Left ("the Search: line does not name " <> rg <> ": " <> T.strip line)
+  where
+    rg = ccEprefix ctx <> "/usr/bin/rg"
+
+anthropicKeyPackage :: Text
+anthropicKeyPackage = "sec-keys/openpgp-keys-anthropic-claude-code"
+
+-- | Download the published key and compare its size and SHA-512 with the
+-- Manifest record of the installed key package's version. Exits 1 on a
+-- mismatch and 2 when the inputs cannot be read.
+claudeKeyCurrentWorkload :: Text
+claudeKeyCurrentWorkload =
+  T.unlines
+    [ "d=\"$HOME/claude-key-current\"",
+      "rm -rf \"$d\"",
+      "mkdir -p \"$d\"",
+      "pkg=" <> anthropicKeyPackage,
+      "url=https://downloads.claude.ai/keys/claude-code.asc",
+      "if ! wget -q -O \"$d/key.asc\" \"$url\"; then",
+      "  echo \"could not download $url\" >&2",
+      "  exit 2",
+      "fi",
+      "cpv=$(portageq best_version \"${EPREFIX}/\" \"$pkg\")",
+      "repo=$(portageq get_repo_path \"${EPREFIX}/\" mndz)",
+      "if [ -z \"$cpv\" ] || [ -z \"$repo\" ]; then",
+      "  echo \"no installed $pkg, or no mndz repository\" >&2",
+      "  exit 2",
+      "fi",
+      "pv=${cpv#\"$pkg\"-}",
+      "pv=${pv%-r[0-9]*}",
+      "dist=anthropic-claude-code-$pv.asc",
+      "record=$(grep \"^DIST $dist \" \"$repo/$pkg/Manifest\")",
+      "size=$(wc -c < \"$d/key.asc\")",
+      "sum=$(sha512sum \"$d/key.asc\" | cut -d ' ' -f 1)",
+      "echo \"installed: $cpv\"",
+      "echo \"manifest: $record\"",
+      "echo \"published: $dist $size SHA512 $sum\"",
+      "case \"$record\" in",
+      "  \"DIST $dist $size \"*\" SHA512 $sum\"*) exit 0 ;;",
+      "esac",
+      "exit 1"
+    ]
+
+-- | A mismatch names the key package to bump.
+keyMatchesPackage :: Expect
+keyMatchesPackage _ o = case oExit o of
+  0 -> Right ()
+  1 ->
+    Left
+      ( "the published key differs from the Manifest record; bump "
+          <> anthropicKeyPackage
+          <> " ("
+          <> T.intercalate "; " (T.lines (T.strip (oStdout o)))
+          <> ")"
+      )
+  code -> Left ("key check exited " <> T.pack (show code) <> ": " <> T.strip (oStderr o))
+
+-- | The installed key file holds exactly Anthropic's one primary key.
+anthropicKeyDef :: SmokeDef
+anthropicKeyDef =
+  ( smokeDef
+      ( check
+          "fingerprint"
+          ( step
+              ( const
+                  ( shell
+                      ( T.unlines
+                          [ "d=\"$HOME/anthropic-key\"",
+                            "rm -rf \"$d\"",
+                            "mkdir -m 700 -p \"$d\"",
+                            "gpg --homedir \"$d\" --batch --with-colons --show-keys \"${EPREFIX}/usr/share/openpgp-keys/anthropic-claude-code.asc\""
+                          ]
+                      )
+                  )
+              )
+              (onePrimaryKey "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE")
+          )
+          []
+      )
+      []
+  )
+    { sdExtraAtoms = ["app-crypt/gnupg"]
+    }
+
+-- | @gpg --with-colons@ lists exactly one primary key, with this
+-- fingerprint. A primary key's fingerprint is the first @fpr@ record after
+-- its @pub@ record.
+onePrimaryKey :: Text -> Expect
+onePrimaryKey want ctx o = do
+  exitsWith 0 ctx o
+  let primaries = go (T.lines (oStdout o))
+  unless (primaries == [want]) $
+    Left ("expected the one primary key " <> want <> ", found: " <> T.intercalate ", " primaries)
+  where
+    go (l : rest)
+      | "pub:" `T.isPrefixOf` l = case dropWhile (not . ("fpr:" `T.isPrefixOf`)) rest of
+          f : rest' -> field9 f : go rest'
+          [] -> ["(no fingerprint)"]
+      | otherwise = go rest
+    go [] = []
+    field9 f = case drop 9 (T.splitOn ":" f) of
+      v : _ -> v
+      [] -> ""
+
+-- | The version, then an ACP session that must start the installed
+-- @claude@, and the same session with that command hidden, which must
+-- start the fallback provider's path instead.
+claudeAgentAcpDef :: SmokeDef
+claudeAgentAcpDef =
+  ( smokeDef
+      (exactFirstLine "claude-agent-acp" "{PV}")
+      [ timeoutAfter 120 $
+          check "acp-session" (step (const (shell claudeAcpSessionWorkload)) (acpExecutes "/usr/bin/claude" [])) [],
+        timeoutAfter 120 $
+          check "acp-fallback" (step (const (shell claudeAcpFallbackWorkload)) (acpExecutes "/opt/bin/claude" ["/usr/bin/claude"])) []
+      ]
+  )
+    { sdExtraAtoms = ["dev-debug/strace"],
+      sdPackageUse = [claudeCodeCpuUse]
+    }
+
+-- | A fresh scratch directory @d@ under the check user's home.
+acpScratch :: Text -> Text
+acpScratch name =
+  T.unlines
+    [ "d=\"$HOME/" <> name <> "\"",
+      "rm -rf \"$d\"",
+      "mkdir -p \"$d\""
+    ]
+
+-- | Send @initialize@ and @session/new@ through a FIFO under
+-- @strace -f -e trace=execve@, wait up to 60 seconds for the reply to
+-- @session/new@, then close the adapter's input and stop it. Prints the
+-- replies, then every traced @execve@. One trace file per thread keeps
+-- each call on one line. The placeholder key never reaches a network.
+acpTracedSession :: Text
+acpTracedSession =
+  T.unlines
+    [ "mkfifo \"$d/in\"",
+      "export ANTHROPIC_API_KEY=smoke-placeholder",
+      "strace -f -ff -qq -e trace=execve -e signal=none -o \"$d/t\" claude-agent-acp < \"$d/in\" > \"$d/out\" 2> \"$d/err\" &",
+      "pid=$!",
+      "exec 3> \"$d/in\"",
+      "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}' >&3",
+      "printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"%s\",\"mcpServers\":[]}}\\n' \"$HOME\" >&3",
+      "i=0",
+      "while [ \"$i\" -lt 60 ] && kill -0 \"$pid\" 2>/dev/null && ! grep -q '\"id\":2,' \"$d/out\"; do",
+      "  sleep 1",
+      "  i=$((i + 1))",
+      "done",
+      "exec 3>&-",
+      "sleep 1",
+      "kill \"$pid\" 2>/dev/null",
+      "wait \"$pid\"",
+      "rc=$?",
+      "cat \"$d/out\"",
+      "grep -h '^execve(' \"$d\"/t.* || true",
+      "cat \"$d/err\" >&2",
+      "echo \"claude-agent-acp exited $rc after ${i}s\" >&2",
+      "exit \"$rc\""
+    ]
+
+claudeAcpSessionWorkload :: Text
+claudeAcpSessionWorkload = acpScratch "claude-acp-session" <> acpTracedSession
+
+-- | The traced session inside a user and mount namespace the check user
+-- creates: a tmpfs on @${EPREFIX}/opt@ holds the installed @claude@ at
+-- @${EPREFIX}/opt/bin/claude@, and an empty file without execute
+-- permission hides @${EPREFIX}/usr/bin/claude@.
+claudeAcpFallbackWorkload :: Text
+claudeAcpFallbackWorkload =
+  acpScratch "claude-acp-fallback"
+    <> T.unlines
+      [ ": > \"$d/hidden\"",
+        "chmod 644 \"$d/hidden\"",
+        "cat > \"$d/inner\" <<'INNER'",
+        "if [ ! -d \"${EPREFIX}/opt\" ]; then echo \"no ${EPREFIX}/opt to mount over\" >&2; exit 1; fi",
+        "mount -t tmpfs tmpfs \"${EPREFIX}/opt\" || exit 1",
+        "mkdir -p \"${EPREFIX}/opt/bin\" || exit 1",
+        ": > \"${EPREFIX}/opt/bin/claude\" || exit 1",
+        "mount --bind \"${EPREFIX}/usr/bin/claude\" \"${EPREFIX}/opt/bin/claude\" || exit 1",
+        "mount --bind \"$d/hidden\" \"${EPREFIX}/usr/bin/claude\" || exit 1"
+      ]
+    <> acpTracedSession
+    <> T.unlines
+      [ "INNER",
+        "export d",
+        "unshare --user --map-root-user --mount sh \"$d/inner\""
+      ]
+
+-- | Both replies arrived, the trace executed @${EPREFIX}@ plus @want@, and
+-- it never tried any @${EPREFIX}@ plus @avoid@ path.
+acpExecutes :: Text -> [Text] -> Expect
+acpExecutes want avoid ctx o = do
+  outputContains "\"id\":1,\"result\"" ctx o
+  outputContains "\"id\":2,\"result\"" ctx o
+  unless (any (\l -> call want `T.isPrefixOf` l && " = 0" `T.isSuffixOf` l) traced) $
+    Left ("the trace does not execute " <> ccEprefix ctx <> want)
+  case [p | p <- avoid, any (call p `T.isPrefixOf`) traced] of
+    p : _ -> Left ("the trace executes " <> ccEprefix ctx <> p)
+    [] -> Right ()
+  where
+    traced = filter ("execve(" `T.isPrefixOf`) (map T.strip (T.lines (oStdout o)))
+    call p = "execve(\"" <> ccEprefix ctx <> p <> "\""
 
 -- | Gentoo's pulseaudio stack with the flags its @alsa-plugin@ path needs.
 pulseaudioUse :: [Text]

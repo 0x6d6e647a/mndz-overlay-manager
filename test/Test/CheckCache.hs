@@ -4,15 +4,17 @@
 -- disable, and atomic replace.
 module Test.CheckCache (tests) where
 
+import CLI.Progress (noopMultiHandle)
 import Config.Types (CheckCacheTtl (..))
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryReadMVar)
 import Data.ByteString qualified as BS
-import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (isJust, isNothing)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, addUTCTime, getCurrentTime)
+import Overlay.Types (Ebuild (..))
 import Overlay.Version (parseEbuildVersion)
 import System.Directory
   ( createDirectoryIfMissing,
@@ -26,6 +28,7 @@ import Test.Assert (assertEq, assertTrue)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.Cargo.Msrv (cargoFloorPolicyKey)
+import Update.Check (ChannelCheck (..), PackageEntry (..), checkChannels)
 import Update.CheckCache
   ( CacheFingerprint (..),
     CacheStats (..),
@@ -33,14 +36,18 @@ import Update.CheckCache
     cacheStats,
     cachedCargoPlanUsable,
     checkCacheFileName,
+    computeChannelsFingerprint,
+    computeChannelsFingerprintFromDir,
     computeFingerprintFromDir,
     defaultCheckCacheDirFromEnv,
     flushCheckCache,
     friendlyOverlayName,
+    lookupChannelTargets,
     lookupDeps,
     lookupLatest,
     openCheckCacheAt,
     overlayPathHash12,
+    storeChannelTargets,
     storeDeps,
     storeLatest,
     updateSourceId,
@@ -64,6 +71,7 @@ import Update.Types
   ( CargoSource (..),
     EcosystemSpec (..),
     PackageKey (..),
+    ReleaseChannel (..),
     UpdateSource (..),
   )
 
@@ -92,7 +100,10 @@ tests =
       testCase "Non-Cargo plan remains usable without snapshots" testNonCargoPlanUsableWithoutSnapshots,
       testCase "Cargo v2 snapshot round-trip and usability" testCargoV2SnapshotRoundTrip,
       testCase "Cargo v1 policy version misses" testCargoV1PolicyMisses,
-      testCase "Cargo prefix/subdir/policy-version invalidation" testCargoPolicyKeyInvalidation
+      testCase "Cargo prefix/subdir/policy-version invalidation" testCargoPolicyKeyInvalidation,
+      testCase "Channel entry is reused within the TTL" testChannelsReusedWithinTtl,
+      testCase "Changed channel URL is a miss" testChannelsUrlChangeMisses,
+      testCase "Channel fetch failure stores nothing" testChannelsFetchFailureStoresNothing
     ]
 
 -- | A shared holder keeps an exclusive taker waiting until release; other
@@ -550,3 +561,111 @@ testCargoPolicyKeyInvalidation = do
     "lock subdir change misses"
     False
     (cachedCargoPlanUsable (Cargo (Just "lock") (Just "cli") CargoGitTag) src plan)
+
+------------------------------------------------------------------------
+-- Release channels
+------------------------------------------------------------------------
+
+claudeChannels :: T.Text -> [ReleaseChannel]
+claudeChannels stableUrl =
+  [ ReleaseChannel "latest" (Http "https://downloads.claude.ai/claude-code-releases/latest" Nothing),
+    ReleaseChannel "stable" (Http stableUrl Nothing)
+  ]
+
+stableFeed :: T.Text
+stableFeed = "https://downloads.claude.ai/claude-code-releases/stable"
+
+-- | A claude-code-bin package with one ebuild; returns its ebuild record.
+setupClaude :: FilePath -> IO [Ebuild]
+setupClaude overlay = do
+  let pkgDir = overlay </> "dev-util" </> "claude-code-bin"
+      file = pkgDir </> "claude-code-bin-2.1.354.ebuild"
+  createDirectoryIfMissing True pkgDir
+  TIO.writeFile file "EAPI=8\n"
+  pure [Ebuild "dev-util" "claude-code-bin" "2.1.354" file]
+
+claudeEntry :: [Ebuild] -> PackageEntry
+claudeEntry locals =
+  PackageEntry
+    { peKey = PackageKey "dev-util/claude-code-bin",
+      pePN = "claude-code-bin",
+      peLocal = parseEbuildVersion "2.1.354",
+      pePath = case locals of
+        e : _ -> ebuildPath e
+        [] -> ""
+    }
+
+testChannelsReusedWithinTtl :: IO ()
+testChannelsReusedWithinTtl =
+  withSystemTempDirectory "om-cc-chan" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        cacheDir = tmp </> "check-cache"
+        chans = claudeChannels stableFeed
+    locals <- setupClaude overlay
+    now <- getCurrentTime
+    clock <- newIORef now
+    calls <- newIORef (0 :: Int)
+    let fetch (Http url _) = do
+          modifyIORef' calls (+ 1)
+          pure . Right . parseEbuildVersion $
+            if url == stableFeed then "2.1.352" else "2.1.355"
+        fetch other = pure (Left ("unexpected " <> T.pack (show other)))
+    (h, _) <- openAt (readIORef clock) cacheDir (CacheTtl (5 * 60)) False overlay
+    first <- checkChannels withNewTreeLock fetch Nothing h (claudeEntry locals) locals chans
+    assertTrue "first check fetched both feeds" . (== 2) =<< readIORef calls
+    flushCheckCache h
+    writeIORef clock (addUTCTime 60 now)
+    (h2, _) <- openAt (readIORef clock) cacheDir (CacheTtl (5 * 60)) False overlay
+    let noFetch _ = fail "a channel feed was fetched within the TTL"
+    second <- checkChannels withNewTreeLock noFetch Nothing h2 (claudeEntry locals) locals chans
+    assertEq "same targets" (chkTargets <$> first) (chkTargets <$> second)
+    fp <- withNewTreeLock $ \tree -> computeChannelsFingerprint tree chans locals
+    stored <- lookupChannelTargets h2 (PackageKey "dev-util/claude-code-bin") fp
+    assertEq
+      "one PV per channel"
+      (Just [("latest", parseEbuildVersion "2.1.355"), ("stable", parseEbuildVersion "2.1.352")])
+      stored
+    stats <- cacheStats h2
+    assertEq "hit" 1 (csHits stats)
+
+testChannelsUrlChangeMisses :: IO ()
+testChannelsUrlChangeMisses =
+  withSystemTempDirectory "om-cc-chan-url" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        cacheDir = tmp </> "check-cache"
+        key = PackageKey "dev-util/claude-code-bin"
+        pkgDir = overlay </> "dev-util" </> "claude-code-bin"
+    _ <- setupClaude overlay
+    now <- getCurrentTime
+    (h, _) <- openAt (pure now) cacheDir (CacheTtl (5 * 60)) False overlay
+    fpOld <- withNewTreeLock $ \tree -> computeChannelsFingerprintFromDir tree (claudeChannels "https://example.invalid/stable") pkgDir "claude-code-bin"
+    storeChannelTargets h key fpOld [("latest", parseEbuildVersion "2.1.355"), ("stable", parseEbuildVersion "2.1.352")]
+    flushCheckCache h
+    (h2, _) <- openAt (pure now) cacheDir (CacheTtl (5 * 60)) False overlay
+    fpNew <- withNewTreeLock $ \tree -> computeChannelsFingerprintFromDir tree (claudeChannels stableFeed) pkgDir "claude-code-bin"
+    assertTrue "source id changed" (cfSourceId fpOld /= cfSourceId fpNew)
+    assertEq "miss" Nothing =<< lookupChannelTargets h2 key fpNew
+    reordered <- withNewTreeLock $ \tree -> computeChannelsFingerprintFromDir tree (reverse (claudeChannels stableFeed)) pkgDir "claude-code-bin"
+    assertTrue "order is part of the source id" (cfSourceId reordered /= cfSourceId fpNew)
+    assertEq "a latest entry never serves a channel lookup" Nothing =<< lookupLatest h2 key fpOld
+
+testChannelsFetchFailureStoresNothing :: IO ()
+testChannelsFetchFailureStoresNothing =
+  withSystemTempDirectory "om-cc-chan-fail" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        cacheDir = tmp </> "check-cache"
+        chans = claudeChannels stableFeed
+    locals <- setupClaude overlay
+    now <- getCurrentTime
+    (h, _) <- openAt (pure now) cacheDir (CacheTtl (5 * 60)) False overlay
+    let fetch (Http url _)
+          | url == stableFeed = pure (Left ("HTTP 503 from " <> url))
+        fetch _ = pure (Right (parseEbuildVersion "2.1.355"))
+    result <- checkChannels withNewTreeLock fetch Nothing h (claudeEntry locals) locals chans
+    case result of
+      Left err -> assertTrue "names the channel" ("stable channel" `T.isInfixOf` err)
+      Right _ -> fail "expected a fetch failure"
+    flushCheckCache h
+    (h2, _) <- openAt (pure now) cacheDir (CacheTtl (5 * 60)) False overlay
+    fp <- withNewTreeLock $ \tree -> computeChannelsFingerprint tree chans locals
+    assertEq "nothing stored" Nothing =<< lookupChannelTargets h2 (PackageKey "dev-util/claude-code-bin") fp

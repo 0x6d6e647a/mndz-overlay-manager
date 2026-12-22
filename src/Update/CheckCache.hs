@@ -17,9 +17,12 @@ module Update.CheckCache
 
     -- * Source id + fingerprint
     updateSourceId,
+    channelsSourceId,
     CacheFingerprint (..),
     computeFingerprint,
     computeFingerprintFromDir,
+    computeChannelsFingerprint,
+    computeChannelsFingerprintFromDir,
 
     -- * Document / entries
     CachePayload (..),
@@ -33,10 +36,12 @@ module Update.CheckCache
     openCheckCache,
     openCheckCacheAt,
     lookupLatest,
+    lookupChannelTargets,
     lookupDeps,
     withCheckCacheTreeCommit,
     cachedCargoPlanUsable,
     storeLatest,
+    storeChannelTargets,
     storeDeps,
     recordHit,
     recordFetch,
@@ -113,6 +118,7 @@ import Update.Runtime.Ceilings (KeywordTier (..))
 import Update.Types
   ( EcosystemSpec (..),
     PackageKey (..),
+    ReleaseChannel (..),
     UpdateSource (..),
     packageKeyText,
   )
@@ -191,6 +197,15 @@ updateSourceId = \case
   HttpJson urls field ->
     "httpjson:" <> field <> ":" <> T.intercalate "," urls
 
+-- | Stable identifier of a package's release channels: every channel's
+-- label and source, in policy order.
+channelsSourceId :: [ReleaseChannel] -> Text
+channelsSourceId chans =
+  "channels:"
+    <> T.intercalate
+      ";"
+      [rcLabel c <> "=" <> updateSourceId (rcSource c) | c <- chans]
+
 data CacheFingerprint = CacheFingerprint
   { cfLocalPvs :: [Text],
     cfSourceId :: Text,
@@ -215,7 +230,14 @@ instance FromJSON CacheFingerprint where
 
 -- | Fingerprint from discovered ebuild records for a package.
 computeFingerprint :: InTree -> UpdateSource -> [Ebuild] -> IO CacheFingerprint
-computeFingerprint tree src ebuilds = do
+computeFingerprint tree src = fingerprintWithId tree (updateSourceId src)
+
+-- | 'computeFingerprint' for a package whose policy names release channels.
+computeChannelsFingerprint :: InTree -> [ReleaseChannel] -> [Ebuild] -> IO CacheFingerprint
+computeChannelsFingerprint tree chans = fingerprintWithId tree (channelsSourceId chans)
+
+fingerprintWithId :: InTree -> Text -> [Ebuild] -> IO CacheFingerprint
+fingerprintWithId tree sourceId ebuilds = do
   let nonLive =
         [ e
         | e <- ebuilds,
@@ -241,7 +263,7 @@ computeFingerprint tree src ebuilds = do
   pure
     CacheFingerprint
       { cfLocalPvs = pvs,
-        cfSourceId = updateSourceId src,
+        cfSourceId = sourceId,
         cfContentHash = hashPackageContents ebuildBodies manBody
       }
 
@@ -252,7 +274,19 @@ computeFingerprintFromDir ::
   FilePath ->
   Text ->
   IO CacheFingerprint
-computeFingerprintFromDir tree src pkgDir pn = do
+computeFingerprintFromDir tree src = fingerprintFromDirWithId tree (updateSourceId src)
+
+-- | 'computeFingerprintFromDir' for a package whose policy names release channels.
+computeChannelsFingerprintFromDir ::
+  InTree ->
+  [ReleaseChannel] ->
+  FilePath ->
+  Text ->
+  IO CacheFingerprint
+computeChannelsFingerprintFromDir tree chans = fingerprintFromDirWithId tree (channelsSourceId chans)
+
+fingerprintFromDirWithId :: InTree -> Text -> FilePath -> Text -> IO CacheFingerprint
+fingerprintFromDirWithId tree sourceId pkgDir pn = do
   names <- listEbuildNames tree pkgDir
   let ebuildNames =
         sort
@@ -278,7 +312,7 @@ computeFingerprintFromDir tree src pkgDir pn = do
   pure
     CacheFingerprint
       { cfLocalPvs = pvs,
-        cfSourceId = updateSourceId src,
+        cfSourceId = sourceId,
         cfContentHash = hashPackageContents ebuildBodies manBody
       }
 
@@ -303,6 +337,8 @@ hashPackageContents ebuildBodies mMan =
 
 data CachePayload
   = LatestPayload {cpRemotePv :: Text}
+  | -- | Remote PV per release channel label, in policy order.
+    ChannelsPayload {cpChannelPvs :: [(Text, Text)]}
   | DepsPayload {cpPlan :: RuntimeLanePlan}
   deriving (Eq, Show)
 
@@ -337,6 +373,16 @@ instance ToJSON CacheEntry where
             "remote_pv" .= remote
           ]
             <> overlayProviderFields e
+      ChannelsPayload pvs ->
+        object
+          [ "checked_at" .= iso8601Show (ceCheckedAt e),
+            "fingerprint" .= ceFingerprint e,
+            "kind" .= ("channels" :: Text),
+            "channels"
+              .= [ object ["label" .= lab, "remote_pv" .= pv]
+                 | (lab, pv) <- pvs
+                 ]
+          ]
       DepsPayload plan ->
         object $
           [ "checked_at" .= iso8601Show (ceCheckedAt e),
@@ -366,6 +412,9 @@ instance FromJSON CacheEntry where
     kind <- o .: "kind" :: Parser Text
     payload <- case kind of
       "latest" -> LatestPayload <$> o .: "remote_pv"
+      "channels" -> do
+        vals <- o .: "channels"
+        ChannelsPayload <$> mapM channelPvFromJSON vals
       "deps" -> do
         planVal <- o .: "plan"
         case parseEither planFromJSON planVal of
@@ -380,6 +429,9 @@ instance FromJSON CacheEntry where
           ceTreeCommit = mTree,
           cePayload = payload
         }
+
+channelPvFromJSON :: Value -> Parser (Text, Text)
+channelPvFromJSON = withObject "channel" $ \o -> (,) <$> o .: "label" <*> o .: "remote_pv"
 
 instance ToJSON CheckCacheDoc where
   toJSON doc =
@@ -771,6 +823,25 @@ lookupLatest h key fp = do
               Just (parseEbuildVersion remote)
         _ -> Nothing
 
+-- | Remote PV per release channel, in policy order, from a valid entry.
+lookupChannelTargets ::
+  CheckCacheHandle ->
+  PackageKey ->
+  CacheFingerprint ->
+  IO (Maybe [(Text, EbuildVersion)])
+lookupChannelTargets h key fp = do
+  if not (cchEnabled h) || cchRefresh h
+    then pure Nothing
+    else do
+      now <- cchClock h
+      st <- readMVar (cchState h)
+      pure $ case Map.lookup (packageKeyText key) (hsPackages st) of
+        Just e
+          | entryValid (cchTtl h) False now fp e,
+            ChannelsPayload pvs <- cePayload e ->
+              Just [(lab, parseEbuildVersion pv) | (lab, pv) <- pvs]
+        _ -> Nothing
+
 -- | Whether a cached deps plan is usable for this ecosystem. Pre-change Cargo
 -- entries without snapshots, or plans produced under a different probe policy,
 -- are misses.
@@ -848,6 +919,17 @@ storeLatest ::
   IO ()
 storeLatest h key fp remote =
   storeEntry h key fp Nothing Nothing (LatestPayload (renderPV remote))
+
+-- | Store every channel's remote PV. Call only when every channel fetch
+-- succeeded.
+storeChannelTargets ::
+  CheckCacheHandle ->
+  PackageKey ->
+  CacheFingerprint ->
+  [(Text, EbuildVersion)] ->
+  IO ()
+storeChannelTargets h key fp pvs =
+  storeEntry h key fp Nothing Nothing (ChannelsPayload [(lab, renderPV pv) | (lab, pv) <- pvs])
 
 storeDeps ::
   CheckCacheHandle ->

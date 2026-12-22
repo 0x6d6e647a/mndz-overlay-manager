@@ -16,6 +16,7 @@ module Update.Types
     CargoSource (..),
     UpdateTechnique (..),
     PackagePolicy (..),
+    ReleaseChannel (..),
     SuccessLine (..),
     ApplyOutcome (..),
     outcomeIsHardFail,
@@ -126,13 +127,18 @@ data UpdateStatus
     Ahead EbuildVersion EbuildVersion
   | Unconfigured
   | FetchError Text
+  | -- | 'Unsupported' technique: not fetched, nothing printed. Carries the
+    -- policy reason.
+    SkippedUnsupported Text
   deriving (Eq, Show)
 
 data UpdateReport = UpdateReport
   { reportKey :: PackageKey,
     reportStatus :: UpdateStatus,
-    -- | Stderr when stdout lines are still emitted (keep-set failure).
-    reportWarning :: Maybe Text
+    -- | Stderr warnings logged alongside the status, one per line: a
+    -- keep-set failure while stdout lines are still emitted, or a release
+    -- channel that is ahead of upstream.
+    reportWarnings :: [Text]
   }
   deriving (Eq, Show)
 
@@ -224,13 +230,25 @@ ecosystemIsPdm :: EcosystemSpec -> Bool
 ecosystemIsPdm Pdm {} = True
 ecosystemIsPdm _ = False
 
+-- | One upstream release channel of a 'GitMvAndManifest' package.
+data ReleaseChannel = ReleaseChannel
+  { -- | Operator-facing name, e.g. @latest@.
+    rcLabel :: Text,
+    rcSource :: UpdateSource
+  }
+  deriving (Eq, Show)
+
 -- | Hardcoded per-package source and apply technique.
 data PackagePolicy = PackagePolicy
-  { policySource :: UpdateSource,
+  { -- | For a channel package, the default (first) channel's source.
+    policySource :: UpdateSource,
     policyTechnique :: UpdateTechnique,
     -- | Runtime-lane arches that may participate. Empty means every arch
     -- discovered on the runtime package (current default).
-    policyLaneArches :: [Text]
+    policyLaneArches :: [Text],
+    -- | Ordered release channels, default first. Empty means one feed
+    -- ('policySource').
+    policyChannels :: [ReleaseChannel]
   }
   deriving (Eq, Show)
 

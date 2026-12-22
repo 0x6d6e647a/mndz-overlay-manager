@@ -58,11 +58,11 @@ tests =
             let names = map ckName (NE.toList (sdChecks d)),
             length names /= length (Map.keys (Map.fromList [(n, ()) | n <- names]))
           ],
-      testCase "only cargo-outdated declares network" $
+      testCase "only cargo-outdated's outdated and claude-code-bin's key-current declare network" $
         assertEq
           "networked"
-          [PackageKey "dev-util/cargo-outdated"]
-          [k | (k, d) <- Map.toList smokeDefinitions, any ckNetwork (sdChecks d)],
+          [(PackageKey "dev-util/cargo-outdated", "outdated"), (PackageKey "dev-util/claude-code-bin", "key-current")]
+          [(k, ckName c) | (k, d) <- Map.toList smokeDefinitions, c <- NE.toList (sdChecks d), ckNetwork c],
       testCase "every prefix-unsupported declaration has a reason" $ do
         assertEq "no invalid definitions" [] definitionErrors
         assertEq
@@ -98,7 +98,20 @@ tests =
       testCase "witen-warden: validate may fail overall but parts must be ok" testWarden,
       testCase "opencode: offline file search" testOpencode,
       testCase "sccache: version, help, and a cache check with C and Rust hits" testSccache,
-      testCase "sccache: a missed second compile fails the cache check" testSccacheMiss
+      testCase "sccache: a missed second compile fails the cache check" testSccacheMiss,
+      testCase "claude-code-bin: every check passes, natively and in a prefix" testClaudeCode,
+      testCase "claude-code-bin: the doctor phrases are required" testClaudeCodeDoctor,
+      testCase "claude-code-bin: a bundled Search: line fails" testClaudeCodeBundledSearch,
+      testCase "claude-code-bin: loads fails on a host loader or a native wrapper directory" testClaudeCodeLoads,
+      testCase "claude-code-bin: a key mismatch names the key package" testClaudeCodeKeyMismatch,
+      testCase "anthropic key: a second primary key or another fingerprint fails" testAnthropicKey,
+      testCase "claude-agent-acp: both sessions pass with the expected execve" testClaudeAgentAcp,
+      testCase "claude-agent-acp: results without the expected execve fail" testClaudeAgentAcpNoExec,
+      testCase "claude-agent-acp: acp-fallback fails when the trace executes usr/bin/claude" testClaudeAgentAcpFallback,
+      testCase "claude-code-bin: key-current compares the download with the Manifest record" testClaudeKeyCurrentReal,
+      testCase "claude-code-bin: update-guard finds a home install" testClaudeUpdateGuardReal,
+      testCase "claude-code-bin: loads checks the wrapper, then traces the ELF in a prefix" testClaudeLoadsReal,
+      testCase "claude-agent-acp: sessions drive the adapter and print the trace" testClaudeAcpReal
     ]
 
 def :: Text -> SmokeDef
@@ -763,7 +776,11 @@ testUseAndGroups = do
     assertTrue (T.unpack k <> " GTK stack") (all (`elem` uses k) gtkStack)
   assertTrue "grok-bot xmlto" ("app-text/xmlto text" `elem` uses "dev-util/grok-bot-bin")
   assertEq "autolith" ["dev-lisp/sbcl source"] (uses "dev-util/autolith")
-  assertTrue "claude-code CPU flags" (any ("cpu_flags_x86_avx2" `T.isInfixOf`) (uses "dev-util/claude-agent-acp"))
+  let claudeCpu = "dev-util/claude-code-bin cpu_flags_x86_popcnt cpu_flags_x86_sse3 cpu_flags_x86_ssse3 cpu_flags_x86_sse4_1 cpu_flags_x86_sse4_2"
+  assertEq "claude-agent-acp: claude-code-bin's x86-64-v2 flags" [claudeCpu] (uses "dev-util/claude-agent-acp")
+  assertEq "claude-code-bin: x86-64-v2 flags and verify-sig" [claudeCpu <> " verify-sig"] (uses "dev-util/claude-code-bin")
+  assertEq "claude-agent-acp traces with strace" ["dev-debug/strace"] (sdExtraAtoms (def "dev-util/claude-agent-acp"))
+  assertEq "the key check uses gnupg" ["app-crypt/gnupg"] (sdExtraAtoms (def "sec-keys/openpgp-keys-anthropic-claude-code"))
   assertEq "warden group" ["witen-warden"] (sdCheckGroups (def "net-analyzer/witen-warden-bin"))
   assertEq
     "no other package joins a group"
@@ -875,3 +892,323 @@ unresolvedPaths script =
   ]
   where
     systemRoots = ["/usr/", "/opt/", "/etc/", "/lib", "/bin/", "/sbin/", "/var/lib/"]
+
+------------------------------------------------------------------------
+-- Claude Code
+------------------------------------------------------------------------
+
+claudeKey :: Text
+claudeKey = "dev-util/claude-code-bin"
+
+claudeDoctorOut :: Text -> Text
+claudeDoctorOut eprefix =
+  T.unlines
+    [ "Diagnostics",
+      " \x2514 Currently running: native (2.1.355)",
+      " \x2514 Search: OK (" <> eprefix <> "/usr/bin/rg)",
+      " \x2514 Auto-updates: disabled (set by env: DISABLE_UPDATES)",
+      "",
+      "No installation issues found."
+    ]
+
+-- | A loader trace whose every path is under @root@.
+claudeLoaderTrace :: Text -> Text
+claudeLoaderTrace root =
+  T.unlines
+    [ "\tlinux-vdso.so.1 (0x00007ffc)",
+      "\tlibc.so.6 => " <> root <> "/lib64/libc.so.6 (0x00007f00)",
+      "\t" <> root <> "/lib64/ld-linux-x86-64.so.2 (0x00007f01)"
+    ]
+
+-- | Expected outcomes for every claude-code-bin command in this run.
+claudeRespond :: CheckCtx -> Command -> Outcome
+claudeRespond ctx cmd = case cmdArgv cmd of
+  ["claude", "--version"] -> ok (ccPv ctx <> " (Claude Code)")
+  ["claude", "doctor"] -> ok (claudeDoctorOut (ccEprefix ctx))
+  args
+    | has "claude update" -> ok "Updates are disabled by your administrator"
+    | has "LD_TRACE_LOADED_OBJECTS" -> ok (claudeLoaderTrace (ccEprefix ctx))
+    | has "portageq" -> ok "installed: sec-keys/openpgp-keys-anthropic-claude-code-20260401"
+    | otherwise -> Outcome 127 "" ("unexpected " <> T.unwords args)
+    where
+      has needle = any (needle `T.isInfixOf`) args
+
+claudeCtxs :: [CheckCtx]
+claudeCtxs = [ctxFor claudeKey "2.1.355", prefixCtxFor claudeKey "2.1.355"]
+
+testClaudeCode :: IO ()
+testClaudeCode =
+  forM_ claudeCtxs $ \ctx -> do
+    (rs, cmds, net) <- runDefIn ctx (claudeRespond ctx)
+    assertEq "passes" [] (failedCheckNames rs)
+    assertEq "checks" ["version", "doctor", "update-guard", "loads", "search", "key-current"] (map crName rs)
+    assertEq "network only around key-current" ["exec", "exec", "exec", "exec", "exec", "attach", "exec", "detach"] net
+    let scripts = concatMap snd cmds
+        wants = if T.null (ccEprefix ctx) then "/usr/libexec/claude-code-bin\"" else "/usr/libexec/claude-code-bin/claude\""
+    assertTrue "loads names the installed ELF" (any (wants `T.isInfixOf`) scripts)
+    assertTrue "key-current reads the installed key package's Manifest" (any ("portageq best_version" `T.isInfixOf`) scripts)
+
+testClaudeCodeDoctor :: IO ()
+testClaudeCodeDoctor =
+  forM_ ["Auto-updates: disabled (set by env: DISABLE_UPDATES)", "No installation issues found."] $ \phrase -> do
+    let ctx = prefixCtxFor claudeKey "2.1.355"
+        respond cmd
+          | cmdArgv cmd == ["claude", "doctor"] = ok (T.replace phrase "" (claudeDoctorOut (ccEprefix ctx)))
+          | otherwise = claudeRespond ctx cmd
+    (rs, _, _) <- runDefIn ctx respond
+    assertEq ("without " <> T.unpack phrase) ["doctor"] (failedCheckNames rs)
+
+testClaudeCodeBundledSearch :: IO ()
+testClaudeCodeBundledSearch = do
+  let ctx = ctxFor claudeKey "2.1.355"
+      respond line cmd
+        | cmdArgv cmd == ["claude", "doctor"] = ok (T.replace " \x2514 Search: OK (/usr/bin/rg)" line (claudeDoctorOut ""))
+        | otherwise = claudeRespond ctx cmd
+  (rs, _, _) <- runDefIn ctx (respond " \x2514 Search: OK (bundled)")
+  assertEq "bundled fails" ["search"] (failedCheckNames rs)
+  (rs', _, _) <- runDefIn ctx (respond " \x2514 Search: OK (/usr/local/bin/rg)")
+  assertEq "another rg fails" ["search"] (failedCheckNames rs')
+  let pctx = prefixCtxFor claudeKey "2.1.355"
+      prespond cmd
+        | cmdArgv cmd == ["claude", "doctor"] = ok (claudeDoctorOut "")
+        | otherwise = claudeRespond pctx cmd
+  (rs'', _, _) <- runDefIn pctx prespond
+  assertEq "the host's rg fails in a prefix" ["search"] (failedCheckNames rs'')
+
+testClaudeCodeLoads :: IO ()
+testClaudeCodeLoads = do
+  let pctx = prefixCtxFor claudeKey "2.1.355"
+      hostLoader cmd
+        | "LD_TRACE_LOADED_OBJECTS" `T.isInfixOf` T.unwords (cmdArgv cmd) = ok (claudeLoaderTrace "")
+        | otherwise = claudeRespond pctx cmd
+  (rs, _, _) <- runDefIn pctx hostLoader
+  assertEq "host loader in a prefix fails" ["loads"] (failedCheckNames rs)
+  let nctx = ctxFor claudeKey "2.1.355"
+      wrapperDir cmd
+        | "LD_TRACE_LOADED_OBJECTS" `T.isInfixOf` T.unwords (cmdArgv cmd) =
+            Outcome 1 "" "native install has /usr/libexec/claude-code-bin"
+        | otherwise = claudeRespond nctx cmd
+  (rs', _, _) <- runDefIn nctx wrapperDir
+  assertEq "native wrapper directory fails" ["loads"] (failedCheckNames rs')
+  let missing cmd
+        | "LD_TRACE_LOADED_OBJECTS" `T.isInfixOf` T.unwords (cmdArgv cmd) = ok "\tlibfoo.so.1 => not found"
+        | otherwise = claudeRespond nctx cmd
+  (rs'', _, _) <- runDefIn nctx missing
+  assertEq "missing library fails" ["loads"] (failedCheckNames rs'')
+
+testClaudeCodeKeyMismatch :: IO ()
+testClaudeCodeKeyMismatch = do
+  let ctx = ctxFor claudeKey "2.1.355"
+      respond cmd
+        | "portageq" `T.isInfixOf` T.unwords (cmdArgv cmd) = Outcome 1 "installed: x\nmanifest: DIST a 1\npublished: a 2" ""
+        | otherwise = claudeRespond ctx cmd
+  (rs, _, _) <- runDefIn ctx respond
+  assertEq "only key-current fails" ["key-current"] (failedCheckNames rs)
+  case [f | r <- rs, crName r == "key-current", Just f <- [crFailure r]] of
+    f : _ -> assertTrue ("names the key package: " <> T.unpack f) ("sec-keys/openpgp-keys-anthropic-claude-code" `T.isInfixOf` f)
+    [] -> assertTrue "key-current failed" False
+
+testAnthropicKey :: IO ()
+testAnthropicKey = do
+  let k = "sec-keys/openpgp-keys-anthropic-claude-code"
+      fpr = "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
+      primary f = ["pub:-:4096:1:BAA929FF1A7ECACE:1774828800:::-:::scESC::::::23::0:", "fpr:::::::::" <> f <> ":"]
+      sub = ["sub:-:4096:1:0123456789ABCDEF:1774828800::::::e::::::23:", "fpr:::::::::0000000000000000000000000123456789ABCDEF:"]
+      run ls = do
+        (rs, cmds, net) <- runDef k "20260401" (\_ -> ok (T.unlines ls))
+        pure (failedCheckNames rs, concatMap snd cmds, net)
+  (good, cmds, net) <- run (primary fpr)
+  assertEq "one primary key passes" [] good
+  assertTrue "reads the installed key" (any ("${EPREFIX}/usr/share/openpgp-keys/anthropic-claude-code.asc" `T.isInfixOf`) cmds)
+  assertTrue "offline" ("attach" `notElem` net)
+  (withSub, _, _) <- run (primary fpr <> sub)
+  assertEq "a subkey is not a primary key" [] withSub
+  (second, _, _) <- run (primary fpr <> primary "0000000000000000000000000000000000000001")
+  assertEq "a second primary key fails" ["fingerprint"] second
+  (other, _, _) <- run (primary "0000000000000000000000000000000000000001")
+  assertEq "another fingerprint fails" ["fingerprint"] other
+
+-- | ACP replies, then the traced execve lines.
+acpOut :: [Text] -> Text
+acpOut execs =
+  T.unlines $
+    [ "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}",
+      "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s\"}}"
+    ]
+      <> execs
+
+execOk :: Text -> Text
+execOk p = "execve(\"" <> p <> "\", [\"" <> p <> "\"], 0x7ffd /* 30 vars */) = 0"
+
+acpKey :: Text
+acpKey = "dev-util/claude-agent-acp"
+
+acpRespond :: CheckCtx -> [Text] -> [Text] -> Command -> Outcome
+acpRespond ctx session fallback cmd
+  | has "unshare --user --map-root-user --mount" = ok (acpOut fallback)
+  | has "claude-agent-acp <" = ok (acpOut session)
+  | otherwise = ok (ccPv ctx)
+  where
+    has needle = any (needle `T.isInfixOf`) (cmdArgv cmd)
+
+testClaudeAgentAcp :: IO ()
+testClaudeAgentAcp =
+  forM_ [ctxFor acpKey "0.119.0", prefixCtxFor acpKey "0.119.0"] $ \ctx -> do
+    let e = ccEprefix ctx
+    (rs, cmds, net) <-
+      runDefIn ctx (acpRespond ctx [execOk "/usr/bin/node", execOk (e <> "/usr/bin/claude")] [execOk (e <> "/opt/bin/claude")])
+    assertEq "passes" [] (failedCheckNames rs)
+    assertEq "checks" ["version", "acp-session", "acp-fallback"] (map crName rs)
+    assertTrue "offline" ("attach" `notElem` net)
+    let scripts = concatMap snd cmds
+    assertTrue "traces execve" (any ("strace -f -ff -qq -e trace=execve" `T.isInfixOf`) scripts)
+    assertTrue "hides the command with a bind mount" (any ("mount --bind \"$d/hidden\" \"${EPREFIX}/usr/bin/claude\"" `T.isInfixOf`) scripts)
+    assertTrue "mounts a tmpfs on opt" (any ("mount -t tmpfs tmpfs \"${EPREFIX}/opt\"" `T.isInfixOf`) scripts)
+
+testClaudeAgentAcpNoExec :: IO ()
+testClaudeAgentAcpNoExec = do
+  let ctx = prefixCtxFor acpKey "0.119.0"
+      e = ccEprefix ctx
+      failed = execve (e <> "/usr/bin/claude") " = -1 ENOENT (No such file or directory)"
+      execve p r = "execve(\"" <> p <> "\", [\"" <> p <> "\"], 0x7ffd /* 30 vars */)" <> r
+  (bundled, _, _) <- runDefIn ctx (acpRespond ctx [execOk "/usr/lib/node_modules/claude-agent-acp/cli.js"] [execOk (e <> "/opt/bin/claude")])
+  assertEq "a bundled CLI fails the session" ["acp-session"] (failedCheckNames bundled)
+  (host, _, _) <- runDefIn ctx (acpRespond ctx [execOk "/usr/bin/claude"] [execOk (e <> "/opt/bin/claude")])
+  assertEq "the host's claude fails in a prefix" ["acp-session"] (failedCheckNames host)
+  (attempt, _, _) <- runDefIn ctx (acpRespond ctx [failed] [execOk (e <> "/opt/bin/claude")])
+  assertEq "a failed execve is not an execution" ["acp-session"] (failedCheckNames attempt)
+  (noFallback, _, _) <- runDefIn ctx (acpRespond ctx [execOk (e <> "/usr/bin/claude")] [])
+  assertEq "no fallback execve fails" ["acp-fallback"] (failedCheckNames noFallback)
+  let noReplies cmd
+        | "claude-agent-acp <" `T.isInfixOf` T.unwords (cmdArgv cmd) = ok (execOk (e <> "/usr/bin/claude"))
+        | otherwise = acpRespond ctx [] [] cmd
+  (rs, _, _) <- runDefIn ctx noReplies
+  assertTrue "an execve without replies fails" ("acp-session" `elem` failedCheckNames rs)
+
+testClaudeAgentAcpFallback :: IO ()
+testClaudeAgentAcpFallback =
+  forM_ [ctxFor acpKey "0.119.0", prefixCtxFor acpKey "0.119.0"] $ \ctx -> do
+    let e = ccEprefix ctx
+        session = [execOk (e <> "/usr/bin/claude")]
+        tried = "execve(\"" <> e <> "/usr/bin/claude\", [\"claude\"], 0x7ffd /* 30 vars */) = -1 EACCES (Permission denied)"
+    (both, _, _) <- runDefIn ctx (acpRespond ctx session [execOk (e <> "/opt/bin/claude"), execOk (e <> "/usr/bin/claude")])
+    assertEq "executing usr/bin/claude fails the fallback" ["acp-fallback"] (failedCheckNames both)
+    (attempt, _, _) <- runDefIn ctx (acpRespond ctx session [tried, execOk (e <> "/opt/bin/claude")])
+    assertEq "even an attempt fails the fallback" ["acp-fallback"] (failedCheckNames attempt)
+
+-- | A fake @strace@: writes the line in @$HOME/exec@ as the traced execve,
+-- then runs the command after its options.
+fakeStrace :: String
+fakeStrace =
+  unlines
+    [ "#!/bin/sh",
+      "out=",
+      "while [ \"$#\" -gt 0 ]; do",
+      "  case \"$1\" in",
+      "    -o) out=$2; shift 2 ;;",
+      "    -e) shift 2 ;;",
+      "    -*) shift ;;",
+      "    *) break ;;",
+      "  esac",
+      "done",
+      "printf 'execve(\"%s\", [\"claude\"], 0x7ffd /* 3 vars */) = 0\\n' \"$(cat \"$HOME/exec\")\" > \"$out.1\"",
+      "exec \"$@\""
+    ]
+
+-- | A fake ACP adapter answering every request with an empty result.
+fakeAcpAdapter :: String
+fakeAcpAdapter =
+  unlines
+    [ "#!/bin/sh",
+      "echo \"key: $ANTHROPIC_API_KEY\" >&2",
+      "while IFS= read -r line; do",
+      "  id=$(printf '%s\\n' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')",
+      "  printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$id\"",
+      "done"
+    ]
+
+testClaudeKeyCurrentReal :: IO ()
+testClaudeKeyCurrentReal = withScratch $ \root -> do
+  let pkgDir = root </> "repo/sec-keys/openpgp-keys-anthropic-claude-code"
+      key = "-----BEGIN PGP PUBLIC KEY BLOCK-----\nsmoke\n-----END PGP PUBLIC KEY BLOCK-----\n"
+  createDirectoryIfMissing True (root </> "bin")
+  createDirectoryIfMissing True pkgDir
+  writeFile (root </> "key.asc") key
+  writeExecutable (root </> "bin/wget") (unlines ["#!/bin/sh", "while [ \"$1\" != -O ]; do shift; done", "cp \"$HOME/key.asc\" \"$2\""])
+  writeExecutable
+    (root </> "bin/portageq")
+    ( unlines
+        [ "#!/bin/sh",
+          "case \"$1\" in",
+          "  best_version) echo sec-keys/openpgp-keys-anthropic-claude-code-20260401-r1 ;;",
+          "  get_repo_path) echo \"$HOME/repo\" ;;",
+          "esac"
+        ]
+    )
+  (_, sha, _) <- readCreateProcessWithExitCode (proc "sha512sum" [root </> "key.asc"]) ""
+  let digest = takeWhile (/= ' ') sha
+      manifest d = "DIST anthropic-claude-code-20260401.asc " <> show (length key) <> " BLAKE2B 00 SHA512 " <> d <> "\n"
+      k = "dev-util/claude-code-bin"
+  writeFile (pkgDir </> "Manifest") (manifest digest)
+  r <- realCheck root (ctxFor k "2.1.355") k "key-current"
+  assertEq "matching record passes" Nothing (crFailure r)
+  writeFile (pkgDir </> "Manifest") (manifest (replicate 128 '0'))
+  failure <- realFailure root (ctxFor k "2.1.355") k "key-current"
+  assertTrue ("a different digest names the package: " <> show failure) (maybe False ("sec-keys/openpgp-keys-anthropic-claude-code" `T.isInfixOf`) failure)
+
+testClaudeUpdateGuardReal :: IO ()
+testClaudeUpdateGuardReal = withScratch $ \root -> do
+  let k = "dev-util/claude-code-bin"
+  createDirectoryIfMissing True (root </> "bin")
+  writeExecutable (root </> "bin/claude") (unlines ["#!/bin/sh", "echo 'Updates are disabled by your administrator'"])
+  clean <- realFailure root (ctxFor k "2.1.355") k "update-guard"
+  assertEq "guarded update passes" Nothing clean
+  createDirectoryIfMissing True (root </> ".local/share/claude")
+  wrote <- realFailure root (ctxFor k "2.1.355") k "update-guard"
+  assertTrue "a home install fails" (isJust wrote)
+
+testClaudeLoadsReal :: IO ()
+testClaudeLoadsReal = withScratch $ \root -> do
+  let k = "dev-util/claude-code-bin"
+      ctx = (ctxFor k "2.1.355") {ccEprefix = T.pack root}
+  createDirectoryIfMissing True (root </> "usr/bin")
+  createDirectoryIfMissing True (root </> "usr/libexec/claude-code-bin")
+  -- A script stands in for the ELF, so the trace is of the host's sh,
+  -- whose libraries are all outside the prefix.
+  writeExecutable (root </> "usr/libexec/claude-code-bin/claude") "#!/bin/sh\n"
+  writeExecutable (root </> "usr/bin/claude") "#!/bin/sh\nexec \"$EPREFIX/usr/libexec/claude-code-bin/claude\" \"$@\"\n"
+  host <- realFailure root ctx k "loads"
+  assertTrue ("a wrapper passes the ELF test, and host libraries fail the trace: " <> show host) (maybe False ("outside the prefix" `T.isInfixOf`) host)
+  writeFile (root </> "usr/bin/claude") "\DELELF\STX\SOH\SOH"
+  elf <- realFailure root ctx k "loads"
+  assertTrue ("an ELF at usr/bin/claude fails: " <> show elf) (maybe False ("ELF" `T.isInfixOf`) elf)
+
+testClaudeAcpReal :: IO ()
+testClaudeAcpReal = withScratch $ \root -> do
+  let k = "dev-util/claude-agent-acp"
+      ctx = (ctxFor k "0.119.0") {ccEprefix = T.pack root}
+  createDirectoryIfMissing True (root </> "bin")
+  createDirectoryIfMissing True (root </> "opt")
+  createDirectoryIfMissing True (root </> "usr/bin")
+  writeExecutable (root </> "usr/bin/claude") "#!/bin/sh\n"
+  writeExecutable (root </> "bin/strace") fakeStrace
+  writeExecutable (root </> "bin/claude-agent-acp") fakeAcpAdapter
+  -- The namespace and the mounts are the kernel's; the fakes keep the
+  -- script's own steps.
+  writeExecutable (root </> "bin/unshare") (unlines ["#!/bin/sh", "echo \"unshare: $*\" >&2", "while [ \"$1\" != sh ]; do shift; done", "exec \"$@\""])
+  writeExecutable (root </> "bin/mount") (unlines ["#!/bin/sh", "echo \"mount: $*\" >&2"])
+  writeFile (root </> "exec") (root </> "usr/bin/claude")
+  session <- realCheck root ctx k "acp-session"
+  assertEq "session passes" Nothing (crFailure session)
+  forM_ ["key: smoke-placeholder", "\"method\":\"session/new\""] $ \needle ->
+    assertTrue ("session log has " <> T.unpack needle) (needle `T.isInfixOf` crLog session)
+  writeFile (root </> "exec") (root </> "opt/bin/claude")
+  fallback <- realCheck root ctx k "acp-fallback"
+  assertEq "fallback passes" Nothing (crFailure fallback)
+  forM_
+    [ "unshare: --user --map-root-user --mount sh",
+      "mount: -t tmpfs tmpfs " <> T.pack root <> "/opt",
+      "mount: --bind " <> T.pack root <> "/usr/bin/claude " <> T.pack root <> "/opt/bin/claude",
+      "mount: --bind " <> T.pack root <> "/claude-acp-fallback/hidden " <> T.pack root <> "/usr/bin/claude"
+    ]
+    $ \needle -> assertTrue ("fallback log has " <> T.unpack needle) (needle `T.isInfixOf` crLog fallback)

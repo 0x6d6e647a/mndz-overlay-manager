@@ -10,7 +10,7 @@ Portage `IUSE=test` + `RESTRICT="!test? ( test )"` convention for non-prebuilt m
 
 Every non-prebuilt mndz-overlay package that exposes a Portage test phase SHALL declare `test` in `IUSE` and SHALL set `RESTRICT` to include `!test? ( test )` (merged with any other RESTRICT tokens) so Portage skips the test phase when `USE=-test` even if `FEATURES` includes `test`.
 
-Prebuilt packages (`dev-lang/bun-bin`, `dev-lang/deno-bin`, `dev-util/grok-build-bin`, `dev-util/grok-bot-bin`, `net-analyzer/witen-warden-bin`, `dev-util/kiro-cli-bin`, `dev-util/kiro-ide-bin`) are exempt from this requirement.
+Prebuilt packages (`dev-lang/bun-bin`, `dev-lang/deno-bin`, `dev-util/grok-build-bin`, `dev-util/grok-bot-bin`, `net-analyzer/witen-warden-bin`, `dev-util/kiro-cli-bin`, `dev-util/kiro-ide-bin`, `dev-util/claude-code-bin`) are exempt from this requirement.
 
 #### Scenario: Compliant package has both tokens
 
@@ -47,6 +47,17 @@ Prebuilt packages (`dev-lang/bun-bin`, `dev-lang/deno-bin`, `dev-util/grok-build
 - **WHEN** `dev-util/kiro-ide-bin` is inspected
 - **THEN** it is exempt from the `IUSE=test` convention
 - **AND** its `IUSE` does not include `test`
+
+#### Scenario: Claude Code is prebuilt
+
+- **WHEN** `dev-util/claude-code-bin` is inspected
+- **THEN** it is exempt from the `IUSE=test` convention
+- **AND** its `IUSE` does not include `test`
+
+#### Scenario: Key package inherits the convention
+
+- **WHEN** `sec-keys/openpgp-keys-anthropic-claude-code` is inspected
+- **THEN** its `IUSE` includes `test` and its `RESTRICT` includes `!test? ( test )`, both from the `sec-keys` eclass
 
 ### Requirement: Mandatory revision bump for non-version ebuild content edits
 

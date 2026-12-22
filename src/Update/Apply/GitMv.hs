@@ -2,7 +2,9 @@
 
 -- | GitMvAndManifest apply path and md5-cache gate before mutation.
 module Update.Apply.GitMv
-  ( applyGitMv,
+  ( applyChannels,
+    applyChannelPlan,
+    applyGitMv,
     applyGitMvWithRemote,
     applyGitMvFilesWithRemote,
     commitPendingGitMv,
@@ -14,12 +16,17 @@ module Update.Apply.GitMv
 where
 
 import CLI.Progress (mhStatus)
-import Control.Monad (when)
+import Control.Monad (unless, when)
+import Data.Containers.ListUtils (nubOrd)
+import Data.Foldable (for_)
+import Data.List (sortBy)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import Overlay.Version (EbuildVersion, comparePV, prettyVersion, renderPV, renderPVNoRev)
+import Overlay.Discovery (parseEbuildFileName)
+import Overlay.Types (Ebuild (..))
+import Overlay.Version (EbuildVersion, comparePV, parseEbuildVersion, prettyVersion, renderPV, renderPVNoRev, samePV)
 import System.Directory (doesFileExist)
 import System.FilePath (takeDirectory, takeFileName, (</>))
 import Update.Apply.Commit
@@ -31,6 +38,7 @@ import Update.Apply.Errors
   ( ApplyUnitError (..),
     applyUnitHardFail,
   )
+import Update.Apply.Prune (runPruneUnit)
 import Update.Apply.Publish
   ( GatedUnit,
     UnitCtx (..),
@@ -47,23 +55,42 @@ import Update.AtomClosure
     observeAtomClosure,
     observeCommittedAtomClosure,
   )
-import Update.Check (PackageEntry (..))
+import Update.Channels
+  ( ChannelLine (..),
+    ChannelPlan (..),
+    ChannelTarget (..),
+    channelLabelText,
+    newestLocalFirst,
+  )
+import Update.Check
+  ( ChannelCheck (..),
+    ChannelWork (..),
+    PackageEntry (..),
+    channelWork,
+    checkChannels,
+  )
 import Update.CheckCache
-  ( computeFingerprintFromDir,
+  ( computeChannelsFingerprintFromDir,
+    computeFingerprintFromDir,
     lookupLatest,
     recordFetch,
     recordHit,
+    storeChannelTargets,
     storeLatest,
   )
 import Update.EbuildEdit (replaceQuotedAssignment, setSlotField)
 import Update.Gate (GateIdentity (..))
 import Update.Git (GitOps (..), relativeOverlayPath)
+import Update.Go.Plan (isLivePackageVersion)
 import Update.Http (resolveGrokBotCommit)
 import Update.Md5Cache (inspectPackageCache)
 import Update.OverlayTree
   ( InTree,
+    listEbuildNames,
     readEbuildEither,
+    removeEbuild,
     renameEbuild,
+    withOverlayTree,
     withOverlayTreeChecked,
     writeEbuild,
   )
@@ -71,8 +98,10 @@ import Update.OverlayWaves (regeneratingManifestStatus)
 import Update.Types
   ( ApplyOutcome (..),
     PackageKey (..),
+    ReleaseChannel (..),
     SuccessLine (..),
     UpdateSource,
+    outcomeIsHardFail,
     packageKeyText,
     splitPackageKey,
   )
@@ -354,7 +383,7 @@ publishGitMv env key local remote oldPath pkgDir pn overlayRoot ebuildRel src wa
                                   pure $
                                     GitMvTreeWrote
                                       GitMvWrote
-                                        { gwIncludeOld = includeOld,
+                                        { gwOldRels = [ebuildRel | includeOld],
                                           gwNewName = newName,
                                           gwNewPath = newPath
                                         }
@@ -365,7 +394,7 @@ publishGitMv env key local remote oldPath pkgDir pn overlayRoot ebuildRel src wa
                                   pure $
                                     GitMvTreeWrote
                                       GitMvWrote
-                                        { gwIncludeOld = True,
+                                        { gwOldRels = [ebuildRel],
                                           gwNewName = newName,
                                           gwNewPath = newPath
                                         }
@@ -395,7 +424,7 @@ publishGitMv env key local remote oldPath pkgDir pn overlayRoot ebuildRel src wa
                 src
                 (Set.insert provider waited)
         Right (GitMvTreeWrote wrote) ->
-          finishGitMvManifest env key local remote pkgDir overlayRoot ebuildRel wrote
+          finishGitMvManifest env key local remote Nothing pkgDir overlayRoot wrote
 
 -- | @Just@ commit for grok-bot-bin; @Nothing@ leaves every other GitMv body unchanged.
 grokBotCommitForApply ::
@@ -422,22 +451,26 @@ data GitMvTreeStep
   | GitMvTreeWrote GitMvWrote
 
 data GitMvWrote = GitMvWrote
-  { gwIncludeOld :: Bool,
+  { -- | Overlay-relative ebuilds the unit renamed away or deleted.
+    gwOldRels :: [FilePath],
     gwNewName :: FilePath,
     gwNewPath :: FilePath
   }
 
+-- | Manifest and package cache for written GitMv work, then the pending
+-- commit @category/package: remote@ with one success line.
 finishGitMvManifest ::
   ApplyEnv ->
   PackageKey ->
   EbuildVersion ->
   EbuildVersion ->
-  FilePath ->
+  -- | Success-line label, such as @(latest)@.
+  Maybe Text ->
   FilePath ->
   FilePath ->
   GitMvWrote ->
   IO (Either ApplyOutcome PendingGitMvCommit)
-finishGitMvManifest env key local remote pkgDir overlayRoot ebuildRel wrote = do
+finishGitMvManifest env key local remote label pkgDir overlayRoot wrote = do
   let mh = aeMulti env
       ebuildRun = aeEbuildRunner env key
       newName = gwNewName wrote
@@ -450,15 +483,12 @@ finishGitMvManifest env key local remote pkgDir overlayRoot ebuildRel wrote = do
     Right () -> do
       newRel <- relativeOverlayPath overlayRoot newPath
       manRel <- relativeOverlayPath overlayRoot (pkgDir </> "Manifest")
-      let unitPaths =
-            if gwIncludeOld wrote
-              then [ebuildRel, newRel, manRel]
-              else [newRel, manRel]
+      let unitPaths = gwOldRels wrote <> [newRel, manRel]
           lines_ =
             [ SuccessLine
                 { slFrom = local,
                   slTo = remote,
-                  slLabel = Nothing,
+                  slLabel = label,
                   slAssetsReused = False
                 }
             ]
@@ -477,3 +507,230 @@ finishGitMvManifest env key local remote pkgDir overlayRoot ebuildRel wrote = do
                   pgcPaths = paths,
                   pgcMessage = msg
                 }
+
+------------------------------------------------------------------------
+-- Release channels
+------------------------------------------------------------------------
+
+-- | Check every channel (check cache first), then apply the plan. The
+-- path @update@ takes when no plan phase ran.
+applyChannels ::
+  ApplyEnv ->
+  FilePath ->
+  PackageEntry ->
+  [ReleaseChannel] ->
+  IO [ApplyOutcome]
+applyChannels env overlayRoot entry chans = do
+  let key = peKey entry
+  mhStatus (aeMulti env) key "fetching"
+  eLocals <- withOverlayTreeChecked (aeTreeLock env) $ \tree -> packageEbuilds tree entry
+  case eLocals of
+    Left err -> pure [ApplyHardFail key err False False]
+    Right locals -> do
+      checked <- checkChannels (withOverlayTree (aeTreeLock env)) (aeFetcher env) (Just overlayRoot) (aeCheckCache env) entry locals chans
+      case checked of
+        Left err -> pure [ApplyHardFail key ("fetch failed: " <> err) False False]
+        Right chk -> case channelWork chk of
+          ChannelsCurrent -> pure [ApplySoftSkip key "already at every release channel's version"]
+          ChannelsKeepFailed err -> pure [ApplyHardFail key err False False]
+          ChannelsNeedWork -> applyChannelPlan env overlayRoot entry chans (chkTargets chk) (chkPlan chk)
+
+-- | The package's non-live ebuild records.
+packageEbuilds :: InTree -> PackageEntry -> IO [Ebuild]
+packageEbuilds tree entry = do
+  let pkgDir = takeDirectory (pePath entry)
+      pn = pePN entry
+      cat = maybe "" fst (splitPackageKey (peKey entry))
+  names <- listEbuildNames tree pkgDir
+  pure
+    [ Ebuild cat pn ver (pkgDir </> n)
+    | (n, v) <- nonLiveEbuilds pn names,
+      let ver = renderPV v
+    ]
+
+-- | One unit per channel line in policy order, stopping at the first unit
+-- that hard-fails or is held. Once every line has committed, leftover
+-- versions go to the shared prune unit, and the channel targets are stored
+-- against the package's new contents.
+applyChannelPlan ::
+  ApplyEnv ->
+  FilePath ->
+  PackageEntry ->
+  [ReleaseChannel] ->
+  [ChannelTarget] ->
+  ChannelPlan ->
+  IO [ApplyOutcome]
+applyChannelPlan env overlayRoot entry chans targets plan = do
+  results <- unitsUntilFail (cpLines plan)
+  let failures = [o | o@ApplyHardFail {} <- results]
+      successes = [o | o@ApplySuccess {} <- results]
+  if not (null failures)
+    then pure (successes <> failures)
+    else do
+      mPrune <- runPruneUnit env overlayRoot entry "GitMvAndManifest" (map channelSuccessLine (cpLines plan)) (cpPlanned plan)
+      let outcomes = case mPrune of
+            Nothing
+              | null successes -> [ApplySoftSkip key "already at every release channel's version"]
+              | otherwise -> successes
+            Just ApplySuccess {} | not (null successes) -> successes
+            Just outcome -> successes <> [outcome]
+      unless (any outcomeIsHardFail outcomes) storeTargets
+      pure outcomes
+  where
+    key = peKey entry
+    unitsUntilFail [] = pure []
+    unitsUntilFail (line : rest) = do
+      -- Everything from the unit's disk wait to its commit writes one version.
+      let unitEnv = atUnitVersion (Just (renderPVNoRev (clTo line))) env
+      admitted <-
+        aeWithDiskUnit unitEnv key (mhStatus (aeMulti unitEnv) key) $
+          channelUnit unitEnv overlayRoot entry line
+      let r = either (\err -> ApplyHardFail key err False False) id admitted
+      case r of
+        ApplyHardFail {} -> pure [r]
+        _ -> (r :) <$> unitsUntilFail rest
+    storeTargets = do
+      eFp <-
+        withOverlayTreeChecked (aeTreeLock env) $ \tree ->
+          computeChannelsFingerprintFromDir tree chans (takeDirectory (pePath entry)) (pePN entry)
+      for_ eFp $ \fp ->
+        storeChannelTargets (aeCheckCache env) key fp [(ctLabel t, ctTarget t) | t <- targets]
+
+channelSuccessLine :: ChannelLine -> SuccessLine
+channelSuccessLine line =
+  SuccessLine
+    { slFrom = clFrom line,
+      slTo = clTo line,
+      slLabel = Just (channelLabelText (clLabel line)),
+      slAssetsReused = False
+    }
+
+-- | Write, gate and commit one channel line.
+channelUnit :: ApplyEnv -> FilePath -> PackageEntry -> ChannelLine -> IO ApplyOutcome
+channelUnit env overlayRoot entry line = do
+  files <- channelUnitFiles env overlayRoot entry line
+  case files of
+    Left outcome -> pure outcome
+    Right pending ->
+      gatePendingGitMv env overlayRoot pending
+        >>= either pure (commitPendingGitMv env overlayRoot)
+
+-- | Non-live ebuilds of @pn@ among directory entries, with their versions.
+nonLiveEbuilds :: Text -> [FilePath] -> [(FilePath, EbuildVersion)]
+nonLiveEbuilds pn names =
+  [ (n, v)
+  | n <- names,
+    Just (pkg, verStr) <- [parseEbuildFileName n],
+    T.pack pkg == pn,
+    let v = parseEbuildVersion (T.pack verStr),
+    not (isLivePackageVersion v)
+  ]
+
+-- | The md5-cache gate, the dirty check on the unit's involved paths, then
+-- the writes: the new ebuild from the newest local body and, when the line
+-- retires @FROM@, the deletion of every @FROM@ ebuild.
+channelUnitFiles ::
+  ApplyEnv ->
+  FilePath ->
+  PackageEntry ->
+  ChannelLine ->
+  IO (Either ApplyOutcome PendingGitMvCommit)
+channelUnitFiles env overlayRoot entry line = do
+  let key = peKey entry
+      pkgDir = takeDirectory (pePath entry)
+      pn = pePN entry
+      newName = newEbuildFileName pn (clTo line)
+  mhStatus (aeMulti env) key "applying"
+  eInspect <-
+    withOverlayTreeChecked (aeTreeLock env) $ \tree -> do
+      gate <- requirePackageMd5Cache tree overlayRoot key pkgDir
+      names <- listEbuildNames tree pkgDir
+      pure (gate, names)
+  case eInspect of
+    Left err -> pure (Left (ApplyHardFail key err False False))
+    Right (Left unitErr, _) -> pure (Left (applyUnitHardFail key unitErr False False))
+    Right (Right (), names) -> do
+      let ebuilds = nonLiveEbuilds pn names
+          fromNames = [n | clRetire line, (n, v) <- ebuilds, samePV v (clFrom line)]
+      case sortBy (\a b -> newestLocalFirst (snd a) (snd b)) ebuilds of
+        [] -> pure (Left (ApplyHardFail key "no non-live ebuild to copy" False False))
+        (template, _) : _ -> do
+          rels <- mapM (relativeOverlayPath overlayRoot . (pkgDir </>)) (template : newName : fromNames <> ["Manifest"])
+          dirty <- goPathsDirty (aeGitOps env) overlayRoot (nubOrd rels)
+          case dirty of
+            Left err -> pure (Left (ApplyHardFail key err False False))
+            Right True -> pure (Left (applyUnitHardFail key ApplyDirtyInvolvedPaths False False))
+            Right False -> writeChannelUnit env overlayRoot entry line template fromNames Set.empty
+
+-- | Observation plus the writes, then the Manifest outside the lock.
+writeChannelUnit ::
+  ApplyEnv ->
+  FilePath ->
+  PackageEntry ->
+  ChannelLine ->
+  FilePath ->
+  [FilePath] ->
+  Set PackageKey ->
+  IO (Either ApplyOutcome PendingGitMvCommit)
+writeChannelUnit env overlayRoot entry line template fromNames waited = do
+  let key = peKey entry
+      pkgDir = takeDirectory (pePath entry)
+      from = clFrom line
+      to = clTo line
+      newName = newEbuildFileName (pePN entry) to
+      newPath = pkgDir </> newName
+      session = aeAtomClosure env
+  eStep <-
+    withOverlayTreeChecked (aeTreeLock env) $ \tree -> do
+      existsNew <- doesFileExist newPath
+      if existsNew
+        then pure (GitMvTreePlainFail ("target ebuild already exists: " <> T.pack newName))
+        else do
+          eBody <- readEbuildEither tree (pkgDir </> template)
+          case eBody of
+            Left err -> pure (GitMvTreePlainFail err)
+            Right body -> do
+              -- Retiring FROM is a rename away from it; keeping it is
+              -- always safe.
+              eRetire <-
+                if null fromNames
+                  then pure (Right False)
+                  else
+                    fmap (== GitMvRenameNewest) <$> case aeGitOps env of
+                      CandidateGitOps {goCandidateRunner = run} -> committedRenamePlan run overlayRoot key from to body
+                      GitOps {} -> guardGitMvRenameAway tree session overlayRoot key from to
+              case eRetire of
+                Left err -> pure (GitMvTreeAtomFail err)
+                Right retire -> do
+                  eObs <- case aeGitOps env of
+                    CandidateGitOps {goCandidateRunner = run} ->
+                      observeCommittedAtomClosure run session overlayRoot key body waited
+                    GitOps {} ->
+                      observeAtomClosure tree session overlayRoot key body waited
+                  case eObs of
+                    Left err -> pure (GitMvTreeAtomFail err)
+                    Right (AtomClosureRefuse msg) -> pure (GitMvTreeAtomFail msg)
+                    Right (AtomClosureWait provider) -> pure (GitMvTreeWait provider)
+                    Right AtomClosureSatisfied -> do
+                      writeEbuild tree newPath body
+                      let retired = if retire then fromNames else []
+                      mapM_ (removeEbuild tree . (pkgDir </>)) retired
+                      oldRels <- mapM (relativeOverlayPath overlayRoot . (pkgDir </>)) retired
+                      pure $
+                        GitMvTreeWrote
+                          GitMvWrote
+                            { gwOldRels = oldRels,
+                              gwNewName = newName,
+                              gwNewPath = newPath
+                            }
+  case eStep of
+    Left err -> pure (Left (ApplyHardFail key err True False))
+    Right (GitMvTreePlainFail msg) -> pure (Left (ApplyHardFail key msg False False))
+    Right (GitMvTreeAtomFail msg) -> pure (Left (applyUnitHardFail key (ApplyAtomClosure msg) False False))
+    Right (GitMvTreeWait provider) -> do
+      waitedRes <- awaitAtomProvider session (aeMulti env) key provider
+      case waitedRes of
+        Left err -> pure (Left (applyUnitHardFail key (ApplyAtomClosure err) False False))
+        Right () -> writeChannelUnit env overlayRoot entry line template fromNames (Set.insert provider waited)
+    Right (GitMvTreeWrote wrote) ->
+      finishGitMvManifest env key from to (Just (channelLabelText (clLabel line))) pkgDir overlayRoot wrote

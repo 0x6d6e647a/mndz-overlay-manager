@@ -125,6 +125,7 @@ library
       , Update.Cargo.Crates
       , Update.Cargo.Msrv
       , Update.Check
+      , Update.Channels
       , Update.CheckCache
       , Update.Deps.Plan
       , Update.DiskSpace
@@ -196,6 +197,7 @@ library
       , Update.Apply.Materialize
       , Update.Apply.OverlayWrite
       , Update.Apply.Plan
+      , Update.Apply.Prune
       , Update.Apply.Publish
       , Update.Cargo.GitVendor
       , Update.Cargo.LanguageData
@@ -319,6 +321,8 @@ test-suite mndz-overlay-manager-test
         Test.AtomClosure
         Test.Assets
         Test.CaddyAnalyzer
+        Test.ChannelApply
+        Test.Channels
         Test.CheckCache
         Test.CheckPlan
         Test.CLI

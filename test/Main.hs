@@ -8,6 +8,8 @@ import Test.Assets qualified as Assets
 import Test.AtomClosure qualified as AtomClosure
 import Test.CLI qualified as CLI
 import Test.CaddyAnalyzer qualified as CaddyAnalyzer
+import Test.ChannelApply qualified as ChannelApply
+import Test.Channels qualified as Channels
 import Test.CheckCache qualified as CheckCache
 import Test.CheckPlan qualified as CheckPlan
 import Test.Config qualified as Config
@@ -114,6 +116,7 @@ main = do
                   AtomClosure.unitTests,
                   Config.tests,
                   CheckCache.tests,
+                  Channels.unitTests,
                   GentooTree.tests,
                   ToolsContainer.tests,
                   Distfiles.tests,
@@ -162,6 +165,7 @@ main = do
                   Progress.integrationTests,
                   Apply.integrationTests,
                   Materialize.integrationTests,
+                  ChannelApply.integrationTests,
                   Md5Cache.integrationTests,
                   Ecosystems.integrationTests,
                   CheckPlan.integrationTests,

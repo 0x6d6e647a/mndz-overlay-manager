@@ -60,6 +60,8 @@ import Overlay.Version (renderPV, renderPVNoRev)
 import Update.Apply.Env (ApplyEnv (..), EbuildRunner, HoldRequest (..), ManifestRun, PublishControl (..), atUnitVersion, mkEbuildRunner, newPublishControl, productionEbuildRunner)
 import Update.Apply.GitMv
   ( PendingGitMvCommit,
+    applyChannelPlan,
+    applyChannels,
     applyGitMv,
     applyGitMvFilesWithRemote,
     applyGitMvWithRemote,
@@ -81,6 +83,7 @@ import Update.AtomClosure
     wireAtomClosureDiskWait,
     wireAtomClosureSlots,
   )
+import Update.Channels (channelRemaining)
 import Update.Check (PackageEntry (..))
 import Update.DiskSpace (AdmissionNode (..), copyWithDiskAdmission, diskBlockedOn, diskGateWait, reserveDistFetch, seedWithDiskAdmission, settleManifestFetch, withDiskUnit)
 import Update.Gate (GateHandle (..), GateIdentity (..), md5CacheDependencies, md5CacheEntryPath)
@@ -422,6 +425,7 @@ mkApplyAtomClosureSession tree overlayRoot byEntry planByKey selectedKeys = do
     workShape = \case
       PlannedGitMv remote -> Right remote
       PlannedDeps _ _ plan _ _ _ _ -> Left (glpUniquePVs plan)
+      PlannedChannels {pchPlan = plan, pchLocalPVs = locals} -> Left (channelRemaining plan locals)
 
 data AdmissionWork
   = RunPackage PackageEntry PlannedWork
@@ -836,6 +840,8 @@ workVersion :: PlannedWork -> Maybe Text
 workVersion = \case
   PlannedGitMv remote -> Just (renderPVNoRev remote)
   PlannedDeps {} -> Nothing
+  -- One version per channel unit, set by the unit itself.
+  PlannedChannels {} -> Nothing
 
 presentApplyChrome :: MultiHandle PackageKey -> PackageKey -> [ApplyOutcome] -> IO ()
 presentApplyChrome mh key outcomes =
@@ -910,6 +916,10 @@ applyNeedsWork env overlayRoot entry = \case
         pure [either (\err -> ApplyHardFail key err False False) id result]
       Nothing ->
         pure [ApplySoftSkip key "no hardcoded policy for package"]
+  PlannedChannels {pchTargets = targets, pchPlan = plan} ->
+    case lookupPolicy key of
+      Just policy -> applyChannelPlan env overlayRoot entry (policyChannels policy) targets plan
+      Nothing -> pure [ApplySoftSkip key "no hardcoded policy for package"]
   PlannedDeps eco src plan localPVs contentFix forceFull mHypo ->
     applyDepsAndAssetsFromPlan
       env
@@ -976,7 +986,10 @@ applyPackagePhase1 env overlayRoot entry =
                 (peKey entry)
                 ("unsupported update technique: " <> reason)
             ]
-        GitMvAndManifest ->
-          (: []) <$> applyGitMv env overlayRoot entry (policySource policy)
+        GitMvAndManifest
+          | chans@(_ : _) <- policyChannels policy ->
+              applyChannels env overlayRoot entry chans
+          | otherwise ->
+              (: []) <$> applyGitMv env overlayRoot entry (policySource policy)
         DepsAndAssets eco ->
           applyDepsAndAssets env overlayRoot entry (policySource policy) eco

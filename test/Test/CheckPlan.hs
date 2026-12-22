@@ -13,13 +13,16 @@ import Control.Concurrent.MVar (modifyMVar_, newMVar)
 import Control.Monad (void)
 import Data.Aeson (Value (..))
 import Data.Aeson.KeyMap qualified as KM
+import Data.ByteString.Char8 qualified as BSC
+import Data.ByteString.Lazy.Char8 qualified as LBSC
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.Maybe (isNothing)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
+import Data.Time.Clock (addUTCTime, getCurrentTime)
 import Logging.Bootstrap (mkLogHold)
-import Network.HTTP.Client (newManager)
+import Network.HTTP.Client (newManager, path)
 import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (EbuildVersion, parseEbuildVersion)
@@ -27,6 +30,7 @@ import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertRight, assertTrue)
+import Test.HttpFake (fakeResponse)
 import Test.Metrics (spanStarts, withRecorded)
 import Test.Support (dualArchGoCeilings, peakFetcher)
 import Test.Tasty (TestTree, testGroup)
@@ -39,6 +43,7 @@ import Update.Apply
     planPackages,
   )
 import Update.Cargo.Msrv (CargoTomlFetch (..))
+import Update.Channels (ChannelLine (..), ChannelPlan (..), ChannelTarget (..))
 import Update.Check
   ( PackageEntry (..),
     checkOverlayWithDepsPlan,
@@ -46,7 +51,7 @@ import Update.Check
     checkPackageDeps,
     groupByPackage,
   )
-import Update.CheckCache (CheckCacheHandle, openCheckCache)
+import Update.CheckCache (CheckCacheHandle, flushCheckCache, openCheckCache, openCheckCacheAt)
 import Update.Deps.Plan
   ( BunProbe,
     DepsPlanOps (..),
@@ -68,9 +73,11 @@ import Update.Go.Lanes
   )
 import Update.Go.ModFetch (GoModKey (..))
 import Update.Go.Plan (noopPlanProgress)
+import Update.Http (fetchHttpWithHttp)
 import Update.OverlayTree (withNewTreeLock)
 import Update.OverlayWaves (bunBinPackageKey, overlayRefuseMessage)
 import Update.Runtime.Ceilings (RuntimeCeilings (..))
+import Update.Targets (resolveTargets)
 import Update.Types
   ( CargoSource (..),
     EcosystemSpec (..),
@@ -171,7 +178,27 @@ integrationTests =
       testCase "prune-only package prints removal lines" testOutdatedPruneOnly,
       testCase "pinned PV is not reported removed" testOutdatedPinnedNotRemoved,
       testCase "keep-set failure does not guess a removal" testOutdatedKeepFailure,
-      testCase "GitMv bun-bin does not use removal lines" testOutdatedGitMvNoRemoval
+      testCase "GitMv bun-bin does not use removal lines" testOutdatedGitMvNoRemoval,
+      testGroup
+        "channel outdated"
+        [ testCase "both channels behind print two labelled lines" testChannelOutdatedBothBehind,
+          testCase "only latest behind prints one line" testChannelOutdatedLatestOnly,
+          testCase "stable catching up prints a removal" testChannelOutdatedCatchUp,
+          testCase "one feed returning 503 fails the package" testChannelOutdatedFeed503,
+          testCase "an ahead channel warns without a line" testChannelOutdatedAhead
+        ],
+      testGroup
+        "channel plan"
+        [ testCase "cached channel targets plan without refetching" testChannelPlanCached,
+          testCase "current channels soft-skip" testChannelPlanCurrent,
+          testCase "a removal alone needs work" testChannelPlanRemovalOnly,
+          testCase "bare name claude-code-bin selects the package" testChannelBareName
+        ],
+      testGroup
+        "Unsupported not fetched"
+        [ testCase "craft-fonts prints nothing and fetches nothing" (testUnsupportedNotFetched "media-fonts" "craft-fonts" "0.1.0"),
+          testCase "the Anthropic key package prints nothing and fetches nothing" (testUnsupportedNotFetched "sec-keys" "openpgp-keys-anthropic-claude-code" "20260401")
+        ]
     ]
 
 ------------------------------------------------------------------------
@@ -2000,8 +2027,8 @@ testOutdatedBlockedOn =
       Outdated lines_ -> do
         assertEq
           "successful check, not a package error"
-          Nothing
-          (reportWarning report)
+          []
+          (reportWarnings report)
         let text = formattedReport report
             gaps = [ol | ol@OutdatedLine {} <- lines_]
             notes = [ol | ol@OutdatedNote {} <- lines_]
@@ -2463,7 +2490,7 @@ testOutdatedLeftOutRefuseOnly =
     case reportStatus report of
       Outdated [OutdatedNote note] -> do
         assertEq "refuse sentence" (overlayRefuseMessage bunBinPackageKey) note
-        assertEq "no keep warning" Nothing (reportWarning report)
+        assertEq "no keep warning" [] (reportWarnings report)
         assertEq
           "only the refuse line"
           ["dev-util/ralph-tui: " <> overlayRefuseMessage bunBinPackageKey]
@@ -2694,9 +2721,9 @@ testOutdatedKeepFailure =
         assertTrue
           "no guessed removal"
           (not (any ("-> removed" `T.isInfixOf`) (formattedReport report)))
-        case reportWarning report of
-          Just _ -> pure ()
-          Nothing -> assertFailure "keep failure must be a warning"
+        case reportWarnings report of
+          _ : _ -> pure ()
+          [] -> assertFailure "keep failure must be a warning"
       other ->
         assertFailure $ "expected gaps plus keep error, got " <> show other
 
@@ -2743,7 +2770,7 @@ headReport key reports =
       UpdateReport
         { reportKey = key,
           reportStatus = FetchError "missing report",
-          reportWarning = Nothing
+          reportWarnings = []
         }
 
 testListVersionsSuccessCache :: IO ()
@@ -2784,3 +2811,226 @@ testBunEnginesSuccessCache = do
   assertEq "retry succeeds" (Right probe) r2
   assertEq "success is reused" (Right probe) r3
   assertEq "one retry after Left then cache hit" 2 fetches
+
+------------------------------------------------------------------------
+-- Release channels (dev-util/claude-code-bin)
+------------------------------------------------------------------------
+
+claudeKey :: PackageKey
+claudeKey = mkPackageKey "dev-util" "claude-code-bin"
+
+-- | A claude-code-bin package directory holding these versions.
+writeClaudeOverlay :: FilePath -> [T.Text] -> IO [Ebuild]
+writeClaudeOverlay root pvs = do
+  let pkgDir = root </> "dev-util" </> "claude-code-bin"
+  createDirectoryIfMissing True pkgDir
+  TIO.writeFile (pkgDir </> "Manifest") "DIST x 1\n"
+  mapM
+    ( \pv -> do
+        let file = pkgDir </> ("claude-code-bin-" <> T.unpack pv <> ".ebuild")
+        TIO.writeFile file "EAPI=8\nKEYWORDS=\"-* ~amd64 ~arm64\"\n"
+        pure (Ebuild "dev-util" "claude-code-bin" pv file)
+    )
+    pvs
+
+-- | The production Http fetcher against fake channel feeds: each feed is a
+-- status and a body.
+claudeFeeds :: (Int, String) -> (Int, String) -> IO (UpdateSource -> IO (Either T.Text EbuildVersion))
+claudeFeeds latest stable = do
+  let http req =
+        pure . Right $ case BSC.unpack (path req) of
+          "/claude-code-releases/latest" -> uncurry fakeResponse (fmap LBSC.pack latest)
+          "/claude-code-releases/stable" -> uncurry fakeResponse (fmap LBSC.pack stable)
+          _ -> fakeResponse 404 ""
+  pure (fetchHttpWithHttp http)
+
+runClaudeOutdated :: [T.Text] -> (Int, String) -> (Int, String) -> IO UpdateReport
+runClaudeOutdated pvs latest stable =
+  withSystemTempDirectory "om-claude-channels" $ \tmp -> do
+    ebuilds <- writeClaudeOverlay tmp pvs
+    fetch <- claudeFeeds latest stable
+    ops <- mkDepsPlanOps (listFixed []) unusedGoMod unusedNpm unusedBun unusedCargo (Just tmp)
+    cache <- disabledCache
+    reports <- checkOverlayWithDepsPlan 2 noopMultiHandle fetch ops cache ebuilds
+    pure (headReport claudeKey reports)
+
+testChannelOutdatedBothBehind :: IO ()
+testChannelOutdatedBothBehind = do
+  report <- runClaudeOutdated ["2.1.354", "2.1.345"] (200, "2.1.355\n") (200, "2.1.352\n")
+  assertEq
+    "labelled lines in policy order"
+    [ "dev-util/claude-code-bin 2.1.354 -> 2.1.355 (latest)",
+      "dev-util/claude-code-bin 2.1.345 -> 2.1.352 (stable)"
+    ]
+    (formattedReport report)
+  assertEq "no warning" [] (reportWarnings report)
+
+testChannelOutdatedLatestOnly :: IO ()
+testChannelOutdatedLatestOnly = do
+  report <- runClaudeOutdated ["2.1.354", "2.1.345"] (200, "2.1.355") (200, "2.1.345")
+  assertEq
+    "single line"
+    ["dev-util/claude-code-bin 2.1.354 -> 2.1.355 (latest)"]
+    (formattedReport report)
+
+testChannelOutdatedCatchUp :: IO ()
+testChannelOutdatedCatchUp = do
+  report <- runClaudeOutdated ["2.1.356", "2.1.352"] (200, "2.1.356") (200, "2.1.356")
+  assertEq
+    "removal only"
+    ["dev-util/claude-code-bin 2.1.352 -> removed"]
+    (formattedReport report)
+
+testChannelOutdatedFeed503 :: IO ()
+testChannelOutdatedFeed503 = do
+  report <- runClaudeOutdated ["2.1.354", "2.1.345"] (200, "2.1.355") (503, "unavailable")
+  case reportStatus report of
+    FetchError err -> do
+      assertTrue "names the channel" ("stable channel" `T.isInfixOf` err)
+      assertTrue "names the status" ("HTTP 503" `T.isInfixOf` err)
+    other -> assertFailure ("expected a fetch error, got " <> show other)
+  assertEq "no lines from a partial result" [] (formattedReport report)
+  empty <- runClaudeOutdated ["2.1.354", "2.1.345"] (200, "2.1.355") (200, "  \n")
+  case reportStatus empty of
+    FetchError _ -> pure ()
+    other -> assertFailure ("empty body: expected a fetch error, got " <> show other)
+
+testChannelOutdatedAhead :: IO ()
+testChannelOutdatedAhead = do
+  report <- runClaudeOutdated ["2.1.356", "2.1.352"] (200, "2.1.355") (200, "2.1.352")
+  assertEq "no line" [] (formattedReport report)
+  assertEq "status" (Ok (parseEbuildVersion "2.1.356")) (reportStatus report)
+  assertEq
+    "ahead warning"
+    ["latest channel is ahead of upstream (2.1.356 > 2.1.355)"]
+    (reportWarnings report)
+
+------------------------------------------------------------------------
+-- Unsupported packages
+------------------------------------------------------------------------
+
+testUnsupportedNotFetched :: T.Text -> T.Text -> T.Text -> IO ()
+testUnsupportedNotFetched cat pn pv =
+  withSystemTempDirectory "om-unsupported" $ \tmp -> do
+    let pkgDir = tmp </> T.unpack cat </> T.unpack pn
+        file = pkgDir </> T.unpack (pn <> "-" <> pv <> ".ebuild")
+        key = mkPackageKey cat pn
+    createDirectoryIfMissing True pkgDir
+    TIO.writeFile file "EAPI=8\n"
+    rows <- newIORef []
+    let record kind k reason = atomicModifyIORef' rows (\acc -> (acc <> [(kind, k, reason)], ()))
+        mh =
+          noopMultiHandle
+            { mhSuccess = \k -> record ("success" :: T.Text) k "",
+              mhSkip = record "skip",
+              mhFail = record "fail"
+            }
+        fetch src = fail ("an Unsupported package was fetched: " <> show src)
+    ops <- mkDepsPlanOps (listFixed []) unusedGoMod unusedNpm unusedBun unusedCargo (Just tmp)
+    cache <- disabledCache
+    reports <- checkOverlayWithDepsPlan 2 mh fetch ops cache [Ebuild cat pn pv file]
+    let report = headReport key reports
+    case reportStatus report of
+      SkippedUnsupported _ -> pure ()
+      other -> assertFailure ("expected an unsupported skip, got " <> show other)
+    assertEq "no stdout line" [] (formattedReport report)
+    assertEq "no warning" [] (reportWarnings report)
+    assertEq "row finishes as unsupported" [("skip", key, "unsupported")] =<< readIORef rows
+
+------------------------------------------------------------------------
+-- Release channels: update plan
+------------------------------------------------------------------------
+
+claudeEntryAt :: [Ebuild] -> PackageEntry
+claudeEntryAt locals =
+  case locals of
+    e : _ ->
+      PackageEntry
+        { peKey = claudeKey,
+          pePN = "claude-code-bin",
+          peLocal = parseEbuildVersion (ebuildVersion e),
+          pePath = ebuildPath e
+        }
+    [] -> entry "dev-util" "claude-code-bin" "0"
+
+channelPlanEnv :: (UpdateSource -> IO (Either T.Text EbuildVersion)) -> DepsPlanOps -> CheckCacheHandle -> PlanEnv
+channelPlanEnv fetch ops cache =
+  PlanEnv
+    { peFetcher = fetch,
+      peDepsPlanOps = ops,
+      peCheckCache = cache,
+      peNetJobs = 1,
+      peMulti = noopMultiHandle,
+      peSelectedKeys = [claudeKey],
+      peObserveTree = withNewTreeLock
+    }
+
+planClaude :: [T.Text] -> (UpdateSource -> IO (Either T.Text EbuildVersion)) -> CheckCacheHandle -> FilePath -> IO PackagePlanResult
+planClaude pvs fetch cache tmp = do
+  locals <- writeClaudeOverlay tmp pvs
+  planClaudeAt locals fetch cache tmp
+
+planClaudeAt :: [Ebuild] -> (UpdateSource -> IO (Either T.Text EbuildVersion)) -> CheckCacheHandle -> FilePath -> IO PackagePlanResult
+planClaudeAt locals fetch cache tmp = do
+  ops <- mkDepsPlanOps (listFixed []) unusedGoMod unusedNpm unusedBun unusedCargo (Just tmp)
+  planPackage (channelPlanEnv fetch ops cache) (groupByPackage locals) (claudeEntryAt locals)
+
+testChannelPlanCached :: IO ()
+testChannelPlanCached =
+  withSystemTempDirectory "om-claude-plan" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        cacheDir = tmp </> "check-cache"
+        ttl = CacheTtl (5 * 60)
+    locals <- writeClaudeOverlay overlay ["2.1.354", "2.1.345"]
+    fetch <- claudeFeeds (200, "2.1.355") (200, "2.1.352")
+    now <- getCurrentTime
+    (cache, _) <- openCheckCacheAt (pure now) (Just cacheDir) ttl False overlay
+    first <- planClaudeAt locals fetch cache overlay
+    flushCheckCache cache
+    (cache2, _) <- openCheckCacheAt (pure (addUTCTime 60 now)) (Just cacheDir) ttl False overlay
+    let noFetch src = fail ("a channel feed was fetched within the TTL: " <> show src)
+    second <- planClaudeAt locals noFetch cache2 overlay
+    case first of
+      PlanNeedsWork _ PlannedChannels {pchTargets = targets, pchPlan = plan} -> do
+        assertEq
+          "targets"
+          [ChannelTarget "latest" (parseEbuildVersion "2.1.355"), ChannelTarget "stable" (parseEbuildVersion "2.1.352")]
+          targets
+        assertEq
+          "one line per channel"
+          [ ("latest", parseEbuildVersion "2.1.354", parseEbuildVersion "2.1.355"),
+            ("stable", parseEbuildVersion "2.1.345", parseEbuildVersion "2.1.352")
+          ]
+          [(clLabel l, clFrom l, clTo l) | l <- cpLines plan]
+      other -> assertFailure ("expected channel work, got " <> show other)
+    assertEq "the cached plan matches" first second
+
+testChannelPlanCurrent :: IO ()
+testChannelPlanCurrent =
+  withSystemTempDirectory "om-claude-plan-current" $ \tmp -> do
+    fetch <- claudeFeeds (200, "2.1.355") (200, "2.1.352")
+    cache <- disabledCache
+    result <- planClaude ["2.1.355", "2.1.352"] fetch cache tmp
+    case result of
+      PlanSoftSkip _ reason -> assertTrue "names the channels" ("release channel" `T.isInfixOf` reason)
+      other -> assertFailure ("expected a soft skip, got " <> show other)
+
+testChannelPlanRemovalOnly :: IO ()
+testChannelPlanRemovalOnly =
+  withSystemTempDirectory "om-claude-plan-removal" $ \tmp -> do
+    fetch <- claudeFeeds (200, "2.1.356") (200, "2.1.356")
+    cache <- disabledCache
+    result <- planClaude ["2.1.356", "2.1.352"] fetch cache tmp
+    case result of
+      PlanNeedsWork _ PlannedChannels {pchPlan = plan} -> do
+        assertEq "no channel line" [] (cpLines plan)
+        assertEq "the old stable is extra" [parseEbuildVersion "2.1.352"] (cpExtras plan)
+      other -> assertFailure ("expected prune work, got " <> show other)
+
+testChannelBareName :: IO ()
+testChannelBareName = do
+  let claude = entry "dev-util" "claude-code-bin" "2.1.355"
+      acp = entry "dev-util" "claude-agent-acp" "0.119.0"
+      inventory = [acp, claude]
+  assertEq "bare" (Right [claudeKey]) (resolveTargets inventory ["claude-code-bin"])
+  assertEq "qualified" (Right [claudeKey]) (resolveTargets inventory ["dev-util/claude-code-bin"])
