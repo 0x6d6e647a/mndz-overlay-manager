@@ -8,10 +8,11 @@ import Data.Bits ((.&.))
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (isInfixOf)
 import Data.Text qualified as T
-import Metrics.Core (noopMetrics)
+import Metrics.Core (Metrics (..), noopMetrics)
 import System.Directory
   ( createDirectoryIfMissing,
     doesDirectoryExist,
+    doesFileExist,
     listDirectory,
   )
 import System.Exit (ExitCode (..))
@@ -23,6 +24,7 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.Distfiles
   ( cleanManagerDistfiles,
+    cleanManagerDistfilesKeeping,
     cleanManagerDistfilesWith,
     defaultDistfilesPathFromEnv,
     ebuildManifestEnv,
@@ -49,7 +51,8 @@ tests =
       testCase "Ebuild env DISTDIR and empty GENTOO_MIRRORS" testEbuildEnv,
       testCase "Sticky error detection and guidance" testStickyMessages,
       testCase "Eclean refuse system and clean manager" testEclean,
-      testCase "Eclean runs no docker and keeps the compile cache volume" testEcleanNoDocker
+      testCase "Eclean runs no docker and keeps the compile cache volume" testEcleanNoDocker,
+      testCase "Eclean work begins at the first removal, not at a refusal" testEcleanWorkStarted
     ]
 
 testDefaultPathXdg :: IO ()
@@ -166,6 +169,22 @@ testEclean =
     -- system path must not have been deleted by us (if it exists on host, still there)
     -- We only assert the refuse outcome.
     pure ()
+
+testEcleanWorkStarted :: IO ()
+testEcleanWorkStarted =
+  withSystemTempDirectory "om-dist-eclean-work" $ \tmp -> do
+    marks <- newIORef []
+    let manager = tmp </> "cache"
+        blob = manager </> "blob"
+        m = noopMetrics {mWorkStarted = doesFileExist blob >>= \there -> modifyIORef' marks (++ [there])}
+        portage dir _ _ _ = pure (ExitSuccess, dir <> "\n", "")
+    createDirectoryIfMissing True manager
+    writeFile blob "data"
+    _ <- assertLeft "system" =<< cleanManagerDistfilesKeeping m (portage manager) [] manager
+    _ <- assertLeft "inside held" =<< cleanManagerDistfilesKeeping m (portage "/var/cache/distfiles") [tmp] manager
+    assertEq "a refusal is not work" [] =<< readIORef marks
+    assertRight "clean" =<< cleanManagerDistfilesKeeping m (portage "/var/cache/distfiles") [] manager
+    assertEq "marked once, before the removal" [True] =<< readIORef marks
 
 testEcleanNoDocker :: IO ()
 testEcleanNoDocker =

@@ -5,6 +5,8 @@ module Test.Metrics
 
     -- * Helpers for other metrics tests
     withRecorded,
+    recordRun,
+    footerOf,
     readEvents,
     Event,
     evKind,
@@ -34,14 +36,15 @@ import CLI.Progress
     pauseActivePanel,
     resumeActivePanel,
     runProgressStep,
+    withMultiProgress,
     withStepProgress,
   )
-import Colog (LogAction (..), Message, Msg (..), logWarning, usingLoggerT)
+import Colog (LogAction (..), Message, Msg (..), logDebug, logError, logInfo, logWarning, usingLoggerT)
 import Config.Types (CacheMaxSize (..), CheckCacheTtl (..), CountSettings (..), noCountSettings)
 import Control.Concurrent (forkIO, threadDelay, throwTo)
 import Control.Concurrent.Async (cancel, mapConcurrently, wait, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)
-import Control.Exception (AsyncException (..), IOException, SomeException, fromException, throwIO, try)
+import Control.Exception (AsyncException (..), ErrorCall (..), Exception, IOException, SomeException, fromException, throwIO, toException, try)
 import Control.Monad (forM_, join, unless, void, when)
 import Data.Aeson (Value (..), decodeStrict, object, toJSON, (.=))
 import Data.Aeson.Key qualified as Key
@@ -50,7 +53,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.Char (isHexDigit)
 import Data.Foldable (for_, toList)
-import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.List (isSuffixOf)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust, mapMaybe)
@@ -59,7 +62,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (getCurrentTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
-import Logging.Bootstrap (mkLogHold)
+import Logging.Bootstrap (holdingLogger, mkLogHold, mkLogger)
 import Metrics.Container (CgroupRoots (..), cgroupOfPid, cgroupSnapshot, productionCgroupRoots)
 import Metrics.Core
   ( Metrics (..),
@@ -70,6 +73,7 @@ import Metrics.Core
     trySync,
     withSpan,
   )
+import Metrics.Failure (RunFailure (..), cleanRecordedText, recordLogEvents)
 import Metrics.Http (githubRouteTemplate, instrumentManagerSettings)
 import Metrics.Process (requestMarkerVar, timeFormat, timedRunner)
 import Metrics.Recorder
@@ -77,6 +81,8 @@ import Metrics.Recorder
     HostFacts (..),
     Invocation (..),
     Recorder,
+    RunEnd (..),
+    classifyRunEnd,
     finishRecorder,
     openRecorder,
     recMetrics,
@@ -160,7 +166,7 @@ import Smoke.Type (SmokeType (..))
 import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory, removeFile)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
-import System.IO (IOMode (WriteMode), openBinaryFile)
+import System.IO (IOMode (WriteMode), hClose, openBinaryFile)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (readProcessWithExitCode)
 import System.Timeout (timeout)
@@ -249,7 +255,12 @@ unitTests =
         [ testCase "header keys (golden)" testHeaderKeys,
           testCase "invocation from update flags" testInvocationFor,
           testCase "counts event" testCountsEvent,
+          testCase "result classification table" testClassifyRunEnd,
           testCase "unknown target exit is early-exit status 1" testFooterEarlyExit,
+          testCase "work begins at the marker, not at a package span" testFooterWorkStarted,
+          testCase "an uncaught exception is a crash with its text" testFooterCrash,
+          testCase "an exception that cannot be shown is still rethrown" testFooterUnshowable,
+          testCase "only a failed run has a reason" testFooterNoReason,
           testCase "UserInterrupt is interrupted" testFooterInterrupted,
           testCase "stop presses are interrupt events" testInterruptEvents,
           testCase "an interrupted run records how far stopping got" testFooterShutdown,
@@ -262,7 +273,16 @@ unitTests =
         ],
       testGroup
         "Redaction"
-        [ testCase "token in argv is redacted" testRedaction
+        [ testCase "token in argv is redacted" testRedaction,
+          testCase "recorded text is stripped, redacted, then cut" testCleanRecordedText,
+          testCase "token in a failure reason is redacted" testReasonRedaction
+        ],
+      testGroup
+        "LogEvents"
+        [ testCase "errors and warnings are recorded, cleaned" testLogEvents,
+          testCase "a failing recorder does not reach the caller" testLogEventFailure,
+          testCase "a message held by a panel is recorded once, when logged" testLogEventHeld,
+          testCase "a warning hidden by the verbosity is recorded" testLogEventQuiet
         ],
       testGroup
         "Process"
@@ -332,6 +352,7 @@ unitTests =
       testGroup
         "ProgressSpans"
         [ testCase "start, step, step, skip gives three spans ending skip" testMultiHandleSpans,
+          testCase "a package that never started gets a span with its reason" testUnstartedSpans,
           testCase "disabled progress still records completed and failed steps" testDisabledStepSpans,
           testCase "pause then resume yields one prompt span" testPromptSpan,
           testCase "capacity-1 slot contention is a slot.wait span" testSlotWait
@@ -762,7 +783,7 @@ testHeaderKeys = do
     "top-level keys"
     ["ev", "schema", "run_id", "command", "started_at", "build", "host", "invocation", "time", "capabilities"]
     keys
-  assertEq "schema" (Just (Number 2)) (lookup (Key.fromText "schema") kvs)
+  assertEq "schema" (Just (Number 3)) (lookup (Key.fromText "schema") kvs)
   assertEq "build keys" ["exe_sha256", "flavor", "ghc", "git_dirty", "git_rev", "version"] (sub "build")
   assertEq "host keys" ["cpus", "kernel", "machine", "mem_total_kb"] (sub "host")
   assertEq "invocation keys" ["excludes", "refresh", "targets"] (sub "invocation")
@@ -844,7 +865,21 @@ runRecordedWith ::
   (Recorder -> IO (IO ())) ->
   (Metrics -> IO ()) ->
   IO (Either ExitCodeOrInterrupt (), [Event])
-runRecordedWith sampler body =
+runRecordedWith sampler body = do
+  (r, evs) <- recordRun sampler body
+  case r of
+    Right () -> pure (Right (), evs)
+    Left e
+      | Just code <- fromException e -> pure (Left (ByExit code), evs)
+      | Just ae <- fromException e -> pure (Left (ByAsync ae), evs)
+      | otherwise -> throwIO e
+
+-- | 'withRunMetrics' over a temp run dir; whatever the body threw is returned.
+recordRun ::
+  (Recorder -> IO (IO ())) ->
+  (Metrics -> IO ()) ->
+  IO (Either SomeException (), [Event])
+recordRun sampler body =
   withSystemTempDirectory "mndz-run-" $ \dir -> do
     let setup =
           RunSetup
@@ -856,13 +891,13 @@ runRecordedWith sampler body =
               rsWarn = \_ -> pure (),
               rsStartSampler = sampler
             }
-    r1 <- try @ExitCode (try @AsyncException (withRunMetrics setup body))
+    r <- try (withRunMetrics setup body)
     evs <- readEvents (dir </> "run.jsonl")
-    let r = case r1 of
-          Left code -> Left (ByExit code)
-          Right (Left ae) -> Left (ByAsync ae)
-          Right (Right ()) -> Right ()
     pure (r, evs)
+
+-- | 'recordRun' without a sampler.
+recordBody :: (Metrics -> IO ()) -> IO (Either SomeException (), [Event])
+recordBody = recordRun (\_ -> pure (pure ()))
 
 data ExitCodeOrInterrupt = ByExit ExitCode | ByAsync AsyncException
   deriving (Eq, Show)
@@ -874,17 +909,95 @@ footerOf evs = case filter ((== "run_end") . evKind) evs of
 
 testFooterEarlyExit :: IO ()
 testFooterEarlyExit = do
-  (r, evs) <- runRecorded $ \m -> do
+  (r, evs) <- recordBody $ \m -> do
     mEnterPhase m "config"
     mEnterPhase m "select"
-    throwIO (ExitFailure 1)
-  assertEq "exit passes through" (Left (ByExit (ExitFailure 1))) r
+    throwIO (RunFailure "unknown package: nope\nunknown package: nada")
+  assertEq "failure passes through" (Just (RunFailure "unknown package: nope\nunknown package: nada")) (thrown r)
   assertEq "header first" ["run_start"] (map evKind (take 1 evs))
   footer <- footerOf evs
   assertEq "outcome" (Just (String "early-exit")) (field "outcome" footer)
+  assertEq "reason" (Just "unknown package: nope\nunknown package: nada") (textField "reason" footer)
   assertEq "status" (Just 1) (intField "exit_status" footer)
   assertEq "phase" (Just (String "select")) (field "last_phase" footer)
   assertTrue "rusage present" (isJust (field "rusage" footer))
+
+-- | The exception a run ended with, when it is of this type.
+thrown :: (Exception e) => Either SomeException () -> Maybe e
+thrown = either fromException (const Nothing)
+
+testClassifyRunEnd :: IO ()
+testClassifyRunEnd =
+  forM_ [False, True] $ \started -> do
+    let expect label expected result = assertEq (label <> ", work started " <> show started) expected (classifyRunEnd started result)
+        failing = if started then "failed" else "early-exit"
+        left :: (Exception e) => e -> Either SomeException ()
+        left = Left . toException
+    expect "success" (RunEnd 0 "completed" Nothing) (Right ())
+    expect "ExitSuccess" (RunEnd 0 "completed" Nothing) (left ExitSuccess)
+    expect "interrupt" (RunEnd 130 "interrupted" Nothing) (left UserInterrupt)
+    expect "RunFailure" (RunEnd 1 failing (Just "branch is ahead")) (left (RunFailure "branch is ahead"))
+    expect "ExitFailure" (RunEnd 3 failing (Just "exited with status 3")) (left (ExitFailure 3))
+    expect "IOException" (RunEnd 1 "crashed" (Just "user error (boom)")) (left (userError "boom"))
+    expect "ErrorCall" (RunEnd 1 "crashed" (Just "impossible")) (left (ErrorCallWithLocation "impossible" "CallStack (from HasCallStack)"))
+
+testFooterWorkStarted :: IO ()
+testFooterWorkStarted = do
+  (_, early) <- recordBody $ \m -> do
+    void (mSpanStart m "package" [])
+    throwIO (RunFailure "refused")
+  earlyFooter <- footerOf early
+  assertEq "a package span is not work" (Just "early-exit") (textField "outcome" earlyFooter)
+  (_, late) <- recordBody $ \m -> do
+    mWorkStarted m
+    throwIO (RunFailure "1 package failed: dev-util/foo")
+  lateFooter <- footerOf late
+  assertEq "failed after the marker" (Just "failed") (textField "outcome" lateFooter)
+  assertEq "reason" (Just "1 package failed: dev-util/foo") (textField "reason" lateFooter)
+
+testFooterCrash :: IO ()
+testFooterCrash = do
+  (r, evs) <- recordBody (\_ -> void (BS.readFile "/nonexistent/mndz"))
+  assertTrue "rethrown" (isJust (thrown r :: Maybe IOException))
+  footer <- footerOf evs
+  assertEq "crashed" (Just "crashed") (textField "outcome" footer)
+  assertEq "status" (Just 1) (intField "exit_status" footer)
+  assertEq "text" (T.pack . show <$> (thrown r :: Maybe IOException)) (textField "reason" footer)
+  -- 'show' of an error call includes its call stack.
+  (_, errEvs) <- recordBody (\_ -> error "impossible")
+  errFooter <- footerOf errEvs
+  assertEq "no call stack" (Just "impossible") (textField "reason" errFooter)
+
+data Unshowable = Unshowable
+
+instance Show Unshowable where
+  show _ = error "cannot be shown"
+
+instance Exception Unshowable
+
+testFooterUnshowable :: IO ()
+testFooterUnshowable = do
+  (r, evs) <- recordBody (\_ -> throwIO Unshowable)
+  assertTrue "original rethrown" (case thrown r of Just Unshowable -> True; Nothing -> False)
+  footer <- footerOf evs
+  assertEq "crashed" (Just "crashed") (textField "outcome" footer)
+  assertEq "fixed text" (Just "unknown failure (it has no readable text)") (textField "reason" footer)
+  (_, blank) <- recordBody (\_ -> throwIO (RunFailure ""))
+  blankFooter <- footerOf blank
+  assertEq "never empty" (Just "unknown failure (it has no readable text)") (textField "reason" blankFooter)
+
+testFooterNoReason :: IO ()
+testFooterNoReason = do
+  let bodies =
+        [ ("completed", \_ -> pure ()),
+          ("interrupted", \m -> mWorkStarted m >> throwIO UserInterrupt),
+          ("interrupted", \m -> mAbandonRunEnd m >> throwIO (RunFailure "too late"))
+        ]
+  forM_ bodies $ \(outcome, body) -> do
+    (_, evs) <- recordBody body
+    footer <- footerOf evs
+    assertEq "outcome" (Just outcome) (textField "outcome" footer)
+    assertEq "no reason" Nothing (field "reason" footer)
 
 testFooterInterrupted :: IO ()
 testFooterInterrupted = do
@@ -910,7 +1023,7 @@ testInterruptEvents = do
     presses
   assertTrue "each has t_ns" (all (isJust . field "t_ns") [e | e <- evs, evKind e == "interrupt"])
   case take 1 evs of
-    [header] -> assertEq "schema unchanged" (Just 2) (intField "schema" header)
+    [header] -> assertEq "schema unchanged" (Just 3) (intField "schema" header)
     _ -> assertFailure "no header"
 
 testFooterShutdown :: IO ()
@@ -967,13 +1080,13 @@ testTrySync = do
 testFooterCounters :: IO ()
 testFooterCounters = do
   (_, evs) <- runRecorded $ \m -> do
-    void (mSpanStart m "package" [])
+    mWorkStarted m
     mBump m "check_cache.hits" 2
     mBump m "check_cache.hits" 3
     mSetCounter m "image" (String "reused")
     throwIO (ExitFailure 1)
   footer <- footerOf evs
-  assertEq "late failure is completed" (Just (String "completed")) (field "outcome" footer)
+  assertEq "late failure" (Just (String "failed")) (field "outcome" footer)
   case field "counters" footer of
     Just (Object cs) -> do
       assertEq "summed" (Just (Number 5)) (KM.lookup "check_cache.hits" cs)
@@ -998,6 +1111,98 @@ testRedaction = do
   assertTrue "no env key in any event" (not (any (KM.member "env") evs))
   noop <- redactArgs noopMetrics ["github_pat_SECRET"]
   assertEq "noop redactor is identity" ["github_pat_SECRET"] noop
+
+testCleanRecordedText :: IO ()
+testCleanRecordedText = do
+  let secret = "ghp_abcdef"
+      clean = cleanRecordedText (redactSecrets [secret])
+      filler n = T.replicate n "x"
+  assertEq "redacted" "token <redacted> refused" (clean "token ghp_abcdef refused")
+  assertEq "split by a colour code" "token <redacted> refused" (clean "token ghp_\ESC[31mabcdef\ESC[0m refused")
+  let crossing = clean (filler 4090 <> secret <> filler 100)
+  assertTrue "no part of a secret at the cut" (not ("ghp" `T.isInfixOf` crossing))
+  assertTrue "cut inside the replacement" ("x<redac... [" `T.isInfixOf` crossing)
+  assertEq "colour codes go, line breaks stay" "one\ntwo\n" (clean "\ESC[1;31mone\ESC[0m\ntwo\n")
+  assertEq "marker" (filler 4096 <> "... [904 more characters]") (clean (filler 5000))
+  assertEq "at the limit" (filler 4096) (clean (filler 4096))
+
+testReasonRedaction :: IO ()
+testReasonRedaction = do
+  let key = mkPackageKey "dev-util" "foo"
+  (_, evs) <- recordBody $ \m -> do
+    mAddSecret m "ghp_abcdef"
+    instrumentMultiHandle m "Updating packages" noopMultiHandle $ \mh -> do
+      mhStart mh key
+      mhFail mh key "push with ghp_abcdef refused"
+    throwIO (RunFailure "push with ghp_abcdef refused")
+  pkg <- firstId "package" evs
+  assertEq "span reason" (Just (String "push with <redacted> refused")) (field "reason" (spanEndAttrs evs pkg))
+  footer <- footerOf evs
+  assertEq "run reason" (Just "push with <redacted> refused") (textField "reason" footer)
+
+------------------------------------------------------------------------
+-- Log events
+------------------------------------------------------------------------
+
+logEvents :: [Event] -> [(Maybe Text, Maybe Text)]
+logEvents evs = [(textField "level" e, textField "message" e) | e <- evs, evKind e == "log"]
+
+testLogEvents :: IO ()
+testLogEvents = do
+  (_, evs) <- withRecorded $ \m -> do
+    mAddSecret m "ghp_abcdef"
+    usingLoggerT (recordLogEvents m) $ do
+      logError "\ESC[31mfetch\ESC[0m with ghp_abcdef failed\nsecond line"
+      logWarning "cache is stale"
+      logInfo "not recorded"
+      logDebug "not recorded"
+  assertEq
+    "errors and warnings, in order"
+    [ (Just "error", Just "fetch with <redacted> failed\nsecond line"),
+      (Just "warning", Just "cache is stale")
+    ]
+    (logEvents evs)
+
+testLogEventFailure :: IO ()
+testLogEventFailure = do
+  shown <- newIORef []
+  let broken = noopMetrics {mEvent = \_ _ -> throwIO (userError "recorder broke")}
+      sink = LogAction (\msg -> modifyIORef' shown (<> [msgText msg]))
+  usingLoggerT (recordLogEvents broken <> sink) (logWarning "still shown")
+  assertEq "the operator's logger still runs" ["still shown"] =<< readIORef shown
+
+testLogEventHeld :: IO ()
+testLogEventHeld = do
+  let key = mkPackageKey "dev-util" "foo"
+      stepPanel cfg act = void (withStepProgress cfg 1 (\sh -> runProgressStep sh "checking" (Right <$> act :: IO (Either Text ()))))
+      multiPanel cfg act = withMultiProgress cfg "Checking packages" 1 (\mh -> mhStart mh key >> act)
+  forM_ [stepPanel, multiPanel] $ \panel ->
+    withSystemTempDirectory "mndz-held-log-" $ \tmp -> do
+      out <- openBinaryFile (tmp </> "panel") WriteMode
+      shown <- newIORef []
+      hold <- mkLogHold
+      let plain = holdingLogger hold (LogAction (\msg -> modifyIORef' shown (<> [msgText msg])))
+      cfg0 <- mkProgressConfig True Cmd.ColorOff hold plain
+      (_, evs) <- withRecorded $ \m -> do
+        let cfg = cfg0 {pcHandle = out, pcMetrics = m, pcLogger = recordLogEvents m <> plain}
+        panel cfg $ do
+          usingLoggerT (pcLogger cfg) (logWarning "deferred")
+          assertEq "held while the panel is open" [] =<< readIORef shown
+      hClose out
+      assertEq "shown once" ["deferred"] =<< readIORef shown
+      assertEq "recorded once" [(Just "warning", Just "deferred")] (logEvents evs)
+      let loggedAt = [t | e <- evs, evKind e == "log", Just t <- [intField "t_ns" e]]
+          closedAt = [t | e <- evs, evKind e == "span_end", Just t <- [intField "t_ns" e]]
+          kinds = map evKind evs
+      assertTrue "logged before the panel's spans closed" (and [a <= b | a <- loggedAt, b <- closedAt])
+      assertTrue "and written before them" ("span_end" `notElem` takeWhile (/= "log") kinds)
+
+testLogEventQuiet :: IO ()
+testLogEventQuiet = do
+  hold <- mkLogHold
+  let quiet = mkLogger Cmd.Error Cmd.ColorOff hold
+  (_, evs) <- withRecorded $ \m -> usingLoggerT (recordLogEvents m <> quiet) (logWarning "hidden")
+  assertEq "recorded" [(Just "warning", Just "hidden")] (logEvents evs)
 
 ------------------------------------------------------------------------
 -- Progress-derived spans
@@ -1024,6 +1229,28 @@ testMultiHandleSpans = do
       assertEq "step 1 ok" (Just "ok") (spanEndOutcome evs s1)
       assertEq "last step skip" (Just "skip") (spanEndOutcome evs s2)
     other -> assertFailure ("unexpected spans: " <> show [(a, b, c) | (a, b, c, _) <- other])
+
+-- | A package that ends before it starts still leaves its reason.
+testUnstartedSpans :: IO ()
+testUnstartedSpans = do
+  let key = mkPackageKey "dev-util"
+  (_, evs) <- withRecorded $ \m ->
+    instrumentMultiHandle m "Updating packages" noopMultiHandle $ \mh -> do
+      mhFail mh (key "hk") "image build failed"
+      mhSkip mh (key "mise") "not outdated"
+      mhStart mh (key "foo")
+      mhFail mh (key "foo") "manifest failed"
+      mhFail mh (key "foo") "second failure"
+      mhFail mh (key "hk") "second failure"
+  assertEq
+    "one span per package, with its first outcome"
+    [ (Just (String "dev-util/hk"), Just "fail", Just (String "image build failed")),
+      (Just (String "dev-util/mise"), Just "skip", Just (String "not outdated")),
+      (Just (String "dev-util/foo"), Just "fail", Just (String "manifest failed"))
+    ]
+    [ (KM.lookup "package" attrs, spanEndOutcome evs sid, field "reason" (spanEndAttrs evs sid))
+    | (sid, _, "package", attrs) <- spanStarts evs
+    ]
 
 testDisabledStepSpans :: IO ()
 testDisabledStepSpans = do

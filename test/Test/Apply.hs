@@ -114,12 +114,15 @@ import Update.Apply
     EbuildRunner,
     HoldRequest (..),
     MutateEnsure (..),
+    OutcomeCounts (..),
     PackagePlanResult (..),
     PlannedWork (..),
     applyOverlay,
     applyOverlayFromPlan,
     applyPackagePhase1Tracked,
+    failureReason,
     foldExitHardFail,
+    outcomeCounts,
   )
 import Update.Apply.Errors
   ( ApplyUnitError (..),
@@ -382,6 +385,7 @@ unitTests =
     [ testCase "Apply grant pressure" testApplyPressure,
       testCase "New Ebuild File Name" testNewEbuildFileName,
       testCase "Fold Exit Hard Fail" testFoldExitHardFail,
+      testCase "Failure reason and outcome counts" testFailureReason,
       testCase "Mark Success Lines Reused" testMarkSuccessLinesReused,
       testCase "Vendor Progress Event Order" testVendorProgressEventOrder,
       testCase "Materialize Step Budget" testMaterializeStepBudget,
@@ -472,6 +476,23 @@ testFoldExitHardFail = do
              ]
   assertEq "soft only" False (foldExitHardFail soft)
   assertEq "mixed" True (foldExitHardFail mixed)
+
+testFailureReason :: IO ()
+testFailureReason = do
+  let hardFail key msg = ApplyHardFail (PackageKey key) msg False False
+      codex = hardFail "dev-util/codex" "manifest failed"
+      mise = hardFail "dev-util/mise" "gate failed"
+      runLevel = hardFail "" "cannot unlock the signing key"
+      skip = ApplySoftSkip (PackageKey "a/b") "not outdated"
+      applied = ApplySuccess (PackageKey "c/d") [] []
+  assertEq "no failures" Nothing (failureReason [skip, applied])
+  assertEq "one package" (Just "1 package failed: dev-util/codex") (failureReason [skip, codex])
+  assertEq "outcome order" (Just "2 packages failed: dev-util/mise, dev-util/codex") (failureReason [mise, applied, codex])
+  assertEq "two versions, one name" (Just "1 package failed: dev-util/codex") (failureReason [codex, codex])
+  assertEq "run-level alone" (Just "cannot unlock the signing key") (failureReason [runLevel])
+  assertEq "run-level first" (Just "cannot unlock the signing key\n1 package failed: dev-util/codex") (failureReason [codex, runLevel])
+  assertEq "counts" (OutcomeCounts 1 1 2) (outcomeCounts [skip, codex, applied, mise])
+  assertEq "a run-level failure is not a package" (OutcomeCounts 0 0 0) (outcomeCounts [runLevel])
 
 testContentFixManifest :: IO ()
 testContentFixManifest =

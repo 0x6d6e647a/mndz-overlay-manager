@@ -699,9 +699,31 @@ Each run writes one directory:
 - `$XDG_STATE_HOME/mndz/overlay-manager/metrics/<run-id>-<command>/` when `XDG_STATE_HOME` is set and non-empty
 - otherwise `~/.local/state/mndz/overlay-manager/metrics/<run-id>-<command>/`
 
-The run id is the same one used for the temp workspace run root and the materialize container names. The directory holds `run.jsonl`: one JSON object per line, starting with a `run_start` header (build identity, host, invocation) and ending with a `run_end` footer (outcome, resource use, counters such as check-cache hits). Between them are timed spans for phases, package steps, subprocesses, HTTP requests, and slot waits, plus machine `sample` lines every 5 seconds, one `priority` event with the requested and effective [process priority](#process-priority), and one `counts` event after the config loads with each applicable count's resolved value and its source (`cli`, `config` or `default`). Each [stop press](#stopping-update) during `update`'s package work is an `interrupt` event with the signal (`INT`, `TERM` or `HUP`) and the press count. A `run_end` with outcome `interrupted` carries `shutdown`: `complete` when every stopping step ran, `skipped-cleanup` when a second press skipped cleanup, or `abandoned` when a third press quit at once. An abandoned run still writes its `run_end` before it exits, and may leave out the resource and runtime totals. The `run_start` header (`schema` 2) carries no counts, because the config is not loaded when it is written. Subprocesses are measured with GNU time. Command arguments are recorded with the GitHub token and other known secrets replaced by `<redacted>`; environment variables are never recorded. A `time/` subdirectory holds per-process GNU time files only while they are being read (a file that cannot be parsed is kept there).
+The run id is the same one used for the temp workspace run root and the materialize container names. The directory holds `run.jsonl`: one JSON object per line, starting with a `run_start` header (build identity, host, invocation) and ending with a `run_end` footer (outcome and reason, resource use, counters such as check-cache hits). Between them are timed spans for phases, package steps, subprocesses, HTTP requests, and slot waits, plus machine `sample` lines every 5 seconds, one `priority` event with the requested and effective [process priority](#process-priority), and one `counts` event after the config loads with each applicable count's resolved value and its source (`cli`, `config` or `default`). Each [stop press](#stopping-update) during `update`'s package work is an `interrupt` event with the signal (`INT`, `TERM` or `HUP`) and the press count. A `run_end` with outcome `interrupted` carries `shutdown`: `complete` when every stopping step ran, `skipped-cleanup` when a second press skipped cleanup, or `abandoned` when a third press quit at once. An abandoned run still writes its `run_end` before it exits, and may leave out the resource and runtime totals. Each error and warning is a `log` event. The `run_start` header (`schema` 3) carries no counts, because the config is not loaded when it is written. Subprocesses are measured with GNU time. Command arguments are recorded with the GitHub token and other known secrets replaced by `<redacted>`; environment variables are never recorded. A `time/` subdirectory holds per-process GNU time files only while they are being read (a file that cannot be parsed is kept there).
 
-In schema 2 update logs, `sample` includes `package_containers_live` and `package_containers_peak`. The peak includes overlaps between samples. A successful start adds one and confirmed removal subtracts one. Shared tools and image builders are excluded.
+**Why a run failed.** `run_end` carries `outcome` and, when the run failed, `reason`:
+
+| `outcome` | Meaning |
+|-----------|---------|
+| `completed` | exit status `0` |
+| `early-exit` | non-zero exit before the command's own work began: a refusal such as an unknown target, an overlay out of sync with its upstream, a signing key that cannot be unlocked, or a smoke image that cannot be built |
+| `failed` | non-zero exit after it began: `update` started its package units, `smoke` its first item, `gencache` its first package, `eclean` its removals, or `outdated` its package checks |
+| `crashed` | an uncaught exception |
+| `interrupted` | stopped by the operator |
+
+`reason` is present for `early-exit`, `failed` and `crashed`. It holds the refusal text shown on stderr, how many packages or smoke runs failed and their names, or the exception's text. Each failed package's own reason is on its `package` span, and a failed smoke run's `stage` and `reason` are on its `smoke.run` span. The `packages.failed` counter leaves out a failure of the whole run.
+
+Each error and warning the manager logs is also a `log` event with `level` (`error` or `warning`) and `message`. It is timed when the message was logged, even if the activity panel showed it later or the verbosity setting hid it. Informational and debug messages are not recorded. To see why a run failed:
+
+```bash
+grep -E '"ev":"(log|run_end)"' run.jsonl
+```
+
+In a `reason` and in a `log` message, known secrets are replaced by `<redacted>`, terminal colour codes are removed, and a text longer than 4,096 characters is cut there and ends with the number of characters left out. Line breaks are kept.
+
+`schema` 3 marks these outcome meanings. In runs with `schema` 2 or lower, `completed` can also mean a non-zero exit, so check `exit_status` there. Those runs have no `reason` and no `log` events.
+
+In update logs from `schema` 2 on, `sample` includes `package_containers_live` and `package_containers_peak`. The peak includes overlaps between samples. A successful start adds one and confirmed removal subtracts one. Shared tools and image builders are excluded.
 
 For `slot.wait` spans with `kind` set to `pack` and `capacity` set to `1`, start attributes include `admission` (`immediate` or `contended`). Subtract the start `t_ns` from the end `t_ns` for elapsed nanoseconds. A contended materialization identifies its `container` at the start. End attributes can include `wait_start_memory_bytes` and `wait_end_memory_bytes` from cgroup v2 `memory.current`, for example `1024` and `2048`. These readings describe only the two boundaries. The container event reports lifetime `memory_peak_bytes` separately. Cancellation ends the wait with `fail` and `cancelled` set to `true`. Missing readings are unavailable, distinct from zero. Older schema 2 records may omit all these additions.
 

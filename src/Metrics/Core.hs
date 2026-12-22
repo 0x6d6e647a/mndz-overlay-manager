@@ -87,6 +87,9 @@ data Metrics = Metrics
     -- | Associate the current materialize job with its lazy cgroup reader.
     mWithPackContext :: forall a. String -> IO (Maybe Integer) -> IO a -> IO a,
     mPackContext :: IO (Maybe (String, IO (Maybe Integer))),
+    -- | The command's own work begins: a non-zero exit from here on is
+    -- @failed@, not @early-exit@.
+    mWorkStarted :: IO (),
     -- | Where @run_end.shutdown@ of an interrupted run comes from (the
     -- latest registration wins; @complete@ without one).
     mShutdownSource :: IO Text -> IO (),
@@ -118,6 +121,7 @@ noopMetrics =
       mWithPackContext = \_ _ act -> act,
       mPackContext = pure Nothing,
       mRegisterCgroup = \_ -> pure (),
+      mWorkStarted = pure (),
       mShutdownSource = \_ -> pure (),
       mAbandonRunEnd = pure ()
     }

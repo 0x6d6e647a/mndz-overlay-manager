@@ -68,6 +68,8 @@ import Data.List (groupBy, intercalate, sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
+import Data.Set (Set)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
@@ -106,6 +108,9 @@ data ProgressConfig = ProgressConfig
     pcColor :: ColorMode,
     pcLogHold :: LogHold,
     pcLogger :: LogAction IO Message,
+    -- | Emits the messages a closing panel releases. A recorded run replaces
+    -- only 'pcLogger', which has already seen them, so none is recorded twice.
+    pcHeldLogger :: LogAction IO Message,
     pcHandle :: Handle,
     -- | Active panel pause controller (set while a multi/step panel is running).
     pcPanelCtrl :: IORef (Maybe PanelController),
@@ -234,6 +239,7 @@ mkProgressConfig enabled color hold logger = do
         pcColor = color,
         pcLogHold = hold,
         pcLogger = logger,
+        pcHeldLogger = logger,
         pcHandle = stderr,
         pcPanelCtrl = panelCtrl,
         pcMetrics = noopMetrics,
@@ -510,7 +516,7 @@ withMultiProgressRaw pio0 cfg pool displayKey label total afterClear action
             reapPanel panel stopVar
             restoreCursor pio drawLock h
             writeIORef (pcPanelCtrl cfg) Nothing
-            afterClear `finally` flushLogHold (pcLogHold cfg) (pcLogger cfg)
+            afterClear `finally` flushLogHold (pcLogHold cfg) (pcHeldLogger cfg)
 
 multiHandle :: (Ord key) => IORef (MultiState key) -> MultiHandle key
 multiHandle stateRef = multiHandleWith (atomicModifyIORef' stateRef)
@@ -1117,7 +1123,7 @@ withStepProgressRaw pio0 cfg total action
             reapPanel panel stopVar
             restoreCursor pio drawLock h
             writeIORef (pcPanelCtrl cfg) Nothing
-            flushLogHold (pcLogHold cfg) (pcLogger cfg)
+            flushLogHold (pcLogHold cfg) (pcHeldLogger cfg)
 
 stepPanelLoop ::
   PanelIO ->
@@ -1358,8 +1364,9 @@ data PackageSpans = PackageSpans
 -- @start@ opens a @package@ span; @status@ and @wait@ close the
 -- previous @step@ span and open the next, and @complete@ closes the current
 -- step. @success@, @skip@, and @fail@
--- close the open step and the package span with that outcome. Spans still
--- open when @action@ ends are closed (@fail@ when it threw).
+-- close the open step and the package span with that outcome. A package that
+-- fails or is skipped before it ever started gets a span of its own, so its
+-- reason is recorded. Spans still open when @action@ ends are closed (@fail@ when it threw).
 instrumentMultiHandle ::
   Metrics ->
   Text ->
@@ -1370,6 +1377,8 @@ instrumentMultiHandle m label inner action
   | not (mEnabled m) = action inner {mhMetrics = m}
   | otherwise = do
       spansRef <- newIORef (Map.empty :: Map PackageKey PackageSpans)
+      -- Packages that have had a span.
+      seenRef <- newIORef (Set.empty :: Set PackageKey)
       let pkgAttrs key = ["package" .= packageKeyText key]
           closeStep outcome ps =
             for_ (psStep ps) $ \sid -> mSpanEnd m sid outcome []
@@ -1379,6 +1388,18 @@ instrumentMultiHandle m label inner action
             for_ mPs $ \ps -> do
               closeStep outcome ps
               mSpanEnd m (psPackage ps) outcome attrs
+          open key = do
+            sid <- mSpanStart m "package" (pkgAttrs key <> ["panel" .= label])
+            atomicModifyIORef' spansRef $ \mp ->
+              (Map.insert key (PackageSpans sid Nothing) mp, ())
+          -- True the first time a package is seen.
+          firstSeen key =
+            atomicModifyIORef' seenRef $ \seen ->
+              (Set.insert key seen, key `Set.notMember` seen)
+          finishUnstarted key outcome attrs = do
+            unstarted <- firstSeen key
+            when unstarted (open key)
+            finish key outcome attrs
           nextStep key name extra = do
             mPs <- Map.lookup key <$> readIORef spansRef
             for_ mPs $ \ps -> do
@@ -1387,8 +1408,8 @@ instrumentMultiHandle m label inner action
               atomicModifyIORef' spansRef $ \mp ->
                 (Map.adjust (\p -> p {psStep = Just sid}) key mp, ())
           closeAll outcome = do
-            open <- atomicModifyIORef' spansRef (Map.empty,)
-            for_ open $ \ps -> do
+            unfinished <- atomicModifyIORef' spansRef (Map.empty,)
+            for_ unfinished $ \ps -> do
               closeStep outcome ps
               mSpanEnd m (psPackage ps) outcome []
           handle =
@@ -1396,9 +1417,8 @@ instrumentMultiHandle m label inner action
               { mhStart = \key -> do
                   mhStart inner key
                   finish key OutcomeOk []
-                  sid <- mSpanStart m "package" (pkgAttrs key <> ["panel" .= label])
-                  atomicModifyIORef' spansRef $ \mp ->
-                    (Map.insert key (PackageSpans sid Nothing) mp, ()),
+                  void (firstSeen key)
+                  open key,
                 mhWaitAt = \key version reason -> do
                   mhWaitAt inner key version reason
                   nextStep key reason ["wait" .= True],
@@ -1415,14 +1435,14 @@ instrumentMultiHandle m label inner action
                   finish key OutcomeOk [],
                 mhSkip = \key reason -> do
                   mhSkip inner key reason
-                  finish key OutcomeSkip ["reason" .= reason],
+                  finishUnstarted key OutcomeSkip ["reason" .= reason],
                 mhFail = \key reason -> do
                   mhFail inner key reason
-                  finish key OutcomeFail ["reason" .= reason],
+                  finishUnstarted key OutcomeFail ["reason" .= reason],
                 mhStopRows = do
                   mhStopRows inner
-                  open <- Map.keys <$> readIORef spansRef
-                  for_ open $ \key -> nextStep key "stopping" [],
+                  running <- Map.keys <$> readIORef spansRef
+                  for_ running $ \key -> nextStep key "stopping" [],
                 mhHolding = \key -> do
                   mhHolding inner key
                   nextStep key "holding" [],

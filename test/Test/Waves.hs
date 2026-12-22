@@ -22,7 +22,7 @@ import Control.Concurrent.MVar
     takeMVar,
     tryPutMVar,
   )
-import Control.Exception (AsyncException (..), IOException, finally, fromException, try)
+import Control.Exception (AsyncException (..), IOException, finally, fromException, throwIO, try)
 import Control.Monad (forM_, join, void, when)
 import Data.Aeson (Value (..), (.=))
 import Data.Aeson.KeyMap qualified as KM
@@ -36,7 +36,8 @@ import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
 import Logging.Bootstrap (holdingLogger, mkLogHold)
 import Metrics.Container (productionCgroupRoots)
-import Metrics.Core (Metrics (..), noopMetrics)
+import Metrics.Core (Metrics (..), noopMetrics, setCount)
+import Metrics.Failure (RunFailure (..))
 import Network.HTTP.Client (newManager)
 import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Overlay.Types (Ebuild (..))
@@ -61,7 +62,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertTrue)
-import Test.Metrics (evKind, field, spanStarts, withRecorded)
+import Test.Metrics (Event, evKind, field, footerOf, recordRun, spanStarts, withRecorded)
 import Test.Support
   ( dualArchGoCeilings,
     mockEgencacheWriteMatching,
@@ -71,6 +72,7 @@ import Test.Support
   )
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
+import Update.Apply (OutcomeCounts (..), failureReason, outcomeCounts)
 import Update.Apply.TestSupport (ObservableSet (..))
 import Update.Assets.Hash (digestSHA512, hashBytes)
 import Update.Assets.Layout (depsTarballName)
@@ -213,6 +215,9 @@ integrationTests =
       testCase
         "overlay divergence fails before any mutation"
         testOverlayDivergenceFailsBeforeMutation,
+      testCase "an overlay ahead of its upstream is recorded as the reason" testRecordedSyncRefusal,
+      testCase "a failed signing unlock is recorded as an early exit" testRecordedSigningFailure,
+      testCase "failed packages are recorded by name" testRecordedPackageFailure,
       testCase
         "assets work syncs the overlay and the assets worktree"
         testAssetsWorkSyncsBoth,
@@ -1685,6 +1690,70 @@ testOverlayDivergenceFailsBeforeMutation =
     stillOld <- doesFileExist bunPath
     assertTrue "ebuild not renamed" stillOld
     assertEq "no commit" 0 =<< readIORef commits
+
+-- | One recorded @update@ of bun-bin 1.1.0 (1.2.0 is out), ending as the
+-- executable ends it: a refusal or a failed outcome throws its reason.
+-- Returns the footer and whether the old ebuild is still in place.
+recordedUpdate :: (UpdateSpineDeps -> UpdateSpineDeps) -> IO (Event, Bool)
+recordedUpdate change =
+  withSystemTempDirectory "om-wave-recorded" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        assets = tmp </> "assets"
+        dist = tmp </> "dist"
+    bunPath <- seedBunBin overlay "1.1.0"
+    initGitDir assets
+    createDirectoryIfMissing True dist
+    let ebuilds = [Ebuild "dev-lang" "bun-bin" "1.1.0" bunPath]
+        entries = groupNewest ebuilds
+    deps <- change <$> baseSpine overlay assets dist cleanGit releaseMissing 2 preflightOk
+    (_, evs) <- recordRun (\_ -> pure (pure ())) $ \m ->
+      runUpdatePhases deps {usdProgress = (usdProgress deps) {pcMetrics = m}} entries ebuilds entries >>= \case
+        Left err -> throwIO (RunFailure err)
+        Right res -> do
+          setCount m "packages.failed" (ocFailed (outcomeCounts (usrOutcomes res)))
+          forM_ (failureReason (usrOutcomes res)) (throwIO . RunFailure)
+    (,) <$> footerOf evs <*> doesFileExist bunPath
+
+assertFooter :: T.Text -> T.Text -> Event -> IO ()
+assertFooter outcome phase footer = do
+  assertEq "outcome" (Just (String outcome)) (field "outcome" footer)
+  assertEq "status" (Just (Number 1)) (field "exit_status" footer)
+  assertEq "last phase" (Just (String phase)) (field "last_phase" footer)
+
+testRecordedSyncRefusal :: IO ()
+testRecordedSyncRefusal = do
+  let local = (3, ["abc1234 one", "bcd2345 two", "cde3456 three"])
+  (footer, untouched) <- recordedUpdate $ \deps -> deps {usdOverlaySync = \_ _ -> pure (Right (SyncAhead "master" "origin/master" local))}
+  assertFooter "early-exit" "mutate" footer
+  case field "reason" footer of
+    Just (String why) -> forM_ ["branch master", "ahead of origin/master", "3 commits", "abc1234 one", "cde3456 three"] $ \part ->
+      assertTrue ("reason has " <> T.unpack part) (part `T.isInfixOf` why)
+    other -> assertFailure ("no reason: " <> show other)
+  assertTrue "no ebuild changed" untouched
+
+testRecordedSigningFailure :: IO ()
+testRecordedSigningFailure = do
+  (footer, untouched) <- recordedUpdate $ \deps -> deps {usdPrepareSigning = \_ _ _ _ -> pure (Left "cannot unlock the signing key")}
+  assertFooter "early-exit" "mutate" footer
+  assertEq "reason" (Just (String "cannot unlock the signing key")) (field "reason" footer)
+  assertEq "not a failed package" (Just (Number 0)) (failedCount footer)
+  assertTrue "no ebuild changed" untouched
+
+testRecordedPackageFailure :: IO ()
+testRecordedPackageFailure = do
+  (footer, _) <- recordedUpdate $ \deps -> deps {usdEbuildRunner = \_ _ _ -> pure (Left "fetch failed")}
+  assertFooter "failed" "mutate" footer
+  assertEq "reason" (Just (String "1 package failed: dev-lang/bun-bin")) (field "reason" footer)
+  assertEq "one failed package" (Just (Number 1)) (failedCount footer)
+  -- Planning fails for every package and nothing refuses the run.
+  (planned, _) <- recordedUpdate $ \deps -> deps {usdFetcher = \_ -> pure (Left "upstream is down")}
+  assertFooter "failed" "mutate" planned
+  assertEq "names the package" (Just (String "1 package failed: dev-lang/bun-bin")) (field "reason" planned)
+
+failedCount :: Event -> Maybe Value
+failedCount footer = case field "counters" footer of
+  Just (Object counters) -> KM.lookup "packages.failed" counters
+  _ -> Nothing
 
 testAssetsWorkSyncsBoth :: IO ()
 testAssetsWorkSyncsBoth =

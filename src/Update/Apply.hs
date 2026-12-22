@@ -11,6 +11,9 @@ module Update.Apply
     ImageEnsure,
     MutateEnsure (..),
     foldExitHardFail,
+    failureReason,
+    OutcomeCounts (..),
+    outcomeCounts,
     EbuildRunner,
     ManifestRun,
     productionEbuildRunner,
@@ -44,6 +47,7 @@ import Control.Concurrent.MVar (MVar, modifyMVar_, newEmptyMVar, newMVar, putMVa
 import Control.Concurrent.STM (atomically, check, modifyTVar', newTVarIO, readTVar)
 import Control.Exception (IOException, SomeAsyncException, SomeException, bracket_, catch, finally, mask, throwIO, try)
 import Control.Monad (filterM, join, replicateM_, unless, void, when)
+import Data.Containers.ListUtils (nubOrd)
 import Data.Either (fromRight, partitionEithers)
 import Data.Foldable (for_, traverse_)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
@@ -55,7 +59,7 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import Metrics.Core (captureSpanContext)
+import Metrics.Core (Metrics (..), captureSpanContext)
 import Overlay.Version (renderPV, renderPVNoRev)
 import Update.Apply.Env (ApplyEnv (..), EbuildRunner, HoldRequest (..), ManifestRun, PublishControl (..), atUnitVersion, mkEbuildRunner, newPublishControl, productionEbuildRunner)
 import Update.Apply.GitMv
@@ -117,6 +121,39 @@ import Update.Types
 
 foldExitHardFail :: [ApplyOutcome] -> Bool
 foldExitHardFail = any outcomeIsHardFail
+
+-- | Why the run failed: each failure of the whole run (one that names no
+-- package) by its message, then how many packages failed and their names,
+-- each once in outcome order. 'Nothing' without a failure.
+failureReason :: [ApplyOutcome] -> Maybe Text
+failureReason outcomes
+  | foldExitHardFail outcomes = Just (T.intercalate "\n" parts)
+  | otherwise = Nothing
+  where
+    parts = [msg | ApplyHardFail key msg _ _ <- outcomes, isRunLevel key] <> packages
+    packages = case nubOrd [packageKeyText key | ApplyHardFail key _ _ _ <- outcomes, not (isRunLevel key)] of
+      [] -> []
+      names -> [T.pack (show (length names)) <> (if length names == 1 then " package" else " packages") <> " failed: " <> T.intercalate ", " names]
+
+-- | A failure of the whole run carries an empty package name.
+isRunLevel :: PackageKey -> Bool
+isRunLevel = T.null . packageKeyText
+
+data OutcomeCounts = OutcomeCounts
+  { ocApplied :: Int,
+    ocSkipped :: Int,
+    ocFailed :: Int
+  }
+  deriving (Eq, Show)
+
+-- | Package outcomes by kind. A failure of the whole run is not a package.
+outcomeCounts :: [ApplyOutcome] -> OutcomeCounts
+outcomeCounts outcomes =
+  OutcomeCounts
+    { ocApplied = length [() | ApplySuccess {} <- outcomes],
+      ocSkipped = length [() | ApplySoftSkip {} <- outcomes],
+      ocFailed = length [() | ApplyHardFail key _ _ _ <- outcomes, not (isRunLevel key)]
+    }
 
 -- | A package reached its outcome: atom-closure waiters and gate
 -- dependency waiters may proceed.
@@ -267,6 +304,7 @@ applyOverlayFromPlan pool pcfg env overlayRoot entries planResults prepare mutat
                    ]
             )
         Right (setupFails, session) -> do
+          mWorkStarted (pcMetrics pcfg)
           let failedKeys = map fst setupFails
               setupOutcomes =
                 [ ApplyHardFail k msg False False

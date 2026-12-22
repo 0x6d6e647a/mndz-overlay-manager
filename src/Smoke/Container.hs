@@ -67,6 +67,7 @@ module Smoke.Container
     FailStage (..),
     RunResult (..),
     RunOutcome (..),
+    runOutcomeSpan,
     renderFailStage,
     runLogDir,
     performRun,
@@ -86,7 +87,9 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import GHC.Clock (getMonotonicTimeNSec)
 import Metrics.Container (CgroupRoots)
-import Metrics.Core (Metrics (..), trySync, withSpan)
+import Metrics.Core (Attrs, Metrics (..), trySync, withSpan)
+import Metrics.Core qualified as Metrics
+import Metrics.Failure (stripAnsi)
 import Metrics.Process (timeWrapArgs)
 import Overlay.Types (Ebuild (..), ebuildAtom)
 import Overlay.Version (renderPV, renderPVNoRev)
@@ -901,6 +904,12 @@ data RunOutcome = RunOutcome
   }
   deriving (Eq, Show)
 
+-- | How a run's span ends: a failed run carries its stage and reason.
+runOutcomeSpan :: RunOutcome -> (Metrics.Outcome, Attrs)
+runOutcomeSpan r = case roResult r of
+  RunPass -> (Metrics.OutcomeOk, [])
+  RunFail stage why _ -> (Metrics.OutcomeFail, ["stage" .= renderFailStage stage, "reason" .= why])
+
 -- | @\<logs\>/\<cat\>-\<pn\>-\<pvr\>[-plain|-tilde]-\<type\>@.
 runLogDir :: FilePath -> SmokeType -> SmokeRun -> FilePath
 runLogDir logsRoot ty run = logsRoot </> (runSlug run <> "-" <> T.unpack (smokeTypeLabel ty))
@@ -1202,17 +1211,6 @@ fetchFailure = lastFailure . foldl' stepFetch (Nothing, Nothing, Nothing)
           (Nothing, Nothing, Nothing)
       | otherwise = (attempt, shim, previous)
     quotedAfter prefix line = T.takeWhile (/= '\'') <$> T.stripPrefix prefix line
-
--- | Drop @ESC [ … letter@ sequences.
-stripAnsi :: Text -> Text
-stripAnsi t = case T.breakOn "\ESC[" t of
-  (before, rest)
-    | T.null rest -> before
-    | otherwise ->
-        let afterCsi = T.drop 2 rest
-         in before <> stripAnsi (T.drop 1 (T.dropWhile (not . isCsiFinal) afterCsi))
-  where
-    isCsiFinal c = c >= '@' && c <= '~' && c /= '[' && not (c >= '0' && c <= '?')
 
 dockerReq :: Measure -> [String] -> String -> ProcessRequest
 dockerReq measure args stdin =

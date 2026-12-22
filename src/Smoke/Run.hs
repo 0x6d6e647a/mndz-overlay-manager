@@ -25,6 +25,7 @@ module Smoke.Run
     typedAtom,
     resultLine,
     summaryLines,
+    smokeFailureReason,
     reportSmokeSummary,
 
     -- * Logs
@@ -46,7 +47,7 @@ import Data.List (groupBy, sortOn)
 import Data.Ord (Down (..))
 import Data.Text (Text)
 import Data.Text qualified as T
-import Metrics.Core (Metrics, Outcome (..), withSpan)
+import Metrics.Core (Metrics (..), Outcome (..), withSpan)
 import Overlay.Types (Ebuild (..), ebuildAtom)
 import Smoke.Check (PrefixSupport (..), SmokeDef (..))
 import Smoke.CompileCache (CacheUse, reportLine, reportWarning)
@@ -113,7 +114,8 @@ noopSmokeProgress = SmokeProgress (\_ -> pure ()) (\_ _ -> pure ()) (\_ _ -> pur
 
 data SmokeSummary = SmokeSummary
   { ssPassed :: Int,
-    ssFailed :: Int,
+    -- | Failed items by atom, type, and lane ('typedAtom'), in plan order.
+    ssFailed :: [Text],
     ssSkipped :: Int
   }
   deriving (Eq, Show)
@@ -188,14 +190,15 @@ runSmoke ::
 runSmoke metrics jobs types ops progress defFor logsDir planned =
   withSpan metrics "steps" [] $ withSmokeSession directSmokeSetup types ops $ \cache -> do
     createDirectoryIfMissing True logsDir
+    mWorkStarted metrics
     let groups = groupBy ((==) `on` (key . snd . snd)) (zip [1 ..] items)
         runGroup = mapM (execute cache)
     results <- concat <$> if jobs == 1 then mapM runGroup groups else mapConcurrentlyN metrics jobs runGroup groups
     pure
       SmokeSummary
-        { ssPassed = length [() | Passed <- results],
-          ssFailed = length [() | Failed {} <- results],
-          ssSkipped = length [() | Skipped _ <- results]
+        { ssPassed = length [() | (_, Passed) <- results],
+          ssFailed = [atom | (atom, Failed {}) <- results],
+          ssSkipped = length [() | (_, Skipped _) <- results]
         }
   where
     items = expandTypes types planned
@@ -226,7 +229,7 @@ runSmoke metrics jobs types ops progress defFor logsDir planned =
               <> why
               <> maybe "" (\f -> " (log: " <> T.pack f <> ")") mFile
         _ -> pure ()
-      pure outcome
+      pure (atom, outcome)
 
 -- | One item's outcome.
 data ItemOutcome
@@ -260,9 +263,16 @@ resultLine ty item outcome =
 -- | Called once the progress panel has closed, before any failure exit.
 reportSmokeSummary :: SmokeOps -> SmokeSummary -> FilePath -> [PackageKey] -> IO ()
 reportSmokeSummary ops summary dir dirty = do
-  let report = if ssFailed summary > 0 || not (null dirty) then soLogWarning ops else soLogInfo ops
+  let report = if not (null (ssFailed summary)) || not (null dirty) then soLogWarning ops else soLogInfo ops
   mapM_ report (summaryLines summary dir dirty)
   soFinishCache ops
+
+-- | Why the command failed: how many runs failed, and which. 'Nothing' when
+-- none did.
+smokeFailureReason :: SmokeSummary -> Maybe Text
+smokeFailureReason s = case ssFailed s of
+  [] -> Nothing
+  names -> Just (tshow (length names) <> (if length names == 1 then " smoke run" else " smoke runs") <> " failed: " <> T.intercalate ", " names)
 
 -- | Summary log lines: counts and the log directory, then each package
 -- tested with uncommitted changes.
@@ -271,7 +281,7 @@ summaryLines s logsDir dirty =
   ( "smoke: "
       <> tshow (ssPassed s)
       <> " passed, "
-      <> tshow (ssFailed s)
+      <> tshow (length (ssFailed s))
       <> " failed, "
       <> tshow (ssSkipped s)
       <> " skipped; logs in "

@@ -29,8 +29,8 @@ where
 
 import Build.Info (BuildInfo (..))
 import Control.Concurrent (ThreadId, myThreadId)
-import Control.Exception (AsyncException (..), IOException, SomeException, bracket_, evaluate, finally, fromException, try)
-import Control.Monad (join, unless, void, when)
+import Control.Exception (AsyncException (..), ErrorCall (..), IOException, SomeException, bracket_, evaluate, finally, fromException, try)
+import Control.Monad (join, unless, void)
 import Data.Aeson (Value (..), object, (.=))
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.Types (Pair)
@@ -49,7 +49,8 @@ import Foreign.Ptr (Ptr)
 import GHC.Clock (getMonotonicTimeNSec)
 import GHC.Conc (getNumProcessors)
 import GHC.Stats (RTSStats (..), getRTSStats, getRTSStatsEnabled)
-import Metrics.Core (Metrics (..), Outcome (..), SpanId (..), outcomeText)
+import Metrics.Core (Metrics (..), Outcome (..), SpanId (..), outcomeText, trySync)
+import Metrics.Failure (RunFailure (..), cleanRecordedText)
 import Metrics.Writer (Writer, closeWriter, writeLine, writerDegraded)
 import System.Exit (ExitCode (..))
 import System.Posix.Unistd (SystemID (..), getSystemID)
@@ -58,12 +59,7 @@ import Text.Read (readMaybe)
 
 -- | Event file format version written in @run_start.schema@.
 schemaVersion :: Int
-schemaVersion = 2
-
--- | Span name of a per-package progress span. The first one marks the run
--- as past its early-exit window.
-packageSpanName :: Text
-packageSpanName = "package"
+schemaVersion = 3
 
 data Recorder = Recorder
   { recMetrics :: Metrics,
@@ -113,6 +109,10 @@ openRecorder command writer timeDir = do
               pure ["package_containers_live" .= live, "package_containers_peak" .= peak]
             else pure []
         writeLine writer (("ev" .= kind) : ("t_ns" .= t) : kvs <> counts)
+      redactor = redactSecrets <$> readIORef secrets
+      emitEvent kind kvs = do
+        redact <- redactor
+        emit kind (cleanFields ("reason" : ["message" | kind == "log"]) redact kvs)
       spanStartWith push name attrs = do
         sid <- atomicModifyIORef' nextId (\n -> (n + 1, n))
         tid <- myThreadId
@@ -120,7 +120,6 @@ openRecorder command writer timeDir = do
           atomicModifyIORef' stacks $ \m ->
             let st = Map.findWithDefault [] tid m
              in (if push then Map.insert tid (SpanId sid : st) m else m, listToMaybe st)
-        when (name == packageSpanName) $ writeIORef workStarted True
         let pkg = case lookup "package" attrs of
               Just (String p) -> Just p
               _ -> Nothing
@@ -137,11 +136,12 @@ openRecorder command writer timeDir = do
         tid <- myThreadId
         atomicModifyIORef' stacks $ \m -> (removeSpan tid sid m, ())
         atomicModifyIORef' openSpans (\mp -> (Map.delete sid mp, ()))
+        redact <- redactor
         emit
           ("span_end" :: Text)
           [ "id" .= n,
             "outcome" .= outcomeText outcome,
-            "attrs" .= object attrs
+            "attrs" .= object (cleanFields ["reason"] redact attrs)
           ]
       currentSpan = do
         tid <- myThreadId
@@ -192,10 +192,10 @@ openRecorder command writer timeDir = do
             mWithParent = withParent,
             mBump = bump,
             mSetCounter = setCounter,
-            mEvent = emit,
+            mEvent = emitEvent,
             mTimeDir = Just timeDir,
             mAddSecret = addSecret,
-            mRedactor = redactSecrets <$> readIORef secrets,
+            mRedactor = redactor,
             mPackageDelta = \delta -> atomicModifyIORef' occupancy $ \(live, peak) ->
               let n = live + delta in ((n, max n peak), ()),
             mWithPackContext = \name readBytes act -> do
@@ -206,6 +206,7 @@ openRecorder command writer timeDir = do
               tid <- myThreadId
               Map.lookup tid <$> readIORef sessions,
             mRegisterCgroup = registerCgroup,
+            mWorkStarted = writeIORef workStarted True,
             mShutdownSource = writeIORef shutdownSrc,
             mAbandonRunEnd = abandonRunEnd recorder
           }
@@ -251,6 +252,12 @@ addNumber n = \case
 redactSecrets :: [Text] -> Text -> Text
 redactSecrets secrets t =
   foldl' (\acc s -> T.replace s "<redacted>" acc) t (filter (not . T.null) secrets)
+
+-- | Clean the text of the named fields before it is recorded.
+cleanFields :: [Key.Key] -> (Text -> Text) -> [Pair] -> [Pair]
+cleanFields names redact = map $ \case
+  (k, String t) | k `elem` names -> (k, String (cleanRecordedText redact t))
+  kv -> kv
 
 ------------------------------------------------------------------------
 -- Header
@@ -364,36 +371,59 @@ readFileMaybe path = do
 -- | How the command ended, for @run_end@.
 data RunEnd = RunEnd
   { reExitStatus :: Int,
-    -- | @completed@, @early-exit@, or @interrupted@.
-    reOutcome :: Text
+    -- | @completed@, @early-exit@, @failed@, @crashed@, or @interrupted@.
+    reOutcome :: Text,
+    -- | Why the run failed (a failed run that was not interrupted).
+    reReason :: Maybe Text
   }
   deriving (Eq, Show)
 
--- | Map the dispatch result to exit status and outcome (design D11).
+-- | Map the dispatch result to exit status, outcome, and reason.
 --
--- @workStarted@ is whether package work began; an 'ExitFailure' before then
--- is an @early-exit@.
+-- @workStarted@ is whether the command's own work began; a failing exit
+-- before then is an @early-exit@. The reason of an exception is its text
+-- without a call stack, which 'show' would include for an 'ErrorCall'.
 classifyRunEnd :: Bool -> Either SomeException () -> RunEnd
 classifyRunEnd workStarted = \case
-  Right () -> RunEnd 0 "completed"
+  Right () -> completed
   Left e
-    | Just UserInterrupt <- fromException e -> RunEnd 130 "interrupted"
-    | Just ExitSuccess <- fromException e -> RunEnd 0 "completed"
-    | Just (ExitFailure n) <- fromException e ->
-        RunEnd n (if workStarted then "completed" else "early-exit")
-    | otherwise -> RunEnd 1 "completed"
+    | Just UserInterrupt <- fromException e -> interruptedEnd
+    | Just ExitSuccess <- fromException e -> completed
+    | Just (RunFailure why) <- fromException e -> failed 1 why
+    | Just (ExitFailure n) <- fromException e -> failed n ("exited with status " <> T.pack (show n))
+    | Just (ErrorCall msg) <- fromException e -> crashed msg
+    | otherwise -> crashed (show e)
+  where
+    completed = RunEnd 0 "completed" Nothing
+    failed status = RunEnd status (if workStarted then "failed" else "early-exit") . Just
+    crashed = RunEnd 1 "crashed" . Just . T.pack
+
+interruptedEnd :: RunEnd
+interruptedEnd = RunEnd 130 "interrupted" Nothing
 
 -- | Write @run_end@ from the dispatch result, then drain and close the file.
 -- Nothing is written when the run already has its footer (an abandoned run).
 finishRecorder :: Recorder -> Either SomeException () -> IO ()
 finishRecorder rec result = do
   workStarted <- readIORef (recWorkStarted rec)
-  let end = classifyRunEnd workStarted result
+  let ended = classifyRunEnd workStarted result
+  reason <- traverse (cleanReason rec) (reReason ended)
+  let end = ended {reReason = reason}
   shutdown <-
     if reOutcome end == "interrupted"
       then Just <$> join (readIORef (recShutdown rec))
       else pure Nothing
   writeRunEnd rec end shutdown (Just <$> rusageAndGhc)
+
+-- | A reason as it is recorded. An exception whose text is empty or cannot be
+-- rendered gets a fixed text, so recording never replaces the exception.
+cleanReason :: Recorder -> Text -> IO Text
+cleanReason rec why = do
+  redact <- mRedactor (recMetrics rec)
+  rendered <- trySync (evaluate (cleanRecordedText redact why))
+  pure $ case rendered of
+    Right t | not (T.null (T.strip t)) -> t
+    _ -> "unknown failure (it has no readable text)"
 
 -- | The footer of a run that quits at once: exit status 130, outcome
 -- @interrupted@, @shutdown@ @abandoned@. Bounded at 500 ms; the resource and
@@ -401,7 +431,7 @@ finishRecorder rec result = do
 abandonRunEnd :: Recorder -> IO ()
 abandonRunEnd rec =
   void . timeout 500_000 $
-    writeRunEnd rec (RunEnd 130 "interrupted") (Just "abandoned") (timeout 100_000 rusageAndGhc)
+    writeRunEnd rec interruptedEnd (Just "abandoned") (timeout 100_000 rusageAndGhc)
 
 -- | @rusage@ and @ghc@ footer values.
 rusageAndGhc :: IO (Value, Value)
@@ -430,6 +460,7 @@ writeRunEnd rec end shutdown totals = do
         "exit_status" .= reExitStatus end,
         "outcome" .= reOutcome end
       ]
+        <> ["reason" .= why | Just why <- [reReason end]]
         <> ["shutdown" .= v | Just v <- [shutdown]]
         <> [ "last_phase" .= lastPhase,
              "wall_ns" .= wallNs

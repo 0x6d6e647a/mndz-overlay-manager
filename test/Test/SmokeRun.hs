@@ -14,6 +14,7 @@ import Control.Concurrent (forkIO, throwTo)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)
 import Control.Exception (AsyncException (..), SomeException, try)
 import Control.Monad (forM_, void, when)
+import Data.Aeson ((.=))
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (sort)
 import Data.Map.Strict qualified as Map
@@ -23,14 +24,14 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (addUTCTime, getCurrentTime)
 import Logging.Bootstrap (mkLogHold)
-import Metrics.Core (noopMetrics)
+import Metrics.Core (Metrics (..), Outcome (..), noopMetrics)
 import Metrics.Recorder (RunEnd (..), classifyRunEnd)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (parseEbuildVersion)
 import Smoke.Check (SmokeDef, prefixUnsupported)
 import Smoke.CompileCache (CacheReport (..), CacheUse (..), HelperCfg (..), PrepareCfg (..), PrepareResult (..), TrimCheck (..), prepareCompileCache)
 import Smoke.CompileCache qualified as CC
-import Smoke.Container (FailStage (..), RunOutcome (..), RunResult (..), runLogDir)
+import Smoke.Container (FailStage (..), RunOutcome (..), RunResult (..), runLogDir, runOutcomeSpan)
 import Smoke.Definitions (lookupSmokeDef, smokeDefinitions)
 import Smoke.Plan (HostCeilings (..), LaneRuntime (..), PackageInput (..), PlannedItem (..), RuntimeCap (..), SmokeRun (..), planSmokeRuns)
 import Smoke.Run
@@ -47,6 +48,7 @@ import Smoke.Run
     resultLine,
     runItem,
     runSmoke,
+    smokeFailureReason,
     summaryLines,
     uncommittedPackages,
     withSmokeSession,
@@ -83,6 +85,8 @@ tests =
       testCase "advice after failed smoke summary with and without progress" testSmokeAdvice,
       testCase "compile cache report is logged, stdout unchanged" testCacheReportLogged,
       testCase "probe failure stops before any run" testProbeFails,
+      testCase "work begins once the session is open" testWorkStarted,
+      testCase "a failed run's span carries its stage and reason" testRunOutcomeSpan,
       testCase "Ctrl-C while the compile cache is prepared stops the command" testInterruptedPrepare,
       testCase "one session runs two items through the executor" testSessionExecutor,
       testCase "missing definitions are named" testMissingDefinitions,
@@ -169,12 +173,12 @@ testMixed = withSystemTempDirectory "om-smoke-mixed" $ \tmp -> do
       "dev-util/kiro-cli-bin-3.3.0 [native]: skip: KEYWORDS has neither amd64 nor ~amd64"
     ]
     outLines
-  assertEq "summary" (Right (SmokeSummary 2 1 1)) got
+  assertEq "summary" (Right (SmokeSummary 2 ["dev-util/beads-1.3.4 [native] (dev-lang/go amd64)"] 1)) got
   errs <- readIORef (tErrors t)
   assertTrue "failure names its log" (any ("/logs/beads/build.log" `T.isInfixOf`) errs)
   case got of
     Right s -> do
-      assertTrue "exit 1 when any failure" (ssFailed s > 0)
+      assertTrue "exit 1 when any failure" (isJust (smokeFailureReason s))
       let ls = summaryLines s "/logs/r1" [PackageKey "dev-util/hk"]
       assertTrue "counts" (any ("2 passed, 1 failed, 1 skipped" `T.isInfixOf`) ls)
       assertTrue "log dir" (any ("/logs/r1" `T.isInfixOf`) ls)
@@ -242,7 +246,7 @@ testParallelPackages = withSystemTempDirectory "om-smoke-parallel" $ \tmp -> do
                PlannedFail (eb "dev-util" "fail" "1") "full plan failure reason"
              ]
   result <- timeout 5000000 (runSmoke noopMetrics 2 [Native] ops progress defFor tmp planned)
-  assertEq "both packages ran concurrently" (Just (Right (SmokeSummary 3 2 1))) result
+  assertEq "both packages ran concurrently" (Just (Right (SmokeSummary 3 ["dev-util/beads-1.3.5 [native] (dev-lang/go ~amd64)", "dev-util/fail-1 [native]"] 1))) result
   active <- T.pack <$> readIORef overlap
   assertTrue "second item has its own stage and lane" ("beads-1.3.4 [native] (dev-lang/go amd64)  building" `T.isInfixOf` active)
   -- The group aligns its key column, so the shorter key is padded before its stage.
@@ -342,6 +346,27 @@ testProbeFails = do
   assertTrue "no run" (not (any ("run " `T.isPrefixOf`) events))
   assertTrue "snapshot still removed" ("snapshot removed" `elem` events)
 
+testWorkStarted :: IO ()
+testWorkStarted = withSystemTempDirectory "om-smoke-work" $ \tmp -> do
+  let begin change = do
+        t <- newTrace
+        let ops = change (fakeOps t (\_ -> pure RunPass))
+        _ <- runSmoke noopMetrics {mWorkStarted = note t "work"} 1 [Native] ops noopSmokeProgress defFor tmp items
+        readIORef (tEvents t)
+  events <- begin id
+  assertEq "after the session opened, before the first run" ["compile cache", "work", "run 2.9.8"] (take 3 (dropWhile (/= "compile cache") events))
+  assertEq "once" 1 (length (filter (== "work") events))
+  noImage <- begin (\ops -> ops {soEnsureImage = \_ -> pure (Left "image build failed")})
+  assertTrue "not when the image fails" ("work" `notElem` noImage)
+
+testRunOutcomeSpan :: IO ()
+testRunOutcomeSpan = do
+  assertEq "pass" (OutcomeOk, []) (runOutcomeSpan (RunOutcome RunPass Nothing))
+  assertEq
+    "failure"
+    (OutcomeFail, ["stage" .= ("check version" :: Text), "reason" .= ("exit 1" :: Text)])
+    (runOutcomeSpan (RunOutcome (RunFail (FailCheck ["version"]) "exit 1" "/logs/check.log") Nothing))
+
 -- | Ctrl-C (GHC's handler throws 'UserInterrupt' at the command's thread)
 -- while the compile-cache helper runs: no warning, no run, and the command
 -- ends as an interrupted run with status 130.
@@ -378,7 +403,7 @@ testInterruptedPrepare = withSystemTempDirectory "om-smoke-interrupt" $ \tmp -> 
   case got of
     Nothing -> assertFailure "smoke did not stop within 2 s of Ctrl-C"
     Just (Right r) -> assertFailure ("expected the interrupt to propagate, got " <> show r)
-    Just (Left e) -> assertEq "exit 130, interrupted" (RunEnd 130 "interrupted") (classifyRunEnd True (Left e))
+    Just (Left e) -> assertEq "exit 130, interrupted" (RunEnd 130 "interrupted" Nothing) (classifyRunEnd True (Left e))
   events <- readIORef (tEvents t)
   assertTrue "no run started" (not (any ("run " `T.isPrefixOf`) events))
   errs <- readIORef (tErrors t)
@@ -459,7 +484,7 @@ testTwoTypesOrder = withSystemTempDirectory "om-smoke-types" $ \tmp -> do
   t <- newTrace
   let beadsOnly = [i | i <- items, case i of PlannedRun r -> ebuildPackage (srEbuild r) == "beads"; _ -> False]
   got <- timeout 5000000 $ runSmoke noopMetrics 1 [Native, Prefix] (fakeOps t (\_ -> pure RunPass)) noopSmokeProgress defFor tmp beadsOnly
-  assertEq "summary" (Just (Right (SmokeSummary 4 0 0))) got
+  assertEq "summary" (Just (Right (SmokeSummary 4 [] 0))) got
   events <- readIORef (tEvents t)
   assertEq
     "order"
@@ -492,7 +517,8 @@ testNativeFailureKeepsPrefix = withSystemTempDirectory "om-smoke-native-fail" $ 
                 Prefix -> RunPass
           }
   got <- runSmoke noopMetrics 1 [Native, Prefix] ops noopSmokeProgress defFor tmp deno
-  assertEq "one fail one pass" (Right (SmokeSummary 1 1 0)) got
+  assertEq "one fail one pass" (Right (SmokeSummary 1 ["dev-lang/deno-bin-2.9.8 [native]"] 0)) got
+  assertEq "the reason names the run and its type" (Right (Just "1 smoke run failed: dev-lang/deno-bin-2.9.8 [native]")) (smokeFailureReason <$> got)
   outLines <- readIORef (tLines t)
   assertEq
     "both lines"
@@ -504,7 +530,8 @@ testSkipsPerType = withSystemTempDirectory "om-smoke-skip-types" $ \tmp -> do
   t <- newTrace
   let planned = [PlannedSkip (eb "dev-util" "kiro-cli-bin" "3.3.0") "KEYWORDS has neither amd64 nor ~amd64", PlannedFail (eb "dev-util" "beads" "1.0.0") "no ceiling"]
   got <- runSmoke noopMetrics 1 [Native, Prefix] (fakeOps t (\_ -> pure RunPass)) noopSmokeProgress defFor tmp planned
-  assertEq "summary" (Right (SmokeSummary 0 2 2)) got
+  assertEq "summary" (Right (SmokeSummary 0 ["dev-util/beads-1.0.0 [native]", "dev-util/beads-1.0.0 [prefix]"] 2)) got
+  assertEq "both named" (Right (Just "2 smoke runs failed: dev-util/beads-1.0.0 [native], dev-util/beads-1.0.0 [prefix]")) (smokeFailureReason <$> got)
   outLines <- readIORef (tLines t)
   assertEq
     "skip and plan failure per type"
@@ -527,7 +554,8 @@ testPrefixUnsupported = withSystemTempDirectory "om-smoke-unsupported" $ \tmp ->
   let deno = [i | i@(PlannedRun r) <- items, ebuildPackage (srEbuild r) == "deno-bin"]
       unsupported k = prefixUnsupported "hardcodes /opt" (defFor k)
   got <- runSmoke noopMetrics 1 [Native, Prefix] (fakeOps t (\_ -> pure RunPass)) noopSmokeProgress unsupported tmp deno
-  assertEq "native pass, prefix skip" (Right (SmokeSummary 1 0 1)) got
+  assertEq "native pass, prefix skip" (Right (SmokeSummary 1 [] 1)) got
+  assertEq "no failure, no reason" (Right Nothing) (smokeFailureReason <$> got)
   outLines <- readIORef (tLines t)
   assertEq
     "lines"

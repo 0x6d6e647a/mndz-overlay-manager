@@ -36,7 +36,7 @@ import Config.Loader
   )
 import Config.Types (CacheMaxSize, OverlayConfig (..))
 import Control.Concurrent.MVar (newMVar)
-import Control.Exception (IOException, bracket, finally, try)
+import Control.Exception (IOException, bracket, finally, handle, throwIO, try)
 import Control.Monad (forM, unless, void, when)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Aeson ((.=))
@@ -55,7 +55,8 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import GHC.Conc (getNumProcessors)
 import Logging.Bootstrap (LogHold, mkLogHold, mkLogger)
 import Metrics.Container (productionCgroupRoots)
-import Metrics.Core (Metrics (..), setCount, withSpan)
+import Metrics.Core (Metrics (..), setCount, withSpan, withSpanResult)
+import Metrics.Failure (RunFailure (..), recordLogEvents)
 import Metrics.Process (timedRunner)
 import Metrics.Run (RunSetup (..), countsAttrs, invocationFor, withRunMetrics)
 import Metrics.Sampler (productionSamplerConfig, startSampler)
@@ -97,6 +98,7 @@ import Smoke.Container
     SmokeContainerCfg (..),
     checkUidFor,
     performRun,
+    runOutcomeSpan,
     runSandboxProbe,
     withSmokeContainer,
   )
@@ -119,6 +121,7 @@ import Smoke.Run
     pruneRunLogs,
     reportSmokeSummary,
     runSmoke,
+    smokeFailureReason,
     smokeLogsRoot,
     uncommittedPackages,
   )
@@ -131,7 +134,7 @@ import System.FilePath ((</>))
 import System.IO (hFlush, stdout)
 import System.Posix.Process (getProcessID)
 import System.Posix.User (getRealUserID)
-import Update.Apply (foldExitHardFail, productionEbuildRunner)
+import Update.Apply (OutcomeCounts (..), failureReason, outcomeCounts, productionEbuildRunner)
 import Update.Assets.Release (ReleaseFailure (..), ReleaseOps (..), productionReleaseOpsWithLatch)
 import Update.Assets.Verify (verifyPublishedAsset, verifyUnitAssets)
 import Update.Auth
@@ -296,15 +299,17 @@ runProgram = do
           (optNoMetrics opts)
           cmd
           runId
-      let rtFor runDir m =
+      let -- Warnings about the recording itself keep the plain logger.
+          recorded m = recordLogEvents m <> logger
+          rtFor runDir m =
             Runtime
               { rtOptions = opts,
                 rtCommand = cmd,
                 rtCounts = (),
                 rtColor = color,
-                rtLogger = logger,
+                rtLogger = recorded m,
                 rtHold = hold,
-                rtProgress = pcfg {pcMetrics = m},
+                rtProgress = pcfg {pcMetrics = m, pcLogger = recorded m},
                 rtRunId = runId,
                 rtTreeSync = Cmd.commandTreeSync cmd,
                 rtPriority = cliPriority,
@@ -312,8 +317,9 @@ runProgram = do
               }
           dispatch runDir m = do
             registerEnvSecrets m
-            usingLoggerT logger (runCommand (rtFor runDir m) cmd)
-      case gate of
+            usingLoggerT (recorded m) (runCommand (rtFor runDir m) cmd)
+      -- A failing exit, already logged and by now recorded.
+      handle (\(RunFailure _) -> exitWith (ExitFailure 1)) $ case gate of
         Left err -> do
           usingLoggerT logger (logError err)
           exitWith (ExitFailure 1)
@@ -377,12 +383,14 @@ resolveCommandSelection ::
 resolveCommandSelection entries positionals excludes =
   case selectExcluding entries positionals excludes of
     Left errs -> do
-      mapM_ (logError . targetErrorMessage) errs
-      liftIO $ exitWith (ExitFailure 1)
+      let msgs = map targetErrorMessage errs
+      mapM_ logError msgs
+      failRun (T.intercalate "\n" msgs)
     Right PackageSelection {selectedKeys, removedKeys}
       | null selectedKeys && not (null removedKeys) -> do
-          logError (emptySelectionError removedKeys)
-          liftIO $ exitWith (ExitFailure 1)
+          let msg = emptySelectionError removedKeys
+          logError msg
+          failRun msg
       | otherwise -> do
           for_ (exclusionWarning removedKeys) logWarning
           pure selectedKeys
@@ -454,6 +462,7 @@ runOutdated rt0 refresh pkgArgs excludeArgs = do
             (Just overlayResolved)
         )
     enterPhase rt "check"
+    liftIO (mWorkStarted (rtMetrics rt))
     reports <-
       liftIO $
         withMultiProgress (rtProgress rt) "Checking packages" total $ \mh ->
@@ -707,12 +716,12 @@ runUpdate rt0 refresh pkgArgs excludeArgs noCompileCache = do
       Left err -> dieError (T.unpack err)
       Right res -> do
         liftIO $ do
-          let outs = usrOutcomes res
+          let counts = outcomeCounts (usrOutcomes res)
               m = rtMetrics rt
           setCount m "packages.selected" (length selected)
-          setCount m "packages.applied" (length [() | ApplySuccess {} <- outs])
-          setCount m "packages.skipped" (length [() | ApplySoftSkip {} <- outs])
-          setCount m "packages.failed" (length [() | ApplyHardFail {} <- outs])
+          setCount m "packages.applied" (ocApplied counts)
+          setCount m "packages.skipped" (ocSkipped counts)
+          setCount m "packages.failed" (ocFailed counts)
         mapM_ logWarning (usrWarnings res)
         mapM_ logInfo (usrCacheSummary res)
         case usrOutcomes res of
@@ -720,9 +729,7 @@ runUpdate rt0 refresh pkgArgs excludeArgs noCompileCache = do
             dieError (T.unpack msg)
           outcomes -> do
             mapM_ emitOutcome outcomes
-            when (foldExitHardFail outcomes) $
-              liftIO $
-                exitWith (ExitFailure 1)
+            for_ (failureReason outcomes) failRun
 
 -- | Default-tag ensure configuration for this run.
 productionEnsureConfig :: Runtime c -> OverlayConfig -> CommandRunner -> FilePath -> GentooTree -> IO EnsureConfig
@@ -936,10 +943,10 @@ runSmokeCommand rt0 pkgArgs excludeArgs noCompileCache resetCompileCache types r
     Right summary -> do
       liftIO $ do
         setCount m "runs.passed" (ssPassed summary)
-        setCount m "runs.failed" (ssFailed summary)
+        setCount m "runs.failed" (length (ssFailed summary))
         setCount m "runs.skipped" (ssSkipped summary)
       liftIO (reportSmokeSummary ops summary logsDir dirty)
-      when (ssFailed summary > 0) $ liftIO (exitWith (ExitFailure 1))
+      for_ (smokeFailureReason summary) failRun
 
 -- | Command-scoped smoke settings shared by @smoke@ and @update@'s gate.
 data SmokeEnv = SmokeEnv
@@ -1135,7 +1142,7 @@ smokeRunIn ::
   FilePath ->
   IO RunOutcome
 smokeRunIn rt senv mount progress cache ty smokeRun def dir =
-  withSpan m "smoke.run" ["atom" .= runAtom smokeRun, "type" .= smokeTypeLabel ty] $ do
+  withSpanResult m "smoke.run" ["atom" .= runAtom smokeRun, "type" .= smokeTypeLabel ty] runOutcomeSpan $ do
     toolchain <- case ty of
       Native -> pure (Right "")
       Prefix -> readPrefixToolchain (seCacheDir senv)
@@ -1334,7 +1341,8 @@ runGencache rt0 pkgArgs force excludeArgs = do
           bracket
             (newGpgHandle gpgOps)
             teardownGpgHandle
-            ( \gpg ->
+            ( \gpg -> do
+                mWorkStarted (rtMetrics rt)
                 gencachePackages
                   (productionEgencacheRunner tools)
                   (productionGitOps (rtMetrics rt) gpg)
@@ -1473,7 +1481,12 @@ applyPriorityOrDie rt cfg = do
 dieError :: (WithLog env Message m, MonadIO m) => String -> m a
 dieError msg = do
   logError (T.pack msg)
-  liftIO $ exitWith (ExitFailure 1)
+  failRun (T.pack msg)
+
+-- | End the run with exit status 1. The reason goes to the run's metrics; the
+-- operator has already seen it.
+failRun :: (MonadIO m) => Text -> m a
+failRun = liftIO . throwIO . RunFailure
 
 overlayErrorMessage :: OverlayError -> String
 overlayErrorMessage = \case

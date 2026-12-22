@@ -27,7 +27,7 @@ import Control.Exception (try)
 import Data.List (isPrefixOf)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Metrics.Core (Metrics)
+import Metrics.Core (Metrics (..))
 import Metrics.Process (wallClockProc)
 import System.Directory
   ( copyFile,
@@ -223,6 +223,7 @@ cleanManagerDistfilesKeeping m readProc keepPaths path = do
             entries <- listDirectory path
             let leadsToKeep name = any (\k -> (absPath </> name) `isAncestorOrSelf` k) keeps
                 isAncestorOrSelf a b = splitDirectories a `isPrefixOf` splitDirectories b
+            mWorkStarted m
             mapM_ (\name -> removePathForcibly (path </> name)) (filter (not . leadsToKeep) entries)
             setFileMode path 0o700
             pure (Right ())

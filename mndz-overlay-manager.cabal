@@ -84,6 +84,7 @@ library
       , Logging.Bootstrap
       , Metrics.Container
       , Metrics.Core
+      , Metrics.Failure
       , Metrics.Http
       , Metrics.Process
       , Metrics.Recorder
