@@ -66,7 +66,6 @@ smokeDefinitions =
     [ -- Floor definitions.
       floorVersion "dev-db/dolt" "dolt" ["version"],
       (PackageKey "dev-lang/bun-bin", bunBinDef),
-      floorVersion "dev-lang/deno-bin" "deno" ["--version"],
       floorVersion "dev-util/beads" "bd" ["version"],
       floorVersion "dev-util/crush" "crush" ["--version"],
       floorVersion "dev-util/grok-build-bin" "grok" ["--version"],
@@ -80,6 +79,7 @@ smokeDefinitions =
       -- Seed-spec smokes.
       (PackageKey "dev-build/node-gyp", nodeGypDef),
       (PackageKey "dev-db/badger", badgerDef),
+      (PackageKey "dev-lang/deno-bin", denoBinDef),
       (PackageKey "dev-lisp/qlot", qlotDef),
       (PackageKey "dev-util/biodiff", versionAndHelp "biodiff"),
       (PackageKey "dev-util/cargo-llvm-cov", cargoLlvmCovDef),
@@ -101,7 +101,7 @@ smokeDefinitions =
           }
       ),
       (PackageKey "dev-util/grok-bot-bin", grokBotDef),
-      (PackageKey "dev-util/kiro-cli-bin", smokeDef (versionCheck "kiro-cli" ["--version"]) []),
+      (PackageKey "dev-util/kiro-cli-bin", kiroCliDef),
       (PackageKey "dev-util/kiro-ide-bin", kiroIdeDef),
       (PackageKey "net-analyzer/witen-warden-bin", wardenDef)
     ]
@@ -113,6 +113,37 @@ bunBinDef =
   smokeDef
     (check "version" (step (\ctx -> argv ["bun-" <> ccPv ctx, "--version"]) (allOf [exitsWith 0, outputContainsPv])) [])
     []
+
+-- | Version, a script run, and the two update guards. The runs enable
+-- @bash-completion@, so the build runs @deno@ to write the completion: a
+-- prefix build whose binary still names the host's loader fails there,
+-- before any check runs.
+denoBinDef :: SmokeDef
+denoBinDef =
+  smokeDef
+    (versionCheck "deno" ["--version"])
+    [ check
+        "eval"
+        (step (const (argv ["deno", "eval", "console.log(Deno.version.deno)"])) (allOf [exitsWith 0, outputContainsPv]))
+        [],
+      check "update-check" (step (const (shell "printenv DENO_NO_UPDATE_CHECK")) (allOf [exitsWith 0, firstLineIs "1"])) [],
+      check "upgrade-guard" (step (const (shell "stat -c %a \"${EPREFIX}/usr/bin/deno\"")) (modesAre 1)) []
+    ]
+    `withUse` ["dev-lang/deno-bin bash-completion"]
+
+-- | @stat -c %a@ printed @n@ lines, each @555@ in a prefix run, where the
+-- prefix owner's tools could otherwise rewrite the files, and @755@
+-- natively.
+modesAre :: Int -> Expect
+modesAre n ctx o = do
+  exitsWith 0 ctx o
+  unless (got == replicate n want) $
+    Left ("modes are " <> T.unwords got <> ", expected " <> T.unwords (replicate n want))
+  where
+    got = map T.strip (T.lines (oStdout o))
+    want
+      | T.null (ccEprefix ctx) = "755"
+      | otherwise = "555"
 
 floorVersion :: Text -> Text -> [Text] -> (PackageKey, SmokeDef)
 floorVersion key prog args = (PackageKey key, smokeDef (versionCheck prog args) [])
@@ -220,6 +251,107 @@ readsInstalledPolicy ctx o = do
         && returnsFd line
     returnsFd line = case T.breakOnEnd " = " line of
       (before, fd) -> not (T.null before) && not (T.null fd) && T.all isDigit fd
+
+-- | Version, a loader trace of the installed runtime's @node@, a V3 session
+-- through ACP, and the guards that keep that runtime in use: kiro-cli
+-- extracts nothing into home, a prefix turns auto-update off, and a prefix
+-- locks the runtime tree. A variable a check needs is set inside its
+-- script, because a prefix run's env.d values override a command's
+-- environment pairs.
+kiroCliDef :: SmokeDef
+kiroCliDef =
+  smokeDef
+    (versionCheck "kiro-cli" ["--version"])
+    [ check
+        "runtime-loads"
+        ( step
+            (const (shell (kiroRuntimeDir <> "LD_TRACE_LOADED_OBJECTS=1 \"$rt/node\"\n")))
+            (allOf [exitsWith 0, outputLacks "not found"])
+        )
+        [],
+      timeoutAfter 120 $
+        check
+          "v3-acp"
+          ( step
+              (const (shell kiroV3AcpWorkload))
+              (allOf [outputContains "\"id\":1,\"result\"", outputContains "\"id\":2,\"result\""])
+          )
+          [],
+      check "no-home" (step (const (shell kiroNoHomeWorkload)) (exitsWith 0)) [],
+      check "auto-update" (step (const (shell "printenv KIRO_NO_AUTO_UPDATE")) setOnlyInPrefix) [],
+      check
+        "runtime-lock"
+        (step (const (shell (kiroRuntimeDir <> "stat -c %a \"${EPREFIX}/usr/lib/kiro-cli\" \"$rt\"\n"))) (modesAre 2))
+        []
+    ]
+
+-- | Sets @rt@ to the one runtime directory under
+-- @${EPREFIX}/usr/lib/kiro-cli@; none, or more than one, fails.
+kiroRuntimeDir :: Text
+kiroRuntimeDir =
+  T.unlines
+    [ "set -- \"${EPREFIX}\"/usr/lib/kiro-cli/*-*/",
+      "if [ \"$#\" -ne 1 ] || [ ! -d \"$1\" ]; then",
+      "  echo \"expected one runtime directory, found: $*\" >&2",
+      "  exit 1",
+      "fi",
+      "rt=${1%/}"
+    ]
+
+-- | Send @initialize@ and @session/new@ to the V3 engine through a FIFO,
+-- wait up to 90 seconds for the reply to @session/new@, then close
+-- kiro-cli's input and stop it. Offline, GetProfile retries take about 13
+-- seconds before the engine starts, and the placeholder key never reaches a
+-- network. The exit status is kiro-cli's, which a stop makes 143; the
+-- expectation does not read it.
+kiroV3AcpWorkload :: Text
+kiroV3AcpWorkload =
+  T.unlines
+    [ "d=\"$HOME/kiro-v3-acp\"",
+      "rm -rf \"$d\"",
+      "mkdir -p \"$d\"",
+      "mkfifo \"$d/in\"",
+      "export KIRO_API_KEY=smoke-placeholder KIRO_NO_AUTO_UPDATE=1",
+      "kiro-cli acp --agent-engine v3 < \"$d/in\" > \"$d/out\" 2> \"$d/err\" &",
+      "pid=$!",
+      "exec 3> \"$d/in\"",
+      "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}' >&3",
+      "printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"%s\",\"mcpServers\":[]}}\\n' \"$HOME\" >&3",
+      "i=0",
+      "while [ \"$i\" -lt 90 ] && kill -0 \"$pid\" 2>/dev/null && ! grep -q '\"id\":2,' \"$d/out\"; do",
+      "  sleep 1",
+      "  i=$((i + 1))",
+      "done",
+      "exec 3>&-",
+      "sleep 1",
+      "kill \"$pid\" 2>/dev/null",
+      "wait \"$pid\"",
+      "rc=$?",
+      "cat \"$d/out\"",
+      "cat \"$d/err\" >&2",
+      "echo \"kiro-cli exited $rc after ${i}s\" >&2",
+      "exit \"$rc\""
+    ]
+
+-- | kiro-cli used the installed runtime and extracted none into home.
+kiroNoHomeWorkload :: Text
+kiroNoHomeWorkload =
+  T.unlines
+    [ "for p in \"$HOME/.local/share/kiro-cli/runtime\" \"$HOME/.local/share/kiro-cli/node\"; do",
+      "  if [ -e \"$p\" ]; then echo \"kiro-cli extracted into home: $p\" >&2; exit 1; fi",
+      "done"
+    ]
+
+-- | @printenv@ finds the variable set to @1@ in a prefix run, and unset
+-- natively, where it prints nothing and exits 1.
+setOnlyInPrefix :: Expect
+setOnlyInPrefix ctx o
+  | T.null (ccEprefix ctx) = do
+      unless (T.null value) $ Left ("set natively to " <> value)
+      exitsWith 1 ctx o
+  | otherwise = allOf [exitsWith 0, firstLineIs "1"] ctx o
+  where
+    value = T.strip (oStdout o)
 
 -- | @fonts@: a headless start reaches Chromium's display check, which comes
 -- after font setup, without a fontconfig error. Neither run has a display.

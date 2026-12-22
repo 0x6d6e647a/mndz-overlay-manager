@@ -1,12 +1,17 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Unit coverage for the per-package smoke definitions with a fake exec.
+-- Shell workloads whose own logic decides the result also run for real
+-- under the host's @sh@, against a scratch tree.
 module Test.SmokeDefinitions (tests) where
 
+import Control.Exception (finally)
 import Control.Monad (forM_)
 import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Overlay.Version (parseEbuildVersion)
@@ -24,6 +29,14 @@ import Smoke.Check
     runChecks,
   )
 import Smoke.Definitions (craftApps, definitionErrors, smokeDefinitions)
+import System.Directory (createDirectory, createDirectoryIfMissing)
+import System.Environment (getEnvironment)
+import System.Exit (ExitCode (..))
+import System.FilePath ((</>))
+import System.IO.Temp (withSystemTempDirectory)
+import System.Posix.Files (setFileMode)
+import System.Posix.Types (FileMode)
+import System.Process (CreateProcess (..), callProcess, proc, readCreateProcessWithExitCode)
 import Test.Assert (assertEq, assertTrue)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
@@ -74,6 +87,14 @@ tests =
       testCase "kiro-ide: the policy check reads the installed file" testKiroIdePolicy,
       testCase "grok-bot: files, loader trace and fonts checks" testGrokBot,
       testCase "grok-bot: loader trace and fonts fail independently" testGrokBotFailures,
+      testCase "deno-bin: version, eval and update guards, with completions" testDenoBin,
+      testCase "deno-bin: each check fails on its own" testDenoBinFailures,
+      testCase "deno-bin: upgrade guard reads the installed mode" testDenoBinUpgradeGuardReal,
+      testCase "kiro-cli-bin: runtime, V3 and prefix guard checks" testKiroCli,
+      testCase "kiro-cli-bin: each check fails on its own" testKiroCliFailures,
+      testCase "kiro-cli-bin: runtime checks need exactly one runtime directory" testKiroCliRuntimeReal,
+      testCase "kiro-cli-bin: no-home finds a runtime extracted into home" testKiroCliNoHomeReal,
+      testCase "kiro-cli-bin: v3-acp drives an ACP server through the FIFO" testKiroCliV3AcpReal,
       testCase "witen-warden: validate may fail overall but parts must be ok" testWarden,
       testCase "opencode: offline file search" testOpencode,
       testCase "sccache: version, help, and a cache check with C and Rust hits" testSccache,
@@ -410,6 +431,300 @@ testGrokBotFailures = do
 
 fst3 :: (a, b, c) -> a
 fst3 (a, _, _) = a
+
+-- | The named check of a package's definition.
+checkNamed :: Text -> Text -> Check
+checkNamed k name = case [c | c <- NE.toList (sdChecks (def k)), ckName c == name] of
+  c : _ -> c
+  [] -> error ("no check " <> T.unpack name <> " for " <> T.unpack k)
+
+-- | Every step of the definition, in a native and a prefix run, sets no
+-- environment pairs: a prefix run's env.d values would override them.
+noEnvPairs :: Text -> IO ()
+noEnvPairs k =
+  forM_ [ctxFor k "1.0.0", prefixCtxFor k "1.0.0"] $ \ctx ->
+    assertEq
+      (T.unpack k <> " environment pairs")
+      []
+      [(ckName c, cmdEnv cmd) | c <- NE.toList (sdChecks (def k)), s <- NE.toList (ckSteps c), let cmd = stCommand s ctx, not (null (cmdEnv cmd))]
+
+-- | Fake deno: the version, @eval@, @printenv@ and @stat@ outcomes.
+denoRespond :: Outcome -> Outcome -> Outcome -> Command -> Outcome
+denoRespond eval updateCheck guard cmd = case cmdArgv cmd of
+  ["deno", "--version"] -> ok "deno 2.9.8 (stable, release, x86_64-unknown-linux-gnu)\nv8 14.6\ntypescript 5.9.2"
+  ["deno", "eval", _] -> eval
+  ["sh", "-c", script]
+    | "printenv" `T.isInfixOf` script -> updateCheck
+    | "stat" `T.isInfixOf` script -> guard
+  _ -> ok ""
+
+-- | Mode the upgrade guard and the runtime lock expect for the run type.
+modeFor :: CheckCtx -> Text
+modeFor ctx = if T.null (ccEprefix ctx) then "755" else "555"
+
+testDenoBin :: IO ()
+testDenoBin = do
+  let k = "dev-lang/deno-bin"
+      d = def k
+  assertEq "checks" ["version", "eval", "update-check", "upgrade-guard"] (map ckName (NE.toList (sdChecks d)))
+  assertTrue "offline" (not (any ckNetwork (sdChecks d)))
+  assertEq "completions build" ["dev-lang/deno-bin bash-completion"] (sdPackageUse d)
+  noEnvPairs k
+  forM_ [ctxFor k "2.9.8", prefixCtxFor k "2.9.8"] $ \ctx -> do
+    (rs, cmds, net) <- runDefIn ctx (denoRespond (ok "2.9.8\n") (ok "1\n") (ok (modeFor ctx <> "\n")))
+    assertEq ("passes with EPREFIX=" <> T.unpack (ccEprefix ctx)) [] (failedCheckNames rs)
+    assertTrue "offline run" ("attach" `notElem` net)
+    assertTrue "evaluates the version" ((60, ["deno", "eval", "console.log(Deno.version.deno)"]) `elem` cmds)
+    assertTrue
+      "stats the binary through $EPREFIX"
+      (any (any ("stat -c %a \"${EPREFIX}/usr/bin/deno\"" `T.isInfixOf`) . snd) cmds)
+
+testDenoBinFailures :: IO ()
+testDenoBinFailures = do
+  let k = "dev-lang/deno-bin"
+      failed ctx eval updateCheck guard = failedCheckNames . fst3 <$> runDefIn ctx (denoRespond eval updateCheck guard)
+  forM_ [ctxFor k "2.9.8", prefixCtxFor k "2.9.8"] $ \ctx -> do
+    let mode = ok (modeFor ctx <> "\n")
+    assertEq "another version fails only eval" ["eval"] =<< failed ctx (ok "2.9.7\n") (ok "1\n") mode
+    assertEq "eval error fails only eval" ["eval"] =<< failed ctx (Outcome 1 "2.9.8\n" "error: Uncaught") (ok "1\n") mode
+    assertEq "unset variable fails only update-check" ["update-check"] =<< failed ctx (ok "2.9.8\n") (Outcome 1 "" "") mode
+    assertEq "another value fails only update-check" ["update-check"] =<< failed ctx (ok "2.9.8\n") (ok "0\n") mode
+    assertEq "stat error fails only upgrade-guard" ["upgrade-guard"] =<< failed ctx (ok "2.9.8\n") (ok "1\n") (Outcome 1 "" "stat: cannot statx")
+  assertEq "writable in a prefix fails" ["upgrade-guard"] =<< failed (prefixCtxFor k "2.9.8") (ok "2.9.8\n") (ok "1\n") (ok "755\n")
+  assertEq "read-only natively fails" ["upgrade-guard"] =<< failed (ctxFor k "2.9.8") (ok "2.9.8\n") (ok "1\n") (ok "555\n")
+
+-- | The guard's own script, run for real against a scratch @EPREFIX@.
+testDenoBinUpgradeGuardReal :: IO ()
+testDenoBinUpgradeGuardReal = do
+  let k = "dev-lang/deno-bin"
+      guardWith mode = withScratch $ \root -> do
+        forM_ mode $ \m -> do
+          createDirectoryIfMissing True (root </> "usr/bin")
+          writeExecutable (root </> "usr/bin/deno") "#!/bin/sh\n"
+          setFileMode (root </> "usr/bin/deno") m
+        (,) <$> realFailure root (ctxFor k "2.9.8") k "upgrade-guard" <*> realFailure root (prefixCtxFor k "2.9.8") k "upgrade-guard"
+  (native555, prefix555) <- guardWith (Just 0o555)
+  assertEq "0555 passes in a prefix" Nothing prefix555
+  assertTrue "0555 fails natively" (isJust native555)
+  (native755, prefix755) <- guardWith (Just 0o755)
+  assertEq "0755 passes natively" Nothing native755
+  assertTrue "0755 fails in a prefix" (isJust prefix755)
+  (nativeMissing, prefixMissing) <- guardWith Nothing
+  assertTrue "a missing binary fails both" (isJust nativeMissing && isJust prefixMissing)
+
+-- | Outcomes of a fake kiro-cli, one per check after @version@.
+data KiroFake = KiroFake
+  { kfLoads :: Outcome,
+    kfAcp :: Outcome,
+    kfHome :: Outcome,
+    kfAutoUpdate :: Outcome,
+    kfLock :: Outcome
+  }
+
+-- | A fake whose every check passes in the given run type.
+kiroPasses :: CheckCtx -> KiroFake
+kiroPasses ctx =
+  KiroFake
+    { kfLoads = cleanTrace,
+      kfAcp = Outcome 143 acpReplies "kiro-cli exited 143 after 14s\n",
+      kfHome = ok "",
+      kfAutoUpdate = if T.null (ccEprefix ctx) then Outcome 1 "" "" else ok "1\n",
+      kfLock = ok (T.unlines (replicate 2 (modeFor ctx)))
+    }
+
+acpReplies :: Text
+acpReplies =
+  T.unlines
+    [ "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}",
+      "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s-1\"}}"
+    ]
+
+kiroCliRespond :: KiroFake -> Command -> Outcome
+kiroCliRespond f cmd = case cmdArgv cmd of
+  ["kiro-cli", "--version"] -> ok "kiro-cli 3.8.1\n"
+  ["sh", "-c", script]
+    | "LD_TRACE_LOADED_OBJECTS" `T.isInfixOf` script -> kfLoads f
+    | "--agent-engine v3" `T.isInfixOf` script -> kfAcp f
+    | ".local/share/kiro-cli" `T.isInfixOf` script -> kfHome f
+    | "printenv KIRO_NO_AUTO_UPDATE" `T.isInfixOf` script -> kfAutoUpdate f
+    | "stat -c %a" `T.isInfixOf` script -> kfLock f
+  _ -> ok ""
+
+testKiroCli :: IO ()
+testKiroCli = do
+  let k = "dev-util/kiro-cli-bin"
+      d = def k
+      checks = NE.toList (sdChecks d)
+  assertEq
+    "checks"
+    ["version", "runtime-loads", "v3-acp", "no-home", "auto-update", "runtime-lock"]
+    (map ckName checks)
+  assertTrue "offline" (not (any ckNetwork checks))
+  assertEq "v3-acp limit" [120] [ckTimeout c | c <- checks, ckName c == "v3-acp"]
+  assertTrue "other checks keep the default limit" (all ((== 60) . ckTimeout) [c | c <- checks, ckName c /= "v3-acp"])
+  noEnvPairs k
+  let acpScripts =
+        [ script
+        | s <- NE.toList (ckSteps (checkNamed k "v3-acp")),
+          script <- drop 2 (cmdArgv (stCommand s (ctxFor k "3.8.1")))
+        ]
+      keyValues script = map (T.takeWhile (`notElem` (" \t\n;\"'" :: String))) (drop 1 (T.splitOn "KIRO_API_KEY=" script))
+  assertTrue "v3-acp turns auto-update off inside the script" (any ("KIRO_NO_AUTO_UPDATE=1" `T.isInfixOf`) acpScripts)
+  assertEq "v3-acp sets only the placeholder key" ["smoke-placeholder"] (concatMap keyValues acpScripts)
+  assertTrue "v3-acp starts the V3 engine" (any ("kiro-cli acp --agent-engine v3" `T.isInfixOf`) acpScripts)
+  forM_ [ctxFor k "3.8.1", prefixCtxFor k "3.8.1"] $ \ctx -> do
+    (rs, _, net) <- runDefIn ctx (kiroCliRespond (kiroPasses ctx))
+    assertEq ("passes with EPREFIX=" <> T.unpack (ccEprefix ctx)) [] (failedCheckNames rs)
+    assertTrue "offline run" ("attach" `notElem` net)
+
+testKiroCliFailures :: IO ()
+testKiroCliFailures = do
+  let k = "dev-util/kiro-cli-bin"
+      native = ctxFor k "3.8.1"
+      prefix = prefixCtxFor k "3.8.1"
+      failed ctx edit = failedCheckNames . fst3 <$> runDefIn ctx (kiroCliRespond (edit (kiroPasses ctx)))
+      hostLoader =
+        T.unlines
+          [ "/lib64/libc.so.6: version `GLIBC_2.28' not found (required by /home/prefix/gentoo/usr/lib/kiro-cli/3.8.1-0a1b/node)",
+            "\tlibc.so.6 => /lib64/libc.so.6 (0x00007f0c19c00000)"
+          ]
+  forM_ [native, prefix] $ \ctx -> do
+    assertEq "missing symbol version fails only runtime-loads" ["runtime-loads"] =<< failed ctx (\f -> f {kfLoads = ok hostLoader})
+    assertEq "missing library fails only runtime-loads" ["runtime-loads"] =<< failed ctx (\f -> f {kfLoads = ok "\tlibstdc++.so.6 => not found\n"})
+    assertEq "no runtime directory fails only runtime-loads" ["runtime-loads"] =<< failed ctx (\f -> f {kfLoads = Outcome 1 "" "expected one runtime directory, found: *-*/\n"})
+    forM_ [0, 1, 143] $ \code ->
+      assertEq ("both results pass with exit " <> show code) [] =<< failed ctx (\f -> f {kfAcp = (kfAcp f) {oExit = code}})
+    let withoutSession = T.unlines (take 1 (T.lines acpReplies)) <> "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32603}}\n"
+    assertEq "no session/new result fails only v3-acp" ["v3-acp"] =<< failed ctx (\f -> f {kfAcp = Outcome 143 withoutSession ""})
+    assertEq "no reply fails only v3-acp" ["v3-acp"] =<< failed ctx (\f -> f {kfAcp = Outcome 0 "" "error: runtime failed to start\n"})
+    assertEq "runtime in home fails only no-home" ["no-home"] =<< failed ctx (\f -> f {kfHome = Outcome 1 "" "kiro-cli extracted into home: /home/smoke/.local/share/kiro-cli/runtime\n"})
+  assertEq "unset in a prefix fails" ["auto-update"] =<< failed prefix (\f -> f {kfAutoUpdate = Outcome 1 "" ""})
+  assertEq "set natively fails" ["auto-update"] =<< failed native (\f -> f {kfAutoUpdate = ok "1\n"})
+  assertEq "set to another value in a prefix fails" ["auto-update"] =<< failed prefix (\f -> f {kfAutoUpdate = ok "0\n"})
+  assertEq "unlocked in a prefix fails" ["runtime-lock"] =<< failed prefix (\f -> f {kfLock = ok "755\n755\n"})
+  assertEq "runtime unlocked under a locked parent fails" ["runtime-lock"] =<< failed prefix (\f -> f {kfLock = ok "555\n755\n"})
+  assertEq "locked natively fails" ["runtime-lock"] =<< failed native (\f -> f {kfLock = ok "555\n555\n"})
+
+-- | The runtime checks' own scripts, run for real against a scratch
+-- @EPREFIX@ holding zero, one or two runtime directories.
+testKiroCliRuntimeReal :: IO ()
+testKiroCliRuntimeReal = do
+  let k = "dev-util/kiro-cli-bin"
+      native = ctxFor k "3.8.1"
+      prefix = prefixCtxFor k "3.8.1"
+      tree parentMode dirMode dirs act = withScratch $ \root -> do
+        kiroRuntimeTree root parentMode dirMode dirs
+        act root
+  forM_ [[], ["3.8.1-0a1b", "3.8.0-2c3d"]] $ \dirs ->
+    tree 0o755 0o755 dirs $ \root -> forM_ [native, prefix] $ \ctx -> do
+      loads <- realFailure root ctx k "runtime-loads"
+      assertTrue (show (length dirs) <> " runtime directories fail runtime-loads") (isJust loads)
+      lock <- realFailure root ctx k "runtime-lock"
+      assertTrue (show (length dirs) <> " runtime directories fail runtime-lock") (isJust lock)
+  tree 0o755 0o755 ["3.8.1-0a1b"] $ \root -> do
+    loads <- realFailure root native k "runtime-loads"
+    assertEq "one runtime directory loads" Nothing loads
+    assertEq "normal modes pass natively" Nothing =<< realFailure root native k "runtime-lock"
+    assertTrue "normal modes fail in a prefix" . isJust =<< realFailure root prefix k "runtime-lock"
+  tree 0o555 0o555 ["3.8.1-0a1b"] $ \root -> do
+    assertEq "a locked tree passes in a prefix" Nothing =<< realFailure root prefix k "runtime-lock"
+    assertTrue "a locked tree fails natively" . isJust =<< realFailure root native k "runtime-lock"
+  tree 0o755 0o555 ["3.8.1-0a1b"] $ \root ->
+    assertTrue "a writable parent fails in a prefix" . isJust =<< realFailure root prefix k "runtime-lock"
+
+testKiroCliNoHomeReal :: IO ()
+testKiroCliNoHomeReal = do
+  let k = "dev-util/kiro-cli-bin"
+  withScratch $ \root -> do
+    createDirectoryIfMissing True (root </> ".local/share/kiro-cli/run-receipts")
+    assertEq "other kiro-cli state passes" Nothing =<< realFailure root (ctxFor k "3.8.1") k "no-home"
+  forM_ ["runtime", "node"] $ \name -> withScratch $ \root -> do
+    createDirectoryIfMissing True (root </> ".local/share/kiro-cli" </> name)
+    failure <- realFailure root (ctxFor k "3.8.1") k "no-home"
+    assertTrue ("~/.local/share/kiro-cli/" <> name <> " fails") (isJust failure)
+
+-- | The v3-acp script against a stand-in @kiro-cli@ that answers each
+-- request with a result and reports its arguments, key and input.
+testKiroCliV3AcpReal :: IO ()
+testKiroCliV3AcpReal = withScratch $ \root -> do
+  let k = "dev-util/kiro-cli-bin"
+  createDirectoryIfMissing True (root </> "bin")
+  writeExecutable
+    (root </> "bin/kiro-cli")
+    ( unlines
+        [ "#!/bin/sh",
+          "echo \"args: $*\" >&2",
+          "echo \"env: $KIRO_API_KEY $KIRO_NO_AUTO_UPDATE\" >&2",
+          "while IFS= read -r line; do",
+          "  echo \"got: $line\" >&2",
+          "  id=$(printf '%s\\n' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')",
+          "  printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$id\"",
+          "done"
+        ]
+    )
+  r <- realCheck root (ctxFor k "3.8.1") k "v3-acp"
+  assertEq "passes" Nothing (crFailure r)
+  forM_
+    [ "args: acp --agent-engine v3",
+      "env: smoke-placeholder 1",
+      "\"method\":\"initialize\"",
+      "\"method\":\"session/new\"",
+      "\"cwd\":\"" <> T.pack root <> "\"",
+      "kiro-cli exited 0"
+    ]
+    $ \needle -> assertTrue ("log has " <> T.unpack needle) (needle `T.isInfixOf` crLog r)
+
+-- | A scratch root, made writable again before it is removed.
+withScratch :: (FilePath -> IO a) -> IO a
+withScratch act =
+  withSystemTempDirectory "smoke-definitions" $ \root ->
+    act root `finally` callProcess "chmod" ["-R", "u+w", root]
+
+writeExecutable :: FilePath -> String -> IO ()
+writeExecutable path content = do
+  writeFile path content
+  setFileMode path 0o755
+
+-- | @usr/lib/kiro-cli@ at @parentMode@ under the root, holding the named
+-- runtime directories at @dirMode@, each with a stub @node@.
+kiroRuntimeTree :: FilePath -> FileMode -> FileMode -> [FilePath] -> IO ()
+kiroRuntimeTree root parentMode dirMode dirs = do
+  let lib = root </> "usr/lib/kiro-cli"
+  createDirectoryIfMissing True lib
+  forM_ dirs $ \d -> do
+    createDirectory (lib </> d)
+    writeExecutable (lib </> d </> "node") "#!/bin/sh\n"
+    setFileMode (lib </> d) dirMode
+  setFileMode lib parentMode
+
+-- | Run one check of a definition for real, with @EPREFIX@ and @HOME@ at
+-- the scratch root in either run type and its @bin@ first on @PATH@, and
+-- judge it in the given run context.
+realCheck :: FilePath -> CheckCtx -> Text -> Text -> IO CheckResult
+realCheck root ctx k name = do
+  base <- getEnvironment
+  let path = root </> "bin" <> maybe "" (':' :) (lookup "PATH" base)
+      env = [("EPREFIX", root), ("HOME", root), ("PATH", path)] <> [kv | kv@(n, _) <- base, n `notElem` ["EPREFIX", "HOME", "PATH"]]
+      cio =
+        CheckIO
+          { cioExec = \_ cmd -> case map T.unpack (cmdArgv cmd) of
+              prog : args -> do
+                (code, out, err) <- readCreateProcessWithExitCode (proc prog args) {env = Just env, cwd = Just root} ""
+                pure (Outcome (exitCodeInt code) (T.pack out) (T.pack err))
+              [] -> pure (Outcome 127 "" "empty command"),
+            cioNetwork = \_ -> pure (Right ())
+          }
+  rs <- runChecks cio ctx (checkNamed k name :| [])
+  case rs of
+    [r] -> pure r
+    _ -> error "one check, one result"
+  where
+    exitCodeInt = \case
+      ExitSuccess -> 0
+      ExitFailure n -> n
+
+realFailure :: FilePath -> CheckCtx -> Text -> Text -> IO (Maybe Text)
+realFailure root ctx k name = crFailure <$> realCheck root ctx k name
 
 testBunBin :: IO ()
 testBunBin = do
