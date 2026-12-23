@@ -5,6 +5,7 @@ module Update.Hardcoded
     lookupPolicy,
     lookupHardcoded,
     lookupLaneArches,
+    isAccountPackage,
     storytoldCraftAppNames,
     isStorytoldCraftApp,
   )
@@ -328,6 +329,13 @@ lookupHardcoded key = policySource <$> lookupPolicy key
 -- | Runtime-lane arch allowlist; empty means every discovered runtime arch.
 lookupLaneArches :: PackageKey -> [Text]
 lookupLaneArches key = maybe [] policyLaneArches (lookupPolicy key)
+
+-- | Packages in the @acct-user@ and @acct-group@ categories. They declare a
+-- system account, have no upstream, and need no update policy.
+isAccountPackage :: PackageKey -> Bool
+isAccountPackage key = case splitPackageKey key of
+  Just (cat, _) -> cat `elem` ["acct-user", "acct-group"]
+  Nothing -> False
 
 -- | Storytold craft apps: Cargo GitTag policies whose GitHub owner is
 -- @storytold@. They take git crates from the crates tarball's vendored

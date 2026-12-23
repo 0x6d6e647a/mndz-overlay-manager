@@ -150,6 +150,8 @@ integrationTests =
   testGroup
     "Waves"
     [ testCase "Cargo lock rejections stay outside admission" testCargoLockPreflight,
+      testCase "account packages leave a mixed selection without a log line" testAccountPackagesMixed,
+      testCase "a selection of only account packages succeeds silently" testAccountPackagesOnly,
       testCase
         "bun-bin hard-fail cascades to ralph"
         testProviderHardFailCascade,
@@ -680,6 +682,56 @@ testProviderHardFailCascade =
           _ -> assertFailure "expected one hk lock rejection"
         still <- doesFileExist ralphPath
         assertTrue "ralph not mutated" still
+
+-- | Run the spine over @acct-user/witen-warden@ and an up-to-date
+-- @deno-bin@, selecting the given keys; returns the outcomes, the keys that
+-- reached a fetch, and the log lines.
+runWithAccountPackage :: [PackageKey] -> IO ([ApplyOutcome], [UpdateSource], [T.Text])
+runWithAccountPackage keys =
+  withSystemTempDirectory "om-wave-account" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        assets = tmp </> "assets"
+        dist = tmp </> "dist"
+        ebuilds =
+          [ Ebuild "acct-user" "witen-warden" "0" (overlay </> "acct-user" </> "witen-warden" </> "witen-warden-0.ebuild"),
+            Ebuild "dev-lang" "deno-bin" "0.1.0" (overlay </> "dev-lang" </> "deno-bin" </> "deno-bin-0.1.0.ebuild")
+          ]
+        entries = groupNewest ebuilds
+    forM_ ebuilds $ \e -> do
+      createDirectoryIfMissing True (takeDirectory (ebuildPath e))
+      TIO.writeFile (ebuildPath e) "EAPI=8\nKEYWORDS=\"~amd64\"\n"
+    initGitDir assets
+    createDirectoryIfMissing True dist
+    logged <- newIORef []
+    fetched <- newIORef []
+    deps0 <- baseSpine overlay assets dist cleanGit releaseMissing 1 preflightOk
+    let deps =
+          deps0
+            { usdProgress = (usdProgress deps0) {pcLogger = LogAction (\m -> modifyIORef' logged (<> [msgText m]))},
+              usdFetcher = \src -> modifyIORef' fetched (<> [src]) >> pure (Right (parseEbuildVersion "0.1.0"))
+            }
+    result <- runUpdatePhases deps entries ebuilds [e | e <- entries, peKey e `elem` keys]
+    case result of
+      Left err -> assertFailure ("spine failed: " <> T.unpack err)
+      Right res -> (usrOutcomes res,,) <$> readIORef fetched <*> readIORef logged
+
+testAccountPackagesMixed :: IO ()
+testAccountPackagesMixed = do
+  let account = mkPackageKey "acct-user" "witen-warden"
+      deno = mkPackageKey "dev-lang" "deno-bin"
+  (outs, fetched, logged) <- runWithAccountPackage [account, deno]
+  assertEq "only deno-bin is planned" [GitHub "denoland" "deno" "v"] fetched
+  case outs of
+    [ApplySoftSkip key _] -> assertEq "only deno-bin has an outcome" deno key
+    other -> assertFailure ("expected one deno-bin soft skip, got " <> show other)
+  assertEq "no log line names the account package" [] (filter (packageKeyText account `T.isInfixOf`) logged)
+
+testAccountPackagesOnly :: IO ()
+testAccountPackagesOnly = do
+  (outs, fetched, logged) <- runWithAccountPackage [mkPackageKey "acct-user" "witen-warden"]
+  assertTrue "no outcome" (null outs)
+  assertTrue "no fetch" (null fetched)
+  assertEq "no log line" [] logged
 
 -- | Plan concurrency at the update entry point follows net jobs; jobs only
 -- bounds the apply phase. Two GitMv packages make 1 versus 2 observable.

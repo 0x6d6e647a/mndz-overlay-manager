@@ -12,6 +12,7 @@ import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Overlay.Version (parseEbuildVersion)
@@ -47,8 +48,13 @@ tests :: TestTree
 tests =
   testGroup
     "SmokeDefinitions"
-    [ testCase "definitions cover exactly the hardcoded policies" $
-        assertEq "keys" (Map.keys hardcodedPolicies) (Map.keys smokeDefinitions),
+    [ testCase "definitions cover exactly the hardcoded policies and the account packages" $
+        assertEq
+          "keys"
+          (Set.fromList (Map.keys hardcodedPolicies) <> Set.fromList accountPackages)
+          (Map.keysSet smokeDefinitions),
+      testCase "account packages have no policy" $
+        assertEq "with a policy" [] (filter (`Map.member` hardcodedPolicies) accountPackages),
       testCase "check names are unique within each definition" $
         assertEq
           "duplicates"
@@ -96,6 +102,11 @@ tests =
       testCase "kiro-cli-bin: no-home finds a runtime extracted into home" testKiroCliNoHomeReal,
       testCase "kiro-cli-bin: v3-acp drives an ACP server through the FIFO" testKiroCliV3AcpReal,
       testCase "witen-warden: validate may fail overall but parts must be ok" testWarden,
+      testCase "witen-warden: a profile that does not parse fails only its check" testWardenProfile,
+      testCase "witen-warden: unsupported in prefix, with the reason" testWardenPrefix,
+      testCase "acct-group: native group and prefix declaration" testAccountGroups,
+      testCase "acct-user: the native account" testAccountUserNative,
+      testCase "acct-user: the declaration in a prefix" testAccountUserPrefix,
       testCase "opencode: offline file search" testOpencode,
       testCase "sccache: version, help, and a cache check with C and Rust hits" testSccache,
       testCase "sccache: a missed second compile fails the cache check" testSccacheMiss,
@@ -781,32 +792,126 @@ testUseAndGroups = do
   assertEq "claude-code-bin: x86-64-v2 flags and verify-sig" [claudeCpu <> " verify-sig"] (uses "dev-util/claude-code-bin")
   assertEq "claude-agent-acp traces with strace" ["dev-debug/strace"] (sdExtraAtoms (def "dev-util/claude-agent-acp"))
   assertEq "the key check uses gnupg" ["app-crypt/gnupg"] (sdExtraAtoms (def "sec-keys/openpgp-keys-anthropic-claude-code"))
+  assertEq "warden builds with its profile" ["net-analyzer/witen-warden-bin apparmor"] (uses "net-analyzer/witen-warden-bin")
   assertEq "warden group" ["witen-warden"] (sdCheckGroups (def "net-analyzer/witen-warden-bin"))
   assertEq
     "no other package joins a group"
     [PackageKey "net-analyzer/witen-warden-bin"]
     [k | (k, d) <- Map.toList smokeDefinitions, not (null (sdCheckGroups d))]
 
+-- | The packages with a smoke definition and no update policy.
+accountPackages :: [PackageKey]
+accountPackages =
+  [ PackageKey "acct-group/witen-plugins",
+    PackageKey "acct-group/witen-warden",
+    PackageKey "acct-user/witen-warden"
+  ]
+
+wardenValidate :: Text
+wardenValidate =
+  T.unlines
+    [ "config          ok      /etc/witen/warden.toml",
+      "config_schema   ok",
+      "actuator        ok",
+      "firewall_nft    ok",
+      "admin_socket    failed  daemon not running",
+      "status: failed"
+    ]
+
+-- | Warden 0.1.48 with the given @validate@ output and parser outcome.
+wardenRespond :: Text -> Outcome -> Command -> Outcome
+wardenRespond validate parser cmd = case cmdArgv cmd of
+  ["warden", "--version"] -> ok "warden 0.1.48"
+  ["warden", "version", "--json"] -> ok "{\"name\":\"warden\",\"version\":\"0.1.48\"}"
+  ["warden", "validate"] -> Outcome 1 validate ""
+  ["apparmor_parser", "-Q", "-K", "/etc/apparmor.d/usr.bin.warden"] -> parser
+  other -> Outcome 127 "" ("unexpected command: " <> T.unwords other)
+
 testWarden :: IO ()
 testWarden = do
-  let validate =
-        T.unlines
-          [ "config          ok      /etc/witen/warden.toml",
-            "config_schema   ok",
-            "actuator        ok",
-            "firewall_nft    ok",
-            "admin_socket    failed  daemon not running",
-            "status: failed"
-          ]
-      respond out cmd = case cmdArgv cmd of
-        ["warden", "--version"] -> ok "warden 0.1.48"
-        ["warden", "version", "--json"] -> ok "{\"name\":\"warden\",\"version\":\"0.1.48\"}"
-        ["warden", "validate"] -> Outcome 1 out ""
-        _ -> ok ""
-  (rs, _, _) <- runDef "net-analyzer/witen-warden-bin" "0.1.48" (respond validate)
+  (rs, _, net) <- runDef "net-analyzer/witen-warden-bin" "0.1.48" (wardenRespond wardenValidate (ok ""))
   assertEq "partial ok passes" [] (failedCheckNames rs)
-  (rs', _, _) <- runDef "net-analyzer/witen-warden-bin" "0.1.48" (respond (T.replace "actuator        ok" "actuator        failed" validate))
+  assertTrue "offline" ("attach" `notElem` net)
+  (rs', _, _) <- runDef "net-analyzer/witen-warden-bin" "0.1.48" (wardenRespond (T.replace "actuator        ok" "actuator        failed" wardenValidate) (ok ""))
   assertEq "actuator failure fails" ["validate"] (failedCheckNames rs')
+
+testWardenProfile :: IO ()
+testWardenProfile = do
+  let broken = Outcome 1 "" "AppArmor parser error: Invalid capability nonsense."
+  (rs, _, _) <- runDef "net-analyzer/witen-warden-bin" "0.1.48" (wardenRespond wardenValidate broken)
+  assertEq "only the profile check fails" ["apparmor-profile"] (failedCheckNames rs)
+
+testWardenPrefix :: IO ()
+testWardenPrefix = case sdPrefix (def "net-analyzer/witen-warden-bin") of
+  PrefixUnsupported reason -> assertTrue "names the host's nft" ("/usr/sbin/nft" `T.isInfixOf` reason)
+  PrefixSupported -> assertTrue "declared prefix-unsupported" False
+
+-- | Failed checks of one account package under a fixed command outcome.
+accountFailures :: CheckCtx -> Outcome -> IO [Text]
+accountFailures ctx o = do
+  (rs, _, net) <- runDefIn ctx (const o)
+  assertEq "one check" ["account"] (map crName rs)
+  assertTrue "offline" ("attach" `notElem` net)
+  pure (failedCheckNames rs)
+
+testAccountGroups :: IO ()
+testAccountGroups =
+  forM_ ["witen-warden", "witen-plugins"] $ \name -> do
+    let key = "acct-group/" <> name
+        native = accountFailures (ctxFor key "0")
+        prefix = accountFailures (prefixCtxFor key "0")
+    (_, nativeCmds, _) <- runDef key "0" (const (ok ""))
+    assertEq "asks the group database" [["getent", "group", name]] (map snd nativeCmds)
+    assertEq "native group passes" [] =<< native (ok (name <> ":x:971:\n"))
+    assertEq "missing native group fails" ["account"] =<< native (Outcome 2 "" "")
+    (_, prefixCmds, _) <- runDefIn (prefixCtxFor key "0") (const (ok ""))
+    assertTrue "reads its own sysusers.d file" (any (any (("/usr/lib/sysusers.d/acct-group-" <> name <> ".conf") `T.isInfixOf`) . snd) prefixCmds)
+    assertEq "declared group passes" [] =<< prefix (ok ("g\t" <> name <> "\t-\n"))
+    assertEq "another group fails" ["account"] =<< prefix (ok "g\tother\t-\n")
+    assertEq "missing file fails" ["account"] =<< prefix (Outcome 1 "" "No such file or directory")
+
+testAccountUserNative :: IO ()
+testAccountUserNative = do
+  let good =
+        T.unlines
+          [ "witen-warden:x:971:971:Witen Warden:/var/lib/witen:/sbin/nologin",
+            "witen-warden",
+            "witen-warden witen-plugins",
+            "700 witen-warden:witen-warden"
+          ]
+      run = accountFailures (ctxFor "acct-user/witen-warden" "0")
+      broken what from to = do
+        assertTrue ("fixture has " <> T.unpack from) (from `T.isInfixOf` good)
+        assertEq what ["account"] =<< run (ok (T.replace from to good))
+  assertEq "the account passes" [] =<< run (ok good)
+  broken "wrong primary group" "\nwiten-warden\n" "\nusers\n"
+  broken "missing witen-plugins" " witen-plugins" ""
+  broken "wrong home" ":/var/lib/witen:" ":/home/witen:"
+  broken "wrong shell" "/sbin/nologin" "/bin/bash"
+  broken "home readable by others" "700 " "755 "
+  broken "home owned by root" "700 witen-warden:witen-warden" "700 root:root"
+  assertEq "missing user or group" ["account"] =<< run (Outcome 2 "" "")
+
+testAccountUserPrefix :: IO ()
+testAccountUserPrefix = do
+  let good =
+        T.unlines
+          [ "u\twiten-warden\t-:witen-warden\tWiten\\ Warden\\ daemon\t/var/lib/witen\t/sbin/nologin",
+            "m\twiten-warden\twiten-plugins"
+          ]
+      ctx = prefixCtxFor "acct-user/witen-warden" "0"
+      run = accountFailures ctx
+      broken what from to = do
+        assertTrue ("fixture has " <> T.unpack from) (from `T.isInfixOf` good)
+        assertEq what ["account"] =<< run (ok (T.replace from to good))
+  (_, cmds, _) <- runDefIn ctx (const (ok good))
+  assertTrue "reads its sysusers.d file" (any (any ("/usr/lib/sysusers.d/acct-user-witen-warden.conf" `T.isInfixOf`) . snd) cmds)
+  assertEq "the declaration passes" [] =<< run (ok good)
+  broken "wrong primary group" "-:witen-warden" "-:users"
+  broken "missing witen-plugins" "m\twiten-warden\twiten-plugins" ""
+  broken "wrong home" "/var/lib/witen" "/home/witen"
+  broken "wrong shell" "/sbin/nologin" "-"
+  assertEq "missing file" ["account"] =<< run (Outcome 1 "" "No such file or directory")
 
 sccacheStats :: Text -> Text -> Text
 sccacheStats c rust =

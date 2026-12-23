@@ -5,6 +5,7 @@
 module Smoke.Plan
   ( LaneRuntime (..),
     laneRuntimeFor,
+    smokeTechnique,
     runtimeLabelAtom,
     runtimeCapPackages,
     HostCeilings (..),
@@ -43,6 +44,7 @@ import System.FilePath ((</>))
 import Update.AtomClosure (DepNeed (..), OverlayAtom (..), VersionOp (..), parseConsumerNeeds, prettyOverlayAtom)
 import Update.EbuildEdit (parseKeywordsLine)
 import Update.Go.Lanes (LaneId (..), laneLabelWith)
+import Update.Hardcoded (isAccountPackage, lookupPolicy)
 import Update.Runtime.Ceilings
   ( ArchCeilings (..),
     KeywordTier (..),
@@ -55,7 +57,7 @@ import Update.Runtime.Ceilings
     rustUnionRuntimeAtom,
     sbclRuntimeAtom,
   )
-import Update.Types (EcosystemSpec (..), PackageKey (..), UpdateTechnique (..), packageKeyText, splitPackageKey)
+import Update.Types (EcosystemSpec (..), PackageKey (..), PackagePolicy (..), UpdateTechnique (..), packageKeyText, splitPackageKey)
 
 -- | Runtime a lane-gated ecosystem is capped on. One per ecosystem.
 data LaneRuntime
@@ -79,6 +81,14 @@ laneRuntimeFor = \case
     Uv _ -> Nothing
     Pdm _ -> Nothing
   _ -> Nothing
+
+-- | The technique @smoke@ plans a package with: its policy's, or a laneless
+-- one for an account package, which has no policy. 'Nothing' refuses any
+-- other package without a policy.
+smokeTechnique :: PackageKey -> Maybe UpdateTechnique
+smokeTechnique key
+  | isAccountPackage key = Just (Unsupported "account package")
+  | otherwise = policyTechnique <$> lookupPolicy key
 
 -- | Atom in lane labels, as @runtime-lanes@ prints it.
 runtimeLabelAtom :: LaneRuntime -> Text

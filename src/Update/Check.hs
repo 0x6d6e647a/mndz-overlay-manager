@@ -117,7 +117,7 @@ import Update.Go.Plan
   ( PlanProgress (..),
     localNonLivePVs,
   )
-import Update.Hardcoded (lookupLaneArches, lookupPolicy)
+import Update.Hardcoded (isAccountPackage, lookupLaneArches, lookupPolicy)
 import Update.Http (fetchHttpJsonWith, fetchHttpWith, newMetricsManager)
 import Update.Npm (fetchNpmWith)
 import Update.OverlayTree (InTree, ObserveOverlay, readEbuild, withNewTreeLock)
@@ -236,6 +236,9 @@ checkOne mh fetch depsOps cache byPkg checkSet entry = do
   mhStart mh key
   let locals = Map.findWithDefault [] key byPkg
   report <- case lookupPolicy key of
+    _
+      | isAccountPackage key ->
+          pure (mkReport key (SkippedUnsupported "account package"))
     Just PackagePolicy {policyTechnique = Unsupported reason} ->
       pure (mkReport key (SkippedUnsupported reason))
     Just (PackagePolicy src (DepsAndAssets eco) _ _) ->

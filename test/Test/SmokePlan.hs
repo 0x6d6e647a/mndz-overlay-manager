@@ -28,9 +28,11 @@ import Smoke.Plan
     RuntimeCap (..),
     SmokeRun (..),
     itemAtom,
+    laneRuntimeFor,
     planPvRuns,
     planSmokeRuns,
     readPackageInput,
+    smokeTechnique,
   )
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
@@ -52,6 +54,7 @@ tests =
     "SmokePlan"
     [ testCase "revision ordering and union" testRevisions,
       testCase "Bun pin operators and floors" testPins,
+      testCase "account packages get one laneless run without a policy" testAccountPackageRun,
       testGroup
         "floors"
         [ testCase "beads Go floor" $
@@ -535,6 +538,20 @@ codexAsMcpText =
       "\tdev-lang/python:3.13",
       "\""
     ]
+
+testAccountPackageRun :: IO ()
+testAccountPackageRun = do
+  let key = mkPackageKey "acct-user" "witen-warden"
+  assertEq "an unmapped package is refused" Nothing (smokeTechnique (mkPackageKey "dev-util" "witen-warden"))
+  assertEq "a policy package keeps its technique" (Just GitMvAndManifest) (smokeTechnique (mkPackageKey "dev-lang" "deno-bin"))
+  case smokeTechnique key of
+    Nothing -> assertFailure "an account package was refused"
+    Just technique -> do
+      assertEq "no lane" Nothing (laneRuntimeFor technique)
+      let pkg = PackageInput {piKey = key, piTechnique = technique, piEbuilds = [(eb "acct-user" "witen-warden" "0", "EAPI=8\ninherit acct-user\nKEYWORDS=\"~amd64\"\n")]}
+      case planSmokeRuns "amd64" Map.empty [pkg] of
+        [PlannedRun run] -> assertEq "no cap" Nothing (srCap run)
+        other -> assertFailure ("expected one laneless run, got " <> show other)
 
 denoBinText :: Text
 denoBinText =

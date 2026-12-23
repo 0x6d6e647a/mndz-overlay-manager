@@ -100,8 +100,8 @@ Checks of a prefix run SHALL run as a check user other than the prefix owner. Th
 
 #### Scenario: Check group in prefix
 
-- **WHEN** a definition's check groups name `witen-warden` and the prefix run reaches its checks
-- **THEN** the check user is a member of a `witen-warden` group
+- **WHEN** a definition's check groups name a group that does not exist on the container's host system and the prefix run reaches its checks
+- **THEN** the check user is a member of a group with that name
 
 ### Requirement: Definitions can declare prefix unsupported
 

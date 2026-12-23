@@ -94,7 +94,7 @@ import Update.Git (GitOps (..), OverlayTarget (..), UpstreamSync, upstreamSyncEr
 import Update.GitHub (GitHubLatch, gitHubAbortLog, parseGitHubOrigin, peekGitHubLatch)
 import Update.Go.Lanes (missingTargets)
 import Update.Go.Vendor (mkVendorOps, versionTag)
-import Update.Hardcoded (lookupPolicy)
+import Update.Hardcoded (isAccountPackage, lookupPolicy)
 import Update.Http (httpLbsEither, newMetricsManager)
 import Update.Materialize
   ( EnsureOutcome (..),
@@ -333,8 +333,10 @@ runUpdatePhases ::
   [Ebuild] ->
   [PackageEntry] ->
   IO (Either Text UpdateSpineResult)
-runUpdatePhases deps entries allEbuilds selected = do
-  let jobs = usdJobs deps
+runUpdatePhases deps entries allEbuilds selection = do
+  -- Account packages leave before planning: a soft skip would log a warning.
+  let selected = filter (not . isAccountPackage . peKey) selection
+      jobs = usdJobs deps
       pcfg = usdProgress deps
       cache = usdCheckCache deps
       overlayRoot = usdOverlayRoot deps

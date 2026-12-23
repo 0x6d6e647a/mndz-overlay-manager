@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Smoke definitions for every overlay package with a hardcoded update
--- policy. A floor definition runs the program's version or help option;
+-- policy, and for the account packages, which have none. A floor definition runs the program's version or help option;
 -- packages whose seed spec describes a richer smoke carry that one.
 module Smoke.Definitions
   ( smokeDefinitions,
@@ -25,6 +25,7 @@ import Overlay.Version (comparePV, parseEbuildVersion)
 import Smoke.Check
   ( Check (..),
     CheckCtx (..),
+    Command,
     Expect,
     Outcome (..),
     SmokeDef (..),
@@ -40,6 +41,7 @@ import Smoke.Check
     outputContains,
     outputContainsPv,
     outputLacks,
+    prefixUnsupported,
     shell,
     smokeDef,
     step,
@@ -100,7 +102,11 @@ smokeDefinitions =
       (PackageKey "dev-util/grok-bot-bin", grokBotDef),
       (PackageKey "dev-util/kiro-cli-bin", kiroCliDef),
       (PackageKey "dev-util/kiro-ide-bin", kiroIdeDef),
-      (PackageKey "net-analyzer/witen-warden-bin", wardenDef)
+      (PackageKey "net-analyzer/witen-warden-bin", wardenDef),
+      -- Account packages.
+      (PackageKey "acct-group/witen-warden", accountGroupDef "witen-warden"),
+      (PackageKey "acct-group/witen-plugins", accountGroupDef "witen-plugins"),
+      (PackageKey "acct-user/witen-warden", wardenUserDef)
     ]
       <> [(mkPackageKey cat name, craftAppDef name) | (cat, name) <- craftApps]
 
@@ -1122,24 +1128,108 @@ codexDef =
     ]
 
 -- | Safe version smoke with the daemon stopped: @validate@ may report an
--- overall failure, but the four static parts must be ok.
+-- overall failure, but the four static parts must be ok. The runs enable
+-- @apparmor@, and the installed profile must parse: @-Q@ skips the kernel
+-- load and @-K@ the cache, so the parser needs no privilege.
 wardenDef :: SmokeDef
 wardenDef =
   -- The configuration is readable by root and the witen-warden group only.
-  ( smokeDef
-      (exactFirstLine "warden" "warden {PV}")
-      [ check
-          "version-json"
-          (step (const (argv ["warden", "version", "--json"])) (\ctx -> allOf [exitsWith 0, outputContains ("\"version\":\"" <> ccPv ctx <> "\"")] ctx))
-          [],
-        check
-          "validate"
-          (step (const (argv ["warden", "validate"])) (validatesOk ["config", "config_schema", "actuator", "firewall_nft"]))
-          []
-      ]
-  )
-    { sdCheckGroups = ["witen-warden"]
-    }
+  prefixUnsupported "it is a root firewall service and runs the host's /usr/sbin/nft" $
+    ( smokeDef
+        (exactFirstLine "warden" "warden {PV}")
+        [ check
+            "version-json"
+            (step (const (argv ["warden", "version", "--json"])) (\ctx -> allOf [exitsWith 0, outputContains ("\"version\":\"" <> ccPv ctx <> "\"")] ctx))
+            [],
+          check
+            "validate"
+            (step (const (argv ["warden", "validate"])) (validatesOk ["config", "config_schema", "actuator", "firewall_nft"]))
+            [],
+          check
+            "apparmor-profile"
+            (step (const (argv ["apparmor_parser", "-Q", "-K", "/etc/apparmor.d/usr.bin.warden"])) (exitsWith 0))
+            []
+        ]
+    )
+      { sdCheckGroups = ["witen-warden"]
+      }
+      `withUse` ["net-analyzer/witen-warden-bin apparmor"]
+
+-- | @account@: natively the group exists. A prefix cannot create accounts,
+-- so there the installed @sysusers.d@ file must declare it.
+accountGroupDef :: Text -> SmokeDef
+accountGroupDef name =
+  smokeDef (check "account" (step command expect) []) []
+  where
+    command ctx
+      | T.null (ccEprefix ctx) = argv ["getent", "group", name]
+      | otherwise = readSysusers ("acct-group-" <> name)
+    expect ctx
+      | T.null (ccEprefix ctx) = exitsWith 0 ctx
+      | otherwise = allOf [exitsWith 0, declares ("group " <> name) isGroup] ctx
+    isGroup = \case
+      "g" : declared : _ -> declared == name
+      _ -> False
+
+-- | @account@: natively the user's groups, home, shell, and home mode. In a
+-- prefix, the same values in the installed @sysusers.d@ file. The expected
+-- values are written here, so a typo in the ebuild cannot confirm itself.
+wardenUserDef :: SmokeDef
+wardenUserDef =
+  smokeDef (check "account" (step command expect) []) []
+  where
+    user = "witen-warden"
+    plugins = "witen-plugins"
+    home = "/var/lib/witen"
+    nologin = "/sbin/nologin"
+    command ctx
+      | T.null (ccEprefix ctx) =
+          shell . T.unlines $
+            [ "set -e",
+              "getent passwd " <> user,
+              "id -gn " <> user,
+              "id -Gn " <> user,
+              "stat -c '%a %U:%G' \"${EPREFIX}" <> home <> "\""
+            ]
+      | otherwise = readSysusers ("acct-user-" <> user)
+    expect ctx o
+      | T.null (ccEprefix ctx) = exitsWith 0 ctx o >> nativeAccount (map T.strip (T.lines (oStdout o)))
+      | otherwise =
+          allOf
+            [ exitsWith 0,
+              declares ("user " <> user <> " with home " <> home <> " and shell " <> nologin) isUser,
+              declares (user <> " as a member of " <> plugins) (== ["m", user, plugins])
+            ]
+            ctx
+            o
+    nativeAccount = \case
+      [passwd, primary, groups, homeStat] -> do
+        let (gotHome, gotShell) = case T.splitOn ":" passwd of
+              [_, _, _, _, _, h, s] -> (h, s)
+              _ -> ("", "")
+        same "home" home gotHome
+        same "shell" nologin gotShell
+        same "primary group" user primary
+        unless (plugins `elem` T.words groups) $
+          Left (user <> " is not in " <> plugins <> ": " <> groups)
+        same "home mode and owner" ("700 " <> user <> ":" <> user) homeStat
+      other -> Left ("unexpected account output: " <> T.intercalate " | " other)
+    same what want got =
+      unless (got == want) $ Left (what <> " is " <> got <> ", expected " <> want)
+    isUser = \case
+      ["u", name, ids, _, gotHome, gotShell] ->
+        name == user && snd (T.breakOnEnd ":" ids) == user && gotHome == home && gotShell == nologin
+      _ -> False
+
+-- | Print an account package's installed @sysusers.d@ file.
+readSysusers :: Text -> Command
+readSysusers name = shell ("cat \"${EPREFIX}/usr/lib/sysusers.d/" <> name <> ".conf\"")
+
+-- | Some line's tab-separated @sysusers.d@ fields satisfy the predicate.
+declares :: Text -> ([Text] -> Bool) -> Expect
+declares what matches _ o =
+  unless (any (matches . T.splitOn "\t") (T.lines (oStdout o))) $
+    Left ("sysusers.d file does not declare " <> what)
 
 -- | Each named part has a @\<name\> ok@ line, whatever the overall status.
 validatesOk :: [Text] -> Expect

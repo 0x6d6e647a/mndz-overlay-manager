@@ -109,7 +109,7 @@ import Smoke.Image
     ensureSmokeImage,
     smokeImageTag,
   )
-import Smoke.Plan (PackageInput (..), PlannedItem (..), SmokeRun (..), laneRuntimeFor, planSmokeRuns, runAtom)
+import Smoke.Plan (PackageInput (..), PlannedItem (..), SmokeRun (..), laneRuntimeFor, planSmokeRuns, runAtom, smokeTechnique)
 import Smoke.Prefix.Image (PrefixImageConfig (..), ensurePrefixImage, githubUpstreamBootstrapHead, prefixArchFor, prefixImageTag, readPrefixToolchain)
 import Smoke.Preflight (gatePrerequisites, smokePreflight)
 import Smoke.Run
@@ -892,11 +892,11 @@ runSmokeCommand rt0 pkgArgs excludeArgs noCompileCache resetCompileCache types r
   inputs <- fmap concat . forM keys $ \key -> do
     let pkgEbuilds = [e | e <- ebuilds, mkPackageKey (ebuildCategory e) (ebuildPackage e) == key]
     texts <- liftIO (withNewTreeLock (\inTree -> traverse (readEbuildEither inTree . ebuildPath) pkgEbuilds))
-    case (sequence texts, lookupPolicy key) of
+    case (sequence texts, smokeTechnique key) of
       (Left err, _) -> dieError ("could not read the ebuilds of " <> T.unpack (packageKeyText key) <> ": " <> T.unpack err)
       (_, Nothing) -> dieError ("no update policy for " <> T.unpack (packageKeyText key))
-      (Right bodies, Just policy) ->
-        pure [PackageInput {piKey = key, piTechnique = policyTechnique policy, piEbuilds = zip pkgEbuilds bodies}]
+      (Right bodies, Just technique) ->
+        pure [PackageInput {piKey = key, piTechnique = technique, piEbuilds = zip pkgEbuilds bodies}]
   let runtimes = nubOrd [r | i <- inputs, Just r <- [laneRuntimeFor (piTechnique i)]]
   eCeilings <- liftIO (loadHostCeilings arch (gentooTreePath tree) overlay runtimes)
   ceilings <- either (dieError . T.unpack) pure eCeilings

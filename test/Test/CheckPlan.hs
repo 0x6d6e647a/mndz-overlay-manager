@@ -197,7 +197,9 @@ integrationTests =
       testGroup
         "Unsupported not fetched"
         [ testCase "craft-fonts prints nothing and fetches nothing" (testUnsupportedNotFetched "media-fonts" "craft-fonts" "0.1.0"),
-          testCase "the Anthropic key package prints nothing and fetches nothing" (testUnsupportedNotFetched "sec-keys" "openpgp-keys-anthropic-claude-code" "20260401")
+          testCase "the Anthropic key package prints nothing and fetches nothing" (testUnsupportedNotFetched "sec-keys" "openpgp-keys-anthropic-claude-code" "20260401"),
+          testCase "an account package prints nothing and fetches nothing" (testUnsupportedNotFetched "acct-user" "witen-warden" "0"),
+          testCase "an unmapped package outside the account categories is unconfigured" testUnmappedStillUnconfigured
         ]
     ]
 
@@ -2936,6 +2938,19 @@ testUnsupportedNotFetched cat pn pv =
     assertEq "no stdout line" [] (formattedReport report)
     assertEq "no warning" [] (reportWarnings report)
     assertEq "row finishes as unsupported" [("skip", key, "unsupported")] =<< readIORef rows
+
+-- | @outdated@ logs its "no update source" warning for this status.
+testUnmappedStillUnconfigured :: IO ()
+testUnmappedStillUnconfigured = do
+  rows <- newIORef []
+  let key = mkPackageKey "dev-util" "acct-user"
+      mh = noopMultiHandle {mhFail = \k reason -> atomicModifyIORef' rows (\acc -> (acc <> [(k, reason)], ()))}
+      fetch src = fail ("an unmapped package was fetched: " <> show src)
+  ops <- mkDepsPlanOps (listFixed []) unusedGoMod unusedNpm unusedBun unusedCargo Nothing
+  cache <- disabledCache
+  reports <- checkOverlayWithDepsPlan 2 mh fetch ops cache [Ebuild "dev-util" "acct-user" "1.0" "/tmp/acct-user-1.0.ebuild"]
+  assertEq "status" Unconfigured (reportStatus (headReport key reports))
+  assertEq "row" [(key, "unconfigured")] =<< readIORef rows
 
 ------------------------------------------------------------------------
 -- Release channels: update plan

@@ -234,7 +234,7 @@ import Update.GpgAgent
     pinentryChildEnv,
     teardownGpgHandle,
   )
-import Update.Hardcoded (lookupHardcoded, lookupLaneArches, lookupPolicy)
+import Update.Hardcoded (isAccountPackage, lookupHardcoded, lookupLaneArches, lookupPolicy)
 import Update.Http (fetchHttpJsonWithHttp, fetchHttpWith, fetchHttpWithHttp, tryHttp)
 import Update.Md5Cache
   ( EgencacheRequest (..),
@@ -321,6 +321,7 @@ tests =
       testCase "Hardcoded Kiro IDE" testHardcodedKiroIde,
       testCase "Hardcoded Claude Code" testHardcodedClaudeCode,
       testCase "Hardcoded Anthropic key" testHardcodedAnthropicKey,
+      testCase "Account packages are recognised by category" testAccountPackages,
       testCase "Policy Classification" testPolicyClassification,
       testCase "Codex as MCP policy" testCodexAsMcpPolicy,
       testCase "cmake-language-server policy" testCmakeLanguageServerPolicy,
@@ -513,6 +514,14 @@ testHardcodedGrokBot = do
       hPutStrLn stderr $ "grok-bot policy: " <> show other
       exitFailure
   assertEq "resolve map only" (lookupHardcoded key) (resolveSource key)
+
+testAccountPackages :: IO ()
+testAccountPackages = do
+  let account = isAccountPackage . PackageKey
+  assertTrue "acct-user" (account "acct-user/x")
+  assertTrue "acct-group" (account "acct-group/x")
+  assertTrue "sec-keys" (not (account "sec-keys/x"))
+  assertTrue "a package name is not a category" (not (account "dev-util/acct-user"))
 
 testHardcodedWarden :: IO ()
 testHardcodedWarden = do
