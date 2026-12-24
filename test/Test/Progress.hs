@@ -46,6 +46,7 @@ import CLI.Progress
     withStepProgressIO,
     writeStopNotice,
   )
+import CLI.TerminalSize (windowSize)
 import Colog (LogAction (..), Message, Msg (..))
 import Colog qualified as C
 import Config.Loader (ConfigError (..), loadConfig)
@@ -53,7 +54,7 @@ import Config.Types (OverlayConfig (..))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (mapConcurrently, race, wait, withAsync)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryTakeMVar)
-import Control.Exception (IOException, SomeException, finally, throwIO, try)
+import Control.Exception (IOException, SomeException, bracket, finally, throwIO, try)
 import Control.Monad (forM_, forever, replicateM_, unless, void, when)
 import Data.Aeson (eitherDecodeStrict')
 import Data.Aeson.Types (parseMaybe)
@@ -93,7 +94,10 @@ import System.Exit (exitFailure)
 import System.FilePath (takeDirectory, (</>))
 import System.IO (BufferMode (..), Handle, IOMode (..), hClose, hFlush, hPutStrLn, hSetBuffering, openFile, stderr, withFile)
 import System.IO.Temp (withSystemTempDirectory)
-import System.Process (createPipe)
+import System.Posix.IO (OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
+import System.Posix.Terminal (getSlaveTerminalName, openPseudoTerminal)
+import System.Posix.Types (Fd)
+import System.Process (callProcess, createPipe)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.Support (fullyReleased, mkTestApplyEnv, unusedVendorOps)
@@ -309,6 +313,8 @@ unitTests =
       testCase "Stopping takes precedence over suspended and shared grants" testStopGrants,
       testCase "Container removal is slow: the panel shows the step" testSlowRemovalPanel,
       testCase "Multi Progress Skip Vs Fail" testMultiProgressSkipVsFail,
+      testCase "Terminal size of a pseudo-terminal" testWindowSize,
+      testCase "No terminal size without a size or a terminal" testNoWindowSize,
       testCase "Resize multi" (testResize runMulti),
       testCase "Resize step" (testResize runStep),
       testCase "Apply clocks, suspension and distinct operations" testApplyTimers,
@@ -932,6 +938,24 @@ runMulti io cfg body = withMultiProgressIO io cfg "Checking" 1 (const body)
 
 runStep :: PanelIO -> ProgressConfig -> IO a -> IO a
 runStep io cfg body = withStepProgressIO io cfg 1 (const body)
+
+testWindowSize :: IO ()
+testWindowSize =
+  withPseudoTerminal $ \master slave -> do
+    slavePath <- getSlaveTerminalName master
+    callProcess "stty" ["-F", slavePath, "rows", "41", "cols", "133"]
+    assertEq "rows, columns" (Just (41, 133)) =<< windowSize slave
+
+testNoWindowSize :: IO ()
+testNoWindowSize = do
+  assertEq "a new pseudo-terminal has no size" Nothing =<< withPseudoTerminal (const windowSize)
+  assertEq "/dev/null is not a terminal" Nothing
+    =<< bracket (openFd "/dev/null" ReadOnly defaultFileFlags) closeFd windowSize
+
+-- | Run @action@ on the master and slave of a new pseudo-terminal.
+withPseudoTerminal :: (Fd -> Fd -> IO a) -> IO a
+withPseudoTerminal =
+  bracket openPseudoTerminal (\(master, slave) -> closeFd master >> closeFd slave) . uncurry
 
 testResize :: (PanelIO -> ProgressConfig -> IO Int -> IO Int) -> IO ()
 testResize run = do

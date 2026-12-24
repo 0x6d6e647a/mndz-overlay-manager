@@ -267,7 +267,7 @@ Each quality pipeline step except the tool preflight SHALL be reported as passed
 
 ### Requirement: Reused results are keyed on source and pin files
 
-The format and lint steps SHALL treat every tracked Haskell source and the tool pin files as inputs. The build, coverage, stan, and weeder steps SHALL treat as inputs every tracked file under `app/`, `src/`, `test/`, `cbits/`, `data/`, `scripts/`, and `.config/`, plus the package `.cabal` file and `cabal.project`. Files outside those paths SHALL NOT invalidate a reused result.
+The format and lint steps SHALL treat every tracked Haskell source and the tool pin files as inputs. The build, coverage, stan, and weeder steps SHALL treat as inputs every tracked file under `app/`, `src/`, `test/`, `data/`, `scripts/`, and `.config/`, plus the package `.cabal` file and `cabal.project`. Files outside those paths SHALL NOT invalidate a reused result.
 
 #### Scenario: Tool pin bump reruns format and lint
 

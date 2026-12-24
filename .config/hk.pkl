@@ -20,11 +20,11 @@ local toolPins = List("scripts/install-dev-tools", "cabal.project")
 local hsCacheInputs = List("**/*.hs") + toolPins
 // Workspace steps (build, coverage, stan, weeder) share one list so stan and
 // weeder rerun whenever the build does. Keep the top-level directories in step
-// with the .cabal file's hs-source-dirs, c-sources, and data/ usage; a source
-// directory missing here can reuse a stale pass. openspec/, top-level Markdown,
-// and the justfile are deliberately left out.
+// with the .cabal file's hs-source-dirs and data/ usage; a source directory
+// missing here can reuse a stale pass. openspec/, top-level Markdown, and the
+// justfile are deliberately left out.
 local workspaceCacheInputs = List(
-  "{app,src,test,cbits,data,scripts,.config}/**",
+  "{app,src,test,data,scripts,.config}/**",
   "*.cabal",
   "cabal.project"
 )

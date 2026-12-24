@@ -50,6 +50,7 @@ where
 
 import CLI.Jobs (GrantState (..), ReadyPool, ReadySnapshot (..), SharedWork (..), SmokeStage (..), WaitReason (..), readySnapshot)
 import CLI.Parser (ColorMode (..))
+import CLI.TerminalSize (windowSize)
 import Colog (LogAction, Message)
 import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
@@ -75,9 +76,6 @@ import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Word (Word64)
 import Foreign.C.Types (CInt (..))
-import Foreign.Marshal.Alloc (alloca)
-import Foreign.Ptr (Ptr)
-import Foreign.Storable (peek)
 import GHC.Clock (getMonotonicTimeNSec)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
 import Layoutz
@@ -99,6 +97,7 @@ import Metrics.Core
   )
 import Smoke.Type (smokeTypeLabel)
 import System.IO (Handle, hFlush, hIsTerminalDevice, stderr)
+import System.Posix.IO (stdError)
 import Text.Printf (printf)
 import Update.Types (PackageKey, packageKeyText)
 
@@ -324,20 +323,11 @@ defaultPanelIO =
       pioDelay = threadDelay
     }
 
-foreign import ccall unsafe "mndz_stderr_size"
-  c_stderrSize :: Ptr CInt -> Ptr CInt -> IO CInt
-
 foreign import ccall unsafe "wcwidth"
   c_wcwidth :: CInt -> CInt
 
 stderrSize :: IO (Maybe TerminalSize)
-stderrSize =
-  alloca $ \rows ->
-    alloca $ \cols -> do
-      ok <- c_stderrSize rows cols
-      if ok == 0
-        then pure Nothing
-        else Just <$> ((TerminalSize . fromIntegral <$> peek rows) <*> (fromIntegral <$> peek cols))
+stderrSize = fmap (uncurry TerminalSize) <$> windowSize stdError
 
 -- | Panel IO that writes nothing once @detached@ is set. A write that fails
 -- because the terminal is gone (EIO after a hangup, or EPIPE) sets it. Other

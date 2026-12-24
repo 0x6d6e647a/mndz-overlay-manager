@@ -50,7 +50,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
-import Foreign.C.Types (CLong (..))
+import Foreign.C.Types (CInt (..))
 import GHC.Clock (getMonotonicTimeNSec)
 import Metrics.Core (Metrics (..), trySync)
 import Metrics.Recorder (Recorder, recCgroups, recMetrics)
@@ -72,13 +72,13 @@ data SamplerConfig = SamplerConfig
     scPageSize :: Integer
   }
 
-foreign import ccall unsafe "mndz_page_size"
-  c_pageSize :: IO CLong
+foreign import ccall unsafe "getpagesize"
+  c_getpagesize :: IO CInt
 
 productionSamplerConfig :: IO SamplerConfig
 productionSamplerConfig = do
   ticks <- getSysVar ClockTick
-  page <- c_pageSize
+  page <- c_getpagesize
   pure
     SamplerConfig
       { scProcRoot = "/proc",

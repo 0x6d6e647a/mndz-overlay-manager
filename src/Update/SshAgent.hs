@@ -1,4 +1,4 @@
-{-# LANGUAGE ForeignFunctionInterface #-}
+{-# LANGUAGE CApiFFI #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module Update.SshAgent
@@ -83,11 +83,11 @@ import Update.Process
 sshSupervisorEnv :: String
 sshSupervisorEnv = "MNDZ_OVERLAY_MANAGER_SSH_SUPERVISOR"
 
--- | Linux @PR_SET_PDEATHSIG@. Copied beside the GPG supervisor on purpose.
-prSetPdeathsig :: CInt
-prSetPdeathsig = 1
+-- Copied beside the GPG supervisor on purpose.
+foreign import capi unsafe "sys/prctl.h value PR_SET_PDEATHSIG"
+  prSetPdeathsig :: CInt
 
-foreign import ccall unsafe "prctl"
+foreign import capi unsafe "sys/prctl.h prctl"
   c_prctl :: CInt -> CLong -> CLong -> CLong -> CLong -> IO CInt
 
 -- | SSH agent session for the process lifetime.

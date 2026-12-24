@@ -82,6 +82,24 @@ Binaries embed a build identity that run metrics write into each run header (`bu
 - **Staleness.** The revision is captured at compile time. Editing tracked files without touching the index, or a build Cabal reports as up to date, can leave `git_rev` and `git_dirty` describing an older state than the binary's sources.
 - **Ground truth.** Each run header also records `exe_sha256`, the SHA-256 of the running executable. Two runs with the same `git_rev` but different `exe_sha256` came from different binaries; trust the hash.
 
+### Calling C from Haskell
+
+The repository has no C sources. Haskell code calls C functions directly, and what is on the C side decides the kind of binding:
+
+| C side | Binding | Example |
+|--------|---------|---------|
+| Function with fixed arguments | `foreign import ccall` | `getpriority` in `src/Process/Priority/Apply.hs` |
+| Function with variable arguments, such as `ioctl`, `prctl` or `syscall` | `foreign import capi` | `ioctl` in `src/Update/GpgAgent.hs` |
+| Constant | `foreign import capi unsafe "header.h value NAME"`, or `#{const NAME}` where the module is already `.hsc` | `TIOCGDEV` in `src/Update/GpgAgent.hs` |
+| Struct | A small `.hsc` module that reads the size and field offsets from the header and holds only the bindings | `src/Metrics/Rusage.hsc` |
+
+- Take a constant that a C header defines from that header. Do not type its number in: some differ between architectures.
+- Mark a call that returns at once `unsafe`, and every `value` import too. Never mark a call that can block `unsafe`.
+- No compiler check reports an integer of the wrong width, so test the values and not only that the call succeeds.
+- hlint and ormolu do not read `.hsc` files. Keep logic out of them.
+
+Adding a C source needs a recorded design decision that says why a Haskell binding is not enough. A directory added for C sources must also go into `workspaceCacheInputs` in `.config/hk.pkl`, next to its `c-sources` entry in the `.cabal` file. Otherwise editing the C file does not rerun the quality steps.
+
 ## Developer onboarding
 
 ### Prerequisites
@@ -166,7 +184,7 @@ Every step except the preflight uses hk's step result cache. A step whose inputs
 | Steps | Inputs (cache key) |
 |-------|--------------------|
 | ormolu, hlint | every `**/*.hs` file, plus the tool pins `scripts/install-dev-tools` and `cabal.project` |
-| build, coverage, stan, weeder | every file under `app/`, `src/`, `test/`, `cbits/`, `data/`, `scripts/`, `.config/`, plus `*.cabal` and `cabal.project` |
+| build, coverage, stan, weeder | every file under `app/`, `src/`, `test/`, `data/`, `scripts/`, `.config/`, plus `*.cabal` and `cabal.project` |
 
 Edits under `openspec/`, top-level Markdown, and the `justfile` don't invalidate anything. Git-ignored files (`.tools/`, `dist/`, build outputs) are never inputs. When you add a top-level source directory, add it to `workspaceCacheInputs` in `.config/hk.pkl` too, or changes there can reuse a stale pass.
 
@@ -330,7 +348,6 @@ The stale-pin warning operators see (see the README) only reports that upstream 
 ```
 app/                 executable
 src/                 library
-cbits/               small C shims (getrusage, page size) for run metrics
 test/                tasty suite: Main.hs (Unit/Integration groups), Test/* modules, fixtures/
 justfile             contributor recipes (just 1.55+)
 scripts/with-flavor  Cabal flavor flags and build directories

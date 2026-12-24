@@ -78,6 +78,7 @@ library
       , CLI.Jobs
       , CLI.Parser
       , CLI.Progress
+      , CLI.TerminalSize
       , Config.Loader
       , Config.TokenEnvelope
       , Config.Types
@@ -89,6 +90,7 @@ library
       , Metrics.Process
       , Metrics.Recorder
       , Metrics.Run
+      , Metrics.Rusage
       , Metrics.Sampler
       , Metrics.Startup
       , Metrics.Writer
@@ -262,13 +264,6 @@ library
 
     -- Directories containing source files.
     hs-source-dirs:   src
-
-    -- getrusage(2) and page-size shim for run metrics (Metrics.Recorder, Metrics.Sampler);
-    -- per-thread nice and I/O priority syscalls (Process.Priority.Apply).
-    c-sources:
-        cbits/rusage.c
-        cbits/ioprio.c
-        cbits/terminal.c
 
     -- Base language which the package is written in.
     default-language: GHC2024

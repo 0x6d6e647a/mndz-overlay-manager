@@ -44,7 +44,7 @@ import Config.Types (CacheMaxSize (..), CheckCacheTtl (..), CountSettings (..), 
 import Control.Concurrent (forkIO, threadDelay, throwTo)
 import Control.Concurrent.Async (cancel, mapConcurrently, wait, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)
-import Control.Exception (AsyncException (..), ErrorCall (..), Exception, IOException, SomeException, fromException, throwIO, toException, try)
+import Control.Exception (AsyncException (..), ErrorCall (..), Exception, IOException, SomeException, evaluate, fromException, throwIO, toException, try)
 import Control.Monad (forM_, join, unless, void, when)
 import Data.Aeson (Value (..), decodeStrict, object, toJSON, (.=))
 import Data.Aeson.Key qualified as Key
@@ -90,6 +90,7 @@ import Metrics.Recorder
     runHeaderPairs,
   )
 import Metrics.Run (RunSetup (..), countsAttrs, invocationFor, withRunMetrics)
+import Metrics.Rusage (Rusage (..), RusageWho (..), getRusage)
 import Metrics.Sampler
   ( CpuTimes (..),
     DiskTotals (..),
@@ -170,7 +171,8 @@ import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO (IOMode (WriteMode), hClose, openBinaryFile)
 import System.IO.Temp (withSystemTempDirectory)
-import System.Posix.Process (getProcessID)
+import System.Posix.Process (ProcessTimes (..), getProcessID, getProcessTimes)
+import System.Posix.Unistd (SysVar (ClockTick), getSysVar)
 import System.Process (readProcessWithExitCode)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertTrue)
@@ -278,6 +280,12 @@ unitTests =
           testCase "trySync catches sync and rethrows async exceptions" testTrySync,
           testCase "counters reach the footer" testFooterCounters,
           testCase "outdated cache counters: cold misses, warm hits" testCacheCounters
+        ],
+      testGroup
+        "Rusage"
+        [ testCase "CPU time of the process" (testCpuTime RusageSelf),
+          testCase "CPU time of its children" (testCpuTime RusageChildren),
+          testCase "peak memory of the process" testPeakMemory
         ],
       testGroup
         "Redaction"
@@ -932,7 +940,11 @@ testFooterEarlyExit = do
   assertEq "reason" (Just "unknown package: nope\nunknown package: nada") (textField "reason" footer)
   assertEq "status" (Just 1) (intField "exit_status" footer)
   assertEq "phase" (Just (String "select")) (field "last_phase" footer)
-  assertTrue "rusage present" (isJust (field "rusage" footer))
+  let rusageKeys part = case field "rusage" footer of
+        Just (Object parts) | Just (Object vals) <- KM.lookup part parts -> Set.fromList (KM.keys vals)
+        _ -> Set.empty
+  for_ ["self", "children"] $ \part ->
+    assertEq ("rusage keys of " <> Key.toString part) (Set.fromList ["user_s", "sys_s", "max_rss_kb"]) (rusageKeys part)
 
 -- | The exception a run ended with, when it is of this type.
 thrown :: (Exception e) => Either SomeException () -> Maybe e
@@ -1108,6 +1120,52 @@ testFooterCounters = do
 ------------------------------------------------------------------------
 -- Redaction
 ------------------------------------------------------------------------
+
+-- | The kernel reports the same CPU times through @times@, in clock ticks. A
+-- value read between two @times@ calls lies between theirs, within one tick.
+testCpuTime :: RusageWho -> IO ()
+testCpuTime who = do
+  tickMicros <- (1_000_000 `div`) . fromInteger <$> getSysVar ClockTick
+  let ticks t = case who of
+        RusageSelf -> (fromEnum (userTime t), fromEnum (systemTime t))
+        RusageChildren -> (fromEnum (childUserTime t), fromEnum (childSystemTime t))
+      useTime n = case who of
+        RusageSelf -> void (evaluate (foldl' (+) n [1 .. 5_000_000]))
+        RusageChildren -> void (readProcessWithExitCode "/bin/sh" ["-c", "i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done"] "")
+      -- Swapped fields show only when the two times are clearly apart.
+      useTimeUntilApart n = do
+        useTime n
+        (user, system) <- ticks <$> getProcessTimes
+        when (abs (user - system) < 10) (useTimeUntilApart (n + 1))
+      within name before after micros =
+        assertTrue
+          (name <> ": " <> show micros <> " us between " <> show before <> " and " <> show after <> " ticks")
+          (toInteger micros >= toInteger (before - 1) * tickMicros && toInteger micros <= toInteger (after + 1) * tickMicros)
+  useTimeUntilApart (0 :: Int)
+  (user0, system0) <- ticks <$> getProcessTimes
+  usage <- getRusage who
+  (user1, system1) <- ticks <$> getProcessTimes
+  case usage of
+    Nothing -> assertFailure "getrusage failed"
+    Just ru -> do
+      within "user" user0 user1 (ruUserMicros ru)
+      within "system" system0 system1 (ruSystemMicros ru)
+
+-- | Only a loose lower bound: the kernel keeps this value and @VmHWM@ in
+-- separate counters, and a process keeps the peak of the program it replaced.
+testPeakMemory :: IO ()
+testPeakMemory = do
+  status <- readFile "/proc/self/status"
+  hwm <- case [read n | l <- lines status, ["VmHWM:", n, "kB"] <- [words l]] of
+    [n] -> pure (n :: Integer)
+    _ -> assertFailure "no VmHWM in /proc/self/status"
+  usage <- getRusage RusageSelf
+  case usage of
+    Nothing -> assertFailure "getrusage failed"
+    Just ru ->
+      assertTrue
+        ("peak " <> show (ruMaxRssKiB ru) <> " KiB, VmHWM " <> show hwm <> " KiB")
+        (2 * toInteger (ruMaxRssKiB ru) >= hwm)
 
 testRedaction :: IO ()
 testRedaction = do

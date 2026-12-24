@@ -1,3 +1,4 @@
+{-# LANGUAGE CApiFFI #-}
 {-# LANGUAGE InterruptibleFFI #-}
 {-# LANGUAGE MultiWayIf #-}
 
@@ -34,18 +35,24 @@ import System.Posix.Types (Fd (..))
 foreign import ccall interruptible "sys/file.h flock"
   c_flock :: CInt -> CInt -> IO CInt
 
+foreign import capi unsafe "sys/file.h value LOCK_SH"
+  lockSh :: CInt
+
+foreign import capi unsafe "sys/file.h value LOCK_EX"
+  lockEx :: CInt
+
+foreign import capi unsafe "sys/file.h value LOCK_NB"
+  lockNb :: CInt
+
+foreign import capi unsafe "sys/file.h value LOCK_UN"
+  lockUn :: CInt
+
 -- | Shared (readers) or exclusive (writer).
 data LockMode = SharedLock | ExclusiveLock
   deriving (Eq, Show)
 
 -- | A held lock on its own descriptor. Release with 'releaseFileLock'.
 newtype FileLock = FileLock Fd
-
-lockSh, lockEx, lockNb, lockUn :: CInt
-lockSh = 1
-lockEx = 2
-lockNb = 4
-lockUn = 8
 
 modeFlag :: LockMode -> CInt
 modeFlag SharedLock = lockSh

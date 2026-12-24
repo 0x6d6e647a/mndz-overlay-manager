@@ -1,4 +1,4 @@
-{-# LANGUAGE ForeignFunctionInterface #-}
+{-# LANGUAGE CApiFFI #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module Update.GpgAgent
@@ -139,18 +139,17 @@ gpgSessionDirName = "gpg-home"
 gpgHomeUnder :: FilePath -> FilePath
 gpgHomeUnder runRoot = runRoot </> gpgSessionDirName
 
--- | Linux @PR_SET_PDEATHSIG@.
-prSetPdeathsig :: CInt
-prSetPdeathsig = 1
+foreign import capi unsafe "sys/prctl.h value PR_SET_PDEATHSIG"
+  prSetPdeathsig :: CInt
 
-foreign import ccall unsafe "prctl"
+foreign import capi unsafe "sys/prctl.h prctl"
   c_prctl :: CInt -> CLong -> CLong -> CLong -> CLong -> IO CInt
 
--- | Linux @TIOCGDEV@, @_IOR('T', 0x32, unsigned int)@.
-tiocgdevReq :: CULong
-tiocgdevReq = 2147767346
+-- Its number is not the same on every architecture.
+foreign import capi unsafe "sys/ioctl.h value TIOCGDEV"
+  tiocgdevReq :: CULong
 
-foreign import ccall unsafe "ioctl"
+foreign import capi unsafe "sys/ioctl.h ioctl"
   c_ioctl :: CInt -> CULong -> Ptr CUInt -> IO CInt
 
 -- | GPG keygrip (hex string).

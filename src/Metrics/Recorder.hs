@@ -43,14 +43,12 @@ import Data.Maybe (listToMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Word (Word64)
-import Foreign.C.Types (CInt (..))
-import Foreign.Marshal.Array (allocaArray, peekArray)
-import Foreign.Ptr (Ptr)
 import GHC.Clock (getMonotonicTimeNSec)
 import GHC.Conc (getNumProcessors)
 import GHC.Stats (RTSStats (..), getRTSStats, getRTSStatsEnabled)
 import Metrics.Core (Metrics (..), Outcome (..), SpanId (..), outcomeText, trySync)
 import Metrics.Failure (RunFailure (..), cleanRecordedText)
+import Metrics.Rusage (Rusage (..), RusageWho (..), getRusage)
 import Metrics.Writer (Writer, closeWriter, writeLine, writerDegraded)
 import System.Exit (ExitCode (..))
 import System.Posix.Unistd (SystemID (..), getSystemID)
@@ -436,8 +434,8 @@ abandonRunEnd rec =
 -- | @rusage@ and @ghc@ footer values.
 rusageAndGhc :: IO (Value, Value)
 rusageAndGhc = do
-  self <- rusagePairs False
-  children <- rusagePairs True
+  self <- rusageValue RusageSelf
+  children <- rusageValue RusageChildren
   ghc <- ghcStatsValue
   _ <- evaluate ghc
   pure (object ["self" .= self, "children" .= children], ghc)
@@ -471,27 +469,15 @@ writeRunEnd rec end shutdown totals = do
            ]
     closeWriter (recWriter rec)
 
-foreign import ccall unsafe "mndz_getrusage"
-  c_getrusage :: CInt -> Ptr Int64 -> IO CInt
-
-rusagePairs :: Bool -> IO Value
-rusagePairs children =
-  allocaArray 3 $ \buf -> do
-    rc <- c_getrusage (if children then 1 else 0) buf
-    if rc /= 0
-      then pure Null
-      else do
-        vals <- peekArray 3 buf
-        case vals of
-          [utime, stime, maxrss] ->
-            pure $
-              object
-                [ "user_s" .= micros utime,
-                  "sys_s" .= micros stime,
-                  "max_rss_kb" .= maxrss
-                ]
-          _ -> pure Null
+rusageValue :: RusageWho -> IO Value
+rusageValue who = maybe Null render <$> getRusage who
   where
+    render ru =
+      object
+        [ "user_s" .= micros (ruUserMicros ru),
+          "sys_s" .= micros (ruSystemMicros ru),
+          "max_rss_kb" .= ruMaxRssKiB ru
+        ]
     micros :: Int64 -> Double
     micros us = fromIntegral us / 1e6
 

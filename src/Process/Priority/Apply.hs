@@ -1,3 +1,4 @@
+{-# LANGUAGE CApiFFI #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Apply the effective priority to every thread of the manager process.
@@ -21,15 +22,13 @@ module Process.Priority.Apply
 where
 
 import Control.Exception (IOException, try)
+import Control.Monad (void)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Foreign.C.Error (Errno (..), eSRCH, errnoToIOError)
-import Foreign.C.Types (CInt (..))
-import Foreign.Marshal.Alloc (alloca)
-import Foreign.Ptr (Ptr)
-import Foreign.Storable (peek)
+import Foreign.C.Error (eOK, eSRCH, errnoToIOError, getErrno, resetErrno)
+import Foreign.C.Types (CInt (..), CLong (..))
 import Metrics.Core (Metrics (..))
 import Process.Priority
   ( EffectivePriority (..),
@@ -45,6 +44,7 @@ import Process.Priority
     resolvePriority,
   )
 import System.Directory (listDirectory)
+import System.Posix.Types (CId (..), CPid (..))
 import Text.Read (readMaybe)
 
 -- | Why a thread operation failed.
@@ -65,37 +65,65 @@ data ThreadOps = ThreadOps
     toSetIoprio :: Int -> IoPriority -> IO (Either OpError ())
   }
 
-foreign import ccall unsafe "mndz_getpriority"
-  c_getpriority :: CInt -> Ptr CInt -> IO CInt
+foreign import ccall unsafe "gettid"
+  c_gettid :: IO CPid
 
-foreign import ccall unsafe "mndz_setpriority"
-  c_setpriority :: CInt -> CInt -> IO CInt
+foreign import ccall unsafe "getpriority"
+  c_getpriority :: CInt -> CId -> IO CInt
 
-foreign import ccall unsafe "mndz_ioprio_get"
-  c_ioprio_get :: CInt -> Ptr CInt -> IO CInt
+foreign import ccall unsafe "setpriority"
+  c_setpriority :: CInt -> CId -> CInt -> IO CInt
 
-foreign import ccall unsafe "mndz_ioprio_set"
-  c_ioprio_set :: CInt -> CInt -> IO CInt
+foreign import capi unsafe "sys/resource.h value PRIO_PROCESS"
+  prioProcess :: CInt
 
-foreign import ccall unsafe "mndz_gettid"
-  c_gettid :: IO CInt
+-- glibc has no functions for the two I/O priority calls.
+foreign import capi unsafe "unistd.h syscall"
+  c_ioprio_get :: CLong -> CInt -> CInt -> IO CLong
+
+foreign import capi unsafe "unistd.h syscall"
+  c_ioprio_set :: CLong -> CInt -> CInt -> CInt -> IO CLong
+
+foreign import capi unsafe "sys/syscall.h value SYS_ioprio_get"
+  sysIoprioGet :: CLong
+
+foreign import capi unsafe "sys/syscall.h value SYS_ioprio_set"
+  sysIoprioSet :: CLong
+
+foreign import capi unsafe "linux/ioprio.h value IOPRIO_WHO_PROCESS"
+  ioprioWhoProcess :: CInt
+
+foreign import capi unsafe "linux/ioprio.h value IOPRIO_CLASS_SHIFT"
+  ioprioClassShift :: Int
+
+foreign import capi unsafe "linux/ioprio.h value IOPRIO_CLASS_RT"
+  ioprioClassRt :: Int
+
+foreign import capi unsafe "linux/ioprio.h value IOPRIO_CLASS_BE"
+  ioprioClassBe :: Int
+
+foreign import capi unsafe "linux/ioprio.h value IOPRIO_CLASS_IDLE"
+  ioprioClassIdle :: Int
 
 -- | Raw @ioprio@ value: class in the top bits, level in the low three.
 decodeIoprio :: Int -> IoPriority
-decodeIoprio raw = case raw `shiftR` 13 of
-  1 -> IoRealtime level
-  2 -> IoBestEffort level
-  3 -> IoIdle
-  _ -> IoNone
+decodeIoprio raw
+  | cls == ioprioClassRt = IoRealtime level
+  | cls == ioprioClassBe = IoBestEffort level
+  | cls == ioprioClassIdle = IoIdle
+  | otherwise = IoNone
   where
+    cls = raw `shiftR` ioprioClassShift
     level = raw .&. 7
 
 encodeIoprio :: IoPriority -> Int
 encodeIoprio = \case
   IoNone -> 0
-  IoRealtime l -> (1 `shiftL` 13) .|. l
-  IoBestEffort l -> (2 `shiftL` 13) .|. l
-  IoIdle -> 3 `shiftL` 13
+  IoRealtime l -> raw ioprioClassRt l
+  IoBestEffort l -> raw ioprioClassBe l
+  IoIdle -> raw ioprioClassIdle 0
+  where
+    raw cls level = (cls `shiftL` ioprioClassShift) .|. level
 
 -- | The real syscalls on threads of this process.
 productionThreadOps :: ThreadOps
@@ -107,23 +135,35 @@ productionThreadOps =
         pure $ case r of
           Left e -> Left ("cannot list /proc/self/task: " <> T.pack (show e))
           Right names -> Right (mapMaybe readMaybe names),
-      toGetNice = getWith "getpriority" c_getpriority,
-      toSetNice = \tid n -> setWith "setpriority" (c_setpriority (fromIntegral tid) (fromIntegral n)),
-      toGetIoprio = fmap (fmap decodeIoprio) . getWith "ioprio_get" c_ioprio_get,
-      toSetIoprio = \tid io -> setWith "ioprio_set" (c_ioprio_set (fromIntegral tid) (fromIntegral (encodeIoprio io)))
+      toGetNice = \tid -> do
+        resetErrno
+        nice <- c_getpriority prioProcess (fromIntegral tid)
+        if nice /= -1
+          then pure (Right (fromIntegral nice))
+          else do
+            -- -1 is also a valid nice value: only errno tells a failure apart.
+            errno <- getErrno
+            pure (if errno == eOK then Right (-1) else Left (opError "getpriority" errno)),
+      toSetNice = \tid n ->
+        void <$> checked "setpriority" (c_setpriority prioProcess (fromIntegral tid) (fromIntegral n)),
+      toGetIoprio = \tid ->
+        fmap (decodeIoprio . fromIntegral)
+          <$> checked "ioprio_get" (c_ioprio_get sysIoprioGet ioprioWhoProcess (fromIntegral tid)),
+      toSetIoprio = \tid io ->
+        void
+          <$> checked "ioprio_set" (c_ioprio_set sysIoprioSet ioprioWhoProcess (fromIntegral tid) (fromIntegral (encodeIoprio io)))
     }
   where
-    getWith name call tid = alloca $ \out -> do
-      rc <- call (fromIntegral tid) out
-      if rc == 0
-        then Right . fromIntegral <$> peek out
-        else pure (Left (opError name rc))
-    setWith name call = do
-      rc <- call
-      pure (if rc == 0 then Right () else Left (opError name rc))
-    opError name rc
-      | Errno rc == eSRCH = ThreadGone
-      | otherwise = OpFailed (T.pack (show (errnoToIOError name (Errno rc) Nothing Nothing)))
+    -- The result, or the reason when it is -1.
+    checked :: (Eq a, Num a) => String -> IO a -> IO (Either OpError a)
+    checked name call = do
+      r <- call
+      if r == -1
+        then Left . opError name <$> getErrno
+        else pure (Right r)
+    opError name errno
+      | errno == eSRCH = ThreadGone
+      | otherwise = OpFailed (T.pack (show (errnoToIOError name errno Nothing Nothing)))
 
 -- | Values to set on every thread. 'Nothing' leaves that setting alone.
 data SweepTarget = SweepTarget

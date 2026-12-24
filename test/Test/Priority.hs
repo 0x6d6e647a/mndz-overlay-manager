@@ -351,6 +351,8 @@ testIoprioCodec = do
   let all' = [IoNone, IoIdle] <> [IoBestEffort l | l <- [0 .. 7]] <> [IoRealtime l | l <- [0 .. 7]]
   assertEq "round trip" all' (map (decodeIoprio . encodeIoprio) all')
   assertEq "idle with data 7" IoIdle (decodeIoprio (3 * 8192 + 7))
+  -- The round trip alone would not show two swapped classes.
+  assertEq "kernel values" [8196, 16388, 24576] (map encodeIoprio [IoRealtime 4, IoBestEffort 4, IoIdle])
 
 testProductionRead :: IO ()
 testProductionRead = do
