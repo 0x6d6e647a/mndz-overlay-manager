@@ -1168,7 +1168,8 @@ autolithDef =
             "bootstrap"
             (step (const (argv ["/usr/share/autolith/script/bootstrap"])) (allOf [exitsWith 1, outputContains "Re-emerge dev-util/autolith"]))
             [],
-        installedCheck 600 "registry" [exitsWith 0, outputContains "Default registry and installed search worker OK"]
+        installedCheck 600 "registry" [exitsWith 0, outputContains "Default registry and installed search worker OK"],
+        installedCheck 60 "lodes" [exitsWith 0, outputContains "Lodes OK"]
       ]
   )
     { sdPackageUse = ["dev-lisp/sbcl source"]

@@ -283,12 +283,13 @@ testAutolith = do
         "explicit-recovery" : _ ->
           Outcome 0 "autolith version 0.72.2\nPristine checkout at abc" "Starting clean committed source abc."
         "registry" : _ -> ok "Default registry and installed search worker OK"
+        "lodes" : _ -> ok "Lodes OK"
         ["/usr/share/autolith/script/bootstrap"] -> Outcome 1 "" "Re-emerge dev-util/autolith"
         _ -> ok ""
   (rs, cmds, net) <- runDef "dev-util/autolith" "0.72.2" respond
   assertEq "passes" [] (failedCheckNames rs)
   assertTrue "offline" ("attach" `notElem` net)
-  assertEq "one command per check" 11 (length cmds)
+  assertEq "one command per check" 12 (length cmds)
   (failed, _, _) <- runDef "dev-util/autolith" "0.72.2" $ \cmd ->
     case reverse (cmdArgv cmd) of
       "active" : _ -> ok "no probe record"
@@ -306,6 +307,11 @@ testAutolith = do
       "explicit-recovery" : _ -> Outcome 0 "autolith version 0.72.2" ""
       _ -> respond cmd
   assertEq "recovery without output fails only explicit-recovery" ["explicit-recovery"] (failedCheckNames noRecovery)
+  (inactiveLode, _, _) <- runDef "dev-util/autolith" "0.72.2" $ \cmd ->
+    case reverse (cmdArgv cmd) of
+      "lodes" : _ -> Outcome 1 "LODE smoke-lode active" "Lode autolith-lsp is not active"
+      _ -> respond cmd
+  assertEq "inactive lode fails only lodes" ["lodes"] (failedCheckNames inactiveLode)
 
 -- | A version before 0.72.0 recovers from a forced failure on its own, and the
 -- same check is held to that contract only for such versions.
@@ -321,6 +327,7 @@ testAutolithEarlier = do
         "explicit-recovery" : _ ->
           Outcome 0 "autolith version 0.71.1\nPristine checkout at abc" "Starting clean committed source abc."
         "registry" : _ -> ok "Default registry and installed search worker OK"
+        "lodes" : _ -> ok "Lodes OK"
         ["/usr/share/autolith/script/bootstrap"] -> Outcome 1 "" "Re-emerge dev-util/autolith"
         _ -> ok ""
   (rs, _, _) <- runDef "dev-util/autolith" "0.71.1" respond
