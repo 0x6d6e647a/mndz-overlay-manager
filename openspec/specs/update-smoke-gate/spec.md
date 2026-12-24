@@ -41,7 +41,7 @@ A PV unit SHALL run in this order: prepare inputs (build and seed distfiles, obt
 
 ### Requirement: Gate runs are the new PV per lane ceiling
 
-A PV unit's gate SHALL consist of the smoke runs that the `smoke` command would plan for the unit's PV alone. That is one run per distinct lane ceiling the PV serves, or one run when it serves no lane, with the checks of the package's smoke definition. Other on-disk versions SHALL NOT be run for a PV unit. The gate passes only when every one of its runs passes.
+A PV unit's gate SHALL consist of the smoke runs that the `smoke` command would plan for the unit's PV alone. That is one run per distinct lane ceiling the PV serves, or one run when it serves no lane, with the checks of the package's smoke definition, and the languages-off run that `smoke-command` specifies for an ebuild with language flags. Other on-disk versions SHALL NOT be run for a PV unit. The gate passes only when every one of its runs passes.
 
 #### Scenario: Two lane ceilings
 
@@ -52,6 +52,12 @@ A PV unit's gate SHALL consist of the smoke runs that the `smoke` command would 
 
 - **WHEN** a PV unit is gated and `dev-util/beads-1.0.4` is also on disk
 - **THEN** the gate does not run `1.0.4`
+
+#### Scenario: Build fails only with languages off
+
+- **WHEN** a unit's native run passes with all languages and its languages-off run fails to build
+- **THEN** the gate fails and nothing for that unit is published or committed
+- **AND** the gate error names the `(languages off)` run
 
 ### Requirement: Gate runs see HEAD plus the unit's own changes
 
@@ -426,7 +432,7 @@ The program SHALL compute, for each passed gate, the set of paths the gate could
 
 ### Requirement: Gates cover every smoke type
 
-Every gated run that a PV gate, prune gate, or re-gate plans SHALL be performed as a native run and then as a prefix run. The prefix run SHALL start only after the native run of the same version and lane has passed. When the native run fails, the prefix run SHALL NOT start and the gate fails. The gate passes only when every native and every prefix run passes. There SHALL be no option that leaves out a type.
+Every gated run that a PV gate, prune gate, or re-gate plans SHALL be performed as a native run and then as a prefix run. An added languages-off run is native only and runs between them. The prefix run SHALL start only after every native run of the same version and lane has passed. When a native run fails, the prefix run SHALL NOT start and the gate fails. The gate passes only when every native and every prefix run passes. There SHALL be no option that leaves out a type.
 
 #### Scenario: Native fails first
 
@@ -442,6 +448,11 @@ Every gated run that a PV gate, prune gate, or re-gate plans SHALL be performed 
 
 - **WHEN** a unit's PV serves two distinct lane ceilings
 - **THEN** its gate performs four runs, each ceiling's prefix run after that ceiling's native run passes
+
+#### Scenario: One ceiling with language flags
+
+- **WHEN** a unit's PV has language flags and serves one ceiling
+- **THEN** its gate performs a native run, a native run with languages off, and a prefix run, each only after the previous one passes
 
 ### Requirement: Prefix-unsupported packages pass the prefix part of the gate
 

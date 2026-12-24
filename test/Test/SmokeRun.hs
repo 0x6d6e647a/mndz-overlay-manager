@@ -34,13 +34,12 @@ import Smoke.CompileCache (CacheReport (..), CacheUse (..), HelperCfg (..), Prep
 import Smoke.CompileCache qualified as CC
 import Smoke.Container (FailStage (..), RunOutcome (..), RunResult (..), runLogDir, runOutcomeSpan)
 import Smoke.Definitions (lookupSmokeDef, smokeDefinitions)
-import Smoke.Plan (HostCeilings (..), LaneRuntime (..), PackageInput (..), PlannedItem (..), RuntimeCap (..), SmokeRun (..), planSmokeRuns)
+import Smoke.Plan (HostCeilings (..), LaneRuntime (..), PackageInput (..), PlannedItem (..), RunLanguages (..), RuntimeCap (..), SmokeRun (..), expandTypes, planSmokeRuns)
 import Smoke.Run
   ( ItemOutcome (..),
     SmokeOps (..),
     SmokeProgress (..),
     SmokeSummary (..),
-    expandTypes,
     keptRunLogs,
     missingDefinitions,
     noopSmokeProgress,
@@ -79,6 +78,7 @@ tests =
       testCase "native failure does not suppress the prefix run" testNativeFailureKeepsPrefix,
       testCase "skips and planning failures repeat per type" testSkipsPerType,
       testCase "result line labels the smoke type" testLabels,
+      testCase "languages-off run is labeled and keeps its own log" testLanguagesOff,
       testCase "prefix-unsupported skips without a container" testPrefixUnsupported,
       testCase "parallel packages preserve per-package PV and lane order" testParallelPackages,
       testCase "tree lock is released before the first run" testLockRelease,
@@ -545,9 +545,53 @@ testSkipsPerType = withSystemTempDirectory "om-smoke-skip-types" $ \tmp -> do
 
 testLabels :: IO ()
 testLabels = do
-  let qlot = PlannedRun (SmokeRun (mkPackageKey "dev-lisp" "qlot") (eb "dev-lisp" "qlot" "1.8.4") (parseEbuildVersion "1.8.4") "amd64" Nothing Nothing)
+  let qlot = PlannedRun (SmokeRun (mkPackageKey "dev-lisp" "qlot") (eb "dev-lisp" "qlot" "1.8.4") (parseEbuildVersion "1.8.4") "amd64" Nothing Nothing LanguagesDefault)
   assertEq "failed check named" "dev-lisp/qlot-1.8.4 [prefix]: fail: check version" (resultLine Prefix qlot (Failed "check version" "x" Nothing))
   assertEq "single type label" "dev-lisp/qlot-1.8.4 [native]: pass" (resultLine Native qlot Passed)
+  let off = \case
+        PlannedRun run -> PlannedRun run {srLanguages = LanguagesOff}
+        item -> item
+  assertEq "languages off without a lane" "dev-lisp/qlot-1.8.4 [native] (languages off): pass" (resultLine Native (off qlot) Passed)
+  let tilde = Just (RuntimeCap [] RuntimeRust Tilde (parseEbuildVersion "1.96.0"))
+      cadcraft = PlannedRun (SmokeRun (mkPackageKey "media-gfx" "cadcraft") (eb "media-gfx" "cadcraft" "0.22.1") (parseEbuildVersion "0.22.1") "amd64" tilde Nothing LanguagesDefault)
+  assertEq
+    "languages off after the lane"
+    "media-gfx/cadcraft-0.22.1 [native] (dev-lang/rust|rust-bin ~amd64) (languages off): fail: build"
+    (resultLine Native (off cadcraft) (Failed "build" "x" Nothing))
+
+-- | One ceiling and language flags: both native runs are performed before the
+-- prefix run, a failed one does not stop the others, and each has its own log
+-- directory.
+testLanguagesOff :: IO ()
+testLanguagesOff = withSystemTempDirectory "om-smoke-languages" $ \tmp -> do
+  t <- newTrace
+  dirs <- newIORef []
+  let ceiling' = Just (parseEbuildVersion "1.27.4")
+      planned =
+        planSmokeRuns
+          "amd64"
+          (Map.singleton RuntimeGo (HostCeilings [] ceiling' ceiling'))
+          [PackageInput (mkPackageKey "dev-util" "beads") (DepsAndAssets (Go Nothing)) [(eb "dev-util" "beads" "1.3.4", "CRAFT_LANGS=\"de\"\nKEYWORDS=\"~amd64\"\n")]]
+      ops =
+        (fakeOps t (\_ -> pure RunPass))
+          { soRun = \_ _ _ run _ dir -> do
+              modifyIORef' dirs (++ [dir])
+              pure (RunOutcome (if srLanguages run == LanguagesOff then RunFail FailBuild "no catalog" (dir </> "build.log") else RunPass) Nothing)
+          }
+  got <- runSmoke noopMetrics 1 [Native, Prefix] ops noopSmokeProgress defFor tmp planned
+  assertEq "one failure" (Right (SmokeSummary 2 ["dev-util/beads-1.3.4 [native] (dev-lang/go amd64) (languages off)"] 0)) got
+  outLines <- readIORef (tLines t)
+  assertEq
+    "lines"
+    [ "dev-util/beads-1.3.4 [native] (dev-lang/go amd64): pass",
+      "dev-util/beads-1.3.4 [native] (dev-lang/go amd64) (languages off): fail: build",
+      "dev-util/beads-1.3.4 [prefix] (dev-lang/go amd64): pass"
+    ]
+    outLines
+  assertEq
+    "log directories"
+    (map (tmp </>) ["dev-util-beads-1.3.4-plain-native", "dev-util-beads-1.3.4-plain-languages-off-native", "dev-util-beads-1.3.4-plain-prefix"])
+    =<< readIORef dirs
 
 testPrefixUnsupported :: IO ()
 testPrefixUnsupported = withSystemTempDirectory "om-smoke-unsupported" $ \tmp -> do

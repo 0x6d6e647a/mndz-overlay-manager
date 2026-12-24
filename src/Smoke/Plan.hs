@@ -9,12 +9,15 @@ module Smoke.Plan
     runtimeLabelAtom,
     runtimeCapPackages,
     HostCeilings (..),
+    RunLanguages (..),
     RuntimeCap (..),
     SmokeRun (..),
     PlannedItem (..),
     PackageInput (..),
     planSmokeRuns,
     planPvRuns,
+    expandTypes,
+    hasLanguageFlags,
     readPackageInput,
     runLabel,
     runAtom,
@@ -25,8 +28,9 @@ module Smoke.Plan
 where
 
 import Control.Exception (IOException, try)
+import Data.Char (isSpace)
 import Data.Either (fromRight)
-import Data.List (isSuffixOf, nubBy, sort, sortBy)
+import Data.List (isSuffixOf, nubBy, sort, sortBy, tails)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isNothing)
@@ -38,7 +42,8 @@ import Data.Text.IO qualified as TIO
 import Overlay.Discovery (parseEbuildFileName)
 import Overlay.Types (Ebuild (..), ebuildAtom)
 import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion, renderPV)
-import Smoke.Floors (ecosystemFloor, pythonSlot)
+import Smoke.Floors (codeLines, ecosystemFloor, pythonSlot)
+import Smoke.Type (SmokeType (..))
 import System.Directory (listDirectory)
 import System.FilePath ((</>))
 import Update.AtomClosure (DepNeed (..), OverlayAtom (..), VersionOp (..), parseConsumerNeeds, prettyOverlayAtom)
@@ -122,6 +127,20 @@ data RuntimeCap = RuntimeCap
   }
   deriving (Eq, Show)
 
+-- | How a run sets the package's language flags. The planner marks the runs
+-- of an ebuild that has them, and 'expandTypes' resolves each mark per smoke
+-- type, so a run that is performed has 'LanguagesDefault' or 'LanguagesOff'.
+data RunLanguages
+  = -- | The flags' defaults.
+    LanguagesDefault
+  | -- | Planned: off in the native run.
+    LanguagesOffInNative
+  | -- | Planned: a second native run has them off.
+    LanguagesOffInExtraNative
+  | -- | Every language flag off.
+    LanguagesOff
+  deriving (Eq, Show)
+
 -- | One install-and-check run.
 data SmokeRun = SmokeRun
   { srKey :: PackageKey,
@@ -131,7 +150,8 @@ data SmokeRun = SmokeRun
     srArch :: Text,
     srCap :: Maybe RuntimeCap,
     -- | Python slot of a Uv or Pdm ebuild.
-    srPythonSlot :: Maybe Text
+    srPythonSlot :: Maybe Text,
+    srLanguages :: RunLanguages
   }
   deriving (Eq, Show)
 
@@ -164,6 +184,20 @@ planPvRuns :: Text -> Map LaneRuntime HostCeilings -> PackageInput -> Text -> [P
 planPvRuns arch ceilings pkg pvr =
   filter ((== pvr) . ebuildVersion . itemEbuild) (planPackage arch ceilings pkg)
 
+-- | Each planned item once per selected type, in plan order, with the types
+-- of one item adjacent and in the given order (native before prefix). An added
+-- languages-off run directly follows the native run it repeats.
+expandTypes :: [SmokeType] -> [PlannedItem] -> [(SmokeType, PlannedItem)]
+expandTypes types items =
+  [(ty, typed) | item <- items, ty <- types, typed <- typedRuns ty item]
+  where
+    typedRuns ty = \case
+      PlannedRun run -> [PlannedRun run {srLanguages = languages} | languages <- resolve ty (srLanguages run)]
+      item -> [item]
+    resolve Native LanguagesOffInNative = [LanguagesOff]
+    resolve Native LanguagesOffInExtraNative = [LanguagesDefault, LanguagesOff]
+    resolve _ _ = [LanguagesDefault]
+
 itemEbuild :: PlannedItem -> Ebuild
 itemEbuild = \case
   PlannedRun run -> srEbuild run
@@ -194,7 +228,7 @@ readPackageInput root key technique = case splitPackageKey key of
 
 planPackage :: Text -> Map LaneRuntime HostCeilings -> PackageInput -> [PlannedItem]
 planPackage arch ceilings pkg =
-  concatMap itemsFor ordered
+  concatMap (\e@(_, body) -> markLanguages body (itemsFor e)) ordered
   where
     ordered =
       sortBy
@@ -244,7 +278,8 @@ planPackage arch ceilings pkg =
           srVersion = ebuildPV eb,
           srArch = arch,
           srCap = cap,
-          srPythonSlot = slot
+          srPythonSlot = slot,
+          srLanguages = LanguagesDefault
         }
     pins body
       | mRuntime /= Just RuntimeBun = Right Nothing
@@ -289,6 +324,36 @@ planPackage arch ceilings pkg =
       Plain -> "plain"
       Tilde -> "tilde"
 
+-- | Mark one ebuild's runs when it has language flags: the tilde run of two is
+-- the native run with languages off, and an only run gets a second one.
+markLanguages :: Text -> [PlannedItem] -> [PlannedItem]
+markLanguages body items
+  | not (hasLanguageFlags body) = items
+  | otherwise = case items of
+      [PlannedRun run] -> [PlannedRun run {srLanguages = LanguagesOffInExtraNative}]
+      _ -> map markTilde items
+  where
+    markTilde = \case
+      PlannedRun run
+        | fmap capTier (srCap run) == Just Tilde -> PlannedRun run {srLanguages = LanguagesOffInNative}
+      item -> item
+
+-- | Whether an ebuild has language flags: outside comments, it assigns a
+-- non-empty @CRAFT_LANGS@, which @mndz-cargo@ turns into flags, or contains
+-- @l10n_@.
+hasLanguageFlags :: Text -> Bool
+hasLanguageFlags body =
+  any ("l10n_" `T.isInfixOf`) code || any assignsLangs (tails code)
+  where
+    code = map (fst . T.breakOn " #" . T.replace "\t" " ") (codeLines body)
+    assignsLangs = \case
+      ln : rest | Just value <- T.stripPrefix "CRAFT_LANGS=" (T.stripStart ln) -> hasValue (T.unlines (value : rest))
+      _ -> False
+    -- A quoted list can span lines.
+    hasValue value = case T.uncons value of
+      Just (quote, quoted) | quote `elem` ("\"'" :: String) -> not (T.null (T.strip (T.takeWhile (/= quote) quoted)))
+      _ -> not (T.null (T.takeWhile (not . isSpace) value))
+
 -- | Lanes served by one ebuild, collapsed by equal ceiling (plain kept).
 distinctCeilings :: [(KeywordTier, EbuildVersion)] -> [(KeywordTier, EbuildVersion)]
 distinctCeilings = nubBy (\(_, a) (_, b) -> runtimeOrder a b == EQ) . sortBy (comparing fst)
@@ -301,14 +366,17 @@ floorAtOrBelow mFloor ceil' = case mFloor of
 ebuildPV :: Ebuild -> EbuildVersion
 ebuildPV = parseEbuildVersion . ebuildVersion
 
--- | Lane label of a run (@(dev-lang/go ~amd64)@), or 'Nothing' when unlabeled.
+-- | Label of a run: its lane (@(dev-lang/go ~amd64)@), then
+-- @(languages off)@ when it has languages off. 'Nothing' when it has neither.
 runLabel :: SmokeRun -> Maybe Text
-runLabel run = case srCap run of
-  Nothing -> Nothing
-  Just cap ->
-    Just (laneLabelWith (runtimeLabelAtom (capRuntime cap)) (LaneId (srArch run) (capTier cap)))
+runLabel run = case lane <> languages of
+  [] -> Nothing
+  labels -> Just (T.unwords labels)
+  where
+    lane = [laneLabelWith (runtimeLabelAtom (capRuntime cap)) (LaneId (srArch run) (capTier cap)) | Just cap <- [srCap run]]
+    languages = ["(languages off)" | srLanguages run == LanguagesOff]
 
--- | @category/package-PVR@ plus the lane label when present.
+-- | @category/package-PVR@ plus the run's label when present.
 runAtom :: SmokeRun -> Text
 runAtom run = ebuildAtom (srEbuild run) <> maybe "" (" " <>) (runLabel run)
 

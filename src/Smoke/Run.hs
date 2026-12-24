@@ -21,7 +21,6 @@ module Smoke.Run
     ItemOutcome (..),
     runItem,
     runSmoke,
-    expandTypes,
     typedAtom,
     resultLine,
     summaryLines,
@@ -52,7 +51,7 @@ import Overlay.Types (Ebuild (..), ebuildAtom)
 import Smoke.Check (PrefixSupport (..), SmokeDef (..))
 import Smoke.CompileCache (CacheUse, reportLine, reportWarning)
 import Smoke.Container (RunOutcome (..), RunResult (..), renderFailStage, runLogDir)
-import Smoke.Plan (PlannedItem (..), SmokeRun (..), itemEbuild, runLabel)
+import Smoke.Plan (PlannedItem (..), SmokeRun (..), expandTypes, itemEbuild, runLabel)
 import Smoke.Type (SmokeType (..), smokeTypeLabel)
 import System.Directory
   ( createDirectoryIfMissing,
@@ -168,15 +167,10 @@ runItemWithStage progress ops defFor logsDir cache ty item = case item of
       RunPass -> Passed
       RunFail stage why file -> Failed (renderFailStage stage) why (Just file)
 
--- | Each planned item once per selected type, in plan order, with the types
--- of one item adjacent and in the given order (native before prefix).
-expandTypes :: [SmokeType] -> [PlannedItem] -> [(SmokeType, PlannedItem)]
-expandTypes types items = [(ty, item) | item <- items, ty <- types]
-
 -- | The pipeline from the sweep to the last run. 'Left' is a hard failure
 -- before the first run. @logsDir@ is this command's log directory. Every
--- planned item runs once per selected type; a failed run of one type does
--- not stop the run of the other.
+-- planned item runs as 'expandTypes' gives it; a failed run does not stop the
+-- others.
 runSmoke ::
   Metrics ->
   Int ->
@@ -239,8 +233,7 @@ data ItemOutcome
     Failed Text Text (Maybe FilePath)
   deriving (Eq, Show)
 
--- | @\<atom\> [\<type\>]@ followed by the lane label in parentheses when
--- the run has one.
+-- | @\<atom\> [\<type\>]@ followed by the run's label when it has one.
 typedAtom :: SmokeType -> PlannedItem -> Text
 typedAtom ty item =
   ebuildAtom (itemEbuild item)
@@ -251,8 +244,8 @@ typedAtom ty item =
       PlannedRun run -> maybe "" (" " <>) (runLabel run)
       _ -> ""
 
--- | @\<atom\> [\<type\>] [(\<lane\>)]: pass@, @: skip: \<reason\>@, or
--- @: fail: \<stage\>@.
+-- | @\<atom\> [\<type\>] [(\<lane\>)] [(languages off)]: pass@,
+-- @: skip: \<reason\>@, or @: fail: \<stage\>@.
 resultLine :: SmokeType -> PlannedItem -> ItemOutcome -> Text
 resultLine ty item outcome =
   typedAtom ty item <> ": " <> case outcome of

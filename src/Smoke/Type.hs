@@ -1,8 +1,8 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Smoke types: the native stage3 container and the Gentoo Prefix on
--- CentOS 7. Planning is type-agnostic; each planned run is repeated once
--- per selected type, native first.
+-- CentOS 7. Planning is type-agnostic; each planned run is repeated per
+-- selected type, native first.
 module Smoke.Type
   ( SmokeType (..),
     allSmokeTypes,

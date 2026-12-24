@@ -9,11 +9,11 @@ import Control.Monad (forM_, void)
 import Data.ByteString (ByteString)
 import Data.Maybe (isJust)
 import Process.Owner
-import System.Directory (copyFile, findExecutable)
+import System.Directory (findExecutable)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Signals (sigKILL, signalProcess)
-import System.Process (ProcessHandle, getPid, proc, waitForProcess, withCreateProcess)
+import System.Process (ProcessHandle, callProcess, getPid, proc, waitForProcess, withCreateProcess)
 import Test.Assert (assertEq, assertTrue)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
@@ -130,7 +130,9 @@ withForeignProcess act =
   withSystemTempDirectory "mndz-owner-" $ \tmp -> do
     sleep <- findExecutable "sleep" >>= maybe (assertFailure "no sleep on PATH") pure
     let copy = tmp </> "sleep"
-    copyFile sleep copy
+    -- A copy made by this process can fail to start with "Text file busy": a
+    -- fork in another test thread inherits the open file.
+    callProcess "cp" [sleep, copy]
     withCreateProcess (proc copy ["60"]) $ \_ _ _ child -> do
       pid <- getPid child >>= maybe (assertFailure "child has no pid") (pure . fromIntegral)
       readProcessState pid >>= \case

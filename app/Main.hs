@@ -112,7 +112,7 @@ import Smoke.Image
     ensureSmokeImage,
     smokeImageTag,
   )
-import Smoke.Plan (PackageInput (..), PlannedItem (..), SmokeRun (..), laneRuntimeFor, planSmokeRuns, runAtom, smokeTechnique)
+import Smoke.Plan (PackageInput (..), PlannedItem (..), SmokeRun (..), expandTypes, laneRuntimeFor, planSmokeRuns, runAtom, smokeTechnique)
 import Smoke.Prefix.Image (PrefixImageConfig (..), ensurePrefixImage, githubUpstreamBootstrapHead, prefixArchFor, prefixImageTag, readPrefixToolchain)
 import Smoke.Preflight (gatePrerequisites, smokePreflight)
 import Smoke.Run
@@ -965,7 +965,7 @@ runSmokeCommand rt0 pkgArgs excludeArgs noCompileCache resetCompileCache types r
         Nothing -> error "selected key without a definition"
   result <-
     liftIO $
-      withSmokeProgress (rtProgress rt) (length items * length types) emitSmokeLine $ \mh emit ->
+      withSmokeProgress (rtProgress rt) (length (expandTypes types items)) emitSmokeLine $ \mh emit ->
         runSmoke
           m
           (rtJobs rt)

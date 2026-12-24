@@ -4,6 +4,7 @@
 -- local-tree ceiling loader.
 module Test.SmokePlan (tests) where
 
+import Control.Monad (forM_)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -25,8 +26,11 @@ import Smoke.Plan
     LaneRuntime (..),
     PackageInput (..),
     PlannedItem (..),
+    RunLanguages (..),
     RuntimeCap (..),
     SmokeRun (..),
+    expandTypes,
+    hasLanguageFlags,
     itemAtom,
     laneRuntimeFor,
     planPvRuns,
@@ -34,6 +38,7 @@ import Smoke.Plan
     readPackageInput,
     smokeTechnique,
   )
+import Smoke.Type (SmokeType (..))
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
@@ -113,6 +118,16 @@ tests =
           testCase "PV serving no lane gets one run" testPvNoLane,
           testCase "PV not keyworded for the host is a skip" testPvArchSkip,
           testCase "package input is read from an overlay root" testReadPackageInput
+        ],
+      testGroup
+        "languages"
+        [ testCase "flags are recognized from the ebuild text" testLanguageFlags,
+          testCase "two ceilings mark the tilde run" testLanguagesTwoCeilings,
+          testCase "an only run is marked to be repeated" testLanguagesOneRun,
+          testCase "an ebuild that serves no lane is marked by its own text" testLanguagesNoLane,
+          testCase "expansion with two ceilings adds no run" testExpandTwoCeilings,
+          testCase "expansion with one ceiling adds a native run" testExpandOneCeiling,
+          testCase "expansion without language flags is one run per type" testExpandWithoutFlags
         ],
       testGroup
         "ceilings"
@@ -552,6 +567,117 @@ testAccountPackageRun = do
       case planSmokeRuns "amd64" Map.empty [pkg] of
         [PlannedRun run] -> assertEq "no cap" Nothing (srCap run)
         other -> assertFailure ("expected one laneless run, got " <> show other)
+
+testLanguageFlags :: IO ()
+testLanguageFlags = do
+  let recognized =
+        [ ("CRAFT_LANGS", "CRAFT_LANGS=\"de fr\"\n"),
+          ("CRAFT_LANGS without quotes", "CRAFT_LANGS=de\n"),
+          ("CRAFT_LANGS over several lines", "CRAFT_LANGS=\"\n\tde\n\tfr\n\"\n"),
+          ("CRAFT_LANGS before a comment", "CRAFT_LANGS=\"de\" # German\n"),
+          ("a direct flag", "IUSE=\"+l10n_de +l10n_fr\"\n")
+        ]
+      ignored =
+        [ ("empty CRAFT_LANGS", "CRAFT_LANGS=\"\"\nIUSE=\"test\"\n"),
+          ("blank CRAFT_LANGS", "CRAFT_LANGS=\" \"\n"),
+          ("CRAFT_LANGS without a value", "CRAFT_LANGS=\nIUSE=\"test\"\n"),
+          ("CRAFT_LANGS that is only read", "for tag in ${CRAFT_LANGS}; do\n"),
+          ("a comment line", "# l10n_de\n\t# CRAFT_LANGS=\"de\"\n"),
+          ("a trailing comment", "IUSE=\"test\"\t# no l10n_ flags\n"),
+          ("no flags", denoBinText)
+        ]
+  forM_ recognized $ \(name, body) -> assertTrue name (hasLanguageFlags body)
+  forM_ ignored $ \(name, body) -> assertTrue name (not (hasLanguageFlags body))
+
+-- | 'goPkg' with language flags in the versions named in @flagged@.
+langPkg :: [Text] -> [(Text, Text)] -> PackageInput
+langPkg flagged vers =
+  base {piEbuilds = [(e, if ebuildVersion e `elem` flagged then "CRAFT_LANGS=\"de fr\"\n" <> body else body) | (e, body) <- piEbuilds base]}
+  where
+    base = goPkg "langs" vers
+
+twoCeilings, oneCeiling :: Map.Map LaneRuntime HostCeilings
+twoCeilings = goCeilings (Just "1.26.11") (Just "1.27.4")
+oneCeiling = goCeilings (Just "1.27.4") (Just "1.27.4")
+
+marks :: [PlannedItem] -> [(Text, RunLanguages)]
+marks planned = [(itemAtom item, srLanguages run) | item@(PlannedRun run) <- planned]
+
+testLanguagesTwoCeilings :: IO ()
+testLanguagesTwoCeilings =
+  assertEq
+    "marks"
+    [ ("dev-util/langs-1.0 (dev-lang/go amd64)", LanguagesDefault),
+      ("dev-util/langs-1.0 (dev-lang/go ~amd64)", LanguagesOffInNative)
+    ]
+    (marks (planSmokeRuns "amd64" twoCeilings [langPkg ["1.0"] [("1.0", "1.26.5")]]))
+
+testLanguagesOneRun :: IO ()
+testLanguagesOneRun = do
+  assertEq
+    "equal ceilings"
+    [("dev-util/langs-1.0 (dev-lang/go amd64)", LanguagesOffInExtraNative)]
+    (marks (planSmokeRuns "amd64" oneCeiling [langPkg ["1.0"] [("1.0", "1.26.5")]]))
+  assertEq
+    "tilde only"
+    [("dev-util/langs-1.0 (dev-lang/go ~amd64)", LanguagesOffInExtraNative)]
+    (marks (planSmokeRuns "amd64" twoCeilings [langPkg ["1.0"] [("1.0", "1.27.1")]]))
+  let binary = PackageInput (mkPackageKey "app-office" "bin") GitMvAndManifest [(eb "app-office" "bin" "1", "IUSE=\"+l10n_de\"\nKEYWORDS=\"~amd64\"\n")]
+  assertEq
+    "no lane"
+    [("app-office/bin-1", LanguagesOffInExtraNative)]
+    (marks (planSmokeRuns "amd64" Map.empty [binary]))
+
+testLanguagesNoLane :: IO ()
+testLanguagesNoLane = do
+  let planned flagged = marks (planSmokeRuns "amd64" twoCeilings [langPkg flagged [("1.0", "1.26.2"), ("1.1", "1.26.5")]])
+  assertEq
+    "the retained version"
+    [ ("dev-util/langs-1.0 (dev-lang/go amd64)", LanguagesOffInExtraNative),
+      ("dev-util/langs-1.1 (dev-lang/go amd64)", LanguagesDefault),
+      ("dev-util/langs-1.1 (dev-lang/go ~amd64)", LanguagesDefault)
+    ]
+    (planned ["1.0"])
+  assertEq
+    "the newest version"
+    [ ("dev-util/langs-1.0 (dev-lang/go amd64)", LanguagesDefault),
+      ("dev-util/langs-1.1 (dev-lang/go amd64)", LanguagesDefault),
+      ("dev-util/langs-1.1 (dev-lang/go ~amd64)", LanguagesOffInNative)
+    ]
+    (planned ["1.1"])
+
+-- | Type, lane tier, and language state of every run of an expanded plan.
+expanded :: [SmokeType] -> [PlannedItem] -> [(SmokeType, Maybe C.KeywordTier, RunLanguages)]
+expanded types planned =
+  [(ty, capTier <$> srCap run, srLanguages run) | (ty, PlannedRun run) <- expandTypes types planned]
+
+testExpandTwoCeilings :: IO ()
+testExpandTwoCeilings = do
+  let planned = planSmokeRuns "amd64" twoCeilings [langPkg ["1.0"] [("1.0", "1.26.5")]]
+      nativePlain = (Native, Just C.Plain, LanguagesDefault)
+      nativeTilde = (Native, Just C.Tilde, LanguagesOff)
+      prefix tier = (Prefix, Just tier, LanguagesDefault)
+  assertEq "all" [nativePlain, prefix C.Plain, nativeTilde, prefix C.Tilde] (expanded [Native, Prefix] planned)
+  assertEq "native" [nativePlain, nativeTilde] (expanded [Native] planned)
+  assertEq "prefix" [prefix C.Plain, prefix C.Tilde] (expanded [Prefix] planned)
+
+testExpandOneCeiling :: IO ()
+testExpandOneCeiling = do
+  let planned = planSmokeRuns "amd64" oneCeiling [langPkg ["1.0"] [("1.0", "1.26.5")]]
+      run ty languages = (ty, Just C.Plain, languages)
+      native = [run Native LanguagesDefault, run Native LanguagesOff]
+      prefix = [run Prefix LanguagesDefault]
+  assertEq "all" (native <> prefix) (expanded [Native, Prefix] planned)
+  assertEq "native" native (expanded [Native] planned)
+  assertEq "prefix" prefix (expanded [Prefix] planned)
+
+testExpandWithoutFlags :: IO ()
+testExpandWithoutFlags = do
+  let planned =
+        planSmokeRuns "amd64" twoCeilings [goPkg "beads" [("1.0.4", "1.26.2"), ("1.3.4", "1.26.5"), ("2.0.0", "1.28.0")]]
+          <> planSmokeRuns "arm64" Map.empty [PackageInput (mkPackageKey "dev-util" "codex") GitMvAndManifest [(eb "dev-util" "codex" "1", "KEYWORDS=\"~amd64\"\n")]]
+  forM_ [[Native, Prefix], [Native], [Prefix]] $ \types ->
+    assertEq (show types) [(ty, item) | item <- planned, ty <- types] (expandTypes types planned)
 
 denoBinText :: Text
 denoBinText =

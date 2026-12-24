@@ -59,7 +59,7 @@ import Process.Priority (defaultEffectivePriority)
 import Smoke.Check (argv, check, exitsWith, smokeDef, step)
 import Smoke.CompileCache (CacheUse (..), newCacheState)
 import Smoke.Container (OverlayMount (..), SmokeContainerCfg (..), performRun, runNotStarted, smokeContainerName, withSmokeContainer)
-import Smoke.Plan (SmokeRun (..), runAtom)
+import Smoke.Plan (RunLanguages (..), SmokeRun (..), runAtom)
 import Smoke.Run (SmokeOps (..))
 import Smoke.Type (SmokeType (..))
 import System.Directory
@@ -1372,7 +1372,7 @@ testInterruptHolds =
                       if key == mkPackageKey "dev-lang" "bun-bin"
                         then Ebuild "dev-lang" "bun-bin" "1.1.0" bunPath
                         else Ebuild "dev-util" "grok-build-bin" "0.2.99" grokPath
-                    run = SmokeRun key eb (parseEbuildVersion (case grIdentity request of GatePV pv -> pv; GatePrune -> ebuildVersion eb)) "amd64" Nothing Nothing
+                    run = SmokeRun key eb (parseEbuildVersion (case grIdentity request of GatePV pv -> pv; GatePrune -> ebuildVersion eb)) "amd64" Nothing Nothing LanguagesDefault
                 result <- withSmokeContainer noopMetrics productionCgroupRoots docker smokeCfg run $ \_ -> do
                   writeChan started (smokeContainerName smokeCfg run)
                   takeMVar blocked
@@ -1570,7 +1570,7 @@ testSecondPressSkipsCleanup =
           passThroughGate
             { ghGate = \request -> do
                 let eb = Ebuild "dev-lang" "bun-bin" "1.1.0" bunPath
-                    run = SmokeRun (grKey request) eb (parseEbuildVersion "1.2.0") "amd64" Nothing Nothing
+                    run = SmokeRun (grKey request) eb (parseEbuildVersion "1.2.0") "amd64" Nothing Nothing LanguagesDefault
                 result <- withSmokeContainer noopMetrics productionCgroupRoots docker smokeCfg run $ \_ -> do
                   putMVar started ()
                   readMVar gateNever
@@ -1645,7 +1645,7 @@ testInterruptRows =
             passThroughGate
               { ghGate = \request -> do
                   let eb = Ebuild "dev-lang" "bun-bin" "1.1.0" bunPath
-                      run = SmokeRun (grKey request) eb (parseEbuildVersion "1.2.0") "amd64" Nothing Nothing
+                      run = SmokeRun (grKey request) eb (parseEbuildVersion "1.2.0") "amd64" Nothing Nothing LanguagesDefault
                   result <- withSmokeContainer noopMetrics productionCgroupRoots docker smokeCfg run $ \_ -> do
                     putMVar started ()
                     readMVar gateNever

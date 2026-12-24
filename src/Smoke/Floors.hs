@@ -13,6 +13,7 @@ module Smoke.Floors
     cargoFloor,
     pythonSlot,
     ecosystemFloor,
+    codeLines,
   )
 where
 
@@ -133,6 +134,7 @@ highest = listToMaybe . sortBy (flip versionOrder)
   where
     versionOrder a b = fromMaybe EQ (comparePV a b)
 
+-- | Lines that are not comments.
 codeLines :: Text -> [Text]
 codeLines = mapMaybe code . T.lines
   where

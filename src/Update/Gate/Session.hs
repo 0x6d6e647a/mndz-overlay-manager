@@ -40,6 +40,7 @@ import Smoke.Plan
     PackageInput (..),
     PlannedItem (..),
     SmokeRun,
+    expandTypes,
     itemEbuild,
     laneRuntimeFor,
     planPvRuns,
@@ -218,9 +219,10 @@ gateAction ty lane stage =
 
 -- | The unit's PV, run once per lane ceiling as @smoke@ would plan it,
 -- against @HEAD@ plus the unit's own changes, in every smoke type: each
--- ceiling's native run, then its prefix run. The first failed or skipped
--- run fails the gate, so a prefix run starts only after its native run
--- passed; a prefix-unsupported skip passes. Nothing is retried.
+-- ceiling's native run, an added languages-off run, then its prefix run. The
+-- first failed or skipped run fails the gate, so a prefix run starts only
+-- after its native runs passed; a prefix-unsupported skip passes. Nothing is
+-- retried.
 runUnitGate :: UnitGateCfg -> SmokeOps -> CacheUse -> GateRequest -> IO GateResult
 runUnitGate cfg ops cache req = do
   let key = grKey req
@@ -258,12 +260,11 @@ runUnitGate cfg ops cache req = do
                   Right cs -> case grIdentity req of
                     GatePV pv -> case planPvRuns (ugArch cfg) cs pkg pv of
                       [] -> failWith ("no ebuild for " <> packageKeyText key <> "-" <> pv <> " in the gate snapshot")
-                      items -> runItems (SnapshotMount overlayDir mStaged) def (typed items) []
-                    GatePrune -> runItems (SnapshotMount overlayDir mStaged) def (typed (planSmokeRuns (ugArch cfg) cs [pkg])) []
+                      items -> runItems (SnapshotMount overlayDir mStaged) def (expandTypes allSmokeTypes items) []
+                    GatePrune -> runItems (SnapshotMount overlayDir mStaged) def (expandTypes allSmokeTypes (planSmokeRuns (ugArch cfg) cs [pkg])) []
     )
     `finally` void (try @IOException (removeDirectoryRecursive dir))
   where
-    typed items = [(ty, item) | item <- items, ty <- allSmokeTypes]
     runItems _ _ [] done
       | grIdentity req == GatePrune && not (any ((== "pass") . grOutcome . fst) done) =
           failed HeldGate done ("no runnable retained PV for host keyword " <> ugArch cfg)

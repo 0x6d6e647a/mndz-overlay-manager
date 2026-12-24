@@ -65,6 +65,7 @@ import Smoke.Container
     performRun,
     portageConfigFiles,
     renderFailStage,
+    runLogDir,
     runNotStarted,
     runSandboxProbe,
     runSetupScript,
@@ -75,7 +76,7 @@ import Smoke.Container
     smokeExecArgs,
     withSmokeContainer,
   )
-import Smoke.Plan (LaneRuntime (..), PlannedItem (..), RuntimeCap (..), SmokeRun (..))
+import Smoke.Plan (LaneRuntime (..), PlannedItem (..), RunLanguages (..), RuntimeCap (..), SmokeRun (..))
 import Smoke.Run (ItemOutcome (..), resultLine)
 import Smoke.Tree
   ( SnapshotCfg (..),
@@ -138,6 +139,8 @@ tests =
           testCase "portage files: Uv defers slot acceptance" testConfigUv,
           testCase "portage files: unlabeled run" testConfigUnlabeled,
           testCase "portage files: definition USE lines" testConfigUse,
+          testCase "portage files: language flags off" testConfigLanguagesOff,
+          testCase "languages-off run: own container and log directory" testLanguagesOffNames,
           testCase "setup script: make.conf and check user" testSetupScript,
           testCase "sandbox probe failure names the requirement" testProbeFails,
           testCase "emerge steps: overlay names and empty DISTDIR" testEmergeArgv,
@@ -420,7 +423,8 @@ mkRun cat pn ver cap slot =
       srVersion = parseEbuildVersion ver,
       srArch = "amd64",
       srCap = cap,
-      srPythonSlot = slot
+      srPythonSlot = slot,
+      srLanguages = LanguagesDefault
     }
 
 crushTilde :: SmokeRun
@@ -682,6 +686,38 @@ testConfigUse = do
   assertTrue
     "setup writes it"
     ("/etc/portage/package.use/smoke" `T.isInfixOf` setupScript 1000 8 CacheOff run [] ["x11-libs/libxkbcommon X"])
+
+testConfigLanguagesOff :: IO ()
+testConfigLanguagesOff = do
+  let run = mkRun "media-gfx" "photocraft" "0.24.6" (srCap crushTilde) Nothing
+      off = run {srLanguages = LanguagesOff}
+      useOf r uses = lookup "/etc/portage/package.use/smoke" (portageConfigFiles r [] uses)
+      others r uses = filter ((/= "/etc/portage/package.use/smoke") . fst) (portageConfigFiles r [] uses)
+      definition = ["x11-libs/libxkbcommon X"]
+  assertEq "definition without lines" (Just "media-gfx/photocraft L10N: -*\n") (useOf off [])
+  assertEq "after the definition's lines" (Just "x11-libs/libxkbcommon X\nmedia-gfx/photocraft L10N: -*\n") (useOf off definition)
+  assertEq "no other file changes" (others run definition) (others off definition)
+  forM_ [LanguagesDefault, LanguagesOffInNative, LanguagesOffInExtraNative] $ \languages -> do
+    assertEq "no file" Nothing (useOf run {srLanguages = languages} [])
+    assertEq "only the definition's lines" (Just "x11-libs/libxkbcommon X\n") (useOf run {srLanguages = languages} definition)
+  forM_ [cfg, cfg {sccType = Prefix, sccPrefixToolchain = "tc"}] $ \c -> do
+    let script r = T.lines (runSetupScript c defOneCheck r)
+        makeConf = filter ("make.conf" `T.isInfixOf`) . script
+    assertTrue "make.conf is written" (not (null (makeConf run)))
+    assertEq "make.conf is the same" (makeConf run) (makeConf off)
+  assertTrue "the setup script turns them off" ("media-gfx/photocraft L10N: -*" `T.isInfixOf` runSetupScript cfg defOneCheck off)
+  assertTrue "only there" (not ("L10N" `T.isInfixOf` runSetupScript cfg defOneCheck run))
+
+testLanguagesOffNames :: IO ()
+testLanguagesOffNames = do
+  let off = crushPlain {srLanguages = LanguagesOff}
+      laneless = crushPlain {srCap = Nothing}
+  assertEq "container name" "mndz-smoke-r1-dev-util-crush-0.101.0-plain-languages-off" (smokeContainerName cfg off)
+  assertEq "log directory" "/logs/dev-util-crush-0.101.0-plain-languages-off-native" (runLogDir "/logs" Native off)
+  assertEq "without a lane" "/logs/dev-util-crush-0.101.0-languages-off-native" (runLogDir "/logs" Native laneless {srLanguages = LanguagesOff})
+  forM_ [(crushPlain, off), (laneless, laneless {srLanguages = LanguagesOff})] $ \(run, other) -> do
+    assertTrue "two containers" (smokeContainerName cfg run /= smokeContainerName cfg other)
+    assertTrue "two log directories" (runLogDir "/logs" Native run /= runLogDir "/logs" Native other)
 
 testSetupScript :: IO ()
 testSetupScript = do

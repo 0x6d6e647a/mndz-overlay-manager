@@ -139,7 +139,8 @@ import Smoke.CompileCache
     withCacheSetup,
   )
 import Smoke.Plan
-  ( RuntimeCap (..),
+  ( RunLanguages (..),
+    RuntimeCap (..),
     SmokeRun (..),
     runAtom,
     runtimeCapPackages,
@@ -271,7 +272,7 @@ checkUidFor uid = uid
 prefixCheckUidFor :: Int -> Int
 prefixCheckUidFor operator = checkUidFor operator + 1
 
--- | @mndz-smoke-\<run-id\>-\<cat\>-\<pn\>-\<pvr\>[-plain|-tilde][-prefix]@.
+-- | @mndz-smoke-\<run-id\>-\<cat\>-\<pn\>-\<pvr\>[-plain|-tilde][-languages-off][-prefix]@.
 smokeContainerName :: SmokeContainerCfg -> SmokeRun -> String
 smokeContainerName cfg run =
   dockerSafe ("mndz-smoke-" <> sccRunId cfg <> "-" <> runSlug run <> suffix)
@@ -285,6 +286,7 @@ runSlug run =
   let e = srEbuild run
    in T.unpack (ebuildCategory e <> "-" <> ebuildPackage e <> "-" <> ebuildVersion e)
         <> maybe "" (("-" <>) . tierSlug . capTier) (srCap run)
+        <> (if srLanguages run == LanguagesOff then "-languages-off" else "")
 
 tierSlug :: KeywordTier -> String
 tierSlug = \case
@@ -358,7 +360,9 @@ prefixMakeConfLines toolchain jobs cache run =
 
 -- | Files written under @/etc/portage@ for a run: the @mndz@ repository, the
 -- overlay and runtime-cap keyword accepts, definition
--- accepts, the runtime mask above the cap, and the definition's USE lines.
+-- accepts, the runtime mask above the cap, and the USE lines: the
+-- definition's, and one that turns off the package's language flags in a
+-- languages-off run.
 portageConfigFiles :: SmokeRun -> [Text] -> [Text] -> [(FilePath, Text)]
 portageConfigFiles run extraAccepts uses =
   [ ( "/etc/portage/repos.conf/mndz.conf",
@@ -367,8 +371,9 @@ portageConfigFiles run extraAccepts uses =
     ("/etc/portage/package.accept_keywords/smoke", T.unlines accepts)
   ]
     <> [("/etc/portage/package.mask/smoke", T.unlines masks) | not (null masks)]
-    <> [("/etc/portage/package.use/smoke", T.unlines uses) | not (null uses)]
+    <> [("/etc/portage/package.use/smoke", T.unlines useLines) | not (null useLines)]
   where
+    useLines = uses <> [packageKeyText (srKey run) <> " L10N: -*" | srLanguages run == LanguagesOff]
     kw = "~" <> srArch run
     accepts =
       ["*/*::mndz " <> kw]
@@ -904,7 +909,7 @@ runOutcomeSpan r = case roResult r of
   RunPass -> (Metrics.OutcomeOk, [])
   RunFail stage why _ -> (Metrics.OutcomeFail, ["stage" .= renderFailStage stage, "reason" .= why])
 
--- | @\<logs\>/\<cat\>-\<pn\>-\<pvr\>[-plain|-tilde]-\<type\>@.
+-- | @\<logs\>/\<cat\>-\<pn\>-\<pvr\>[-plain|-tilde][-languages-off]-\<type\>@.
 runLogDir :: FilePath -> SmokeType -> SmokeRun -> FilePath
 runLogDir logsRoot ty run = logsRoot </> (runSlug run <> "-" <> T.unpack (smokeTypeLabel ty))
 

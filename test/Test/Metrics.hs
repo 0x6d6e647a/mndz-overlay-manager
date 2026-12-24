@@ -163,7 +163,7 @@ import Smoke.Container
     smokeContainerName,
     withSmokeContainer,
   )
-import Smoke.Plan (SmokeRun (..))
+import Smoke.Plan (RunLanguages (..), SmokeRun (..))
 import Smoke.Type (SmokeType (..))
 import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory, removeFile)
 import System.Exit (ExitCode (..))
@@ -2290,7 +2290,8 @@ smokeRun =
       srVersion = parseEbuildVersion "0.101.0",
       srArch = "amd64",
       srCap = Nothing,
-      srPythonSlot = Nothing
+      srPythonSlot = Nothing,
+      srLanguages = LanguagesDefault
     }
 
 testSmokeSessionRecorded :: IO ()

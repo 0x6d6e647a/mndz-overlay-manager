@@ -32,7 +32,7 @@ import Smoke.CompileCache (CacheUse (..), HelperCfg (..), PrepareCfg (..), Prepa
 import Smoke.CompileCache qualified as CC
 import Smoke.Container (ExecUser (..), FailStage (..), FetchShimPaths (..), OverlayMount (..), RunOutcome (..), RunResult (..), SmokeContainerCfg (..), SmokeSession (..), StagedFetch (..), fetchShimScript, performRun, smokeCreateArgs)
 import Smoke.Definitions (lookupSmokeDef)
-import Smoke.Plan (HostCeilings (..), LaneRuntime (..), SmokeRun (..), runAtom, runLabel)
+import Smoke.Plan (HostCeilings (..), LaneRuntime (..), RunLanguages (..), SmokeRun (..), runAtom, runLabel)
 import Smoke.Run (SmokeOps (..))
 import Smoke.Tree (SnapshotCfg (..), withSnapshot)
 import Smoke.Type (SmokeType (..))
@@ -119,6 +119,8 @@ tests =
           testCase "prefix-unsupported skip passes" testGatePrefixUnsupported,
           testCase "two ceilings: four runs, native before prefix" testGateTwoCeilings,
           testCase "prune gate runs both types" testGatePruneBothTypes,
+          testCase "language flags: a native run with languages off before the prefix run" testGateLanguagesOff,
+          testCase "a languages-off failure fails the gate before the prefix run" testGateLanguagesOffFails,
           testCase "gate actions name type, stage, and lane" testGateActionLanes,
           testCase "gate actions omit an absent lane" testGateActionNoLane,
           testCase "prune gate rows follow each retained version" testGateActionPruneVersions,
@@ -233,7 +235,8 @@ testStaging =
               srVersion = parseEbuildVersion "0.164.0",
               srArch = "amd64",
               srCap = Nothing,
-              srPythonSlot = Nothing
+              srPythonSlot = Nothing,
+              srLanguages = LanguagesDefault
             }
         cfg =
           SmokeContainerCfg
@@ -942,6 +945,81 @@ testGatePruneBothTypes = withDenoOverlay $ \tmp repo -> do
     GatePassed {} -> pure ()
     other -> assertFailure ("expected a pass, got " <> show other)
   assertEq "native then prefix" [Native, Prefix] . map fst =<< readIORef seen
+
+languagesOffLabel :: Text -> Maybe Text
+languagesOffLabel lane = Just (lane <> " (languages off)")
+
+-- | One retained version with language flags, at one or two Go ceilings,
+-- gated as a PV and as a prune. @k@ gets the config, the request, and the
+-- identity's record constructor.
+forLanguageGates :: Bool -> IORef [(SmokeType, Maybe Text)] -> (SmokeRun -> RunResult) -> (UnitGateCfg -> GateRequest -> (Maybe Text -> Text -> GateRunRecord) -> IO ()) -> IO ()
+forLanguageGates distinct seen result k =
+  forM_ [(GatePV "2", GateRunRecord), (GatePrune, PruneGateRunRecord "2")] $ \(identity, record) ->
+    withGoPackage [("2", "~amd64", "CRAFT_LANGS=\"de fr\"")] $ \tmp repo -> do
+      writeIORef seen []
+      let ceilings = HostCeilings [] (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion (if distinct then "1.27.4" else "1.26.11")))
+          cfg' =
+            (unitCfg tmp repo "amd64" (error "unused"))
+              { ugTechnique = const (Just (DepsAndAssets (Go Nothing))),
+                ugCeilings = \_ _ -> pure (Right (Map.singleton RuntimeGo ceilings)),
+                ugRun = \_ _ _ ty run _ _ -> do
+                  modifyIORef' seen (++ [(ty, runLabel run)])
+                  pure (RunOutcome (result run) Nothing)
+              }
+      k cfg' beadsReq {grIdentity = identity} record
+
+testGateLanguagesOff :: IO ()
+testGateLanguagesOff = do
+  seen <- newIORef []
+  let plain = "(dev-lang/go amd64)"
+      tilde = "(dev-lang/go ~amd64)"
+  forLanguageGates False seen (const RunPass) $ \cfg' request record -> do
+    statuses <- newIORef []
+    (got, evs) <- withRecorded $ \m -> runUnitGate cfg' {ugMetrics = m} noOps CacheOff (recordingReq statuses request)
+    case got of
+      GatePassed runs _ ->
+        assertEq
+          "one ceiling: recorded runs"
+          [record (Just plain) "pass", record (languagesOffLabel plain) "pass", record (Just ("[prefix] " <> plain)) "pass"]
+          runs
+      other -> assertFailure ("expected a pass, got " <> show other)
+    assertEq "one ceiling: order" [(Native, Just plain), (Native, languagesOffLabel plain), (Prefix, Just plain)] =<< readIORef seen
+    shown <- readIORef statuses
+    assertTrue "the row names the run" ((Just "2", "native smoke testing (dev-lang/go amd64) (languages off)") `elem` shown)
+    assertEq
+      "metrics name the run"
+      [Just (String plain), Just (String (plain <> " (languages off)")), Just (String plain)]
+      [KM.lookup "lane" a | (_, _, "gate.run", a) <- spanStarts evs]
+  forLanguageGates True seen (const RunPass) $ \cfg' request _ -> do
+    got <- runUnitGate cfg' noOps CacheOff request
+    assertTrue ("two ceilings pass: " <> show got) (case got of GatePassed {} -> True; _ -> False)
+    assertEq
+      "two ceilings: no added run"
+      [(Native, Just plain), (Prefix, Just plain), (Native, languagesOffLabel tilde), (Prefix, Just tilde)]
+      =<< readIORef seen
+
+testGateLanguagesOffFails :: IO ()
+testGateLanguagesOffFails = do
+  seen <- newIORef []
+  let plain = "(dev-lang/go amd64)"
+      tilde = "(dev-lang/go ~amd64)"
+      failOff run = if srLanguages run == LanguagesOff then RunFail FailBuild "no catalog" "/l/build.log" else RunPass
+  forM_
+    [ (False, plain, [(Native, Just plain), (Native, languagesOffLabel plain)]),
+      (True, tilde, [(Native, Just plain), (Prefix, Just plain), (Native, languagesOffLabel tilde)])
+    ]
+    $ \(distinct, lane, expected) ->
+      forLanguageGates distinct seen failOff $ \cfg' request record -> do
+        got <- runUnitGate cfg' noOps CacheOff request
+        case got of
+          GateFailed failure -> do
+            assertEq "a package failure" HeldGate (gfReason failure)
+            assertTrue
+              ("names the run: " <> T.unpack (gfMessage failure))
+              (("dev-util/beads-2 [native] " <> lane <> " (languages off): fail: build") `T.isPrefixOf` gfMessage failure)
+            assertEq "last record" (record (languagesOffLabel lane) "fail: build") (last (gfRuns failure))
+          other -> assertFailure ("expected a failure, got " <> show other)
+        assertEq "no prefix run of that lane" expected =<< readIORef seen
 
 -- | A unit gate config whose runs report the @dependencies@ stage and are
 -- answered by @result@.
