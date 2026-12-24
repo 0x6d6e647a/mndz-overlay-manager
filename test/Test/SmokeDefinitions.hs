@@ -117,6 +117,9 @@ tests =
       testCase "acct-user: the native account" testAccountUserNative,
       testCase "acct-user: the declaration in a prefix" testAccountUserPrefix,
       testCase "opencode: offline file search" testOpencode,
+      testCase "ralph-tui: four offline checks, natively and in a prefix" testRalphTui,
+      testCase "ralph-tui: each check fails on its own" testRalphTuiFailures,
+      testCase "ralph-tui: tui reads the drawn screen, not the exit status" testRalphTuiScreenReal,
       testCase "sccache: version, help, and a cache check with C and Rust hits" testSccache,
       testCase "sccache: a missed second compile fails the cache check" testSccacheMiss,
       testCase "claude-code-bin: every check passes, natively and in a prefix" testClaudeCode,
@@ -895,6 +898,71 @@ testOpencode = do
   assertEq "non-zero exit fails only search" ["search"] (failedCheckNames failed)
   (missing, _, _) <- run (ok "{\"data\":[]}")
   assertEq "result without the file fails only search" ["search"] (failedCheckNames missing)
+
+ralphKey :: Text
+ralphKey = "dev-util/ralph-tui"
+
+ralphContexts :: [CheckCtx]
+ralphContexts = [ctxFor ralphKey "0.12.0", prefixCtxFor ralphKey "0.12.0"]
+
+-- | A complete install.
+ralphRespond :: Command -> Outcome
+ralphRespond cmd = case cmdArgv cmd of
+  ["ralph-tui", "--version"] -> ok "0.12.0\n"
+  ["ralph-tui", "skills", "list"] -> ok "Bundled skills:\n  ralph-tui-prd\n  ralph-tui-create-json\n"
+  ["ralph-tui", "info"] -> ok "ralph-tui version: 0.12.0\n"
+  ["sh", "-c", script] | "ralph-tui run --remote-only --theme dracula" `T.isInfixOf` script -> ok "drawn\n"
+  args -> Outcome 127 "" ("unexpected " <> T.unwords args)
+
+testRalphTui :: IO ()
+testRalphTui = do
+  let checks = NE.toList (sdChecks (def ralphKey))
+  assertTrue "no check declares network" (not (any ckNetwork checks))
+  assertEq "tui limit" 60 (ckTimeout (checkNamed ralphKey "tui"))
+  noEnvPairs ralphKey
+  forM_ ralphContexts $ \ctx -> do
+    (rs, cmds, net) <- runDefIn ctx ralphRespond
+    assertEq "passes" [] (failedCheckNames rs)
+    assertEq "checks" ["version", "skills", "info", "tui"] (map crName rs)
+    assertEq "one command per check" 4 (length cmds)
+    assertTrue "offline" ("attach" `notElem` net)
+
+testRalphTuiFailures :: IO ()
+testRalphTuiFailures = forM_ ralphContexts $ \ctx -> do
+  let failedWith match outcome =
+        failedCheckNames . fst3
+          <$> runDefIn ctx (\cmd -> if match (cmdArgv cmd) then outcome else ralphRespond cmd)
+      command args = failedWith (== "ralph-tui" : args)
+      tui = failedWith ((== Just "sh") . fmap NE.head . NE.nonEmpty)
+  assertEq "wrong version" ["version"] =<< command ["--version"] (ok "0.11.0\n")
+  assertEq "version exits 1" ["version"] =<< command ["--version"] (Outcome 1 "0.12.0\n" "")
+  assertEq "no bundled skills" ["skills"] =<< command ["skills", "list"] (ok "No skills found\n")
+  assertEq "skills exits 1" ["skills"] =<< command ["skills", "list"] (Outcome 1 "ralph-tui-prd\n" "")
+  assertEq "no package.json" ["info"] =<< command ["info"] (ok "ralph-tui version: unknown\n")
+  assertEq "info exits 1" ["info"] =<< command ["info"] (Outcome 1 "0.12.0\n" "")
+  assertEq "nothing drawn" ["tui"] =<< tui (ok "Failed to open library\n")
+  assertEq "theme error" ["tui"] =<< tui (ok "drawn\nTheme loading failed: dracula\n")
+  assertEq "any exit status" [] =<< tui (Outcome 1 "drawn\n" "")
+
+-- | The tui script with stand-ins for @script@, which records a command's
+-- output in a file, and for @ralph-tui@.
+testRalphTuiScreenReal :: IO ()
+testRalphTuiScreenReal = do
+  let run lines' = withScratch $ \root -> do
+        createDirectory (root </> "bin")
+        writeExecutable (root </> "bin/script") "#!/bin/sh\nsh -c \"$2\" > \"$3\" 2>&1\n"
+        writeExecutable (root </> "bin/ralph-tui") (unlines (["#!/bin/sh", "echo \"$*\" > \"$HOME/args\""] <> lines' <> ["exit 1"]))
+        r <- realCheck root (ctxFor ralphKey "0.12.0") ralphKey "tui"
+        args <- readFile (root </> "ralph-smoke/args")
+        remotes <- readFile (root </> "ralph-smoke/.config/ralph-tui/remotes.toml")
+        assertEq "arguments" "run --remote-only --theme dracula\n" args
+        assertEq "the dummy remote" "[remotes.smoke]\nhost = \"127.0.0.1\"\nport = 1\ntoken = \"smoke\"\n" remotes
+        pure r
+  drawn <- run ["echo 'Getting Started'"]
+  assertEq "a drawn screen passes whatever the exit status" Nothing (crFailure drawn)
+  blank <- run ["echo 'Cannot open libopentui.so'"]
+  assertTrue "no screen fails" (isJust (crFailure blank))
+  assertTrue "the program's own output is logged" ("Cannot open libopentui.so" `T.isInfixOf` crLog blank)
 
 testUseAndGroups :: IO ()
 testUseAndGroups = do

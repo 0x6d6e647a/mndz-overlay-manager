@@ -76,7 +76,7 @@ smokeDefinitions =
       floorVersion "dev-util/mise" "mise" ["--version"],
       (PackageKey "dev-util/opencode", opencodeDef),
       floorVersion "dev-util/openspec" "openspec" ["--version"],
-      floorVersion "dev-util/ralph-tui" "ralph-tui" ["--version"],
+      (PackageKey "dev-util/ralph-tui", ralphTuiDef),
       floorVersion "dev-util/usage" "usage" ["--version"],
       (PackageKey "media-fonts/craft-fonts", smokeDef (filesExist ["/usr/share/craft-fonts/fonts"]) []),
       -- Seed-spec smokes.
@@ -773,6 +773,39 @@ opencodeSearchWorkload =
       "mkdir -p \"$d\"",
       "echo needle > \"$d/needle-file.txt\"",
       "opencode api --standalone get \"/api/fs/find?query=needle&location%5Bdirectory%5D=$d\""
+    ]
+
+-- | Version, the bundled skills, the installed @package.json@, and a drawn
+-- start screen. @--version@ passes without the skills, the themes or a
+-- loadable UI library, so each of the others covers one of those.
+ralphTuiDef :: SmokeDef
+ralphTuiDef =
+  smokeDef
+    (versionCheck "ralph-tui" ["--version"])
+    [ check "skills" (step (const (argv ["ralph-tui", "skills", "list"])) (allOf [exitsWith 0, outputContains "ralph-tui-prd"])) [],
+      check "info" (step (const (argv ["ralph-tui", "info"])) (allOf [exitsWith 0, outputContainsPv])) [],
+      timeoutAfter 60 $
+        check
+          "tui"
+          (step (const (shell ralphTuiWorkload)) (allOf [outputContains "drawn", outputLacks "Theme loading failed"]))
+          []
+    ]
+
+-- | Start the interface in a pseudo-terminal with a bundled theme, and print
+-- @drawn@ when its start screen appeared or the end of its output when not.
+-- The dummy remote lets it start without an agent or a project. It does not
+-- exit by itself, so @timeout@ ends it and its exit status means nothing.
+ralphTuiWorkload :: Text
+ralphTuiWorkload =
+  T.unlines
+    [ "d=\"$HOME/ralph-smoke\"",
+      "rm -rf \"$d\"",
+      "mkdir -p \"$d/.config/ralph-tui\"",
+      "cd \"$d\"",
+      "export HOME=\"$d\" TERM=xterm-256color",
+      "printf '[remotes.smoke]\\nhost = \"127.0.0.1\"\\nport = 1\\ntoken = \"smoke\"\\n' > .config/ralph-tui/remotes.toml",
+      "timeout -k 2 20 script -qec 'stty rows 40 cols 120; ralph-tui run --remote-only --theme dracula' out </dev/null >/dev/null 2>&1",
+      "if grep -aq 'Getting Started' out; then echo drawn; else tail -c 1500 out; fi"
     ]
 
 -- | Version, a coverage run with Gentoo's Rust, and one with a simulated

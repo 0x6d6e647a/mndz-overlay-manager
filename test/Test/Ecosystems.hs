@@ -17,7 +17,7 @@ import Control.Exception (SomeException, bracket_, finally, throwIO, try)
 import Control.Monad (forM_, unless, void, when)
 import Data.ByteString qualified as BS
 import Data.Foldable (for_)
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (intercalate, isInfixOf, isPrefixOf)
 import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Text qualified as T
@@ -280,6 +280,7 @@ unitTests =
         "production CommandRunner adapters"
         [ testCase "npm mk path success + failure" testNpmMkCommandRunner,
           testCase "bun mk path success + failure" testBunMkCommandRunner,
+          testCase "bun install covers every CPU for BunCache only" testBunInstallPlatforms,
           testCase "vendor mk path success + failure" testVendorMkCommandRunner,
           testCase "cargo mk path success + failure" testCargoMkCommandRunner,
           testCase "pycargoFailureSummary" pycargoFailureSummary,
@@ -1038,7 +1039,7 @@ fakeBunSuccessOps =
         TIO.writeFile (dest </> "bun.lock") "{}"
         pure (Right ()),
       bcoHostBunVersion = pure (Right "1.2.3"),
-      bcoBunInstall = \_clone _cache -> pure (Right ()),
+      bcoBunInstall = \_mode _clone _cache -> pure (Right ()),
       bcoTarXz = \_work _entries outPath -> do
         writeFile outPath "bun-cache-tarball"
         pure (Right ())
@@ -1053,7 +1054,7 @@ fakeBunInstallTreeOps tarCalls =
         TIO.writeFile (dest </> "bun.lock") "{}"
         pure (Right ()),
       bcoHostBunVersion = pure (Right "1.2.3"),
-      bcoBunInstall = \cloneDir _cache -> do
+      bcoBunInstall = \_mode cloneDir _cache -> do
         createDirectoryIfMissing True (cloneDir </> "node_modules" </> "left-pad")
         createDirectoryIfMissing
           True
@@ -1174,7 +1175,7 @@ testBunBuilderInstallTreeEmpty = withSystemTempDirectory "mndz-eco-tmp-" $ \tmp 
   -- Install succeeds but creates no node_modules (pack must hard-fail).
   let ops =
         fakeBunSuccessOps
-          { bcoBunInstall = \_ _ -> pure (Right ())
+          { bcoBunInstall = \_ _ _ -> pure (Right ())
           }
   err <-
     assertLeft "empty install tree"
@@ -1273,7 +1274,7 @@ testBunBuilderInstallFail :: IO ()
 testBunBuilderInstallFail = withSystemTempDirectory "mndz-eco-tmp-" $ \tmp -> do
   let ops =
         fakeBunSuccessOps
-          { bcoBunInstall = \_ _ -> pure (Left "bun install failed: offline")
+          { bcoBunInstall = \_ _ _ -> pure (Left "bun install failed: offline")
           }
   err <-
     assertLeft "install fail"
@@ -3902,6 +3903,38 @@ testBunMkCommandRunner =
           outDir
           "x.tar.xz"
     assertTrue "clone error" ("git clone failed" `T.isInfixOf` err)
+
+-- | The BunCache install asks for the Linux packages of every CPU; the
+-- InstallTree install keeps Bun's default, the building machine.
+testBunInstallPlatforms :: IO ()
+testBunInstallPlatforms = do
+  assertEq "BunCache" ["install", "--frozen-lockfile", "--cache-dir", "CACHE", "--os", "linux", "--cpu", "*"] =<< installArgs BunCache
+  assertEq "InstallTree" ["install", "--frozen-lockfile", "--cache-dir", "CACHE"] =<< installArgs InstallTree
+  where
+    installArgs mode = withSystemTempDirectory "mndz-bun-platforms-" $ \outDir -> do
+      slot <- newPackSlot
+      installs <- newIORef []
+      let run req = case execCmd req of
+            Just ("bun", ["--version"]) -> pure (okResult "1.2.3\n")
+            Just ("git", "clone" : args) -> do
+              createDirectoryIfMissing True (last args)
+              TIO.writeFile (last args </> "bun.lock") "{}"
+              pure (okResult "")
+            Just ("bun", args) -> do
+              modifyIORef' installs (<> [[if a == outDir </> "bun-cache" then "CACHE" else a | a <- args]])
+              for_ (prCwd req) $ \clone -> createDirectoryIfMissing True (clone </> "node_modules")
+              pure (okResult "")
+            Just ("tar", args) -> do
+              for_ (tarArchivePath args) writeFakeXz
+              pure (okResult "")
+            _ -> pure (failResult ("unexpected: " <> show (prMode req)))
+      _ <-
+        assertRight "build"
+          =<< buildBunDepsTarball (mkBunCacheOps 1 slot run) noopBunProgress mode "owner" "repo" "v" "0.1.0" "1.0.0" outDir outDir "x.tar.xz"
+      calls <- readIORef installs
+      case calls of
+        [args] -> pure args
+        _ -> fail ("expected one bun install, got " <> show calls)
 
 testVendorMkCommandRunner :: IO ()
 testVendorMkCommandRunner =

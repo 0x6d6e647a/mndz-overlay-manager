@@ -115,7 +115,8 @@ minimumBunProbe ver = BunProbe {bunProbeMinimum = ver, bunProbeExactPin = Nothin
 data BunCacheOps = BunCacheOps
   { bcoClone :: Text -> Text -> FilePath -> IO (Either Text ()),
     bcoHostBunVersion :: IO (Either Text Text),
-    bcoBunInstall :: FilePath -> FilePath -> IO (Either Text ()),
+    -- | Packaging mode, clone directory, cache directory.
+    bcoBunInstall :: BunPackagingMode -> FilePath -> FilePath -> IO (Either Text ()),
     -- | @workDir@, relative entry paths, output tarball path.
     bcoTarXz :: FilePath -> [FilePath] -> FilePath -> IO (Either Text ())
   }
@@ -353,7 +354,7 @@ buildBunDepsTarball ops progress mode owner repo prefix pv bunReq workDir outDir
                           \DepsAndAssets Bun requires a root bun.lock"
                     else do
                       bcpOnInstallStart progress
-                      installed <- bcoBunInstall ops cloneDir cacheDir
+                      installed <- bcoBunInstall ops mode cloneDir cacheDir
                       case installed of
                         Left err -> pure (Left err)
                         Right () -> do
@@ -624,19 +625,24 @@ gitCloneTag run url tag dest = do
       then Right ()
       else Left ("git clone failed: " <> T.pack (prStderr res))
 
-bunInstallCache :: CommandRunner -> FilePath -> FilePath -> IO (Either Text ())
-bunInstallCache run cloneDir cacheDir = do
+-- | A 'BunCache' install covers the lockfile's Linux packages for every CPU,
+-- so one asset serves each architecture. An 'InstallTree' is the tree users
+-- run, so it holds only the packages of the building machine.
+bunInstallCache :: CommandRunner -> BunPackagingMode -> FilePath -> FilePath -> IO (Either Text ())
+bunInstallCache run mode cloneDir cacheDir = do
   res <-
     run
       ProcessRequest
         { prMode =
             ExecCmd
               "bun"
-              [ "install",
-                "--frozen-lockfile",
-                "--cache-dir",
-                cacheDir
-              ],
+              ( [ "install",
+                  "--frozen-lockfile",
+                  "--cache-dir",
+                  cacheDir
+                ]
+                  <> platforms
+              ),
           prCwd = Just cloneDir,
           prEnv = Nothing,
           prStdin = "",
@@ -646,6 +652,10 @@ bunInstallCache run cloneDir cacheDir = do
     if prExitCode res == ExitSuccess
       then Right ()
       else Left ("bun install failed: " <> T.pack (prStderr res))
+  where
+    platforms = case mode of
+      BunCache -> ["--os", "linux", "--cpu", "*"]
+      InstallTree -> []
 
 tarXzEntries :: Int -> PackSlot -> CommandRunner -> FilePath -> [FilePath] -> FilePath -> IO (Either Text ())
 tarXzEntries threads slot run workDir =

@@ -293,7 +293,7 @@ fakeBunSuccessOps =
       bcoHostBunVersion = pure (Right "1.2.0"),
       -- Materialize a minimal install tree so InstallTree packaging (opencode)
       -- can collect node_modules; BunCache mode ignores these paths when packing.
-      bcoBunInstall = \cloneDir _cache -> do
+      bcoBunInstall = \_mode cloneDir _cache -> do
         createDirectoryIfMissing True (cloneDir </> "node_modules" </> "dep")
         pure (Right ()),
       bcoTarXz = \_work _entries outPath -> do
@@ -1317,7 +1317,7 @@ testOpencodeDepsOnlyReusePath =
     seedOpencodeLocalOk overlayRoot pkgDir pn
     let bunOps =
           fakeBunOpencodeOps
-            { bcoBunInstall = \_ _ -> do
+            { bcoBunInstall = \_ _ _ -> do
                 atomicModifyIORef' installCalls (\n -> (n + 1, ()))
                 pure (Left "bun install should not run on reuse")
             }
@@ -1364,7 +1364,7 @@ updateRevisedOpencode local assetsRev keywords releases =
                   then roGetReleaseByTag releaseDepsOnlyOpencode owner repo tag
                   else pure (Right Nothing)
             }
-        bunOps = fakeBunOpencodeOps {bcoBunInstall = \_ _ -> pure (Left "assets should be reused")}
+        bunOps = fakeBunOpencodeOps {bcoBunInstall = \_ _ _ -> pure (Left "assets should be reused")}
     env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseOps bunOps
     outcomes <-
       applyPackagePhase1
@@ -1430,7 +1430,7 @@ testOpencodeExtraModelsReuse =
     seedOpencodeLocalOk overlayRoot pkgDir pn
     let bunOps =
           fakeBunOpencodeOps
-            { bcoBunInstall = \_ _ -> do
+            { bcoBunInstall = \_ _ _ -> do
                 atomicModifyIORef' installCalls (\n -> (n + 1, ()))
                 pure (Left "bun install should not run on reuse")
             }
