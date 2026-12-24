@@ -35,6 +35,7 @@ import Update.Apply
     PackagePlanResult (..),
     PlannedWork (..),
   )
+import Update.Assets.Layout (localAssets)
 import Update.DiskSpace
   ( DiskSpaceProbe (..),
     MaterializeClass (..),
@@ -277,6 +278,8 @@ testBunOnlyOmitsSbcl = do
                 pdLocalPVs = [],
                 pdContentFix = [parseEbuildVersion "1.0.0"],
                 pdForceFull = [],
+                pdAssets = localAssets [],
+                pdRefused = [],
                 pdHypoProvider = Nothing
               }
         ]
@@ -441,6 +444,8 @@ testFullPathFloorIgnoresReuseSibling = do
                 pdLocalPVs = [pvFull, pvReuse],
                 pdContentFix = [],
                 pdForceFull = [],
+                pdAssets = localAssets [],
+                pdRefused = [],
                 pdHypoProvider = Nothing
               }
         ]
@@ -479,6 +484,8 @@ testCargoDeclaredTagFloorFeedsEnsure = do
                 pdLocalPVs = [],
                 pdContentFix = [pv],
                 pdForceFull = [pv],
+                pdAssets = localAssets [],
+                pdRefused = [],
                 pdHypoProvider = Nothing
               }
         ]
@@ -514,6 +521,8 @@ testCargoAbsenceNotImageFloor = do
                 pdLocalPVs = [],
                 pdContentFix = [pv],
                 pdForceFull = [pv],
+                pdAssets = localAssets [],
+                pdRefused = [],
                 pdHypoProvider = Nothing
               }
         ]
@@ -1011,7 +1020,8 @@ bunPlan req =
       glpRuntimeAtom = "dev-lang/bun-bin",
       glpDirectTagFloors = [],
       glpFloorPolicy = Nothing,
-      glpUvTags = []
+      glpUvTags = [],
+      glpUpstreamTags = Nothing
     }
 
 cargoPlan :: EbuildVersion -> Maybe T.Text -> T.Text -> RuntimeLanePlan
@@ -1038,7 +1048,8 @@ cargoPlan pv mFloor laneReq =
             }
         ],
       glpFloorPolicy = Just "2|prefix=v|pkg=|lock=",
-      glpUvTags = []
+      glpUvTags = [],
+      glpUpstreamTags = Nothing
     }
 
 fullUnit :: PackageKey -> T.Text -> T.Text -> EcosystemSpec -> MaterializeClass -> ClassifyPackageResult
@@ -1068,6 +1079,8 @@ depsWork key eco src pv req hypo =
         pdLocalPVs = [],
         pdContentFix = [],
         pdForceFull = [],
+        pdAssets = localAssets [],
+        pdRefused = [],
         pdHypoProvider = fmap parseEbuildVersion <$> hypo
       }
 
@@ -1172,7 +1185,8 @@ goPlan rows =
       glpRuntimeAtom = "dev-lang/go",
       glpDirectTagFloors = [],
       glpFloorPolicy = Nothing,
-      glpUvTags = []
+      glpUvTags = [],
+      glpUpstreamTags = Nothing
     }
 
 testDefaultSidecarPath :: IO ()
@@ -2039,11 +2053,14 @@ testUvRecipePythonAndUv = do
                       glpRuntimeAtom = "dev-lang/python",
                       glpDirectTagFloors = [],
                       glpFloorPolicy = Nothing,
-                      glpUvTags = [(pv, "2026.2.2.1")]
+                      glpUvTags = [(pv, "2026.2.2.1")],
+                      glpUpstreamTags = Nothing
                     },
                 pdLocalPVs = [],
                 pdContentFix = [],
                 pdForceFull = [pv],
+                pdAssets = localAssets [],
+                pdRefused = [],
                 pdHypoProvider = Nothing
               }
         ]
@@ -2137,11 +2154,14 @@ testPdmRecipePythonAndPdm = do
                       glpRuntimeAtom = "dev-lang/python",
                       glpDirectTagFloors = [],
                       glpFloorPolicy = Nothing,
-                      glpUvTags = [(pv, "v0.1.10")]
+                      glpUvTags = [(pv, "v0.1.10")],
+                      glpUpstreamTags = Nothing
                     },
                 pdLocalPVs = [],
                 pdContentFix = [],
                 pdForceFull = [pv],
+                pdAssets = localAssets [],
+                pdRefused = [],
                 pdHypoProvider = Nothing
               }
         ]

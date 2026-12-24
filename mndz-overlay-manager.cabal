@@ -116,6 +116,7 @@ library
       , Smoke.Type
       , Update.Apply
       , Update.Apply.Errors
+      , Update.Apply.Rebuild
       , Update.Apply.TestSupport
       , Update.Assets.Hash
       , Update.Assets.Layout
@@ -154,6 +155,7 @@ library
       , Update.Held
       , Update.Http
       , Update.Materialize
+      , Update.Manifest.Dist
       , Update.Md5Cache
       , Update.Npm
       , Update.Npm.Cache
@@ -174,12 +176,16 @@ library
       , Update.Uv.Lock
       , Update.Uv.Pack
       , Update.Uv.Python
+      , Update.SourceArchive
       , Update.SshAgent
       , Update.Spine
+      , Update.TagGuard
+      , Update.TagReport
       , Update.Targets
       , Update.TempWorkspace
       , Update.TextUtil
       , Update.Types
+      , Update.UpstreamTag
 
     -- Implementation details not imported by app/ or test/.
     other-modules:
@@ -206,7 +212,6 @@ library
       , Update.Cargo.V8Deps
       , Update.DiskSpace.StatVfs
       , Update.EbuildSelection
-      , Update.Manifest.Dist
       , Update.Materialize.BuildProgress
       , Update.Materialize.Ensure
       , Update.Materialize.Floors
@@ -251,7 +256,8 @@ library
         text ^>=2.1,
         time ^>=1.12,
         toml-parser ^>=2.0,
-        unix ^>=2.8
+        unix ^>=2.8,
+        zlib ^>=0.7
 
     -- Directories containing source files.
     hs-source-dirs:   src
@@ -358,6 +364,7 @@ test-suite mndz-overlay-manager-test
         Test.Priority
         Test.Progress
         Test.Properties
+        Test.Rebuild
         Test.SmokeCheck
         Test.SmokeCompileCache
         Test.SmokeContainer
@@ -372,6 +379,7 @@ test-suite mndz-overlay-manager-test
         Test.Targets
         Test.TempWorkspace
         Test.ToolsContainer
+        Test.UpstreamTag
         Test.Uv
         Test.Waves
 
@@ -419,4 +427,5 @@ test-suite mndz-overlay-manager-test
         text ^>=2.1,
         time ^>=1.12,
         toml-parser ^>=2.0,
-        unix ^>=2.8
+        unix ^>=2.8,
+        zlib ^>=0.7

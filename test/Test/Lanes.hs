@@ -75,7 +75,7 @@ import System.FilePath (takeDirectory, (</>))
 import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
-import Test.Support (dualArchGoCeilings)
+import Test.Support (dualArchGoCeilings, fullyReleased, listTagged)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
@@ -1726,7 +1726,8 @@ testCeilingsIgnoreHostTree =
     let planOps =
           PlanOps
             { poGentooTree = managed,
-              poListVersions = \_ ->
+              poReleases = fullyReleased,
+              poListVersions = listTagged $ \_ ->
                 pure $
                   Right
                     [ parseEbuildVersion "0.90.0",
@@ -1783,7 +1784,8 @@ testGoPlanIntegrationMocked = do
           PlanOps
             { poGentooTree = gentoo,
               -- Newest-first (production listGitHubVersionsWith order).
-              poListVersions = \_ ->
+              poReleases = fullyReleased,
+              poListVersions = listTagged $ \_ ->
                 pure $
                   Right
                     [ parseEbuildVersion "0.84.0",
@@ -1843,7 +1845,8 @@ mkEarlyExitPlanOps versions fetchBody = do
   let planOps =
         PlanOps
           { poGentooTree = "/nonexistent/gentoo-tree",
-            poListVersions = \_ -> pure (Right versions),
+            poListVersions = listTagged (\_ -> pure (Right versions)),
+            poReleases = fullyReleased,
             poFetchGoMod = \key -> do
               atomicModifyIORef' fetchTags (\ts -> (gmkTag key : ts, ()))
               pure (fetchBody (gmkTag key)),
@@ -2024,7 +2027,9 @@ testGoPlanProgressCoarseSteps = do
             ppOnProbeStart = logEv "probe-start",
             ppOnProbeDone = do
               atomicModifyIORef' probeCount (\c -> (c + 1, ()))
-              logEv "probe-done"
+              logEv "probe-done",
+            ppOnUpstreamTags = \_ -> pure (),
+            ppOnRequirement = \_ _ -> pure ()
           }
   _ <-
     assertRight "plan with progress"

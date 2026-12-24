@@ -128,6 +128,7 @@ import Update.Deps.Plan (DepsPlanOps (..), productionDepsPlanOps)
 import Update.EbuildEdit
   ( AssetsHost (..),
     CargoSourceForm (..),
+    TagArchive (..),
     assetsOwnedTagCollision,
     assetsSrcUriParameterized,
     assetsSrcUriParameterizedFor,
@@ -136,11 +137,15 @@ import Update.EbuildEdit
     cargoCratesSrcUriLine,
     cargoCratesSrcUriLineFor,
     cargoProvenanceMismatch,
+    defaultAssetsHost,
+    ebuildAssetsRev,
     ebuildHasDevLangGoBdepend,
     ebuildNeedsCargoBodyFix,
     ebuildNeedsCargoContentFix,
     ebuildNeedsContentFix,
     ebuildNeedsContentFixAtom,
+    ebuildTagArchive,
+    ebuildUpstreamCommit,
     ensureBunBdepend,
     ensureBunBdependFor,
     ensureCargoAssetsSrcUri,
@@ -169,8 +174,10 @@ import Update.EbuildEdit
     rewriteBunExactInvocations,
     rustyV8PinIdentity,
     sbclBdependMatches,
+    setAssetsRev,
     setKeywords,
     setSlotField,
+    setUpstreamCommit,
     storytoldCraftAppNames,
     stripWindowsOnlyGitCrates,
     writeVersionForPlannedPV,
@@ -305,6 +312,9 @@ tests =
   testGroup
     "EbuildEdit"
     [ testCase "GitTag literal crate conflicts" testGitCratesConflicts,
+      testCase "Upstream commit line" testUpstreamCommitLine,
+      testCase "Tag archive of a SRC_URI" testTagArchive,
+      testCase "Assets revision of an ebuild" testAssetsRev,
       testCase "Ebuild Edit" testEbuildEdit,
       testCase "Go Version Parse" testGoVersionParse,
       testCase "Go Bdepend Edit" testGoBdependEdit,
@@ -2858,3 +2868,114 @@ testGitCratesConflicts = do
   _ <- verify "media-video/effectcraft" "effectcraft" "0.25.1" True
   _ <- verify "app-text/pdfcraft" "pdfcraft" "0.21.1" True
   pure ()
+
+testUpstreamCommitLine :: IO ()
+testUpstreamCommitLine = do
+  let old = T.replicate 40 "a"
+      new = T.replicate 40 "b"
+      body line = T.unlines (["EAPI=8", "HOMEPAGE=\"x\""] <> line <> ["SRC_URI=\"", "\thttps://x/y", "\"", "SRC_URI+=\" https://x/z\""])
+      commitLine c = ["# Upstream commit: " <> c]
+  assertEq "inserted directly above SRC_URI" (body (commitLine new)) (setUpstreamCommit (Just new) (body []))
+  assertEq "replaced" (body (commitLine new)) (setUpstreamCommit (Just new) (body (commitLine old)))
+  assertEq "written twice, kept once" (body (commitLine new)) (setUpstreamCommit (Just new) (setUpstreamCommit (Just new) (body [])))
+  assertEq
+    "a misplaced record moves"
+    (body (commitLine new))
+    (setUpstreamCommit (Just new) (T.unlines (commitLine old) <> body (commitLine old)))
+  assertEq "removed" (body []) (setUpstreamCommit Nothing (body (commitLine old)))
+  assertEq "nothing to remove" (body []) (setUpstreamCommit Nothing (body []))
+  assertEq "read" (Just old) (ebuildUpstreamCommit (body (commitLine old)))
+  assertEq "absent" Nothing (ebuildUpstreamCommit (body []))
+  assertEq "not a commit" Nothing (ebuildUpstreamCommit (body (commitLine "v1.2.0")))
+
+testAssetsRev :: IO ()
+testAssetsRev = do
+  let withRev = setAssetsRev defaultAssetsHost
+      asset pn kind = "https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/" <> pn <> "-${PV}/" <> pn <> "-${PV}-" <> kind <> ".tar.xz"
+      revised pn kind = "https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/" <> pn <> "-${PV}${ASSETS_REV}/" <> pn <> "-${PV}${ASSETS_REV}-" <> kind <> ".tar.xz"
+      source pn = "https://github.com/o/" <> pn <> "/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz"
+      check label pn before after = do
+        assertEq (label <> ": added") after (withRev pn (Just "-r1") before)
+        assertEq (label <> ": added once") after (withRev pn (Just "-r1") after)
+        assertEq (label <> ": read") (Right (Just "-r1")) (ebuildAssetsRev after)
+        assertEq (label <> ": changed") (T.replace "\"-r1\"" "\"-r2\"" after) (withRev pn (Just "-r2") after)
+        assertEq (label <> ": removed") before (withRev pn Nothing after)
+        assertEq (label <> ": nothing to remove") before (withRev pn Nothing before)
+        assertTrue (label <> ": adequate") (assetsSrcUriParameterized pn after)
+        assertTrue (label <> ": adequate without one") (assetsSrcUriParameterized pn before)
+  -- The ebuilds that name their tarball in src_unpack.
+  forM_ ["node-gyp", "rulesync", "ralph-tui", "codex-acp", "openspec", "claude-agent-acp"] $ \pn ->
+    check
+      (T.unpack pn)
+      pn
+      (T.unlines ["EAPI=8", "SRC_URI=\"", "\t" <> source pn, "\t" <> asset pn "deps", "\"", "src_unpack() {", "\tdefault_src_unpack", "\tunpack ${P}-deps.tar.xz", "}"])
+      (T.unlines ["EAPI=8", "ASSETS_REV=\"-r1\"", "SRC_URI=\"", "\t" <> source pn, "\t" <> revised pn "deps", "\"", "src_unpack() {", "\tdefault_src_unpack", "\tunpack ${P}${ASSETS_REV}-deps.tar.xz", "}"])
+  check
+    "opencode"
+    "opencode"
+    (T.unlines ["SRC_URI=\"", "\t" <> source "opencode", "\t" <> asset "opencode" "deps", "\"", "\tunpack ${P}.tar.gz", "\tunpack ${P}-deps.tar.xz"])
+    (T.unlines ["ASSETS_REV=\"-r1\"", "SRC_URI=\"", "\t" <> source "opencode", "\t" <> revised "opencode" "deps", "\"", "\tunpack ${P}.tar.gz", "\tunpack ${P}${ASSETS_REV}-deps.tar.xz"])
+  check
+    "vendor"
+    "crush"
+    (T.unlines ["SRC_URI=\"" <> source "crush" <> "\"", "SRC_URI+=\" " <> asset "crush" "vendor" <> "\""])
+    (T.unlines ["ASSETS_REV=\"-r1\"", "SRC_URI=\"" <> source "crush" <> "\"", "SRC_URI+=\" " <> revised "crush" "vendor" <> "\""])
+  let rustyV8 = "\thttps://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/rusty-v8-${RUSTY_V8_VER}/rusty-v8-${RUSTY_V8_VER}-with-submodules.tar.xz"
+      codexUrl rev = "\thttps://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/codex-${PV}" <> rev <> "/${PN}-${PV}" <> rev <> "-crates.tar.xz"
+  check
+    "crates, next to an asset of another version axis"
+    "codex"
+    (T.unlines ["SRC_URI=\"", codexUrl "", rustyV8, "\""])
+    (T.unlines ["ASSETS_REV=\"-r1\"", "SRC_URI=\"", codexUrl "${ASSETS_REV}", rustyV8, "\""])
+  let unused = T.unlines ["ASSETS_REV=\"-r1\"", "SRC_URI=\"" <> revised "foo" "deps" <> "\"", "\tunpack ${P}-deps.tar.xz"]
+  assertTrue "a use without the revision needs a fix" (not (assetsSrcUriParameterized "foo" unused))
+  assertTrue
+    "a use without the variable needs a fix"
+    (not (assetsSrcUriParameterized "foo" ("SRC_URI=\"" <> revised "foo" "deps" <> "\"\n")))
+  assertEq "no variable" (Right Nothing) (ebuildAssetsRev "SRC_URI=\"\"\n")
+  assertEq "unquoted" (Right (Just "-r12")) (ebuildAssetsRev "ASSETS_REV=-r12\n")
+  forM_ ["_p1", "r1", "-r", "-r1a", ""] $ \value ->
+    case ebuildAssetsRev ("ASSETS_REV=\"" <> value <> "\"\n") of
+      Left err -> assertTrue ("names " <> T.unpack value) (("\"" <> value <> "\"") `T.isInfixOf` err)
+      Right got -> fail ("accepted " <> show value <> " as " <> show got)
+
+testTagArchive :: IO ()
+testTagArchive = do
+  let archive pn pv = ebuildTagArchive pn pv . T.unlines
+      gh = "https://github.com/"
+  assertEq
+    "renamed download"
+    (Just (TagArchive "v1.2.0" "foo-1.2.0.tar.gz"))
+    (archive "foo" "1.2.0" ["SRC_URI=\"" <> gh <> "o/foo/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz\""])
+  assertEq
+    "codex names the repository with PN"
+    (Just (TagArchive "rust-v0.163.0" "codex-0.163.0.tar.gz"))
+    ( archive
+        "codex"
+        "0.163.0"
+        [ "SRC_URI=\"",
+          "\t" <> gh <> "openai/${PN}/archive/refs/tags/rust-v${PV}.tar.gz",
+          "\t\t-> ${P}.tar.gz",
+          "\t" <> gh <> "o/assets/releases/download/codex-${PV}/${PN}-${PV}-crates.tar.xz",
+          "\""
+        ]
+    )
+  assertEq
+    "literal tag, own file name"
+    (Just (TagArchive "v2026.6.29.1" "v2026.6.29.1.tar.gz"))
+    (archive "codex-as-mcp" "2026.6.29.1" ["SRC_URI=\"" <> gh <> "kky42/codex-as-mcp/archive/refs/tags/v2026.6.29.1.tar.gz\""])
+  assertEq
+    "later append"
+    (Just (TagArchive "v1.0" "foo-1.0.tar.gz"))
+    (archive "foo" "1.0" ["SRC_URI=\"\"", "SRC_URI+=\" " <> gh <> "o/foo/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz\""])
+  assertEq
+    "crates.io and release downloads are not tag archives"
+    Nothing
+    ( archive
+        "foo"
+        "1.0"
+        [ "SRC_URI=\"https://crates.io/api/v1/crates/${PN}/${PV}/download -> ${P}.crate\"",
+          "SRC_URI+=\" " <> gh <> "o/foo/releases/download/v${PV}/foo.tar.gz\""
+        ]
+    )
+  assertEq "comments are ignored" Nothing (archive "foo" "1.0" ["# " <> gh <> "o/foo/archive/refs/tags/v${PV}.tar.gz"])

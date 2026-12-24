@@ -1,3 +1,5 @@
+{-# LANGUAGE OverloadedStrings #-}
+
 -- | Shared content assessment over a planned requirement snapshot and one
 -- canonical local ebuild. Performs no upstream fetch.
 module Update.Adequacy
@@ -14,12 +16,15 @@ module Update.Adequacy
   )
 where
 
+import Data.Either (fromRight)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Overlay.Version (EbuildVersion, renderPVNoRev, samePV)
+import Overlay.Version (EbuildVersion, renderPV, samePV)
 import Update.Assets.Layout
-  ( distfileKindForEcosystem,
+  ( assetVersion,
+    distfileKindForEcosystem,
     distfileTarballName,
+    localAssets,
   )
 import Update.Cargo.Msrv
   ( maxMaybeRustVersions,
@@ -31,6 +36,7 @@ import Update.EbuildEdit
     assetsOwnedTagCollisionFor,
     assetsSrcUriParameterizedFor,
     bunBdependAtomFor,
+    ebuildAssetsRev,
     ebuildNeedsCargoBodyFixFor,
     ebuildNeedsContentFixAtomFor,
     ebuildNeedsContentFixFor,
@@ -50,7 +56,9 @@ import Update.Types (EcosystemSpec (..), PackageKey (..))
 -- | Shared assessment sets consumed by outdated, update planning, and apply.
 data ContentAssessment = ContentAssessment
   { caNeedsWorkPVs :: [EbuildVersion],
-    caForceFullPVs :: [EbuildVersion]
+    caForceFullPVs :: [EbuildVersion],
+    -- | @ASSETS_REV@ of the planned versions whose ebuild has one.
+    caAssetsRevs :: [(EbuildVersion, Text)]
   }
   deriving (Eq, Show)
 
@@ -84,8 +92,8 @@ data PlannedPvFacts = PlannedPvFacts
 -- | Required release/Manifest basenames (primary + companions).
 -- Opencode is deps-only: models.json is not a required companion.
 requiredAssetBasenames :: PackageKey -> EcosystemSpec -> Text -> Text -> [FilePath]
-requiredAssetBasenames _key eco pn pvNoRev =
-  [distfileTarballName (distfileKindForEcosystem eco) pn pvNoRev]
+requiredAssetBasenames _key eco pn assetPv =
+  [distfileTarballName (distfileKindForEcosystem eco) pn assetPv]
 
 lookupDirectTagFloor :: RuntimeLanePlan -> EbuildVersion -> Maybe (Maybe Text)
 lookupDirectTagFloor plan pv =
@@ -123,7 +131,9 @@ assessPlannedFacts key eco pn facts =
           { caNeedsWorkPVs =
               [ppfPV f | (f, o) <- zip facts outcomes, o /= Adequate],
             caForceFullPVs =
-              [ppfPV f | (f, o) <- zip facts outcomes, o == NeedsFull]
+              [ppfPV f | (f, o) <- zip facts outcomes, o == NeedsFull],
+            caAssetsRevs =
+              [(ppfPV f, rev) | f <- facts, Just rev <- [factsAssetsRev f]]
           }
 
 assessPresentFacts ::
@@ -138,7 +148,13 @@ assessPresentFacts key eco pn facts =
     Just content ->
       case assetsOwnedTagCollisionFor (ppfAssetsHost facts) pn content of
         Just err -> Left err
-        Nothing -> Right (assessPresent key eco pn facts content)
+        Nothing -> case ebuildAssetsRev content of
+          Left err -> Left (pn <> "-" <> renderPV (ppfPV facts) <> ": " <> err)
+          Right _ -> Right (assessPresent key eco pn facts content)
+
+-- | A malformed revision fails the assessment, so it counts as none here.
+factsAssetsRev :: PlannedPvFacts -> Maybe Text
+factsAssetsRev facts = ppfPresentContent facts >>= fromRight Nothing . ebuildAssetsRev
 
 assessMissing :: EcosystemSpec -> PlannedPvFacts -> PresentPvOutcome
 assessMissing eco facts =
@@ -227,19 +243,19 @@ ebuildNeedsUvBody host pn keywords content mSlot mTag =
     slotBad = case mSlot of
       Nothing -> True
       Just slot ->
-        not ((T.pack "dev-lang/python:" <> slot) `T.isInfixOf` content)
+        not (("dev-lang/python:" <> slot) `T.isInfixOf` content)
           || case pythonCompatToken slot of
             Nothing -> True
             Just token -> not (token `T.isInfixOf` content)
     tagBad = case mTag of
       Nothing -> True
       Just tag ->
-        not ((T.pack "archive/refs/tags/" <> tag <> T.pack ".tar.gz") `T.isInfixOf` content)
+        not (("archive/refs/tags/" <> tag <> ".tar.gz") `T.isInfixOf` content)
 
 manifestNeedsWork :: PackageKey -> EcosystemSpec -> Text -> PlannedPvFacts -> Bool
 manifestNeedsWork key eco pn facts =
-  let pvNoRev = renderPVNoRev (ppfPV facts)
-      required = requiredAssetBasenames key eco pn pvNoRev
+  let assets = localAssets [(ppfPV facts, rev) | Just rev <- [factsAssetsRev facts]]
+      required = requiredAssetBasenames key eco pn (assetVersion assets (ppfPV facts))
    in case ppfManifest facts of
         Nothing -> True
         Just man -> not (all (manifestHasExactDist man) required)

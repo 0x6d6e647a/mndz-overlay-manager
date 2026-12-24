@@ -4,6 +4,7 @@ module Update.Go.Plan
   ( PlanOps (..),
     PlanProgress (..),
     noopPlanProgress,
+    withUpstreamTags,
     planGoPackage,
     planGoPackageWithProgress,
     planGoPackageWithLocalsProgress,
@@ -14,8 +15,9 @@ where
 
 import CLI.Jobs (WorkBudget, withWorkSlot)
 import Control.Concurrent.MVar (MVar, modifyMVar_, readMVar)
+import Data.Containers.ListUtils (nubOrd)
 import Data.List (sortBy)
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Overlay.Types (Ebuild (..))
@@ -39,13 +41,21 @@ import Update.Runtime.Ceilings
   ( RuntimeCeilings (..),
     discoverGoCeilingsWith,
   )
+import Update.TagGuard (VersionGate (..), collectUpstreamTags, gateVersion, newestLocalDate)
 import Update.Types (UpdateSource (..))
+import Update.UpstreamTag
+  ( ReleaseLookup,
+    SkippedVersion,
+    UpstreamTags,
+    UpstreamVersion (..),
+  )
 
 -- | Injectable dependencies for Go tree-lane planning.
 data PlanOps = PlanOps
   { -- | Managed Gentoo tree root (ceiling discovery).
     poGentooTree :: FilePath,
-    poListVersions :: UpdateSource -> IO (Either Text [EbuildVersion]),
+    poListVersions :: UpdateSource -> IO (Either Text [UpstreamVersion]),
+    poReleases :: ReleaseLookup,
     poFetchGoMod :: GoModFetcher,
     poWorkBudget :: WorkBudget,
     -- | Process-wide successful ceiling cache for one command run.
@@ -63,7 +73,13 @@ data PlanProgress = PlanProgress
     ppOnListDone :: Int -> IO (),
     ppOnProbeStart :: IO (),
     -- | Called once when the go.mod probe walk finishes (early exit or end).
-    ppOnProbeDone :: IO ()
+    ppOnProbeDone :: IO (),
+    -- | Called once for a GitHub source after its tags were listed, also when
+    -- planning then fails and there is no plan to carry them.
+    ppOnUpstreamTags :: UpstreamTags -> IO (),
+    -- | Called for each probed version with what it needs, such as
+    -- @dev-lang\/go 1.26.5@, or 'Nothing' when that could not be read.
+    ppOnRequirement :: EbuildVersion -> Maybe Text -> IO ()
   }
 
 noopPlanProgress :: PlanProgress
@@ -74,8 +90,32 @@ noopPlanProgress =
       ppOnListStart = pure (),
       ppOnListDone = \_ -> pure (),
       ppOnProbeStart = pure (),
-      ppOnProbeDone = pure ()
+      ppOnProbeDone = pure (),
+      ppOnUpstreamTags = \_ -> pure (),
+      ppOnRequirement = \_ _ -> pure ()
     }
+
+-- | Finish planning a source whose versions were listed: report what was
+-- learned about its tags, and store it in the plan. Sources other than
+-- GitHub have no tags.
+withUpstreamTags ::
+  ReleaseLookup ->
+  PlanProgress ->
+  UpdateSource ->
+  -- | Local non-live versions.
+  [EbuildVersion] ->
+  [UpstreamVersion] ->
+  ([SkippedVersion], Either PlanError RuntimeLanePlan) ->
+  IO (Either PlanError RuntimeLanePlan)
+withUpstreamTags releases progress src locals listed (skipped, result) =
+  case src of
+    GitHub {} -> do
+      localDate <- if null skipped then pure Nothing else newestLocalDate releases src locals listed
+      let planned = either (const []) glpUniquePVs result
+          tags = collectUpstreamTags (locals <> planned) listed skipped localDate
+      ppOnUpstreamTags progress tags
+      pure (fmap (\plan -> plan {glpUpstreamTags = Just tags}) result)
+    _ -> pure result
 
 isLivePackageVersion :: EbuildVersion -> Bool
 isLivePackageVersion (Numeric [9999] _) = True
@@ -157,34 +197,35 @@ planGoPackageWithLocalsProgress ops progress src mSub mLocals =
               poListVersions ops src
           case versResult of
             Left err -> pure (Left (PlanListVersionsFailed err))
-            Right versions -> do
+            Right listed -> do
+              let versions = nubOrd (map upVersion listed)
+                  locals = fromMaybe [] mLocals
               ppOnListDone progress (length versions)
               let candidateFilter = case mLocals of
                     Nothing -> Right versions
-                    Just locals -> filterCandidateVersions locals versions
+                    Just _ -> filterCandidateVersions locals versions
               case candidateFilter of
                 Left err -> pure (Left err)
                 Right candidatePVs -> do
                   -- Newest-first for early-exit probing.
                   let ordered = sortNewestFirst candidatePVs
-                  candidates <-
+                  (skipped, candidates) <-
                     buildVersionCandidatesWithProgress
                       ops
                       progress
                       ceilings
+                      (gateVersion (poReleases ops) src locals listed)
                       owner
                       repo
                       prefix
                       mSub
                       ordered
-                  let targets = selectAllLaneTargets ceilings candidates
-                      plan =
-                        planFromTargetsWithAtom
-                          (rcAtom ceilings)
-                          targets
-                  if null (glpUniquePVs plan)
-                    then pure (Left PlanZeroPlannedPVs)
-                    else pure (Right plan)
+                  withUpstreamTags (poReleases ops) progress src locals listed . (skipped,) $ do
+                    targets <- selectAllLaneTargets ceilings <$> candidates
+                    let plan = planFromTargetsWithAtom (rcAtom ceilings) targets
+                    if null (glpUniquePVs plan)
+                      then Left PlanZeroPlannedPVs
+                      else Right plan
     _ ->
       pure
         ( Left
@@ -214,29 +255,36 @@ allCeilingedLanesFilled ceilings candidates =
       Just _ -> isJust (ltPackagePV t)
 
 -- | Newest-first sequential go.mod probes with early exit when all ceilinged
--- lanes have targets. Each probe is gated by the work budget.
+-- lanes have targets. Each probe is gated by the work budget. The versions
+-- the release gate skipped are returned with the result.
 buildVersionCandidatesWithProgress ::
   PlanOps ->
   PlanProgress ->
   RuntimeCeilings ->
+  (EbuildVersion -> IO (Either Text VersionGate)) ->
   Text ->
   Text ->
   Text ->
   Maybe FilePath ->
   [EbuildVersion] ->
-  IO [VersionCandidate]
-buildVersionCandidatesWithProgress ops progress ceilings owner repo prefix mSub versions = do
+  IO ([SkippedVersion], Either PlanError [VersionCandidate])
+buildVersionCandidatesWithProgress ops progress ceilings gate owner repo prefix mSub versions = do
   ppOnProbeStart progress
-  candidates <- walk [] versions
-  ppOnProbeDone progress
-  pure candidates
+  (skipped, result) <- walk [] [] versions
+  (skipped,) <$> traverse (\candidates -> candidates <$ ppOnProbeDone progress) result
   where
-    walk acc [] = pure (reverse acc)
-    walk acc (pv : rest)
-      | allCeilingedLanesFilled ceilings acc = pure (reverse acc)
+    walk skipped acc [] = pure (reverse skipped, Right (reverse acc))
+    walk skipped acc (pv : rest)
+      | allCeilingedLanesFilled ceilings acc = pure (reverse skipped, Right (reverse acc))
       | otherwise = do
-          vc <- withWorkSlot (poWorkBudget ops) (one pv)
-          walk (vc : acc) rest
+          gated <- gate pv
+          case gated of
+            Left err -> pure (reverse skipped, Left (PlanProbeFailed err))
+            Right (SkipVersion skip) -> walk (skip : skipped) acc rest
+            Right TryVersion -> do
+              vc <- withWorkSlot (poWorkBudget ops) (one pv)
+              ppOnRequirement progress pv (((rcAtom ceilings <> " ") <>) <$> vcGoReq vc)
+              walk skipped (vc : acc) rest
     one pv = do
       let tag = versionTag prefix (renderPVNoRev pv)
           key =

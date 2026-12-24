@@ -63,6 +63,7 @@ import Update.Runtime.Ceilings
     allCeilingLanes,
     ceilingFor,
   )
+import Update.UpstreamTag (UpstreamTags)
 
 -- | Structured failures from runtime-lane / deps planning.
 -- Convert to operator 'Text' with 'planErrorMessage' at CLI / report edges.
@@ -181,7 +182,10 @@ data RuntimeLanePlan = RuntimeLanePlan
     glpFloorPolicy :: Maybe Text,
     -- | Raw git tag that parsed to each probed PV. Empty for non-Uv plans
     -- and for cache entries written before Uv tags were stored.
-    glpUvTags :: [(EbuildVersion, Text)]
+    glpUvTags :: [(EbuildVersion, Text)],
+    -- | Skipped versions and tag commits of a GitHub source. 'Nothing' for
+    -- other sources and for cache entries written before these were stored.
+    glpUpstreamTags :: Maybe UpstreamTags
   }
   deriving (Eq, Show)
 
@@ -312,7 +316,8 @@ planFromTargetsWithAtomFor allowlist atom targets =
           glpRuntimeAtom = atom,
           glpDirectTagFloors = [],
           glpFloorPolicy = Nothing,
-          glpUvTags = []
+          glpUvTags = [],
+          glpUpstreamTags = Nothing
         }
 
 -- | Coverage recorded with a selected Cargo tag-floor snapshot.

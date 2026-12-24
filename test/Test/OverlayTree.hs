@@ -130,7 +130,8 @@ strictIo path =
                "src/Update/Check.hs",
                "src/Update/CheckCache.hs",
                "src/Update/Md5Cache.hs",
-               "src/Update/Runtime/Ceilings.hs"
+               "src/Update/Runtime/Ceilings.hs",
+               "src/Update/SourceArchive.hs"
              ]
 
 allowedIoLine :: FilePath -> String -> Bool

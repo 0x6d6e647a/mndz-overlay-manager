@@ -147,8 +147,8 @@ data SuccessLine = SuccessLine
   { slFrom :: EbuildVersion,
     slTo :: EbuildVersion,
     slLabel :: Maybe Text,
-    -- | PV was materialized via reuse of an existing release asset.
-    slAssetsReused :: Bool
+    -- | Tag of the existing release whose assets were reused, if any.
+    slAssetsReused :: Maybe Text
   }
   deriving (Eq, Show)
 

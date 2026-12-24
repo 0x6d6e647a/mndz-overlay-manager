@@ -33,6 +33,7 @@ import Update.Apply
     estimateFullTempNeed,
     estimateReuseTempNeed,
   )
+import Update.Assets.Layout (AssetsPlan (..), localAssets)
 import Update.Assets.Release
   ( ReleaseAsset (..),
     ReleaseFailure (..),
@@ -153,6 +154,7 @@ tests =
       testCase "classified units omit empty" testClassifiedOmitEmpty,
       testCase "classify asset+size → reuse" testClassifyReuseWithSize,
       testCase "classify no asset → full" testClassifyFullMissing,
+      testCase "classify by assets revision" testClassifyAssetsRev,
       testCase "classify probe error → hard-fail" testClassifyProbeError,
       testCase "gate needs-work only not full inventory" testGateNeedsWorkOnly,
       testCase "fetch estimate lists upstream files of a Cargo-like SRC_URI" testFetchFilesCargoLike,
@@ -1253,7 +1255,10 @@ fakeReleaseOps getTag =
     }
 
 mkDepsWork :: EcosystemSpec -> [EbuildVersion] -> PlannedWork
-mkDepsWork eco needPVs =
+mkDepsWork = mkDepsWorkWith (localAssets []) []
+
+mkDepsWorkWith :: AssetsPlan -> [EbuildVersion] -> EcosystemSpec -> [EbuildVersion] -> PlannedWork
+mkDepsWorkWith assets forced eco needPVs =
   PlannedDeps
     { pdEco = eco,
       pdSource = GitHub "o" "r" "v",
@@ -1272,11 +1277,14 @@ mkDepsWork eco needPVs =
             glpRuntimeAtom = "dev-lang/go",
             glpDirectTagFloors = [],
             glpFloorPolicy = Nothing,
-            glpUvTags = []
+            glpUvTags = [],
+            glpUpstreamTags = Nothing
           },
       pdLocalPVs = [],
       pdContentFix = [],
-      pdForceFull = [],
+      pdForceFull = forced,
+      pdAssets = assets,
+      pdRefused = [],
       pdHypoProvider = Nothing
     }
 
@@ -1318,6 +1326,41 @@ testClassifyReuseWithSize =
         assertEq "key" key k
         assertEq "reuse class" ReusePath (cpuClass u)
         assertEq "size baseline" (Just (42 * 1024 * 1024)) (cpuTempBaseline u)
+      other -> fail ("unexpected: " <> show other)
+
+-- | The assets revision is part of the release tag and the asset name.
+testClassifyAssetsRev :: IO ()
+testClassifyAssetsRev =
+  withSystemTempDirectory "mndz-classify-rev-" $ \tmp -> do
+    let pv = parseEbuildVersion "0.84.0"
+        released tag =
+          ReleaseInfo
+            { riId = 1,
+              riTag = tag,
+              riAssets = [ReleaseAsset {raName = tag <> "-vendor.tar.xz", raBrowserDownloadUrl = "https://example/asset", raSize = Just 5}]
+            }
+        ops tags = (fakeReleaseOps (pure (Right Nothing))) {roGetReleaseByTag = \_ _ tag -> pure (Right (if tag `elem` tags then Just (released tag) else Nothing))}
+        classify tags rebuild =
+          classifyPackageUnits
+            (ops tags)
+            "owner"
+            "repo"
+            tmp
+            (tmp </> "dist")
+            (PackageKey "dev-util/crush")
+            "crush"
+            (mkDepsWorkWith (AssetsPlan [(pv, "-r1")] rebuild) [pv | rebuild] (Go Nothing) [pv])
+    kept <- classify ["crush-0.84.0", "crush-0.84.0-r1"] False
+    case kept of
+      ClassifyOk _ [u] -> assertEq "revised release reused" (ReusePath, Just 5) (cpuClass u, cpuTempBaseline u)
+      other -> fail ("unexpected: " <> show other)
+    new <- classify ["crush-0.84.0"] True
+    case new of
+      ClassifyOk _ [u] -> assertEq "the plain release is not used" FullGo (cpuClass u)
+      other -> fail ("unexpected: " <> show other)
+    taken <- classify ["crush-0.84.0", "crush-0.84.0-r1"] True
+    case taken of
+      ClassifyHardFail _ err -> assertTrue "names the taken release" ("owner/repo crush-0.84.0-r1 cannot be reused or fully published" `T.isInfixOf` err)
       other -> fail ("unexpected: " <> show other)
 
 testClassifyFullMissing :: IO ()

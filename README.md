@@ -1,6 +1,6 @@
 # mndz-overlay-manager
 
-Haskell CLI for managing a Gentoo overlay: list ebuilds, check for outdated packages, apply updates with Manifest regeneration and GPG-signed commits, maintain Portage `metadata/md5-cache`, and reclaim the manager’s private distfiles cache.
+Haskell CLI for managing a Gentoo overlay: list ebuilds, check for outdated packages, apply updates with Manifest regeneration and GPG-signed commits, rebuild published versions with new assets, maintain Portage `metadata/md5-cache`, and reclaim the manager’s private distfiles cache.
 
 ## Prerequisites
 
@@ -15,13 +15,13 @@ The documented build and run commands use [just](https://just.systems/) **1.55 o
 | When | Tools on `PATH` |
 |------|------------------|
 | `outdated` | `git`, `gpg` (to sync and verify the [managed Gentoo tree](#managed-gentoo-tree)); no Portage and no Docker |
-| `update` (always) | `git`, `gpg`, `docker` (`ebuild … manifest` and `egencache` run in the [Portage tools container](#portage-tools-container)); no host `ebuild`, `egencache`, or `portageq` |
-| `update` when any package **needs work** | **Docker Engine 28.0 or newer with the containerd image store** and a host architecture the prefix type supports for the [smoke gate](#gated-publishing) (both smoke images are built on first use; the prefix image takes several hours), an SSH key named by `ssh-identity` for the overlay push, and overlay (and, for DepsAndAssets, assets) branches in sync with their upstreams |
+| `update`, `rebuild` (always) | `git`, `gpg`, `docker` (`ebuild … manifest` and `egencache` run in the [Portage tools container](#portage-tools-container)); no host `ebuild`, `egencache`, or `portageq` |
+| `update` when any package **needs work**, and every `rebuild` | **Docker Engine 28.0 or newer with the containerd image store** and a host architecture the prefix type supports for the [smoke gate](#gated-publishing) (both smoke images are built on first use; the prefix image takes several hours), an SSH key named by `ssh-identity` for the overlay push, and overlay (and, for DepsAndAssets, assets) branches in sync with their upstreams |
 | `gencache` | `git`, `gpg`, `docker` (`egencache` runs in the Portage tools container); no host `egencache` |
-| `update` of packages that **need work** and use **full-path** DepsAndAssets materialize (new vendor/deps/crates tarballs) | a usable product Gentoo materialize image with the needed toolchains (host CPU architecture). The image provides `go`, `node`/`npm`, overlay `node-gyp` (`dev-build/node-gyp::mndz`), `bun`, `sbcl`, overlay `qlot` (`dev-lisp/qlot::mndz`), `cargo`, `pycargoebuild`, Python, uv, pdm, and Rust, plus `tar`, `xz`, `git`, and fetchers. Full-path Pdm packing runs in that image, which provides Python and pdm. Host `go` / `npm` / `bun` / `sbcl` / `pycargoebuild` / `xz` are **not** required for that path. |
+| `update` of packages that **need work** and use **full-path** DepsAndAssets materialize (new vendor/deps/crates tarballs), and every `rebuild` | a usable product Gentoo materialize image with the needed toolchains (host CPU architecture). The image provides `go`, `node`/`npm`, overlay `node-gyp` (`dev-build/node-gyp::mndz`), `bun`, `sbcl`, overlay `qlot` (`dev-lisp/qlot::mndz`), `cargo`, `pycargoebuild`, Python, uv, pdm, and Rust, plus `tar`, `xz`, `git`, and fetchers. Full-path Pdm packing runs in that image, which provides Python and pdm. Host `go` / `npm` / `bun` / `sbcl` / `pycargoebuild` / `xz` are **not** required for that path. |
 | `update` that only **reuses** existing GitHub release assets | no toolchains in the image and no host language toolchains (download + verify stay on the host) |
 | `smoke` | `git`, `gpg`, `docker`; **Docker Engine 28.0 or newer with the containerd image store** (image mounts need both). `smoke` builds its own images on first use: the native [smoke image](#smoke) in minutes, the [prefix image](#prefix-smoke-image) in several hours. The prefix type (selected by default) needs a supported host architecture: amd64, arm64, or ppc64le (only amd64 is validated). No host Portage. |
-| `outdated`, `update`, `gencache`, `smoke`, `eclean` (unless `--no-metrics`) | GNU time at `/usr/bin/time` (`sys-process/time`) for [run metrics](#run-metrics) |
+| `outdated`, `update`, `rebuild`, `gencache`, `smoke`, `eclean` (unless `--no-metrics`) | GNU time at `/usr/bin/time` (`sys-process/time`) for [run metrics](#run-metrics) |
 | Container workloads when a [process priority](#process-priority) change applies | `nice` (nice above 0) and `ionice` (explicit I/O class) **inside** the container image; the bundled images have both, and an `MNDZ_MATERIALIZE_IMAGE` that lacks one fails session setup naming the tool |
 
 `list` only needs a readable overlay and a valid config; it does not require Portage, GPG, or Docker. `outdated` also needs `git` and `gpg` for the managed Gentoo tree (plus GNU `/usr/bin/time` unless `--no-metrics`), and does not require Portage or Docker. No command runs `portageq` or reads the host's Gentoo tree or `repos.conf`. Help (`--help`) does not load configuration and needs no overlay.
@@ -30,7 +30,7 @@ Git operations (GPG-signed overlay/assets commits, SSH `git push`), the GitHub t
 
 ### Portage tools container
 
-`update` and `gencache` run every Portage `ebuild … manifest` and `egencache` in one **Portage tools container** per run (`mndz-tools-<run-id>`), started on the first such call and removed when the command exits. It runs as your uid and gid, binds the [managed Gentoo tree](#managed-gentoo-tree) read-only at `/var/db/repos/gentoo`, and binds the overlay and the manager distfiles directory at their host paths, so `Manifest`, md5-cache files, and fetched distfiles are owned by you. Its repository configuration puts `gentoo` at that tree and `mndz` at the overlay; host `repos.conf` and profile are not used. A tool that exits non-zero fails the unit exactly as a host run would; a container that cannot start fails every unit that needs it, naming the container failure.
+`update`, `rebuild` and `gencache` run every Portage `ebuild … manifest` and `egencache` in one **Portage tools container** per run (`mndz-tools-<run-id>`), started on the first such call and removed when the command exits. It runs as your uid and gid, binds the [managed Gentoo tree](#managed-gentoo-tree) read-only at `/var/db/repos/gentoo`, and binds the overlay and the manager distfiles directory at their host paths, so `Manifest`, md5-cache files, and fetched distfiles are owned by you. Its repository configuration puts `gentoo` at that tree and `mndz` at the overlay; host `repos.conf` and profile are not used. A tool that exits non-zero fails the unit exactly as a host run would; a container that cannot start fails every unit that needs it, naming the container failure.
 
 The container uses the image `image.json` records as current, or `MNDZ_MATERIALIZE_IMAGE` when set. On a host with no recorded image, the first `update` or `gencache` that needs a Portage tool first builds a **base-only** materialize image (stage3 and base packages, no toolchains; this takes minutes) and records it with no toolchain floors. Later full-path work builds on it as usual.
 
@@ -92,8 +92,8 @@ Override with `--config FILE.toml`. Work subcommands always load the config file
 | `github-token` | no | Encrypted (`mndz1.`) GitHub token envelope for authenticated fetch / release publish. A plaintext value hard-fails every command that loads config until you run `github-token --force`. |
 | `distfiles-path` | no | Private Portage `DISTDIR` for `ebuild … manifest` during `update` (default: XDG cache path below) |
 | `check-cache-ttl` | no | How long successful outdated-check / plan results are reused (human duration, default **5m**). Single unit: `s` / `m` / `h` / `d` (for example `30s`, `5m`, `1h`). **`0` or `0s` disables** the check cache (never read, never write) |
-| `ssh-identity` | no | One private-key path for `update`'s `git push` and sync fetch of the overlay and the assets repository. A leading `~` is allowed. Required whenever `update` has work, because it then pushes the overlay |
-| `gentoo-tree-max-age` | no | How long a [managed Gentoo tree](#managed-gentoo-tree) sync check stays fresh before `outdated`, `update`, or `gencache` syncs again (same duration syntax as `check-cache-ttl`, default **6h**; `0s` syncs on every run) |
+| `ssh-identity` | no | One private-key path for the `git push` and sync fetch of the overlay and the assets repository by `update` and `rebuild`. A leading `~` is allowed. Required for `rebuild` and whenever `update` has work, because they then push the overlay |
+| `gentoo-tree-max-age` | no | How long a [managed Gentoo tree](#managed-gentoo-tree) sync check stays fresh before `outdated`, `update`, `rebuild`, or `gencache` syncs again (same duration syntax as `check-cache-ttl`, default **6h**; `0s` syncs on every run) |
 | `materialize-base-check-interval` | no | How often ensure asks the registry whether the pinned `gentoo/stage3` digest moved (same duration syntax, default **3d**) |
 | `smoke-image-refresh-interval` | no | Longest time a smoke image is used before it is refreshed against the current managed tree (same duration syntax, default **7d**). It rebuilds the native [smoke image](#smoke) and re-runs the prefix image's refresh layer (`emerge -uDN @world` and the sccache build), never the prefix bootstrap. The materialize image does not use it. An invalid value is a configuration error |
 | `smoke-compile-cache-max-size` | no | Combined [smoke compile cache](#smoke-compile-cache) budget. Defaults to `"auto"`. Accepts a quoted byte count with an optional `KiB`, `MiB`, or `GiB` suffix (for example `"512MiB"`). An invalid or negative value is a configuration error |
@@ -102,14 +102,14 @@ Override with `--config FILE.toml`. Work subcommands always load the config file
 | `ionice-level` | no | Best-effort I/O level, an integer from **0** to **7** (same as `--ionice-level`); alone it selects best-effort |
 | `jobs` | no | Package execution slots, a positive integer (same as `--jobs`). Zero, negative or non-integer is a configuration error naming the key |
 | `net-jobs` | no | Concurrent package checks and planning, a positive integer (same as `--net-jobs`) |
-| `make-jobs` | no | Build workers for update and smoke, a positive integer (same as `--make-jobs`) |
-| `xz-threads` | no | Compression threads for update, a positive integer (same as `--xz-threads`) |
+| `make-jobs` | no | Build workers for update, rebuild and smoke, a positive integer (same as `--make-jobs`) |
+| `xz-threads` | no | Compression threads for update and rebuild, a positive integer (same as `--xz-threads`) |
 
 **Count keys.** The four count keys set the same values as their options. Each count comes from its command-line option when given, otherwise from its config key, otherwise from the command default, chosen per count: `--jobs 2` does not discard a configured `xz-threads`. The omitted `make-jobs` and `xz-threads` still default to host CPUs divided by the resolved jobs value, so `jobs = 1` in the config makes them default to the host CPU count. A key for a count the running command does not use (for example `xz-threads` for `outdated` or `smoke`) is ignored, so one config file serves every command; only an explicit option for such a count is a usage error. An invalid key value fails every command that loads the config.
 
 **Token resolution order** (first non-empty wins): environment `GITHUB_TOKEN`, then `GH_TOKEN`, then the decrypted `github-token` envelope in the config. Using an environment token logs a warning (and an extra warning when that value is not a fine-grained PAT `github_pat_`). `outdated` and `update` use that token for live `api.github.com` version fetch when a token is available. If the winning source is the encrypted config envelope, they prompt for the wrap password on a controlling TTY when this run will call `api.github.com`. `outdated` does not prompt when every `api.github.com` read for the run is a valid check-cache hit, including when a cached plan still needs work. `update` still prompts when it will look up or publish an assets release. A cache miss or `--refresh` of a GitHub-source package also prompts. Unattended `outdated` / `update` **must** set `GITHUB_TOKEN` or `GH_TOKEN` rather than relying on TTY decrypt; without a controlling TTY the command exits `1` and does not fall back to unauthenticated fetch. Live unauthenticated fetch is still allowed when no token is configured, is limited to **60 requests per hour** per IP, and logs a warning. The program never logs the raw token, wrap password, or ciphertext.
 
-When `outdated` or `update` will call `api.github.com`, they first check GitHub Statuspage (**API Requests**; **Git Operations** immediately before each assets or overlay `git push` and before the overlay and assets sync fetch, even when the run makes no `api.github.com` call) and `GET /rate_limit`. Remaining `0`, HTTP 401, a required component `partial_outage`/`major_outage`, or a `/rate_limit` fetch failure **hard-fails** the command with exit `1`. Rate-limit exhaustion and rejected tokens during package work also exit `1` (not per-package warnings). `gencache` does not use this GitHub health gate.
+When `outdated`, `update` or `rebuild` will call `api.github.com`, they first check GitHub Statuspage (**API Requests**; **Git Operations** immediately before each assets or overlay `git push` and before the overlay and assets sync fetch, even when the run makes no `api.github.com` call) and `GET /rate_limit`. Remaining `0`, HTTP 401, a required component `partial_outage`/`major_outage`, or a `/rate_limit` fetch failure **hard-fails** the command with exit `1`. Rate-limit exhaustion and rejected tokens during package work also exit `1` (not per-package warnings). `gencache` does not use this GitHub health gate.
 
 The persisted token **must** be a fine-grained PAT (`github_pat_`) limited to the assets GitHub repository with **Contents: write** (Metadata: read comes with that grant). GitHub always includes read-only access to public repositories on a fine-grained PAT, so `github-token` still accepts a PAT when you own other public repositories. **Only select repositories** is operator guidance; the setter does not fail the probe because other owned repositories exist. Store it with `github-token` (see below); do not put a live PAT in the TOML.
 
@@ -158,7 +158,7 @@ Default location (XDG cache):
 - `$XDG_CACHE_HOME/mndz/overlay-manager/check-cache/` when `XDG_CACHE_HOME` is set and non-empty
 - otherwise `~/.cache/mndz/overlay-manager/check-cache/`
 
-One JSON file per overlay is named `<friendly>-<hash12>.json` (sanitized overlay directory basename plus a short hash of the absolute overlay path). Entries are invalidated when the package’s local non-live versions, update source, or ebuild/Manifest content change. DepsAndAssets Bun plans also fingerprint overlay `dev-lang/bun-bin` (a missing field is a miss). Every DepsAndAssets plan records the managed Gentoo tree commit it was planned against, so a tree sync to a new commit makes those plans miss once (latest-version entries are unaffected). Use `--refresh` on either command to ignore existing entries for reads and force live network work (fresh entries are still written when caching is enabled). `--refresh` also syncs the managed Gentoo tree.
+One JSON file per overlay is named `<friendly>-<hash12>.json` (sanitized overlay directory basename plus a short hash of the absolute overlay path). Entries are invalidated when the package’s local non-live versions, update source, or ebuild/Manifest content change. A plan also keeps the upstream tag commits it saw; a GitHub plan stored without them is a miss. DepsAndAssets Bun plans also fingerprint overlay `dev-lang/bun-bin` (a missing field is a miss). Every DepsAndAssets plan records the managed Gentoo tree commit it was planned against, so a tree sync to a new commit makes those plans miss once (latest-version entries are unaffected). Use `--refresh` on either command to ignore existing entries for reads and force live network work (fresh entries are still written when caching is enabled). `--refresh` also syncs the managed Gentoo tree. `rebuild` neither reads nor writes these plans.
 
 ### Managed Gentoo tree
 
@@ -171,7 +171,7 @@ It is a shallow clone of the `stable` branch of the Gentoo git mirror (`https://
 
 A sync does not move to the mirror tip. It reads the `TIMESTAMP` of the host-architecture Gentoo binhost index and checks out the newest mirror metadata commit at least one hour older than that, so image builds resolve versions the binhost already carries. The tree therefore lags the tip by up to about a day.
 
-`outdated`, `update`, `gencache`, and `smoke` sync when the tree is missing, when the last successful sync check is older than `gentoo-tree-max-age` (default 6h), or on `--refresh` (`smoke` has no `--refresh`). A check that finds no newer commit still counts as a successful check. `list`, `eclean`, and help never touch the tree. A run that reads the tree holds it until it exits, except `smoke`, which releases it as soon as its tree snapshot exists; a sync waits for those runs (and logs that it is waiting), and other runs wait for a sync to finish. The tree identity is its commit id.
+`outdated`, `update`, `rebuild`, `gencache`, and `smoke` sync when the tree is missing, when the last successful sync check is older than `gentoo-tree-max-age` (default 6h), or on `--refresh` (`smoke` and `rebuild` have no `--refresh`). A check that finds no newer commit still counts as a successful check. `list`, `eclean`, and help never touch the tree. A run that reads the tree holds it until it exits, except `smoke`, which releases it as soon as its tree snapshot exists; a sync waits for those runs (and logs that it is waiting), and other runs wait for a sync to finish. The tree identity is its commit id.
 
 When the binhost index or the mirror cannot be reached, or the binhost index appears stalled (no eligible commit within seven days), the command keeps the existing tree and logs a warning. On a host with no tree yet, a clone failure exits `1`; when only the binhost index is unavailable, the first clone uses the verified mirror tip and warns that image builds may compile from source. `eclean` does not delete the tree.
 
@@ -186,10 +186,10 @@ Global options apply **before** the subcommand (for example `mndz-overlay-manage
 | `--config` / `-c FILE.toml` | Config path (overrides the XDG default) |
 | `--overlay-path DIR` | Use this overlay root instead of `overlay-path` from config |
 | `--distfiles-path DIR` | Use this directory as the manager private Portage DISTDIR (overrides `distfiles-path` / XDG default) |
-| `--make-jobs N` | Build workers for update and smoke. Defaults to host CPUs divided by slots, rounded down to at least one. |
-| `--xz-threads N` | Compression threads for update. Same default calculation as make workers. |
-| `--jobs N` | Concurrent package execution slots for update and smoke, or egencache workers for gencache. Defaults to host CPUs for gencache, up to two CPUs for update, and one slot for smoke. Not accepted by outdated |
-| `--net-jobs N` | Concurrent package checks for outdated and concurrent package planning for update, independent of `--jobs`. Defaults to host CPUs for both. Not accepted by other commands |
+| `--make-jobs N` | Build workers for update, rebuild and smoke. Defaults to host CPUs divided by slots, rounded down to at least one. |
+| `--xz-threads N` | Compression threads for update and rebuild. Same default calculation as make workers. |
+| `--jobs N` | Concurrent package execution slots for update, rebuild and smoke, or egencache workers for gencache. Defaults to host CPUs for gencache, up to two CPUs for update and rebuild, and one slot for smoke. Not accepted by outdated |
+| `--net-jobs N` | Concurrent package checks for outdated and concurrent package planning for update and rebuild, independent of `--jobs`. Defaults to host CPUs for all three. Not accepted by other commands |
 | `-v` / `--verbose` | Increase log verbosity from warn (repeatable: `-v` → info, `-vv` → debug) |
 | `--log-level LEVEL` | Set log level (`error` \| `warn` \| `info` \| `debug`); overrides `-v` when set |
 | `--no-progress` | Disable interactive activity indicators (useful for CI or plain logs) |
@@ -269,6 +269,22 @@ When `stable` catches up with `latest` (the package holds `2.1.356` and `2.1.352
 
 Bun packages whose runtime ceiling comes from overlay `dev-lang/bun-bin` are previewed against the plan untargeted `update` would apply when a newer bun-bin would change that plan. When `dev-lang/bun-bin` is in the check set and its upstream latest is strictly newer than the on-disk bun-bin PV (GitMv-outdated), the consumer’s lines are that hypothetical plan: one gap line per lane, including `[assets reusable]` when that plan’s PV qualifies, then any `PV -> removed` lines. Those lines are not described as blocked on bun-bin, and there is no `category/package:` refuse line. When that hypothetical plan has no version gap and would delete nothing, the consumer prints nothing; bun-bin still prints its own unlabeled `LOCAL -> REMOTE` line when bun-bin itself is GitMv-outdated. When bun-bin is left out of the check and the plan would change, `outdated` prints those same hypothetical lines and exactly one `category/package:` line with the same refuse text `update` uses (`update dev-lang/bun-bin` or untargeted `update`). That report still exits successfully (`0`). `update` of only the consumer still exits `1`. If bun-bin’s upstream latest cannot be fetched, the consumer check fail-closes (error naming bun-bin) instead of omitting the package as current. When bun-bin is in the check set but is not itself GitMv-outdated, the consumer follows the on-disk plan.
 
+**Upstream tags without a release.** For DepsAndAssets packages from GitHub, a tag newer than every local version is offered only when it has a published GitHub release that is neither a draft nor a prerelease. Upstreams push the tag before the release is built, and some move the tag again until then. Such a version is skipped, the next lower one is considered, and a message says so:
+
+```text
+dev-util/opencode: skipped 2.6.8: tag v2.6.8 has no full GitHub release
+```
+
+While the tag's commit is at most 24 hours old, this is an info message, which only `-v` shows. After 24 hours, or when the commit's date is unknown, it is a warning. It also stays an info message when the tag's commit is older than that of your newest version: some repositories have an old tag that only looks newer, such as badger's `v20.07.0` from 2020. If you know of a newer tag that `outdated` does not list, run `outdated -v PACKAGE`.
+
+**Moved upstream tags.** An ebuild that downloads a GitHub tag archive has a line `# Upstream commit: <commit>` above `SRC_URI`. When the tag now points to another commit, or no longer exists, `outdated` logs a warning with the version, the tag and the commits:
+
+```text
+dev-util/opencode: upstream tag v2.6.7 of 2.6.7 moved from commit adc7011… to e78283a…; run `rebuild dev-util/opencode` to accept the new source
+```
+
+The published version then no longer installs from a fresh download, because GitHub serves another archive than the Manifest records. Look at what changed upstream, then run [`rebuild`](#rebuild) for the package. Neither message changes the exit status, and an ebuild without the commit line is not checked. Results from the check cache give the same messages.
+
 **Targets:** zero or more package arguments as `category/package` or an unambiguous package name (same form as `update` / `gencache`). With no arguments, every discovered package is checked. With one or more targets, only the selected packages are checked.
 
 **Flags:** `--refresh` forces live check/plan work (ignores the check cache for reads) and a managed Gentoo tree sync. `--exclude 'PACKAGE ...'` accepts a whitespace-separated list of package tokens in that same form. Quote multiple tokens as one shell argument. An unquoted second word is a positional target. Replace `--exclude a,b` with `--exclude 'a b'` or `--exclude a --exclude b`. Those tokens are subtracted from the positional targets, or from the whole inventory when none are given. A non-empty removal logs one warning. An empty selection is an error.
@@ -299,6 +315,8 @@ A GitMv package with **release channels** (`dev-util/claude-code-bin`) gets one 
 **Targets:** zero or more package arguments as `category/package` or an unambiguous package name. With no arguments, every inventory package is planned; packages that need work are mutated and others soft-skipped. Explicit targets that do not need work are soft-skipped. Account packages (category `acct-user` or `acct-group`) are left out without a warning, also when named as targets.
 
 **Flags:** `--refresh` forces live latest fetch / deps plan (ignores the check cache for reads) and a managed Gentoo tree sync. After a successful apply, the package’s cache entry is rewritten with the post-apply fingerprint when caching is enabled. `--exclude 'PACKAGE ...'` accepts a whitespace-separated list of package tokens (`category/package` or an unambiguous package name), subtracted from the positional targets, or from the whole inventory when none are given. A non-empty removal logs one warning. An empty selection is an error. `update` does not pull an excluded package back into the selection. `--exclude dev-lang/bun-bin` leaves bun-bin an unselected ceiling provider and does not add bun-bin back. A dirty ensure-emerge atom is still checked when the materialize recipe will emerge it.
+
+`update` logs the same messages as [`outdated`](#outdated) for upstream tags without a full release and for moved or missing tags. It writes the `# Upstream commit:` line into every ebuild that downloads a GitHub tag archive, and checks that the archive in the Manifest was made from that commit. A cached archive from another commit is downloaded again; if the tag moves during the run, the version fails before its smoke gate. A newer version of a package with a moved tag is applied as usual. A new revision of the version whose tag moved is refused, because it would publish the new source without your approval: the version fails before any write, and the message names the [`rebuild`](#rebuild) command.
 
 Storytold craft apps (the `storytold` Cargo GitTag packages such as `app-text/pdfcraft`) do not use `GIT_CRATES`. Full-path materialize vendors every git package in the app's `Cargo.lock` into its crates tarball, one directory per locked revision under `cargo_home/git/`, plus a `cargo_home/git/sources.toml` of Cargo source replacements. The written ebuild calls `mndz-cargo_git_sources` from `src_prepare`. Because each revision is vendored separately, a lock that pins one crate name at several revisions works. A vendor failure hard-fails the unit with a message that begins `cargo git vendor failed:` and names the git URL and reference, or the duplicate package, its version and both sources. `harfbuzz-subset-sys` compiles files from the root of its repository, so it keeps its repository path (`cargo_home/git/harfbuzz-<commit8>/rust/harfbuzz-subset-sys`) and the tarball also has that repository's `src/` and `COPYING`. A commit without one of those paths fails with the same `cargo git vendor failed:` prefix, the git source and the missing path. So does any vendored package whose build script has a string literal beginning with `../` that the tarball lacks; that message names the package, its git source and the path. After packing, an offline locked `cargo metadata` checks the vendored set, and a failure there begins `cargo offline resolve of vendored git sources failed:` and carries Cargo's error. Reusing a craft app's crates release that was packed before vendored git sources hard-fails before any mutation; remove that release so the full path can republish it.
 
@@ -493,6 +511,42 @@ git apply --check "$entry/overlay.patch" && git apply "$entry/overlay.patch"
 ```
 
 Held entries are **never removed** by the program, and `eclean` leaves them alone; delete an entry directory yourself when you no longer need it.
+
+### `rebuild`
+
+Publish versions that are already in the overlay again, with newly built dependency assets and the upstream source as it is now. Use it when:
+
+- `outdated` or `update` warns that the [upstream tag of a version moved](#outdated), and you have looked at the change and want the new source;
+- the published assets of a version have to be built again.
+
+```bash
+# Accept the new source of a moved tag
+just run rebuild dev-util/opencode
+
+# Several packages, without the per-package compile cache in the smoke gate
+just run rebuild --no-compile-cache opencode ralph-tui
+```
+
+**Targets:** one or more packages as `category/package` or an unambiguous package name. There is no default selection, no `--exclude`, and no version argument. Every package must use the **DepsAndAssets** technique and have a non-live version in the overlay; otherwise the command names each package that does not, with the reason, and exits `1` without rebuilding any.
+
+**Versions:** `rebuild` compares the recorded commits with the live upstream tags. When tags of the package's versions have moved or are gone, it takes only those versions; otherwise it takes every non-live version. It does not add a newer upstream version (that is `update`) and does not remove another version.
+
+**Running `rebuild` accepts the new source.** There is no prompt. Before the build, a warning shows the recorded commit, the new commit, and a GitHub URL that compares them:
+
+```text
+dev-util/opencode: upstream tag v2.6.7 of 2.6.7 moved from commit adc7011… to e78283a…; compare them at https://github.com/anomalyco/opencode/compare/adc7011…...e78283a…
+```
+
+Each version gets the next ebuild revision, for example `opencode-2.6.7-r1.ebuild` in place of `opencode-2.6.7.ebuild`. The new ebuild records the new commit, and its `ASSETS_REV="-r1"` line selects assets that are published as their own release, `opencode-2.6.7-r1`. The assets are always built, never reused, and existing releases stay as they are. The version's upstream files are downloaded again and their Manifest records replaced; the records of other versions stay in force. Later `update` runs keep the `ASSETS_REV` line for fixes to that version and drop it for the next version.
+
+A version fails, and the package's other versions go on, when:
+
+- its tag moved and has no full GitHub release yet, or its tag no longer exists;
+- no runtime lane takes it, for example because the new source needs a newer Go than Gentoo has; the message names the requirement.
+
+When a release with a new name such as `opencode-2.6.7-r1` already exists, the whole package fails before anything changes, and the message names that release.
+
+Everything else works as for [`update`](#update): requirements, free-space checks, the [smoke gate](#gated-publishing), signing, [pushing](#overlay-push-and-sync-requirements), [held units](#held-units), [stopping](#stopping-update), and the count options.
 
 ### `gencache`
 
@@ -692,7 +746,7 @@ just run --distfiles-path /path/to/private-distfiles eclean
 
 ## Run metrics
 
-`outdated`, `update`, `gencache`, `smoke`, and `eclean` record each run by default, so you can see where a run spent its time and compare runs across builds. `list` and `github-token` never record.
+`outdated`, `update`, `rebuild`, `gencache`, `smoke`, and `eclean` record each run by default, so you can see where a run spent its time and compare runs across builds. `list` and `github-token` never record.
 
 Each run writes one directory:
 
@@ -707,7 +761,7 @@ The run id is the same one used for the temp workspace run root and the material
 |-----------|---------|
 | `completed` | exit status `0` |
 | `early-exit` | non-zero exit before the command's own work began: a refusal such as an unknown target, an overlay out of sync with its upstream, a signing key that cannot be unlocked, or a smoke image that cannot be built |
-| `failed` | non-zero exit after it began: `update` started its package units, `smoke` its first item, `gencache` its first package, `eclean` its removals, or `outdated` its package checks |
+| `failed` | non-zero exit after it began: `update` or `rebuild` started its package units, `smoke` its first item, `gencache` its first package, `eclean` its removals, or `outdated` its package checks |
 | `crashed` | an uncaught exception |
 | `interrupted` | stopped by the operator |
 
@@ -719,11 +773,21 @@ Each error and warning the manager logs is also a `log` event with `level` (`err
 grep -E '"ev":"(log|run_end)"' run.jsonl
 ```
 
+Each [message about an upstream tag](#outdated) from `outdated`, `update` or `rebuild` is one `upstream_tag` event, whatever the verbosity, with `package`, `version`, `tag`, `reason`, `level` (`info` or `warning`) and `from_cache` (true when the check cache supplied it):
+
+| `reason` | Meaning | More fields |
+|----------|---------|-------------|
+| `no-release` | a newer version was skipped because its tag has no full GitHub release | `commit_date` when known |
+| `moved` | the tag of a local version points to another commit | `recorded_commit`, `current_commit` |
+| `missing` | the tag of a local version no longer exists | `recorded_commit` |
+
+The `run_end` counters `upstream_tags.no_release` and `upstream_tags.changed` give the number of skipped versions and of moved or missing tags; both are `0` when nothing was found.
+
 In a `reason` and in a `log` message, known secrets are replaced by `<redacted>`, terminal colour codes are removed, and a text longer than 4,096 characters is cut there and ends with the number of characters left out. Line breaks are kept.
 
 `schema` 3 marks these outcome meanings. In runs with `schema` 2 or lower, `completed` can also mean a non-zero exit, so check `exit_status` there. Those runs have no `reason` and no `log` events.
 
-In update logs from `schema` 2 on, `sample` includes `package_containers_live` and `package_containers_peak`. The peak includes overlaps between samples. A successful start adds one and confirmed removal subtracts one. Shared tools and image builders are excluded.
+In update and rebuild logs from `schema` 2 on, `sample` includes `package_containers_live` and `package_containers_peak`. The peak includes overlaps between samples. A successful start adds one and confirmed removal subtracts one. Shared tools and image builders are excluded.
 
 For `slot.wait` spans with `kind` set to `pack` and `capacity` set to `1`, start attributes include `admission` (`immediate` or `contended`). Subtract the start `t_ns` from the end `t_ns` for elapsed nanoseconds. A contended materialization identifies its `container` at the start. End attributes can include `wait_start_memory_bytes` and `wait_end_memory_bytes` from cgroup v2 `memory.current`, for example `1024` and `2048`. These readings describe only the two boundaries. The container event reports lifetime `memory_peak_bytes` separately. Cancellation ends the wait with `fail` and `cancelled` set to `true`. Missing readings are unavailable, distinct from zero. Older schema 2 records may omit all these additions.
 

@@ -88,6 +88,7 @@ import Update.Types
     UpdateTechnique (..),
     mkPackageKey,
   )
+import Update.UpstreamTag (UpstreamTags (..))
 
 unitTests :: TestTree
 unitTests =
@@ -698,7 +699,8 @@ lanePlan pvs =
       glpRuntimeAtom = "dev-lang/go",
       glpDirectTagFloors = [],
       glpFloorPolicy = Nothing,
-      glpUvTags = []
+      glpUvTags = [],
+      glpUpstreamTags = Just (UpstreamTags [] [] Nothing)
     }
 
 openLiveCache :: FilePath -> FilePath -> Bool -> IO CheckCacheHandle

@@ -55,6 +55,7 @@ import Update.Adequacy
     plannedRuntimeReq,
     requiredAssetBasenames,
   )
+import Update.Assets.Layout (AssetsPlan, localAssets)
 import Update.AtomClosure (committedKeepPVs, keepPVsForProvider)
 import Update.Cargo.Msrv (parseRustMinVerFromEbuild)
 import Update.Channels
@@ -67,7 +68,7 @@ import Update.Channels
   )
 import Update.CheckCache
   ( CheckCacheHandle,
-    cachedCargoPlanUsable,
+    cachedDepsPlanUsable,
     computeChannelsFingerprint,
     computeFingerprint,
     computeFingerprintFromDir,
@@ -419,7 +420,7 @@ checkPackageDeps ::
   IO UpdateReport
 checkPackageDeps mh fetch depsOps cache entry locals src eco checkSet = do
   let key = peKey entry
-      progress = depsPlanProgress mh key eco
+      progress = depsPlanProgress depsOps mh key eco
       localPVs = localNonLivePVs locals
       tech = DepsAndAssets eco
   fp <- withNewTreeLock $ \tree -> computeFingerprint tree src locals
@@ -436,8 +437,9 @@ checkPackageDeps mh fetch depsOps cache entry locals src eco checkSet = do
       (Nothing, _) -> lookupDeps cache key fp Nothing
   case mCached of
     Just plan
-      | cachedCargoPlanUsable eco src plan -> do
+      | cachedDepsPlanUsable eco src plan -> do
           recordHit cache
+          mapM_ (dpoOnUpstreamTags depsOps key True) (glpUpstreamTags plan)
           reportFromDepsPlan mh fetch depsOps cache eco src entry locals localPVs plan checkSet
     _ -> do
       recordFetch cache
@@ -661,7 +663,7 @@ previewHypothetical mh depsOps eco src entry locals localPVs onDiskPlan onDiskNe
   hypoResult <-
     planDepsPackageWithCeilingsFor
       depsOps
-      (depsPlanProgress mh key eco)
+      (depsPlanProgress depsOps mh key eco)
       eco
       src
       localPVs
@@ -812,8 +814,8 @@ mkReport key status =
       reportWarnings = []
     }
 
-depsPlanProgress :: MultiHandle PackageKey -> PackageKey -> EcosystemSpec -> PlanProgress
-depsPlanProgress mh key eco =
+depsPlanProgress :: DepsPlanOps -> MultiHandle PackageKey -> PackageKey -> EcosystemSpec -> PlanProgress
+depsPlanProgress depsOps mh key eco =
   let ceilLabel = case eco of
         Go _ -> "discovering go ceilings"
         NpmEco -> "discovering nodejs ceilings"
@@ -838,10 +840,13 @@ depsPlanProgress mh key eco =
           ppOnListStart = mhStatus mh key "listing versions",
           ppOnListDone = \_n -> mhComplete mh key "listing versions",
           ppOnProbeStart = mhStatus mh key probeLabel,
-          ppOnProbeDone = mhComplete mh key probeLabel
+          ppOnProbeDone = mhComplete mh key probeLabel,
+          ppOnUpstreamTags = dpoOnUpstreamTags depsOps key False,
+          ppOnRequirement = \_ _ -> pure ()
         }
 
--- | Present-PV content-fix list (legacy wrapper). Missing PVs are excluded.
+-- | Present PVs that need a content fix (missing PVs are excluded), and the
+-- assets revisions of the planned versions.
 contentFixPVs ::
   InTree ->
   DepsPlanOps ->
@@ -849,7 +854,7 @@ contentFixPVs ::
   UpdateSource ->
   [Ebuild] ->
   RuntimeLanePlan ->
-  IO [EbuildVersion]
+  IO (Either Text ([EbuildVersion], AssetsPlan))
 contentFixPVs tree _depsOps eco _src locals plan = do
   let pn =
         case locals of
@@ -861,13 +866,16 @@ contentFixPVs tree _depsOps eco _src locals plan = do
           [] -> PackageKey ""
   assessed <- assessOverlayContent tree eco key pn locals plan
   pure $ case assessed of
-    Left _ -> []
+    Left err -> Left err
     Right (ca, _, _) ->
       let missing = missingTargets (localNonLivePVs locals) plan
-       in [ pv
-          | pv <- caNeedsWorkPVs ca,
-            not (any (samePV pv) missing)
-          ]
+       in Right
+            ( [ pv
+              | pv <- caNeedsWorkPVs ca,
+                not (any (samePV pv) missing)
+              ],
+              localAssets (caAssetsRevs ca)
+            )
 
 -- | Shared overlay content assessment: canonical same-PV selection, planned
 -- requirement snapshots, no upstream fetch.
@@ -1091,7 +1099,7 @@ depsNeedsLive mode cache overlayRoot entry locals src eco checkSet = do
       (Just _, Just pfp) -> lookupDeps cache (peKey entry) fp (Just pfp)
       (Nothing, _) -> lookupDeps cache (peKey entry) fp Nothing
   let usablePlan = case mCached of
-        Just plan | cachedCargoPlanUsable eco src plan -> Just plan
+        Just plan | cachedDepsPlanUsable eco src plan -> Just plan
         _ -> Nothing
   planLive <- case (mode, usablePlan) of
     (LiveForOutdated, Just _) -> pure False

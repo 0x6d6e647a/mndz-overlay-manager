@@ -11,7 +11,7 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List ((\\))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isNothing)
+import Data.Maybe (isJust, isNothing)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
@@ -24,7 +24,7 @@ import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse)
-import Test.Support (mkTestApplyEnv, writeMatchingCachesForPackage)
+import Test.Support (fullyReleased, listTagged, mkTestApplyEnv, taggedVersions, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Test.Tasty.QuickCheck (Property, forAll, sublistOf, testProperty)
@@ -82,6 +82,7 @@ import Update.Types
     UpdateTechnique (..),
     mkPackageKey,
   )
+import Update.UpstreamTag (UpstreamTags (..), UpstreamVersion (..))
 
 unitTests :: TestTree
 unitTests =
@@ -333,7 +334,8 @@ planWithCeilings ceilings arches versions locals fetchReq = do
   probed <- newIORef ([] :: [GoModKey])
   let ops =
         base
-          { dpoListVersions = \src -> do
+          { dpoReleases = fullyReleased,
+            dpoListVersions = listTagged $ \src -> do
               assertEq "planner source" caddySource src
               pure (Right versions),
             dpoFetchGoMod = \key -> do
@@ -385,7 +387,7 @@ testFakeHttp = do
   assertEq
     "comparable tags only"
     [parseEbuildVersion "0.8.0", parseEbuildVersion "0.7.4"]
-    listed
+    (map upVersion listed)
   paths <- readIORef seen
   assertTrue
     "canonical repo"
@@ -480,7 +482,8 @@ planEither list fetch = do
   budget <- newWorkBudget 4
   let ops =
         base
-          { dpoListVersions = list,
+          { dpoListVersions = listTagged list,
+            dpoReleases = fullyReleased,
             dpoFetchGoMod = fetch,
             dpoWorkBudget = budget,
             dpoGoCeilingsCache = cache
@@ -604,6 +607,7 @@ publish overlayRoot assetsRoot ent probe releaseOps vendorOps dockerArmed manife
         PlanOps
           { poGentooTree = "/nonexistent/gentoo-tree",
             poListVersions = \_ -> pure (Left "unused"),
+            poReleases = fullyReleased,
             poFetchGoMod = \_ -> pure (Left "unused"),
             poWorkBudget = budget,
             poCeilingsCache = ceilings
@@ -682,6 +686,7 @@ publish overlayRoot assetsRoot ent probe releaseOps vendorOps dockerArmed manife
           }
   steps <- newIORef (0 :: Int)
   goPublishAndOverlay
+    (Just (UpstreamTags [] (taggedVersions (GitHub "lenny-ts" "caddy-analyzer" "v") [targetPV]) Nothing))
     env
     overlayRoot
     ent
@@ -694,7 +699,7 @@ publish overlayRoot assetsRoot ent probe releaseOps vendorOps dockerArmed manife
         { slFrom = parseEbuildVersion "0.7.4",
           slTo = targetPV,
           slLabel = Just "(dev-lang/go ~amd64)",
-          slAssetsReused = False
+          slAssetsReused = Nothing
         }
     ]
     targetPV
@@ -790,7 +795,7 @@ testFullPath =
     case outcome of
       ApplySuccess key lines_ paths -> do
         assertEq "key" caddyKey key
-        assertTrue "not marked reused" (not (any slAssetsReused lines_))
+        assertTrue "not marked reused" (not (any (isJust . slAssetsReused) lines_))
         assertTrue
           "signed paths include the ebuild"
           (any (("caddy-analyzer-0.8.0.ebuild" `T.isSuffixOf`) . T.pack) paths)
@@ -837,7 +842,7 @@ testReuse =
         False
     case outcome of
       ApplySuccess _ lines_ _ ->
-        assertTrue "reuse marks the line" (all slAssetsReused lines_)
+        assertTrue "reuse marks the line" (all (isJust . slAssetsReused) lines_)
       other -> assertFailure ("reuse: " <> show other)
     clones <- readIORef (prClone probe)
     assertEq "no vendor clone" [] clones

@@ -5,11 +5,16 @@ module Update.Apply.OverlayWrite
   ( overlayAfterAssets,
     findTemplate,
     CodexV8Overlay (..),
+    WriteSource (..),
   )
 where
 
 import Control.Applicative ((<|>))
+import Control.Monad (when)
+import Control.Monad.Trans.Class (lift)
+import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE)
 import Data.Containers.ListUtils (nubOrd)
+import Data.List (partition)
 import Data.Maybe (catMaybes, fromMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
@@ -17,7 +22,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Overlay.Discovery (parseEbuildFileName)
-import Overlay.Version (EbuildVersion, comparePV, parseEbuildVersion, renderPV, renderPVNoRev)
+import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion, renderPV, renderPVNoRev, samePV)
 import System.Directory (doesFileExist)
 import System.FilePath (dropExtension, takeDirectory, takeFileName, (</>))
 import System.IO (stdout)
@@ -29,6 +34,8 @@ import Update.Apply.Errors
   )
 import Update.Apply.Publish (UnitCtx (..), UnitTail (..), finishUnit)
 import Update.Assets.Hash (FileDigests (..))
+import Update.Assets.Layout (AssetsPlan (..), assetsRevision)
+import Update.Assets.Verify (assetsDownloadPrefix)
 import Update.AtomClosure
   ( AtomClosureObserve (..),
     awaitAtomProvider,
@@ -37,11 +44,14 @@ import Update.AtomClosure
   )
 import Update.Bun.Cache (isBunCompilePinPackage)
 import Update.Check (PackageEntry (..))
+import Update.DiskSpace (FetchFile (..), manifestFetchFiles, readMd5CacheSrcUri)
 import Update.EbuildEdit
   ( AssetsHost (..),
+    TagArchive (..),
     assetsOwnedTagCollisionFor,
     ebuildFileNameWithRev,
     ebuildHasDevLangGoBdepend,
+    ebuildTagArchive,
     ensureBunBdependFor,
     ensureCargoAssetsSrcUriForHost,
     ensureCodexV8OverlayFor,
@@ -58,7 +68,9 @@ import Update.EbuildEdit
     isStorytoldCraftApp,
     parameterizeAssetsSrcUriFor,
     rewriteBunExactInvocations,
+    setAssetsRev,
     setKeywords,
+    setUpstreamCommit,
   )
 import Update.EbuildSelection
   ( InventoryFile (..),
@@ -67,7 +79,8 @@ import Update.EbuildSelection
 import Update.Gastown.Gates (isGastownKey, prepareGastownEbuild)
 import Update.Gate (GateIdentity (..))
 import Update.Git (GitOps (..), relativeOverlayPath)
-import Update.Manifest.Dist (exactDistSHA512)
+import Update.Manifest.Dist (exactDistSHA512, removeDistRecords)
+import Update.Md5Cache (listPackageMd5CacheRelPaths)
 import Update.OverlayTree
   ( InTree,
     listEbuildNames,
@@ -76,6 +89,7 @@ import Update.OverlayTree
     withOverlayTreeChecked,
     writeEbuild,
   )
+import Update.SourceArchive (SourceArchiveOps (..))
 import Update.Types
   ( ApplyOutcome (..),
     CargoSource (..),
@@ -83,7 +97,9 @@ import Update.Types
     PackageKey (..),
     SuccessLine,
     cargoSource,
+    splitPackageKey,
   )
+import Update.UpstreamTag (UpstreamTags, lookupTagCommit)
 
 -- | Overlay writes for Codex rusty_v8 pin / Chromium GCS distfile names.
 data CodexV8Overlay = CodexV8Overlay
@@ -110,8 +126,7 @@ overlayAfterAssets ::
   -- | Distfile basename + digests pairs (primary first; may include companions).
   [(FilePath, FileDigests)] ->
   Maybe Text ->
-  -- | Raw git tag for a Uv archive URL. 'Nothing' for every other ecosystem.
-  Maybe Text ->
+  WriteSource ->
   -- | Optional ebuild body after full-path materialize (cargo pycargoebuild).
   Maybe Text ->
   -- | @CRAFT_LANGS@ tags; empty without craft app language data.
@@ -123,7 +138,7 @@ overlayAfterAssets ::
   -- | Gate, publish, and verification around the commit.
   UnitTail ->
   IO ApplyOutcome
-overlayAfterAssets env overlayRoot entry eco keywords lines_ targetVer distDigests mReqVer mUvTag mEbuildBody craftLangs mCodexV8 mGastownSrc unitTail = do
+overlayAfterAssets env overlayRoot entry eco keywords lines_ targetVer distDigests mReqVer source mEbuildBody craftLangs mCodexV8 mGastownSrc unitTail = do
   let key = peKey entry
       oldPath = pePath entry
       pkgDir = takeDirectory oldPath
@@ -181,7 +196,7 @@ overlayAfterAssets env overlayRoot entry eco keywords lines_ targetVer distDiges
                     targetVer
                     distDigests
                     mReqVer
-                    mUvTag
+                    source
                     mEbuildBody
                     craftLangs
                     mCodexV8
@@ -207,7 +222,7 @@ publishPrepared ::
   EbuildVersion ->
   [(FilePath, FileDigests)] ->
   Maybe Text ->
-  Maybe Text ->
+  WriteSource ->
   Maybe Text ->
   [Text] ->
   Maybe CodexV8Overlay ->
@@ -232,7 +247,7 @@ publishPrepared
   targetVer
   distDigests
   mReqVer
-  mUvTag
+  source
   mEbuildBody
   craftLangs
   mCodexV8
@@ -241,7 +256,13 @@ publishPrepared
   ebuildRun
   _gitOps
   unitTail = do
-    let content = fromMaybe templateContent mEbuildBody
+    let assetsHost =
+          AssetsHost
+            { ahOwner = aeAssetsOwner env,
+              ahRepo = aeAssetsRepo env
+            }
+        -- The rewrites below know asset names without a revision.
+        content = setAssetsRev assetsHost pn Nothing (fromMaybe templateContent mEbuildBody)
         -- Empty CRATES first so list-era detection does not treat
         -- pycargoebuild's multiline CRATES="\\n" as a crate list.
         prepared = case eco of
@@ -252,11 +273,6 @@ publishPrepared
           Sbcl -> content
           Uv _ -> content
           Pdm _ -> content
-    let assetsHost =
-          AssetsHost
-            { ahOwner = aeAssetsOwner env,
-              ahRepo = aeAssetsRepo env
-            }
     let conflict = case eco of
           Cargo {cargoSource = CargoGitTag}
             -- Craft apps write no GIT_CRATES, so their literal is not checked.
@@ -301,7 +317,8 @@ publishPrepared
         case pinnedOrErr of
           Left err -> pure (ApplyHardFail key err False orphan)
           Right pinned -> do
-            let withKw = setKeywords keywords pinned
+            let withRev = setAssetsRev assetsHost pn (assetsRevision (wsAssets source) targetVer) pinned
+                withKw = setKeywords keywords withRev
             contentFixed <- case (eco, mReqVer) of
               (Go _, Just goVer) -> pure (ensureGoBdepend goVer withKw)
               (Go _, Nothing)
@@ -335,7 +352,7 @@ publishPrepared
               (Sbcl, Nothing) ->
                 pure (Left "could not obtain sbcl.version floor for SBCL atom alignment")
               (Uv _, Just slot) ->
-                case mUvTag of
+                case wsPythonTag source of
                   Nothing ->
                     pure (Left "could not obtain the raw git tag for Uv archive alignment")
                   Just tag ->
@@ -343,7 +360,7 @@ publishPrepared
               (Uv _, Nothing) ->
                 pure (Left "could not obtain dev-lang/python slot for Uv alignment")
               (Pdm _, Just slot) ->
-                case mUvTag of
+                case wsPythonTag source of
                   Nothing ->
                     pure (Left "could not obtain the raw git tag for Pdm archive alignment")
                   Just tag ->
@@ -356,24 +373,88 @@ publishPrepared
                 gated <- applyGastownIfNeeded key mGastownSrc fixed
                 case gated of
                   Left err -> pure $ ApplyHardFail key err False orphan
-                  Right (body, mNotice) ->
-                    publishOverlayBody
-                      env
-                      overlayRoot
-                      key
-                      pn
-                      pkgDir
-                      templatePath
-                      ebuildRel
-                      orphan
-                      lines_
-                      targetVer
-                      distDigests
-                      body
-                      mNotice
-                      ebuildRun
-                      unitTail
-                      Set.empty
+                  Right (gastownBody, mNotice) ->
+                    case recordUpstreamCommit pn targetVer (wsUpstreamTags source) gastownBody of
+                      Left err -> pure $ ApplyHardFail key err False orphan
+                      Right (body, mArchive) ->
+                        publishOverlayBody
+                          env
+                          overlayRoot
+                          key
+                          pn
+                          pkgDir
+                          templatePath
+                          ebuildRel
+                          orphan
+                          lines_
+                          targetVer
+                          distDigests
+                          body
+                          mNotice
+                          ( (if aplRebuild (wsAssets source) then freshManifestRun env overlayRoot key targetVer else id)
+                              (checkedManifestRun (aeSourceArchives env) mArchive ebuildRun)
+                          )
+                          unitTail
+                          Set.empty
+
+-- | What an ebuild write takes from the plan about the upstream source.
+data WriteSource = WriteSource
+  { -- | Raw git tag for a Uv or Pdm archive URL. 'Nothing' for every other
+    -- ecosystem.
+    wsPythonTag :: Maybe Text,
+    -- | Tags planning saw. 'Nothing' for a source without git tags.
+    wsUpstreamTags :: Maybe UpstreamTags,
+    wsAssets :: AssetsPlan
+  }
+
+-- | Name the commit of the tag archive an ebuild downloads. The second part is
+-- that commit and the archive's file name.
+recordUpstreamCommit ::
+  Text -> EbuildVersion -> Maybe UpstreamTags -> Text -> Either Text (Text, Maybe (Text, FilePath))
+recordUpstreamCommit pn ver mTags body =
+  case ebuildTagArchive pn (renderPVNoRev ver) body of
+    Nothing -> Right (setUpstreamCommit Nothing body, Nothing)
+    Just archive ->
+      case mTags >>= (`lookupTagCommit` taTag archive) of
+        Nothing -> Left ("the commit of upstream tag " <> taTag archive <> " is not known")
+        Just commit -> Right (setUpstreamCommit (Just commit) body, Just (commit, taDistfile archive))
+
+-- | Regenerate the Manifest as if this version's upstream files were new:
+-- they are downloaded again, and what upstream serves now is recorded. A file
+-- that another version also uses keeps its record.
+freshManifestRun :: ApplyEnv -> FilePath -> PackageKey -> EbuildVersion -> ManifestRun -> ManifestRun
+freshManifestRun env overlayRoot key targetVer run pkgDir ebuildName = runExceptT $ do
+  (category, pn) <- maybe (throwE "invalid package key") pure (splitPackageKey key)
+  cachePaths <- lift (listPackageMd5CacheRelPaths overlayRoot category pn)
+  byVersion <- mapM upstreamFiles cachePaths
+  let (own, others) = partition (samePV targetVer . fst) byVersion
+      names = nubOrd (concatMap snd own)
+      shared = concatMap snd others
+  when (null own) $
+    throwE ("no md5-cache entry lists the upstream files of " <> pn <> "-" <> renderPVNoRev targetVer <> "; run gencache")
+  mapM_ (ExceptT . saDiscard (aeSourceArchives env) . T.unpack) names
+  lift $ do
+    records <- TIO.readFile (pkgDir </> "Manifest")
+    TIO.writeFile (pkgDir </> "Manifest") (removeDistRecords (filter (`notElem` shared) names) records)
+  ExceptT (run pkgDir ebuildName)
+  where
+    assetsPrefix = assetsDownloadPrefix (aeAssetsOwner env) (aeAssetsRepo env)
+    upstreamFiles rel = do
+      srcUri <- lift (readMd5CacheSrcUri (overlayRoot </> rel)) >>= maybe (throwE ("could not read " <> T.pack rel)) pure
+      (_, version) <- maybe (throwE ("no version in " <> T.pack rel)) pure (parseEbuildFileName (takeFileName rel <> ".ebuild"))
+      let ver = parseEbuildVersion (T.pack version)
+          pv = renderPVNoRev ver
+      pure (ver, map ffOld (manifestFetchFiles assetsPrefix pv pv srcUri))
+
+-- | Regenerate the Manifest with a source archive of the planned commit only:
+-- an older cached one is dropped first, and what was recorded is checked.
+checkedManifestRun :: SourceArchiveOps -> Maybe (Text, FilePath) -> ManifestRun -> ManifestRun
+checkedManifestRun _ Nothing run pkgDir ebuildName = run pkgDir ebuildName
+checkedManifestRun archives (Just (commit, name)) run pkgDir ebuildName =
+  runExceptT $ do
+    ExceptT (saDiscardStale archives commit name)
+    ExceptT (run pkgDir ebuildName)
+    ExceptT (saVerify archives commit name)
 
 -- | Rewrite Gas Town's Dolt atom and Beads window before any overlay write.
 applyGastownIfNeeded ::

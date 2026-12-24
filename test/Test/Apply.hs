@@ -102,6 +102,7 @@ import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse)
 import Test.Support
   ( dualArchGoCeilings,
+    fullyReleased,
     mkTestApplyEnv,
     unusedReleaseOps,
     unusedVendorOps,
@@ -469,7 +470,7 @@ testFoldExitHardFail = do
                      { slFrom = parseEbuildVersion "1.0",
                        slTo = parseEbuildVersion "1.1",
                        slLabel = Nothing,
-                       slAssetsReused = False
+                       slAssetsReused = Nothing
                      }
                  ]
                  ["g/h/g-h-1.1.ebuild"]
@@ -523,12 +524,14 @@ testContentFixManifest =
               glpRuntimeAtom = "dev-lang/go",
               glpDirectTagFloors = [],
               glpFloorPolicy = Nothing,
-              glpUvTags = []
+              glpUvTags = [],
+              glpUpstreamTags = Nothing
             }
         planOps =
           PlanOps
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
+              poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (Right "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused budget",
               poCeilingsCache = error "unused ceilings"
@@ -593,10 +596,10 @@ testMarkSuccessLinesReused = do
           { slFrom = parseEbuildVersion "0.80.0",
             slTo = parseEbuildVersion "0.84.0",
             slLabel = Just "(dev-lang/go ~amd64)",
-            slAssetsReused = False
+            slAssetsReused = Nothing
           }
-      marked = markSuccessLinesReused [sl]
-  assertEq "flag set" True (all slAssetsReused marked)
+      marked = markSuccessLinesReused "crush-0.84.0" [sl]
+  assertEq "release named" [Just "crush-0.84.0"] (map slAssetsReused marked)
   case marked of
     (m : _) -> assertEq "from preserved" (slFrom sl) (slFrom m)
     [] -> do
@@ -669,6 +672,7 @@ testReuseVsFullPublish =
           PlanOps
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
+              poReleases = fullyReleased,
               poFetchGoMod = \_ ->
                 pure (Right "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused budget",
@@ -704,7 +708,7 @@ testReuseVsFullPublish =
               { slFrom = parseEbuildVersion "0.80.0",
                 slTo = pv,
                 slLabel = Just "(dev-lang/go ~amd64)",
-                slAssetsReused = False
+                slAssetsReused = Nothing
               }
           ]
         releaseFound =
@@ -743,6 +747,7 @@ testReuseVsFullPublish =
     envReuse <- mkEnv releaseFound ebuildRunnerOk assetsLock overlayLock
     outcomeReuse <-
       goPublishAndOverlay
+        Nothing
         envReuse
         overlayRoot
         entry
@@ -757,7 +762,7 @@ testReuseVsFullPublish =
         1
     case outcomeReuse of
       ApplySuccess _ sls _ -> do
-        assertTrue "reuse marks lines" (all slAssetsReused sls)
+        assertTrue "reuse marks lines" (all (isJust . slAssetsReused) sls)
         n <- readIORef vendorCallRef
         assertEq "reuse skips vendor" 0 n
       other -> do
@@ -768,6 +773,7 @@ testReuseVsFullPublish =
     envBad <- mkEnv releaseFound ebuildRunnerWrong assetsLock overlayLock
     outcomeBad <-
       goPublishAndOverlay
+        Nothing
         envBad
         overlayRoot
         entry
@@ -808,6 +814,7 @@ testReuseVsFullPublish =
     let envFull = envFull0 {aeVendorOps = vendorOpsFull}
     _ <-
       goPublishAndOverlay
+        Nothing
         envFull
         overlayRoot
         entry
@@ -873,6 +880,7 @@ testGitMvCommitsOnSuccess =
           PlanOps
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
+              poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (Left "unused"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
@@ -1018,6 +1026,7 @@ runGrokBotGitMv label body x64Body armBody =
           PlanOps
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
+              poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (Left "unused"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
@@ -1172,6 +1181,7 @@ runWardenGitMv label body =
           PlanOps
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
+              poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (Left "unused"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
@@ -1289,6 +1299,7 @@ runKiroGitMv label body =
           PlanOps
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
+              poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (Left "unused"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
@@ -1408,6 +1419,7 @@ runKiroIdeGitMv label body =
           PlanOps
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
+              poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (Left "unused"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
@@ -1519,7 +1531,8 @@ testGoMultiPvSequentialCommits =
               glpRuntimeAtom = "dev-lang/go",
               glpDirectTagFloors = [],
               glpFloorPolicy = Nothing,
-              glpUvTags = []
+              glpUvTags = [],
+              glpUpstreamTags = Nothing
             }
         assetBytes = encodeUtf8 "vendor-bytes-multi-pv"
         digests0 = hashBytes assetBytes
@@ -1567,6 +1580,7 @@ testGoMultiPvSequentialCommits =
           PlanOps
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
+              poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (Right "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
@@ -1687,7 +1701,8 @@ testGoMultiPvStopOnHardFail =
               glpRuntimeAtom = "dev-lang/go",
               glpDirectTagFloors = [],
               glpFloorPolicy = Nothing,
-              glpUvTags = []
+              glpUvTags = [],
+              glpUpstreamTags = Nothing
             }
         assetBytes = encodeUtf8 "vendor-bytes-fail-test"
         digests0 = hashBytes assetBytes
@@ -1726,6 +1741,7 @@ testGoMultiPvStopOnHardFail =
           PlanOps
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
+              poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (Right "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
@@ -1898,7 +1914,7 @@ testFullPathApplyProgressSequence =
               { slFrom = parseEbuildVersion "0.80.0",
                 slTo = pv,
                 slLabel = Just "(dev-lang/go ~amd64)",
-                slAssetsReused = False
+                slAssetsReused = Nothing
               }
           ]
     events <- newIORef ([] :: [T.Text])
@@ -1946,6 +1962,7 @@ testFullPathApplyProgressSequence =
           PlanOps
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
+              poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (Right "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
@@ -1986,6 +2003,7 @@ testFullPathApplyProgressSequence =
     let env = env0 {aeMulti = mh}
     outcome <-
       goPublishAndOverlay
+        Nothing
         env
         overlayRoot
         entry
@@ -2080,7 +2098,7 @@ testReusePathApplyProgressSequence =
               { slFrom = parseEbuildVersion "0.80.0",
                 slTo = pv,
                 slLabel = Just "(dev-lang/go ~amd64)",
-                slAssetsReused = False
+                slAssetsReused = Nothing
               }
           ]
     events <- newIORef ([] :: [T.Text])
@@ -2128,6 +2146,7 @@ testReusePathApplyProgressSequence =
           PlanOps
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
+              poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (Right "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
@@ -2197,6 +2216,7 @@ testReusePathApplyProgressSequence =
             }
     outcome <-
       goPublishAndOverlay
+        Nothing
         env
         overlayRoot
         entry
@@ -2213,7 +2233,7 @@ testReusePathApplyProgressSequence =
       ApplySuccess _ sls _ -> do
         dockerCalls <- readIORef dockerReqs
         assertEq "reuse starts no docker session" 0 (length dockerCalls)
-        assertTrue "reuse marks lines" (all slAssetsReused sls)
+        assertTrue "reuse marks lines" (all (isJust . slAssetsReused) sls)
       other -> do
         hPutStrLn stderr ("expected reuse success, got: " <> show other)
         exitFailure
@@ -2318,6 +2338,7 @@ testOverlayCommitLock = do
         PlanOps
           { poGentooTree = "/nonexistent/gentoo-tree",
             poListVersions = \_ -> pure (Left "unused"),
+            poReleases = fullyReleased,
             poFetchGoMod = \_ -> pure (Left "unused"),
             poWorkBudget = budget,
             poCeilingsCache = ceilingsCache
@@ -2487,6 +2508,7 @@ testApplyOverlayJobs1SoftHardMix =
           PlanOps
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
+              poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (Left "unused"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
@@ -2583,6 +2605,7 @@ testApplyOverlayJobsConcurrent =
           PlanOps
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
+              poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (Left "unused"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
@@ -2627,6 +2650,7 @@ testGitMvResidualSoftHardDirty =
           PlanOps
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
+              poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (Left "unused"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
@@ -2830,6 +2854,7 @@ planOpsUnused =
   PlanOps
     { poGentooTree = "/nonexistent/gentoo-tree",
       poListVersions = \_ -> pure (Left "unused"),
+      poReleases = fullyReleased,
       poFetchGoMod = \_ -> pure (Left "unused"),
       poWorkBudget = error "unused",
       poCeilingsCache = error "unused"

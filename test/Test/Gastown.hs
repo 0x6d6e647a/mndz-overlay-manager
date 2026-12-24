@@ -16,11 +16,12 @@ import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
 import Test.Assert (assertEq, assertTrue)
-import Test.Support (mkTestApplyEnv, unusedReleaseOps, unusedVendorOps)
+import Test.Support (fullyReleased, mkTestApplyEnv, unusedReleaseOps, unusedVendorOps)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
-import Update.Apply.TestSupport (overlayAfterAssets, reusedTail)
+import Update.Apply.TestSupport (WriteSource (..), overlayAfterAssets, reusedTail)
 import Update.Assets.Hash (hashBytes)
+import Update.Assets.Layout (localAssets)
 import Update.Check (PackageEntry (..))
 import Update.Gastown.Gates (prepareGastownEbuild)
 import Update.Git (GitOps (..))
@@ -161,6 +162,7 @@ testNoWrite = withSystemTempDirectory "gastown-nowrite" $ \root -> do
         PlanOps
           { poGentooTree = "/nonexistent/gentoo-tree",
             poListVersions = \_ -> pure (Left "unused"),
+            poReleases = fullyReleased,
             poFetchGoMod = \_ -> pure (Left "unused"),
             poWorkBudget = budget,
             poCeilingsCache = ceilings
@@ -193,7 +195,7 @@ testNoWrite = withSystemTempDirectory "gastown-nowrite" $ \root -> do
       (parseEbuildVersion "1.2.1")
       [("gastown-1.2.1-vendor.tar.xz", hashBytes (encodeUtf8 "unused"))]
       (Just "1.25.8")
-      Nothing
+      (WriteSource Nothing Nothing (localAssets []))
       Nothing
       []
       Nothing

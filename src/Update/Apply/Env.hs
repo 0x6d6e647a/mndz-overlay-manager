@@ -56,6 +56,7 @@ import Update.Process
 import Update.Process.Docker (MaterializeDockerCfg, ToolsSession, toolsSessionRunner)
 import Update.Sbcl.Deps (SbclDepsOps)
 import Update.Shutdown (Shutdown)
+import Update.SourceArchive (SourceArchiveOps)
 import Update.TempWorkspace (RunRoot)
 import Update.Types (ApplyOutcome, Fetcher, PackageKey)
 import Update.Uv.Deps (UvDepsOps)
@@ -105,6 +106,8 @@ data ApplyEnv = ApplyEnv
     -- and ends the reservation however the copy ends.
     -- The status callback reports a wait for disk space on the unit's row.
     aeSeedDistfiles :: PackageKey -> (Text -> IO ()) -> [FilePath] -> IO (Either Text ()),
+    -- | Commit checks on the upstream source archive in the manager @DISTDIR@.
+    aeSourceArchives :: SourceArchiveOps,
     aeEgencacheRunner :: EgencacheRunner,
     aeVendorOps :: VendorOps,
     aeNpmCacheOps :: NpmCacheOps,

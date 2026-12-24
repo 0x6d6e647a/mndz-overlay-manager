@@ -108,6 +108,7 @@ invocationFor cmd =
   case cmd of
     Outdated refresh targets excludes -> inv (Just refresh) targets excludes
     Update refresh targets excludes _ -> inv (Just refresh) targets excludes
+    Rebuild targets _ -> inv Nothing targets []
     Gencache targets _ excludes -> inv Nothing targets excludes
     Smoke targets excludes _ _ _ _ -> inv Nothing targets excludes
     Eclean -> inv Nothing [] []

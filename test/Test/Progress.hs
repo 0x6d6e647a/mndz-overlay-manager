@@ -96,7 +96,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Process (createPipe)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
-import Test.Support (mkTestApplyEnv, unusedVendorOps)
+import Test.Support (fullyReleased, mkTestApplyEnv, unusedVendorOps)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
@@ -759,6 +759,7 @@ testApplyProgressSoftSkipHandle = do
           PlanOps
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
+              poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (Left "unused"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"

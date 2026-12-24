@@ -4,6 +4,11 @@
 module Test.Support
   ( dualArchGoCeilings,
     mkTestApplyEnv,
+    taggedVersions,
+    fakeCommit,
+    fakeTagArchive,
+    listTagged,
+    fullyReleased,
     testOverlayTarget,
     writeMatchingCacheFile,
     writeMatchingCachesForPackage,
@@ -39,6 +44,7 @@ import CLI.Progress
     withMultiProgressIO,
     withStepProgressIO,
   )
+import Codec.Compression.GZip qualified as GZip
 import Colog (LogAction (..), Message, Msg (..))
 import Colog qualified as C
 import Config.Loader (ConfigError (..), loadConfig)
@@ -51,6 +57,8 @@ import Control.Monad (forever, unless, void)
 import Data.Aeson (eitherDecodeStrict')
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BSC
+import Data.ByteString.Lazy qualified as BL
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (nub, sort, sortBy)
 import Data.Map.Strict qualified as Map
@@ -84,6 +92,7 @@ import System.FilePath (takeDirectory, (</>))
 import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
+import Text.Printf (printf)
 import Update.Apply
   ( ApplyEnv (..),
     ManifestRun,
@@ -261,6 +270,7 @@ import Update.Runtime.Ceilings
   )
 import Update.Sbcl.Deps (productionSbclDepsOps)
 import Update.Shutdown (newShutdown)
+import Update.SourceArchive (SourceArchiveOps (..))
 import Update.SshAgent
   ( SshAgentOps (..),
     SshSession (..),
@@ -282,6 +292,11 @@ import Update.Types
     mkPackageKey,
     packageKeyText,
   )
+import Update.UpstreamTag
+  ( ReleaseLookup (..),
+    UpstreamVersion (..),
+    untaggedVersion,
+  )
 import Update.Uv.Deps (productionUvDepsOps)
 
 -- | Dual-arch Go ceilings helper for tests.
@@ -295,7 +310,58 @@ dualArchGoCeilings plainTok tildeTok =
           rcByArch = Map.fromList [("amd64", ac), ("arm64", ac)]
         }
 
--- | Minimal ApplyEnv for content-fix / unit-apply tests.
+-- | Versions as their source lists them. A GitHub source gives each one the
+-- tag its policy prefix predicts and its own made-up commit.
+taggedVersions :: UpdateSource -> [EbuildVersion] -> [UpstreamVersion]
+taggedVersions src = map one
+  where
+    one ver = case src of
+      GitHub _ _ prefix ->
+        UpstreamVersion
+          { upVersion = ver,
+            upTag = Just (prefix <> renderPVNoRev ver),
+            upCommit = Just (fakeCommit ver)
+          }
+      _ -> untaggedVersion ver
+
+-- | A 40-hex commit that differs between versions.
+fakeCommit :: EbuildVersion -> T.Text
+fakeCommit = T.justifyLeft 40 'c' . T.map (\c -> if c == '.' then 'a' else c) . renderPVNoRev
+
+-- | The start of a GitHub tag archive: a gzipped tar whose pax global header
+-- has the given comment, or a plain first entry.
+fakeTagArchive :: Maybe T.Text -> BS.ByteString
+fakeTagArchive mCommit = BL.toStrict (GZip.compress (BL.fromStrict tar))
+  where
+    tar = case mCommit of
+      Nothing -> entry '5' "foo-1.0/" "" <> BS.replicate 1024 0
+      Just commit ->
+        entry 'g' "pax_global_header" ("52 comment=" <> encodeUtf8 commit <> "\n")
+          <> entry '5' "foo-1.0/" ""
+          <> BS.replicate 1024 0
+    entry kind name body = header kind name (BS.length body) <> padded 512 body
+    header kind name size =
+      padded 512 $
+        padded 124 name
+          <> BSC.pack (printf "%011o" size)
+          <> BS.replicate 21 0
+          <> BSC.singleton kind
+    padded n bytes = bytes <> BS.replicate ((n - BS.length bytes) `mod` n) 0
+
+-- | A version-list fake as a tagged listing.
+listTagged ::
+  (UpdateSource -> IO (Either T.Text [EbuildVersion])) ->
+  UpdateSource ->
+  IO (Either T.Text [UpstreamVersion])
+listTagged list src = fmap (taggedVersions src) <$> list src
+
+-- | Every tag has a full release.
+fullyReleased :: ReleaseLookup
+fullyReleased =
+  ReleaseLookup
+    { rlFullRelease = \_ _ _ -> pure (Right True),
+      rlCommitDate = \_ _ _ -> pure Nothing
+    }
 
 -- | Minimal ApplyEnv for content-fix / unit-apply tests.
 mkTestApplyEnv ::
@@ -316,6 +382,8 @@ mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLo
         depsBase
           { dpoGentooTree = poGentooTree planOps,
             dpoListVersions = poListVersions planOps,
+            dpoReleases = poReleases planOps,
+            dpoOnUpstreamTags = \_ _ _ -> pure (),
             dpoFetchGoMod = poFetchGoMod planOps,
             dpoWorkBudget = poWorkBudget planOps,
             dpoGoCeilingsCache = poCeilingsCache planOps
@@ -343,6 +411,7 @@ mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLo
         aeUvDepsOps = productionUvDepsOps compressSlot,
         aePdmDepsOps = productionPdmDepsOps compressSlot,
         aeSeedDistfiles = \_ _ _ -> pure (Right ()),
+        aeSourceArchives = SourceArchiveOps (\_ _ -> pure (Right ())) (\_ -> pure (Right ())) (\_ _ -> pure (Right ())),
         aeReleaseOps = releaseOps,
         aeAssetsRoot = assetsRoot,
         aeGitHubToken = Just "tok",

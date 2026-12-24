@@ -185,7 +185,7 @@ preflightUpdateToolsWithImage findTool inspectImage image ap = do
     ms@(_ : _) ->
       pure $
         Left $
-          "update requires the following tools on PATH: "
+          "the following tools are required on PATH: "
             <> T.intercalate ", " (map T.pack ms)
     []
       | apNeedDocker ap -> inspectImage image

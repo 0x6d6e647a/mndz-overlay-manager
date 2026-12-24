@@ -5,6 +5,7 @@ module Update.Spine
   ( UpdateSpineDeps (..),
     UpdateSpineResult (..),
     runUpdatePhases,
+    runRebuildPhases,
     termAsInterrupt,
     StopHooks (..),
     abandonProcess,
@@ -63,6 +64,7 @@ import Update.Apply.Plan
     unitPlansFromClassifyResults,
   )
 import Update.Apply.Publish (mkHold)
+import Update.Apply.Rebuild (RebuildSelection, planRebuild, rebuildEntries, rebuildFindingMessage)
 import Update.Assets.Release (ReleaseOps (..))
 import Update.Bun.Cache (mkBunCacheOps)
 import Update.Cargo.Crates (craftI18nPinFile, mkCargoOps)
@@ -143,6 +145,7 @@ import Update.Process (CommandRunner, ProcessResult (..))
 import Update.Process.Docker (MaterializeDockerCfg (..), resolveMaterializeDockerCfg)
 import Update.Sbcl.Deps (mkSbclDepsOps)
 import Update.Shutdown (Shutdown, StopSignal (..), beginStep, endStep, hungUp, lineReporter, markAbandoned, notifyPress, recordPress, registerPress, setHurry, setWaitReporter, shutdownOutcome, shutdownOutcomeText, startWatchdog, stopNotice, updateTeardown, withShutdownStep)
+import Update.SourceArchive (managerSourceArchives)
 import Update.SshAgent
   ( SshAgentOps,
     SshSession,
@@ -151,6 +154,8 @@ import Update.SshAgent
     prepareSshIdentity,
     teardownSshSession,
   )
+import Update.TagGuard (tagFindingMessage)
+import Update.TagReport (newTagNotes, observeTags, reportTagFindings)
 import Update.TempWorkspace (RunRoot (..), openRunRootWith, runRootPath)
 import Update.Types
   ( ApplyOutcome (..),
@@ -164,6 +169,7 @@ import Update.Types
     splitPackageKey,
     techniqueNeedsAssets,
   )
+import Update.UpstreamTag (TagFinding)
 import Update.Uv.Deps (mkUvDepsOps)
 
 -- | Injectable dependencies for the update spine (tests override probes/ops).
@@ -333,10 +339,43 @@ runUpdatePhases ::
   [Ebuild] ->
   [PackageEntry] ->
   IO (Either Text UpdateSpineResult)
-runUpdatePhases deps entries allEbuilds selection = do
-  -- Account packages leave before planning: a soft skip would log a warning.
-  let selected = filter (not . isAccountPackage . peKey) selection
-      jobs = usdJobs deps
+runUpdatePhases deps entries allEbuilds selection =
+  runPhases deps entries allEbuilds selected tagFindingMessage $ \depsOps ->
+    planPackages
+      (usdProgress deps)
+      (usdFetcher deps)
+      depsOps
+      (usdCheckCache deps)
+      (usdNetJobs deps)
+      withNewTreeLock
+      selected
+      (groupByPackage allEbuilds)
+  where
+    -- Account packages leave before planning: a soft skip would log a warning.
+    selected = filter (not . isAccountPackage . peKey) selection
+
+-- | The same phases for @rebuild@, which only plans differently.
+runRebuildPhases ::
+  UpdateSpineDeps ->
+  [PackageEntry] ->
+  [Ebuild] ->
+  RebuildSelection ->
+  IO (Either Text UpdateSpineResult)
+runRebuildPhases deps entries allEbuilds selection =
+  runPhases deps entries allEbuilds (rebuildEntries selection) rebuildFindingMessage $ \depsOps ->
+    planRebuild (usdProgress deps) depsOps (usdNetJobs deps) withNewTreeLock selection
+
+runPhases ::
+  UpdateSpineDeps ->
+  [PackageEntry] ->
+  [Ebuild] ->
+  [PackageEntry] ->
+  -- | How this command words what it finds about upstream tags.
+  (PackageKey -> TagFinding -> Text) ->
+  (DepsPlanOps -> IO [PackagePlanResult]) ->
+  IO (Either Text UpdateSpineResult)
+runPhases deps entries allEbuilds selected findingMessage plan = do
+  let jobs = usdJobs deps
       pcfg = usdProgress deps
       cache = usdCheckCache deps
       overlayRoot = usdOverlayRoot deps
@@ -344,20 +383,14 @@ runUpdatePhases deps entries allEbuilds selection = do
       byPkg = groupByPackage allEbuilds
   -- PLAN
   mEnterPhase (pcMetrics pcfg) "plan"
-  planResults <-
-    planPackages
-      pcfg
-      (usdFetcher deps)
-      (usdDepsPlanOps deps)
-      cache
-      (usdNetJobs deps)
-      withNewTreeLock
-      selected
-      byPkg
+  tagNotes <- newTagNotes
+  planResults <- plan (observeTags tagNotes (usdDepsPlanOps deps))
   setCount
     (pcMetrics pcfg)
     "packages.needs_work"
     (length [() | PlanNeedsWork {} <- planResults])
+  -- Before any write: the findings compare the ebuilds as they are now.
+  reportTagFindings pcfg findingMessage tagNotes byPkg
   mPlanAbort <- peekGitHubLatch (usdGitHubLatch deps)
   result <- case mPlanAbort of
     Just err -> pure (Left (gitHubAbortLog err))
@@ -844,6 +877,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                                   aeGitOps = usdGitOps deps,
                                   aeEbuildRunner = usdEbuildRunner deps,
                                   aeSeedDistfiles = \_ _ -> seedManagerDistfiles distDir,
+                                  aeSourceArchives = managerSourceArchives distDir,
                                   aeEgencacheRunner = usdEgencacheRunner deps,
                                   aeVendorOps = mkVendorOps (usdXzThreads deps) compressSlot closedRun,
                                   aeNpmCacheOps = mkNpmCacheOps (usdXzThreads deps) compressSlot closedRun,

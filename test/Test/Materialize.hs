@@ -9,8 +9,9 @@ import CLI.Progress (MultiHandle (..), noopMultiHandle)
 import Control.Concurrent.MVar (modifyMVar_, newMVar)
 import Control.Monad (forM_, void, when)
 import Data.ByteString qualified as BS
+import Data.Containers.ListUtils (nubOrd)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (isPrefixOf)
+import Data.List (isPrefixOf, isSuffixOf)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust)
 import Data.Set qualified as Set
@@ -31,6 +32,8 @@ import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.Git (withSigningRepo)
 import Test.Support
   ( dualArchGoCeilings,
+    fullyReleased,
+    listTagged,
     mkTestApplyEnv,
     unusedReleaseOps,
     unusedVendorOps,
@@ -50,6 +53,7 @@ import Update.Apply.Errors
   )
 import Update.Apply.TestSupport
   ( ObservableSet (..),
+    WriteSource (..),
     fullPathMaterializeSteps,
     orderNeedPlannedUnits,
     overlayAfterAssets,
@@ -61,6 +65,7 @@ import Update.Assets.Layout
   ( SidecarPaths (..),
     cratesTarballName,
     depsTarballName,
+    localAssets,
     rustyV8SidecarPaths,
     rustyV8SnapshotBasename,
   )
@@ -76,7 +81,7 @@ import Update.Bun.Cache (BunCacheOps (..))
 import Update.Cargo.Crates (CargoOps (..))
 import Update.Cargo.Msrv (CargoTomlFetch (..))
 import Update.Check (PackageEntry (..))
-import Update.Deps.Plan (BunProbe (..), DepsPlanOps (..), minimumBunProbe)
+import Update.Deps.Plan (BunProbe (..), DepsPlanOps (..), UvFetch (..), minimumBunProbe)
 import Update.Gate (GateFailure (..), GateHandle (..), GateIdentity (..), GateRequest (..), GateResult (..), passThroughGate)
 import Update.Git (GitOps (..), OverlayCandidate (..))
 import Update.Go.Lanes (PlannedEbuild (..))
@@ -120,6 +125,10 @@ integrationTests =
       testCase "opencode deps-only full path" testOpencodeDepsOnlyFullPath,
       testCase "opencode deps-only reuse path" testOpencodeDepsOnlyReusePath,
       testCase "opencode extra models.json does not block reuse" testOpencodeExtraModelsReuse,
+      testCase "a packaging fix keeps the assets revision" testAssetsRevKept,
+      testCase "a new version drops the assets revision" testAssetsRevDropped,
+      testCase "an ebuild with an assets revision needs no work" testAssetsRevAdequate,
+      testCase "an assets revision that is no revision suffix fails" testAssetsRevMalformed,
       testCase "opencode bun-exact rewrite on apply" testOpencodeBunExactRewriteApply,
       testCase "opencode missing compile cwd hard-fails" testOpencodeMissingCompileCwdHardFails,
       testCase "opencode missing build.ts hard-fails" testOpencodeMissingBuildTsHardFails,
@@ -193,7 +202,6 @@ mkDepsPlanOps ::
   Maybe FilePath ->
   IO DepsPlanOps
 mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
-  mgr <- newManager tlsManagerSettings
   budget <- newWorkBudget 4
   goCache <- newMVar (Just goCeilings)
   nodeCache <- newMVar (Just nodeCeilings)
@@ -203,7 +211,9 @@ mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
   pure
     DepsPlanOps
       { dpoGentooTree = "/nonexistent/gentoo-tree",
-        dpoListVersions = listVers,
+        dpoListVersions = listTagged listVers,
+        dpoReleases = fullyReleased,
+        dpoOnUpstreamTags = \_ _ _ -> pure (),
         dpoFetchGoMod = fetchGo,
         dpoFetchNpmEngines = fetchNpm,
         dpoFetchBunEngines = fetchBun,
@@ -217,8 +227,7 @@ mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
         dpoRustCeilingsCache = rustCache,
         dpoSbclCeilingsCache = sbclCache,
         dpoOverlayRoot = mOverlay,
-        dpoManager = mgr,
-        dpoGitHubToken = Nothing,
+        dpoFetchUvFile = \_ _ _ _ -> pure UvMissing,
         dpoProbeUvSync = \_ _ _ _ _ -> pure (Left "uv sync probe unused")
       }
 
@@ -446,6 +455,7 @@ mkMatEnv gitOps assetsRoot _overlayRoot ebuildRun releaseOps depsOps npmOps bunO
         PlanOps
           { poGentooTree = dpoGentooTree depsOps,
             poListVersions = dpoListVersions depsOps,
+            poReleases = dpoReleases depsOps,
             poFetchGoMod = dpoFetchGoMod depsOps,
             poWorkBudget = budget,
             poCeilingsCache = ceilingsCache
@@ -588,7 +598,7 @@ testMissingTemplateHardFail =
         targetVer
         [("crush-0.88.0-vendor.tar.xz", digests)]
         (Just "1.26.5")
-        Nothing
+        (WriteSource Nothing Nothing (localAssets []))
         Nothing
         []
         Nothing
@@ -811,7 +821,7 @@ testNpmReusePathSuccess =
     outcomes <- applyPackagePhase1 env overlayRoot entry
     case outcomes of
       [ApplySuccess _ sls _] -> do
-        assertTrue "reuse marks lines" (all slAssetsReused sls)
+        assertTrue "reuse marks lines" (all (isJust . slAssetsReused) sls)
         n <- readIORef packCalls
         assertEq "npm pack skipped on reuse" 0 n
       other -> do
@@ -1109,7 +1119,7 @@ testBunReusePathSuccess =
     outcomes <- applyPackagePhase1 env overlayRoot entry
     case outcomes of
       [ApplySuccess _ sls _] -> do
-        assertTrue "reuse marks lines" (all slAssetsReused sls)
+        assertTrue "reuse marks lines" (all (isJust . slAssetsReused) sls)
         n <- readIORef cloneCalls
         assertEq "bun clone skipped on reuse" 0 n
       other -> do
@@ -1315,12 +1325,98 @@ testOpencodeDepsOnlyReusePath =
     outcomes <- applyPackagePhase1 env overlayRoot (opencodeEntry pkgDir pn)
     case outcomes of
       [ApplySuccess _ sls _] -> do
-        assertTrue "reuse marks lines" (all slAssetsReused sls)
+        assertTrue "reuse marks lines" (all (isJust . slAssetsReused) sls)
         n <- readIORef installCalls
         assertEq "bun install skipped on deps-only reuse" 0 n
       other -> do
         hPutStrLn stderr ("opencode reuse: expected success, got " <> show other)
         exitFailure
+
+-- | Update an opencode ebuild that has an @ASSETS_REV@. Existing releases are
+-- given by tag. Returns the outcomes, the tags that were looked up, and the
+-- package directory afterwards.
+updateRevisedOpencode ::
+  FilePath -> T.Text -> T.Text -> [T.Text] -> IO ([ApplyOutcome], [T.Text], Map.Map FilePath T.Text)
+updateRevisedOpencode local assetsRev keywords releases =
+  withSystemTempDirectory "mndz-mat-assets-rev-" $ \tmp -> do
+    let overlayRoot = tmp </> "overlay"
+        assetsRoot = tmp </> "assets"
+        pkgDir = overlayRoot </> "dev-util" </> "opencode"
+        version = T.dropEnd 7 (T.drop 9 (T.pack local))
+        pv = fst (T.breakOn "-r" version)
+        bdepend = if pv == "2.0.0" then "~dev-lang/bun-bin-1.2.0" else "~dev-lang/bun-bin-1.1.0"
+        dist name = "DIST " <> name <> " 1 SHA512 " <> digestSHA512 (hashBytes bunAssetBytes) <> "\n"
+        body =
+          T.replace "-${PV}" "-${PV}${ASSETS_REV}" $
+            T.replace "SRC_URI=\"" ("ASSETS_REV=\"" <> assetsRev <> "\"\nSRC_URI=\"") $
+              opencodeEbuildBody keywords bdepend
+    createDirectoryIfMissing True assetsRoot
+    createDirectoryIfMissing True pkgDir
+    TIO.writeFile (pkgDir </> local) body
+    TIO.writeFile (pkgDir </> "Manifest") (dist ("opencode-" <> pv <> assetsRev <> depsKind))
+    writeMatchingCachesForPackage overlayRoot "dev-util" "opencode" pkgDir
+    lookups <- newIORef []
+    let releaseOps =
+          releaseDepsOnlyOpencode
+            { roGetReleaseByTag = \owner repo tag -> do
+                atomicModifyIORef' lookups (\ts -> (tag : ts, ()))
+                if tag `elem` releases
+                  then roGetReleaseByTag releaseDepsOnlyOpencode owner repo tag
+                  else pure (Right Nothing)
+            }
+        bunOps = fakeBunOpencodeOps {bcoBunInstall = \_ _ -> pure (Left "assets should be reused")}
+    env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseOps bunOps
+    outcomes <-
+      applyPackagePhase1
+        env
+          { aeEbuildRunner = \_ _ _ -> do
+              TIO.writeFile (pkgDir </> "Manifest") (foldMap (dist . (<> depsKind)) releases)
+              pure (Right ())
+          }
+        overlayRoot
+        (opencodeEntry pkgDir "opencode") {peLocal = parseEbuildVersion version, pePath = pkgDir </> local}
+    tags <- readIORef lookups
+    names <- filter (".ebuild" `isSuffixOf`) <$> listDirectory pkgDir
+    ebuilds <- mapM (\n -> (n,) <$> TIO.readFile (pkgDir </> n)) names
+    pure (outcomes, tags, Map.fromList ebuilds)
+
+testAssetsRevKept :: IO ()
+testAssetsRevKept = do
+  (outcomes, tags, ebuilds) <- updateRevisedOpencode "opencode-2.0.0-r1.ebuild" "-r1" "~amd64" ["opencode-2.0.0-r1"]
+  case outcomes of
+    [ApplySuccess _ sls _] -> assertEq "reused release" [Just "opencode-2.0.0-r1"] (nubOrd (map slAssetsReused sls))
+    other -> assertFailure ("expected success, got " <> show other)
+  assertEq "only that release was looked up" ["opencode-2.0.0-r1"] (nubOrd tags)
+  case Map.toList ebuilds of
+    [("opencode-2.0.0-r2.ebuild", body)] -> do
+      assertEq "revision kept" ["ASSETS_REV=\"-r1\""] (filter ("ASSETS_REV=" `T.isPrefixOf`) (T.lines body))
+      assertTrue "URL kept" ("/opencode-${PV}${ASSETS_REV}/opencode-${PV}${ASSETS_REV}-deps.tar.xz" `T.isInfixOf` body)
+      assertTrue "keywords fixed" (("KEYWORDS=\"" <> kwTilde <> "\"") `T.isInfixOf` body)
+    other -> assertFailure ("unexpected ebuilds " <> show (map fst other))
+
+testAssetsRevDropped :: IO ()
+testAssetsRevDropped = do
+  (outcomes, tags, ebuilds) <- updateRevisedOpencode "opencode-1.0.0-r1.ebuild" "-r1" kwTilde ["opencode-2.0.0"]
+  expectSuccess "new version" outcomes
+  assertEq "release of the plain version" ["opencode-2.0.0"] (nubOrd tags)
+  case Map.lookup "opencode-2.0.0.ebuild" ebuilds of
+    Just body -> do
+      assertTrue "variable and uses gone" (not ("ASSETS_REV" `T.isInfixOf` body))
+      assertTrue "plain URL" ("/opencode-${PV}/opencode-${PV}-deps.tar.xz" `T.isInfixOf` body)
+    Nothing -> assertFailure ("unexpected ebuilds " <> show (Map.keys ebuilds))
+
+testAssetsRevAdequate :: IO ()
+testAssetsRevAdequate = do
+  (outcomes, tags, _) <- updateRevisedOpencode "opencode-2.0.0-r1.ebuild" "-r1" kwTilde ["opencode-2.0.0-r1"]
+  expectSoftSkip "adequate" "already matches" outcomes
+  assertEq "no release lookup" [] tags
+
+testAssetsRevMalformed :: IO ()
+testAssetsRevMalformed = do
+  (outcomes, tags, ebuilds) <- updateRevisedOpencode "opencode-2.0.0-r1.ebuild" "_p1" kwTilde ["opencode-2.0.0_p1"]
+  expectHardFail "malformed" "opencode-2.0.0: ASSETS_REV=\"_p1\" is not a Gentoo revision suffix" outcomes
+  assertEq "no release lookup" [] tags
+  assertEq "nothing written" ["opencode-2.0.0-r1.ebuild"] (Map.keys ebuilds)
 
 testOpencodeExtraModelsReuse :: IO ()
 testOpencodeExtraModelsReuse =
@@ -1343,7 +1439,7 @@ testOpencodeExtraModelsReuse =
     outcomes <- applyPackagePhase1 env overlayRoot (opencodeEntry pkgDir pn)
     case outcomes of
       [ApplySuccess _ sls _] -> do
-        assertTrue "extra models still reuse" (all slAssetsReused sls)
+        assertTrue "extra models still reuse" (all (isJust . slAssetsReused) sls)
         n <- readIORef installCalls
         assertEq "bun install skipped when models.json is extra" 0 n
       other -> do
@@ -1638,7 +1734,7 @@ testCargoReusePath conflict =
         assertTrue "workspace retained" ("retained temp unit:" `T.isInfixOf` reason)
         assertEq "target ebuild unwritten" False =<< doesFileExist (pkgDir </> "hk-0.50.0.ebuild")
       [ApplySuccess _ sls _] | not conflict -> do
-        assertTrue "reuse marks lines" (all slAssetsReused sls)
+        assertTrue "reuse marks lines" (all (isJust . slAssetsReused) sls)
         n <- readIORef cloneCalls
         assertEq "cargo clone skipped on reuse" 0 n
         p <- readIORef pycargoCalls
@@ -1747,7 +1843,7 @@ testCraftReuseLayout vendored pinned =
         where
           reason' = T.unpack reason
       [ApplySuccess _ sls _] | reused -> do
-        assertTrue "reuse marks lines" (all slAssetsReused sls)
+        assertTrue "reuse marks lines" (all (isJust . slAssetsReused) sls)
         written <- TIO.readFile (pkgDir </> "cadcraft-0.50.0.ebuild")
         assertEq
           "language list"

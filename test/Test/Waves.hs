@@ -1,7 +1,18 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Fake-ops spine tests for overlay wait-edges (admit / re-plan / cascade).
-module Test.Waves (integrationTests) where
+module Test.Waves
+  ( integrationTests,
+    baseSpine,
+    cleanGit,
+    disabledProgress,
+    initGitDir,
+    mkWavePlanOps,
+    preflightOk,
+    recordingGate,
+    releaseMissing,
+  )
+where
 
 import CLI.Jobs (StepPriority (..), newReadyPool, newWorkBudget, observeImage, withReadyStep)
 import CLI.Parser (ColorMode (..))
@@ -65,8 +76,13 @@ import Test.Assert (assertEq, assertTrue)
 import Test.Metrics (Event, evKind, field, footerOf, recordRun, spanStarts, withRecorded)
 import Test.Support
   ( dualArchGoCeilings,
+    fakeCommit,
+    fakeTagArchive,
+    fullyReleased,
+    listTagged,
     mockEgencacheWriteMatching,
     peakFetcher,
+    taggedVersions,
     testOverlayTarget,
     writeMatchingCachesForPackage,
   )
@@ -90,7 +106,7 @@ import Update.CheckCache
     lookupDeps,
     openCheckCache,
   )
-import Update.Deps.Plan (BunProbe, DepsPlanOps (..), minimumBunProbe)
+import Update.Deps.Plan (BunProbe, DepsPlanOps (..), UvFetch (..), minimumBunProbe)
 import Update.DiskSpace (DiskSpaceProbe (..), MaterializeClass (FullNpmBun), directoryTreeBytes, estimateNeedBytes, resolveTempRoot)
 import Update.Gate (GateConfig (..), GateFailure (..), GateHandle (..), GateIdentity (..), GateRequest (..), GateResult (..), GateWait (..), md5CacheDependencies, md5CacheEntryPath, newGateScheduler, passThroughGate)
 import Update.Gate.Session (GateSessionCfg (..), withGateSession)
@@ -169,6 +185,9 @@ integrationTests =
       testCase
         "same-run bun-bin commit then ralph higher PV"
         testSameRunBunThenRalph,
+      testCase
+        "a moved tag is reported once and the newer version still lands"
+        testMovedTagStillUpdated,
       testCase
         "GitMv-only never calls image ensure"
         testGitMvOnlyNeverEnsure,
@@ -402,7 +421,6 @@ mkWavePlanOps ::
   FilePath ->
   IO DepsPlanOps
 mkWavePlanOps listVers fetchBun overlay = do
-  mgr <- newManager tlsManagerSettings
   budget <- newWorkBudget 2
   goCache <- newMVar Nothing
   nodeCache <- newMVar Nothing
@@ -412,7 +430,9 @@ mkWavePlanOps listVers fetchBun overlay = do
   pure
     DepsPlanOps
       { dpoGentooTree = "/nonexistent/gentoo-tree",
-        dpoListVersions = listVers,
+        dpoListVersions = listTagged listVers,
+        dpoReleases = fullyReleased,
+        dpoOnUpstreamTags = \_ _ _ -> pure (),
         dpoFetchGoMod = \_ -> pure (Left "go.mod unused"),
         dpoFetchNpmEngines = \_ _ -> pure (Left "npm unused"),
         dpoFetchBunEngines = fetchBun,
@@ -426,8 +446,7 @@ mkWavePlanOps listVers fetchBun overlay = do
         dpoRustCeilingsCache = rustCache,
         dpoSbclCeilingsCache = sbclCache,
         dpoOverlayRoot = Just overlay,
-        dpoManager = mgr,
-        dpoGitHubToken = Nothing,
+        dpoFetchUvFile = \_ _ _ _ -> pure UvMissing,
         dpoProbeUvSync = \_ _ _ _ _ -> pure (Left "uv sync probe unused")
       }
 
@@ -652,7 +671,7 @@ testProviderHardFailCascade =
               usdDepsPlanOps =
                 ops
                   { dpoListVersions = \src -> case src of
-                      GitHub "jdx" "hk" _ -> pure (Right [pdfLatest])
+                      GitHub "jdx" "hk" _ -> pure (Right (taggedVersions src [pdfLatest]))
                       _ -> dpoListVersions ops src,
                     dpoFetchCargoToml = \_ _ _ _ _ -> pure (CargoTomlBody "[package]\nrust-version = \"1.85.0\"\n")
                   }
@@ -973,6 +992,54 @@ testSameRunBunThenRalph =
           doesFileExist
             (overlay </> "dev-util" </> "ralph-tui" </> "ralph-tui-1.5.0.ebuild")
         assertTrue "ralph 1.5.0 ebuild written" exists
+
+-- | ralph-tui 1.0.0 records a commit its tag has left; 1.5.0 is new.
+testMovedTagStillUpdated :: IO ()
+testMovedTagStillUpdated =
+  withSystemTempDirectory "om-wave-moved" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        assets = tmp </> "assets"
+        dist = tmp </> "dist"
+        new = parseEbuildVersion "1.5.0"
+        source c =
+          "# Upstream commit: "
+            <> c
+            <> "\nSRC_URI=\"https://github.com/subsy/ralph-tui/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz\"\nSRC_URI+="
+        manifest pkgDir name = do
+          BS.writeFile (dist </> takeBaseName name <> ".tar.gz") (fakeTagArchive (Just (fakeCommit new)))
+          TIO.writeFile
+            (pkgDir </> "Manifest")
+            ("DIST " <> T.pack (takeBaseName name) <> "-deps.tar.xz 1 SHA512 " <> digestSHA512 (hashBytes bunAssetBytes) <> "\n")
+          pure (Right ())
+    bunPath <- seedBunBin overlay "1.2.0"
+    ralphPath <- seedRalph overlay
+    TIO.writeFile ralphPath (T.replace "SRC_URI+=" (source (T.replicate 40 "d")) ralphEbuildBody)
+    writeMatchingCachesForPackage overlay "dev-util" "ralph-tui" (takeDirectory ralphPath)
+    initGitDir assets
+    createDirectoryIfMissing True dist
+    let ebuilds = [Ebuild "dev-lang" "bun-bin" "1.2.0" bunPath, Ebuild "dev-util" "ralph-tui" "1.0.0" ralphPath]
+        entries = groupNewest ebuilds
+    deps0 <- baseSpine overlay assets dist cleanGit releaseRalphReuse 2 preflightOk
+    logged <- newIORef []
+    (result, evs) <- withRecorded $ \m ->
+      runUpdatePhases
+        deps0
+          { usdEbuildRunner = const manifest,
+            usdProgress = (usdProgress deps0) {pcMetrics = m, pcLogger = LogAction (\msg -> modifyIORef' logged (<> [msgText msg]))}
+          }
+        entries
+        ebuilds
+        entries
+    outs <- either (assertFailure . ("spine failed: " <>) . T.unpack) (pure . usrOutcomes) result
+    case [ls | ApplySuccess k ls _ <- outs, k == mkPackageKey "dev-util" "ralph-tui"] of
+      ls : _ -> assertTrue "newer version" (any (\sl -> prettyVersion (slTo sl) == "1.5.0") ls)
+      [] -> assertFailure ("expected a ralph-tui success, got " <> show outs)
+    assertEq "no failure" 0 (ocFailed (outcomeCounts outs))
+    body <- TIO.readFile (takeDirectory ralphPath </> "ralph-tui-1.5.0.ebuild")
+    assertTrue "records the new commit only" (source (fakeCommit new) `T.isInfixOf` body && T.count "# Upstream commit" body == 1)
+    messages <- readIORef logged
+    assertEq "one warning" 1 (length (filter ("upstream tag v1.0.0 of 1.0.0 moved" `T.isInfixOf`) messages))
+    assertEq "one event" [Just (String "moved")] [field "reason" e | e <- evs, evKind e == "upstream_tag"]
 
 countingEnsure ::
   IORef Int ->
@@ -2634,7 +2701,7 @@ liveAutolithOps overlay = do
       { dpoFetchSbclVersion = \_ _ _ _ -> pure (Right "2.6.4\n"),
         dpoListVersions = \src -> case src of
           GitHub "luciusmagn" "autolith" _ ->
-            pure (Right (map parseEbuildVersion ["0.18.0", "0.17.2"]))
+            pure (Right (taggedVersions src (map parseEbuildVersion ["0.18.0", "0.17.2"])))
           _ -> dpoListVersions base src
       }
 
@@ -2848,7 +2915,7 @@ testNodeGypImageStages jobs finalImage = withSystemTempDirectory "om-node-gyp-bo
             usdFetcher = \_ -> pure (Right (parseEbuildVersion new)),
             usdDepsPlanOps =
               plan
-                { dpoListVersions = \_ -> pure (Right (map parseEbuildVersion [old, new])),
+                { dpoListVersions = listTagged (\_ -> pure (Right (map parseEbuildVersion [old, new]))),
                   dpoFetchNpmEngines = \_ _ -> pure (Right "22.0.0")
                 },
             usdEnsureNodeGypBootstrap = \_ _ floors -> do
@@ -3063,7 +3130,7 @@ testBootstrapDiskAdmission scenario = withSystemTempDirectory "om-bootstrap-disk
             usdFetcher = \_ -> pure (Right (parseEbuildVersion new)),
             usdDepsPlanOps =
               plan
-                { dpoListVersions = \_ -> pure (Right (map parseEbuildVersion [old, new])),
+                { dpoListVersions = listTagged (\_ -> pure (Right (map parseEbuildVersion [old, new]))),
                   dpoFetchNpmEngines = \_ _ -> pure (Right "22.0.0")
                 },
             usdWithGate = \_ keys action -> makeGate keys >>= \gate -> action gate (pure Nothing),
@@ -3425,7 +3492,7 @@ testCargoLockPreflight =
             { usdFetcher = const (pure (Right latest)),
               usdDepsPlanOps =
                 ops
-                  { dpoListVersions = const (pure (Right [latest])),
+                  { dpoListVersions = listTagged (const (pure (Right [latest]))),
                     dpoFetchCargoToml = \_ _ _ _ _ -> pure (CargoTomlBody "[package]\nrust-version = \"1.85.0\"\n")
                   },
               usdEnsureImage = \_ _ _ -> noCall "image ensure",

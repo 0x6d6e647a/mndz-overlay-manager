@@ -42,6 +42,7 @@ import Test.Preflight qualified as Preflight
 import Test.Priority qualified as Priority
 import Test.Progress qualified as Progress
 import Test.Properties qualified as Properties
+import Test.Rebuild qualified as Rebuild
 import Test.Shutdown qualified as Shutdown
 import Test.SmokeCheck qualified as SmokeCheck
 import Test.SmokeCompileCache qualified as SmokeCompileCache
@@ -56,6 +57,7 @@ import Test.Targets qualified as Targets
 import Test.Tasty (Timeout (..), adjustOption, defaultMain, mkTimeout, testGroup)
 import Test.TempWorkspace qualified as TempWorkspace
 import Test.ToolsContainer qualified as ToolsContainer
+import Test.UpstreamTag qualified as UpstreamTag
 import Test.Uv qualified as Uv
 import Test.Waves qualified as Waves
 import Update.GpgAgent (takeGpgSessionSupervisor)
@@ -125,6 +127,7 @@ main = do
                   Policy.tests,
                   Pdm.tests,
                   Uv.tests,
+                  UpstreamTag.unitTests,
                   Targets.tests,
                   Preflight.tests,
                   Priority.tests,
@@ -170,6 +173,8 @@ main = do
                   Ecosystems.integrationTests,
                   CheckPlan.integrationTests,
                   CaddyAnalyzer.integrationTests,
+                  UpstreamTag.integrationTests,
+                  Rebuild.integrationTests,
                   GitHubResilience.integrationTests,
                   Waves.integrationTests,
                   SmokeRun.tests,

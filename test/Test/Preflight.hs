@@ -103,7 +103,7 @@ import Update.Apply.TestSupport
     signedOverlayCommit,
   )
 import Update.Assets.Hash (FileDigests (..), digestSHA512, hashBytes, sidecarLine)
-import Update.Assets.Layout (cratesTarballName, depsTarballName, vendorTarballName)
+import Update.Assets.Layout (cratesTarballName, depsTarballName, localAssets, vendorTarballName)
 import Update.Assets.Release
   ( ReleaseAsset (..),
     ReleaseInfo (..),
@@ -571,6 +571,8 @@ testAssetsPfReuseOnlyGo = do
                 pdLocalPVs = [],
                 pdContentFix = [pv],
                 pdForceFull = [],
+                pdAssets = localAssets [],
+                pdRefused = [],
                 pdHypoProvider = Nothing
               }
         ]
@@ -608,6 +610,8 @@ testAssetsPfCargo = do
                 pdLocalPVs = [],
                 pdContentFix = [pv],
                 pdForceFull = [],
+                pdAssets = localAssets [],
+                pdRefused = [],
                 pdHypoProvider = Nothing
               }
         ]
@@ -676,6 +680,8 @@ testReuseCargoWithoutPycargo = do
                   pdLocalPVs = [],
                   pdContentFix = [pv],
                   pdForceFull = [],
+                  pdAssets = localAssets [],
+                  pdRefused = [],
                   pdHypoProvider = Nothing
                 }
           ]

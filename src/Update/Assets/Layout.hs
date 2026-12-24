@@ -11,6 +11,10 @@ module Update.Assets.Layout
     depsTarballName,
     cratesTarballName,
     modelsDistfileName,
+    AssetsPlan (..),
+    localAssets,
+    assetsRevision,
+    assetVersion,
     releaseTag,
     releaseName,
     commitMessage,
@@ -23,8 +27,10 @@ module Update.Assets.Layout
   )
 where
 
+import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Overlay.Version (EbuildVersion, renderPVNoRev, samePV)
 import System.FilePath ((</>))
 import Update.Types (EcosystemSpec (..))
 
@@ -92,6 +98,29 @@ cratesTarballName = distfileTarballName CratesDist
 modelsDistfileName :: Text -> Text -> FilePath
 modelsDistfileName pn pv =
   T.unpack pn <> "-" <> T.unpack pv <> "-models.json"
+
+-- | Which assets revisions a package's units use.
+data AssetsPlan = AssetsPlan
+  { -- | Revision suffix by version. A version without one is not listed.
+    aplRevisions :: [(EbuildVersion, Text)],
+    -- | @rebuild@: the revisions are new, and upstream files are downloaded
+    -- again.
+    aplRebuild :: Bool
+  }
+  deriving (Eq, Show)
+
+-- | The revisions that the local ebuilds already have.
+localAssets :: [(EbuildVersion, Text)] -> AssetsPlan
+localAssets revs = AssetsPlan {aplRevisions = revs, aplRebuild = False}
+
+assetsRevision :: AssetsPlan -> EbuildVersion -> Maybe Text
+assetsRevision assets ver = listToMaybe [rev | (pv, rev) <- aplRevisions assets, samePV pv ver]
+
+-- | The version in a unit's release tag and distfile names: the PV followed
+-- by its assets revision, if it has one.
+assetVersion :: AssetsPlan -> EbuildVersion -> Text
+assetVersion assets ver =
+  renderPVNoRev ver <> fromMaybe "" (assetsRevision assets ver)
 
 releaseTag :: Text -> Text -> Text
 releaseTag pn pv = pn <> "-" <> pv

@@ -49,7 +49,7 @@ When operator-facing documentation or command-scoped update help lists condition
 
 ### Requirement: Per-command help is detailed and flag-only
 
-Each work subcommand (`list`, `outdated`, `update`, `gencache`, `smoke`, `eclean`, `github-token`) SHALL support `--help` and `-h` that render command-scoped usage (that command’s arguments and local options when any exist), a brief description of the command’s behaviour, and a note that global options are supplied before the subcommand and are documented by top-level `--help`. Per-command help SHALL NOT be provided via a positional `help` subcommand.
+Each work subcommand (`list`, `outdated`, `update`, `rebuild`, `gencache`, `smoke`, `eclean`, `github-token`) SHALL support `--help` and `-h` that render command-scoped usage (that command’s arguments and local options when any exist), a brief description of the command’s behaviour, and a note that global options are supplied before the subcommand and are documented by top-level `--help`. Per-command help SHALL NOT be provided via a positional `help` subcommand.
 
 #### Scenario: Update help documents package targets
 
@@ -102,12 +102,12 @@ User-facing top-level help header and program description text SHALL use the nam
 
 ### Requirement: Help does not list a help subcommand
 
-Top-level usage/help text SHALL list the work subcommands `list`, `outdated`, `update`, `gencache`, `eclean`, and `github-token` and SHALL NOT list a `help` subcommand.
+Top-level usage/help text SHALL list the work subcommands `list`, `outdated`, `update`, `rebuild`, `gencache`, `eclean`, and `github-token` and SHALL NOT list a `help` subcommand.
 
 #### Scenario: Available commands omit help
 
 - **WHEN** the user runs the program with `--help`
-- **THEN** the usage text includes `list`, `outdated`, `update`, `gencache`, `eclean`, and `github-token`
+- **THEN** the usage text includes `list`, `outdated`, `update`, `rebuild`, `gencache`, `eclean`, and `github-token`
 - **AND** the usage text does not list `help` as an available command
 
 ### Requirement: Help enumerates github-token subcommand
@@ -358,3 +358,12 @@ Top-level help SHALL document `--nice`, `--ionice-class` and `--ionice-level` wi
 - **WHEN** the user runs `smoke --help`
 - **THEN** the usage text documents `--type native|prefix|all` with default `all` and documents `--reset-prefix-image`
 - **AND** the program exits with status `0` without loading configuration
+
+### Requirement: Help explains rebuild
+
+`rebuild --help` SHALL state that the command needs at least one package, that it rebuilds the versions already in the overlay as new revisions with newly built assets, that running it accepts a moved upstream tag, and that it never deletes a release. It SHALL document `--no-compile-cache`.
+
+#### Scenario: Rebuild help
+
+- **WHEN** the user runs `rebuild --help`
+- **THEN** the text covers these points and exits with status `0`

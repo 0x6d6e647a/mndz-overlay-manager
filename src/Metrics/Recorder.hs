@@ -103,7 +103,7 @@ openRecorder command writer timeDir = do
       emit kind kvs = do
         t <- tNs
         counts <-
-          if command == "update" && kind == "sample"
+          if command `elem` ["update", "rebuild"] && kind == "sample"
             then do
               (live, peak) <- readIORef occupancy
               pure ["package_containers_live" .= live, "package_containers_peak" .= peak]

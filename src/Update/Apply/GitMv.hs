@@ -489,7 +489,7 @@ finishGitMvManifest env key local remote label pkgDir overlayRoot wrote = do
                 { slFrom = local,
                   slTo = remote,
                   slLabel = label,
-                  slAssetsReused = False
+                  slAssetsReused = Nothing
                 }
             ]
           msg = unitCommitMessage key (renderPV remote)
@@ -602,7 +602,7 @@ channelSuccessLine line =
     { slFrom = clFrom line,
       slTo = clTo line,
       slLabel = Just (channelLabelText (clLabel line)),
-      slAssetsReused = False
+      slAssetsReused = Nothing
     }
 
 -- | Write, gate and commit one channel line.

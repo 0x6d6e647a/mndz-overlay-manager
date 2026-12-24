@@ -77,6 +77,7 @@ commandName = \case
   List -> "list"
   Outdated {} -> "outdated"
   Update {} -> "update"
+  Rebuild {} -> "rebuild"
   Gencache {} -> "gencache"
   Smoke {} -> "smoke"
   Eclean -> "eclean"
@@ -87,6 +88,7 @@ metricsCommandName :: Command -> Maybe Text
 metricsCommandName cmd = case cmd of
   Outdated {} -> Just (commandName cmd)
   Update {} -> Just (commandName cmd)
+  Rebuild {} -> Just (commandName cmd)
   Gencache {} -> Just (commandName cmd)
   Smoke {} -> Just (commandName cmd)
   Eclean -> Just (commandName cmd)

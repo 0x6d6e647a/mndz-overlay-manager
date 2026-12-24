@@ -9,7 +9,6 @@ module Update.Npm.Cache
     fetchNpmEnginesNode,
     fetchNpmEnginesNodeHttpLbs,
     resolveNpmNodeRequirement,
-    listNpmVersions,
     listNpmVersionsHttpLbs,
     hostNodeVersion,
     hostMeetsNodeRequirement,
@@ -384,10 +383,6 @@ fetchNpmEnginesNodeHttpLbs http npmPkg pv = do
             else Left ("HTTP " <> T.pack (show code) <> " from " <> T.pack url)
 
 -- | List published versions from the npm registry (newest-first).
-listNpmVersions :: Manager -> Text -> IO (Either Text [EbuildVersion])
-listNpmVersions mgr = listNpmVersionsHttpLbs (httpLbsEither mgr)
-
--- | Injectable HTTP path for npm packument version listing.
 listNpmVersionsHttpLbs :: HttpLbs -> Text -> IO (Either Text [EbuildVersion])
 listNpmVersionsHttpLbs http npmPkg = do
   let url = "https://registry.npmjs.org/" <> T.unpack npmPkg

@@ -32,7 +32,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse)
 import Test.Metrics (spanStarts, withRecorded)
-import Test.Support (dualArchGoCeilings, peakFetcher)
+import Test.Support (dualArchGoCeilings, fullyReleased, listTagged, peakFetcher, taggedVersions)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
@@ -55,6 +55,7 @@ import Update.CheckCache (CheckCacheHandle, flushCheckCache, openCheckCache, ope
 import Update.Deps.Plan
   ( BunProbe,
     DepsPlanOps (..),
+    UvFetch (..),
     minimumBunProbe,
     planDepsPackageWithProgress,
     planDepsPackageWithProgressDonor,
@@ -247,7 +248,6 @@ mkDepsPlanOps ::
   Maybe FilePath ->
   IO DepsPlanOps
 mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
-  mgr <- newManager tlsManagerSettings
   budget <- newWorkBudget 4
   goCache <- newMVar (Just goCeilings)
   nodeCache <- newMVar (Just nodeCeilings)
@@ -257,7 +257,9 @@ mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
   pure
     DepsPlanOps
       { dpoGentooTree = "/nonexistent/gentoo-tree",
-        dpoListVersions = listVers,
+        dpoListVersions = listTagged listVers,
+        dpoReleases = fullyReleased,
+        dpoOnUpstreamTags = \_ _ _ -> pure (),
         dpoFetchGoMod = fetchGo,
         dpoFetchNpmEngines = fetchNpm,
         dpoFetchBunEngines = fetchBun,
@@ -271,8 +273,7 @@ mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
         dpoRustCeilingsCache = rustCache,
         dpoSbclCeilingsCache = sbclCache,
         dpoOverlayRoot = mOverlay,
-        dpoManager = mgr,
-        dpoGitHubToken = Nothing,
+        dpoFetchUvFile = \_ _ _ _ -> pure UvMissing,
         dpoProbeUvSync = \_ _ _ _ _ -> pure (Left "uv sync probe unused")
       }
 
@@ -2779,7 +2780,7 @@ testListVersionsSuccessCache :: IO ()
 testListVersionsSuccessCache = do
   fetchCount <- newIORef (0 :: Int)
   let src = GitHub "o" "r" "v"
-      vers = [parseEbuildVersion "1.0.0"]
+      vers = taggedVersions src [parseEbuildVersion "1.0.0"]
       base _ = do
         n <- atomicModifyIORef' fetchCount (\c -> (c + 1, c + 1))
         if n == 1

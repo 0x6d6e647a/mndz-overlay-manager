@@ -41,6 +41,12 @@ module Update.EbuildEdit
     ensureBunBdependFor,
     parseSrcCompileCd,
     rewriteBunExactInvocations,
+    TagArchive (..),
+    ebuildTagArchive,
+    ebuildUpstreamCommit,
+    setUpstreamCommit,
+    ebuildAssetsRev,
+    setAssetsRev,
     parseEbuildSlot,
     setSlotField,
     ensureSbclAtom,
@@ -84,7 +90,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Overlay.Version (EbuildVersion (..), renderPV, samePV)
 import Update.Bun.Cache (isBunCompilePinPackage)
-import Update.Cargo.Lock (GitCheckout (..), gitLiteralConflict, parseGitPackageNames)
+import Update.Cargo.Lock (GitCheckout (..), gitLiteralConflict, isGitCommit, parseGitPackageNames)
 import Update.Cargo.Msrv
   ( normalizeRustVersion,
     parseRustMinVerFromEbuild,
@@ -199,13 +205,19 @@ assetsOwnedTagCollisionFor host pn content =
 assetsSrcUriParameterized :: Text -> Text -> Bool
 assetsSrcUriParameterized = assetsSrcUriParameterizedFor defaultAssetsHost
 
+--
+-- With an @ASSETS_REV@, every use of the package's asset names must include it.
 assetsSrcUriParameterizedFor :: AssetsHost -> Text -> Text -> Bool
 assetsSrcUriParameterizedFor host pn content =
-  case T.splitOn (assetsDownloadMarker host) content of
+  revisionUsed && case T.splitOn (assetsDownloadMarker host) bare of
     [] -> True
     [_] -> True
     _ : segs -> all (segmentParameterized pn) segs
   where
+    bare = T.replace assetsRevUse "" content
+    revisionUsed = case ebuildAssetsRev content of
+      Right (Just _) -> useAssetsRev host pn (T.lines bare) == T.lines content
+      _ -> bare == content
     segmentParameterized pkgName seg =
       let path = assetsPathOf seg
           tag = fst (T.breakOn "/" path)
@@ -264,6 +276,62 @@ parameterizeAssetsSrcUriFor host pn content =
       case [s | m <- markers, let (_, s) = T.breakOn m t, not (T.null s)] of
         (s : _) -> s
         [] -> t
+
+-- | The @ASSETS_REV@ of an ebuild: the revision suffix of its assets release.
+-- 'Left' for any value that is not a Gentoo revision suffix.
+ebuildAssetsRev :: Text -> Either Text (Maybe Text)
+ebuildAssetsRev content =
+  case [T.strip rhs | ln <- T.lines content, Just rhs <- [T.stripPrefix assetsRevAssign ln]] of
+    [] -> Right Nothing
+    rhs : _
+      | Just digits <- T.stripPrefix "-r" value,
+        not (T.null digits),
+        T.all isDigit digits ->
+          Right (Just value)
+      | otherwise -> Left (assetsRevAssign <> rhs <> " is not a Gentoo revision suffix such as -r1")
+      where
+        value = stripSurroundingQuotes rhs
+
+-- | Give the package's asset names a revision: @ASSETS_REV@ above @SRC_URI@,
+-- and its use in the package-owned release URLs and wherever else the ebuild
+-- names their files. 'Nothing' removes the variable and every use.
+setAssetsRev :: AssetsHost -> Text -> Maybe Text -> Text -> Text
+setAssetsRev host pn mRev content =
+  case mRev of
+    Nothing
+      | bare == T.lines content -> content
+      | otherwise -> T.unlines bare
+    Just rev ->
+      let (before, after) = break (("SRC_URI=" `T.isPrefixOf`) . T.stripStart) (useAssetsRev host pn bare)
+       in T.unlines (before <> [assetsRevAssign <> "\"" <> rev <> "\""] <> after)
+  where
+    bare =
+      [ T.replace assetsRevUse "" ln
+      | ln <- T.lines content,
+        not (assetsRevAssign `T.isPrefixOf` ln)
+      ]
+
+assetsRevAssign, assetsRevUse :: Text
+assetsRevAssign = "ASSETS_REV="
+assetsRevUse = "${ASSETS_REV}"
+
+-- | Add the revision to asset names that have none. A line whose URLs are all
+-- on other hosts names other files.
+useAssetsRev :: AssetsHost -> Text -> [Text] -> [Text]
+useAssetsRev host pn = map fixLine
+  where
+    marker = assetsDownloadMarker host
+    fixLine ln
+      | "://" `T.isInfixOf` ln && not (marker `T.isInfixOf` ln) = ln
+      | otherwise = foldl' addRev ln names
+    addRev ln (before, after) = T.replace (before <> after) (before <> assetsRevUse <> after) ln
+    names =
+      [ name
+      | stem <- [pn <> "-${PV}", "${PN}-${PV}", "${P}"],
+        name <-
+          (marker <> stem, "/")
+            : [(stem, ending) | ending <- ["-vendor.tar.xz", "-deps.tar.xz", "-crates.tar.xz", "-models.json"]]
+      ]
 
 nextRevisionVersion :: EbuildVersion -> EbuildVersion
 nextRevisionVersion (Numeric comps Nothing) = Numeric comps (Just 1)
@@ -1604,6 +1672,71 @@ isPyCompatToken tok =
                 && not (T.null mn)
                 && T.all isDigit mn
             _ -> False
+
+-- | A GitHub tag archive that an ebuild downloads.
+data TagArchive = TagArchive
+  { taTag :: Text,
+    -- | Name in @DISTDIR@ and the Manifest.
+    taDistfile :: FilePath
+  }
+  deriving (Eq, Show)
+
+-- | The GitHub tag archive among an ebuild's downloads, with @${PV}@,
+-- @${PN}@ and @${P}@ expanded for the given package name and bare PV.
+ebuildTagArchive :: Text -> Text -> Text -> Maybe TagArchive
+ebuildTagArchive pn pv content = go (concatMap urlWords (T.lines content))
+  where
+    urlWords ln
+      | "#" `T.isPrefixOf` T.stripStart ln = []
+      | otherwise = T.words (T.map (\c -> if c == '"' then ' ' else c) (expand ln))
+    expand = T.replace "${PV}" pv . T.replace "${PN}" pn . T.replace "${P}" (pn <> "-" <> pv)
+    go [] = Nothing
+    go (url : rest) =
+      case tagOf url of
+        Nothing -> go rest
+        Just tag ->
+          Just
+            TagArchive
+              { taTag = tag,
+                taDistfile = T.unpack $ case rest of
+                  "->" : name : _ -> name
+                  _ -> T.takeWhileEnd (/= '/') url
+              }
+    tagOf url = do
+      afterHost <- T.stripPrefix "https://github.com/" url
+      let (_, marked) = T.breakOn archiveTagMarker afterHost
+      T.stripPrefix archiveTagMarker marked >>= T.stripSuffix ".tar.gz"
+
+archiveTagMarker :: Text
+archiveTagMarker = "/archive/refs/tags/"
+
+upstreamCommitMarker :: Text
+upstreamCommitMarker = "# Upstream commit: "
+
+-- | The commit an ebuild records for its upstream tag archive.
+ebuildUpstreamCommit :: Text -> Maybe Text
+ebuildUpstreamCommit content =
+  Maybe.listToMaybe
+    [ commit
+    | ln <- T.lines content,
+      Just commit <- [T.strip <$> T.stripPrefix upstreamCommitMarker ln],
+      isGitCommit commit
+    ]
+
+-- | Record @commit@ on one line directly above @SRC_URI=@, replacing any
+-- earlier record. 'Nothing' only removes the record.
+setUpstreamCommit :: Maybe Text -> Text -> Text
+setUpstreamCommit mCommit content =
+  case (mCommit, break isSrcUri kept) of
+    (Just commit, (before, uri : after)) ->
+      T.unlines (before <> [upstreamCommitMarker <> commit, uri] <> after)
+    _
+      | length kept == length lns -> content
+      | otherwise -> T.unlines kept
+  where
+    lns = T.lines content
+    kept = filter (not . (T.stripEnd upstreamCommitMarker `T.isPrefixOf`)) lns
+    isSrcUri ln = "SRC_URI=" `T.isPrefixOf` T.stripStart ln
 
 -- | Point the first GitHub @archive/refs/tags/<old>.tar.gz@ at @tag@.
 ensureUvArchiveTag :: Text -> Text -> Text

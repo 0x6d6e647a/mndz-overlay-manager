@@ -273,7 +273,8 @@ emptyPlan pvs =
       glpRuntimeAtom = bunBinRuntimeAtom,
       glpDirectTagFloors = [],
       glpFloorPolicy = Nothing,
-      glpUvTags = []
+      glpUvTags = [],
+      glpUpstreamTags = Nothing
     }
 
 testDirtyPreflightMessage :: IO ()

@@ -63,7 +63,7 @@ runPruneUnit env overlayRoot entry technique lines_ planned = do
                 currentCache <- case splitPackageKey key of
                   Nothing -> pure []
                   Just (cat, pn) -> listPackageMd5CacheRelPaths overlayRoot cat pn
-                holdForStop env (pruneCtx (nubOrd (paths <> initialCache <> currentCache))) HeldInterrupted "update was interrupted"
+                holdForStop env (pruneCtx (nubOrd (paths <> initialCache <> currentCache))) HeldInterrupted "the run was interrupted"
            in (Map.insert key hold units, ())
   pruneResult <- case baseResult of
     Left err -> pure (Left err)

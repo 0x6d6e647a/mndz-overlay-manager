@@ -34,7 +34,7 @@ import Update.CheckCache
     CacheStats (..),
     CheckCacheHandle,
     cacheStats,
-    cachedCargoPlanUsable,
+    cachedDepsPlanUsable,
     checkCacheFileName,
     computeChannelsFingerprint,
     computeChannelsFingerprintFromDir,
@@ -67,6 +67,7 @@ import Update.Go.Lanes
     RuntimeLanePlan (..),
   )
 import Update.OverlayTree (withNewTreeLock)
+import Update.TagGuard (tagFindings)
 import Update.Types
   ( CargoSource (..),
     EcosystemSpec (..),
@@ -74,6 +75,7 @@ import Update.Types
     ReleaseChannel (..),
     UpdateSource (..),
   )
+import Update.UpstreamTag (FindingLevel (..), SkippedVersion (..), TagFinding (..), UpstreamTags (..), UpstreamVersion (..))
 
 tests :: TestTree
 tests =
@@ -97,6 +99,9 @@ tests =
       testCase "GitMv entry ignores tree commit" testLatestIgnoresTreeCommit,
       testCase "Missing overlay-provider field is a miss" testMissingOverlayProviderMiss,
       testCase "Old Cargo plan without snapshots is unusable" testOldCargoPlanUnusable,
+      testCase "Upstream tags survive the file" testUpstreamTagsRoundTrip,
+      testCase "GitHub plan without upstream tags is unusable" testPlanWithoutTagsUnusable,
+      testCase "A cached skip becomes a warning after 24 hours" testCachedSkipAges,
       testCase "Non-Cargo plan remains usable without snapshots" testNonCargoPlanUsableWithoutSnapshots,
       testCase "Cargo v2 snapshot round-trip and usability" testCargoV2SnapshotRoundTrip,
       testCase "Cargo v1 policy version misses" testCargoV1PolicyMisses,
@@ -315,7 +320,8 @@ emptyDepsPlan =
       glpRuntimeAtom = "dev-lang/bun-bin",
       glpDirectTagFloors = [],
       glpFloorPolicy = Nothing,
-      glpUvTags = []
+      glpUvTags = [],
+      glpUpstreamTags = Just (UpstreamTags [] [] Nothing)
     }
 
 setupBunBin :: FilePath -> IO FilePath
@@ -447,7 +453,7 @@ testOldCargoPlanUnusable =
   assertEq
     "old cargo without snapshots"
     False
-    ( cachedCargoPlanUsable
+    ( cachedDepsPlanUsable
         (Cargo Nothing Nothing CargoGitTag)
         (GitHub "o" "r" "v")
         emptyDepsPlan
@@ -458,7 +464,7 @@ testNonCargoPlanUsableWithoutSnapshots =
   assertEq
     "go plan without cargo fields"
     True
-    ( cachedCargoPlanUsable
+    ( cachedDepsPlanUsable
         (Go Nothing)
         (GitHub "o" "r" "v")
         emptyDepsPlan
@@ -511,7 +517,7 @@ testCargoV2SnapshotRoundTrip =
     assertEq
       "v2 usable"
       True
-      (cachedCargoPlanUsable eco src cargoV2Plan)
+      (cachedDepsPlanUsable eco src cargoV2Plan)
     let noCov =
           cargoV2Plan
             { glpDirectTagFloors =
@@ -520,7 +526,7 @@ testCargoV2SnapshotRoundTrip =
     assertEq
       "missing coverage is a miss"
       False
-      (cachedCargoPlanUsable eco src noCov)
+      (cachedDepsPlanUsable eco src noCov)
 
 testCargoV1PolicyMisses :: IO ()
 testCargoV1PolicyMisses =
@@ -531,7 +537,7 @@ testCargoV1PolicyMisses =
    in assertEq
         "v1 policy version misses"
         False
-        ( cachedCargoPlanUsable
+        ( cachedDepsPlanUsable
             (Cargo Nothing (Just "cli") CargoGitTag)
             (GitHub "jdx" "usage" "v")
             v1
@@ -544,11 +550,11 @@ testCargoPolicyKeyInvalidation = do
   assertEq
     "matching key hits"
     True
-    (cachedCargoPlanUsable (Cargo Nothing (Just "cli") CargoGitTag) src plan)
+    (cachedDepsPlanUsable (Cargo Nothing (Just "cli") CargoGitTag) src plan)
   assertEq
     "prefix change misses"
     False
-    ( cachedCargoPlanUsable
+    ( cachedDepsPlanUsable
         (Cargo Nothing (Just "cli") CargoGitTag)
         (GitHub "jdx" "usage" "")
         plan
@@ -556,11 +562,11 @@ testCargoPolicyKeyInvalidation = do
   assertEq
     "subdir change misses"
     False
-    (cachedCargoPlanUsable (Cargo Nothing Nothing CargoGitTag) src plan)
+    (cachedDepsPlanUsable (Cargo Nothing Nothing CargoGitTag) src plan)
   assertEq
     "lock subdir change misses"
     False
-    (cachedCargoPlanUsable (Cargo (Just "lock") (Just "cli") CargoGitTag) src plan)
+    (cachedDepsPlanUsable (Cargo (Just "lock") (Just "cli") CargoGitTag) src plan)
 
 ------------------------------------------------------------------------
 -- Release channels
@@ -669,3 +675,48 @@ testChannelsFetchFailureStoresNothing =
     (h2, _) <- openAt (pure now) cacheDir (CacheTtl (5 * 60)) False overlay
     fp <- withNewTreeLock $ \tree -> computeChannelsFingerprint tree chans locals
     assertEq "nothing stored" Nothing =<< lookupChannelTargets h2 (PackageKey "dev-util/claude-code-bin") fp
+
+-- | Store a plan with these tags, then read it back through the file.
+reloadTags :: UTCTime -> Maybe UpstreamTags -> IO (Maybe RuntimeLanePlan)
+reloadTags now tags =
+  withSystemTempDirectory "om-cc-tags" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        cacheDir = tmp </> "check-cache"
+        key = PackageKey "dev-lang/foo"
+    pkgDir <- setupPkg overlay
+    (h, _) <- openAt (pure now) cacheDir (CacheTtl (5 * 60)) False overlay
+    fp <- withNewTreeLock $ \tree -> computeFingerprintFromDir tree (GitHub "o" "r" "v") pkgDir "foo"
+    storeDeps h key fp Nothing emptyDepsPlan {glpUpstreamTags = tags}
+    flushCheckCache h
+    (reopened, _) <- openAt (pure now) cacheDir (CacheTtl (5 * 60)) False overlay
+    lookupDeps reopened key fp Nothing
+
+skipAt :: Maybe UTCTime -> SkippedVersion
+skipAt = SkippedVersion (parseEbuildVersion "2.0.0") "v2.0.0"
+
+testUpstreamTagsRoundTrip :: IO ()
+testUpstreamTagsRoundTrip = do
+  now <- getCurrentTime
+  let known = UpstreamVersion (parseEbuildVersion "1.0.0") (Just "v1.0.0")
+      tags = UpstreamTags [skipAt (Just now), skipAt Nothing] [known (Just (T.replicate 40 "a")), known Nothing] (Just (addUTCTime (-60) now))
+  got <- reloadTags now (Just tags)
+  assertEq "same tags" (Just (Just tags)) (glpUpstreamTags <$> got)
+
+testPlanWithoutTagsUnusable :: IO ()
+testPlanWithoutTagsUnusable = do
+  now <- getCurrentTime
+  got <- reloadTags now Nothing
+  let usable src = maybe False (cachedDepsPlanUsable (Go Nothing) src) got
+  assertEq "read without the field" (Just Nothing) (glpUpstreamTags <$> got)
+  assertTrue "a GitHub source is planned again" (not (usable (GitHub "o" "r" "v")))
+  assertTrue "npm has no tags to miss" (usable (Npm "foo"))
+
+testCachedSkipAges :: IO ()
+testCachedSkipAges = do
+  stored <- getCurrentTime
+  let committed = addUTCTime (60 - 24 * 3600) stored
+  got <- reloadTags stored (Just (UpstreamTags [skipAt (Just committed)] [] Nothing))
+  tags <- maybe (fail "no cached tags") pure (got >>= glpUpstreamTags)
+  let levelAt later = map tfLevel (tagFindings True (addUTCTime later stored) tags "foo" [])
+  assertEq "still young" [FindingInfo] (levelAt 0)
+  assertEq "two minutes later" [FindingWarning] (levelAt 120)

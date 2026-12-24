@@ -94,6 +94,7 @@ import Logging.Bootstrap
     verbosityToSeverity,
   )
 import Metrics.Core (Metrics (..), SpanId (..), noopMetrics)
+import Metrics.Startup (metricsCommandName)
 import Options.Applicative
   ( ParseError (ShowHelpText),
     ParserResult (..),
@@ -347,6 +348,7 @@ tests =
       testCase "ExcludeHelp" testExcludeHelp,
       testCase "Parser smoke" testParserSmoke,
       testCase "Parser update gate flag and help" testParserUpdateGate,
+      testCase "Parser rebuild" testParserRebuild,
       testCase "Help Catalogs Eclean And Distfiles" testHelpCatalogDistfiles,
       testCase "Show Top Level Help Exit 1" testShowTopLevelHelpExit1,
       testCase "Logger Hold And Filter" testLoggerHoldAndFilter
@@ -1258,6 +1260,40 @@ testParserUpdateGate = do
   mapM_
     (\needle -> assertTrue ("update help mentions " <> needle) (needle `isInfixOf` flat))
     ["smoke-tested", "before anything about it is published or committed", "overlay is pushed", "--no-compile-cache", "without the per-package compile cache", "both smoke types, native and prefix"]
+
+testParserRebuild :: IO ()
+testParserRebuild = do
+  let parse = execParserPure defaultPrefs parserInfo
+      cmdOf args = optCommand =<< getParseResult (parse args)
+      helpOf args = case parse args of
+        Failure failure -> pure (renderFailure failure "mndz-overlay-manager")
+        _ -> do
+          hPutStrLn stderr ("expected a failure for " <> unwords args)
+          exitFailure
+  assertEq "packages" (Just (CLI.Rebuild ["opencode", "dev-util/crush"] False)) (cmdOf ["rebuild", "opencode", "dev-util/crush"])
+  assertEq "no compile cache" (Just (CLI.Rebuild ["opencode"] True)) (cmdOf ["rebuild", "--no-compile-cache", "opencode"])
+  (usage, usageCode) <- helpOf ["rebuild"]
+  assertEq "no package exits 1" (ExitFailure 1) usageCode
+  assertTrue "no package names the argument" ("PACKAGE..." `isInfixOf` usage)
+  assertEq "exclude rejected" Nothing (cmdOf ["rebuild", "opencode", "--exclude", "dev-util/crush"])
+  assertEq "refresh rejected" Nothing (cmdOf ["rebuild", "--refresh", "opencode"])
+  assertEq "syncs only when due" (Just (Just False)) (commandTreeSync <$> cmdOf ["rebuild", "opencode"])
+  assertEq "count options are those of update" (Just (V.countsApply (CLI.Update False [] [] False))) (V.countsApply <$> cmdOf ["rebuild", "opencode"])
+  assertEq "recorded as rebuild" (Just (Just "rebuild")) (metricsCommandName <$> cmdOf ["rebuild", "opencode"])
+  (msg, code) <- helpOf ["rebuild", "--help"]
+  assertEq "rebuild help exits 0" ExitSuccess code
+  let flat = unwords (words msg)
+  mapM_
+    (\needle -> assertTrue ("rebuild help mentions " <> needle) (needle `isInfixOf` flat))
+    [ "at least one PACKAGE",
+      "already in the overlay as new ebuild revisions with newly built dependency assets",
+      "accepts a moved upstream tag",
+      "never deletes a release",
+      "--no-compile-cache",
+      "before the subcommand"
+    ]
+  (topMsg, _) <- helpOf ["--help"]
+  assertTrue "top help lists rebuild" ("Rebuild the overlay's versions" `isInfixOf` unwords (words topMsg))
 
 -- | Top-level and @eclean --help@ catalog manager distfiles surfaces.
 testHelpCatalogDistfiles :: IO ()

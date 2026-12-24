@@ -39,7 +39,7 @@ module Update.CheckCache
     lookupChannelTargets,
     lookupDeps,
     withCheckCacheTreeCommit,
-    cachedCargoPlanUsable,
+    cachedDepsPlanUsable,
     storeLatest,
     storeChannelTargets,
     storeDeps,
@@ -121,6 +121,11 @@ import Update.Types
     ReleaseChannel (..),
     UpdateSource (..),
     packageKeyText,
+  )
+import Update.UpstreamTag
+  ( SkippedVersion (..),
+    UpstreamTags (..),
+    UpstreamVersion (..),
   )
 
 ------------------------------------------------------------------------
@@ -477,6 +482,49 @@ planToJSON plan =
     ]
       <> cargoPlanFields plan
       <> uvPlanFields plan
+      <> ["upstream_tags" .= upstreamTagsToJSON tags | Just tags <- [glpUpstreamTags plan]]
+
+upstreamTagsToJSON :: UpstreamTags -> Value
+upstreamTagsToJSON tags =
+  object
+    [ "skipped"
+        .= [ object
+               [ "pv" .= renderPV (svVersion skip),
+                 "tag" .= svTag skip,
+                 "commit_date" .= fmap iso8601Show (svCommitDate skip)
+               ]
+           | skip <- utSkipped tags
+           ],
+      "known"
+        .= [ object
+               [ "pv" .= renderPV (upVersion entry),
+                 "tag" .= upTag entry,
+                 "commit" .= upCommit entry
+               ]
+           | entry <- utKnown tags
+           ],
+      "local_commit_date" .= fmap iso8601Show (utLocalDate tags)
+    ]
+
+upstreamTagsFromJSON :: Value -> Parser UpstreamTags
+upstreamTagsFromJSON = withObject "upstream_tags" $ \o ->
+  UpstreamTags
+    <$> (o .: "skipped" >>= mapM skippedFromJSON)
+    <*> (o .: "known" >>= mapM knownFromJSON)
+    <*> (o .:? "local_commit_date" >>= traverse parseDate)
+  where
+    skippedFromJSON = withObject "skipped" $ \o -> do
+      dateTxt <- o .:? "commit_date"
+      SkippedVersion . parseEbuildVersion
+        <$> o .: "pv"
+        <*> o .: "tag"
+        <*> traverse parseDate dateTxt
+    parseDate txt = maybe (fail ("invalid commit_date: " <> txt)) pure (iso8601ParseM txt)
+    knownFromJSON = withObject "known" $ \o ->
+      UpstreamVersion . parseEbuildVersion
+        <$> o .: "pv"
+        <*> o .:? "tag"
+        <*> o .:? "commit"
 
 uvPlanFields :: RuntimeLanePlan -> [Pair]
 uvPlanFields plan
@@ -541,6 +589,7 @@ planFromJSON = withObject "RuntimeLanePlan" $ \o -> do
     Just vs -> mapM tagFloorFromJSON vs
   tagVals <- o .:? "uv_tags" .!= []
   uvTags <- mapM uvTagFromJSON tagVals
+  upstreamTags <- o .:? "upstream_tags" >>= traverse upstreamTagsFromJSON
   pure
     RuntimeLanePlan
       { glpLanes = lanes,
@@ -549,7 +598,8 @@ planFromJSON = withObject "RuntimeLanePlan" $ \o -> do
         glpRuntimeAtom = atom,
         glpDirectTagFloors = floors,
         glpFloorPolicy = mPolicy,
-        glpUvTags = uvTags
+        glpUvTags = uvTags,
+        glpUpstreamTags = upstreamTags
       }
 
 tagFloorFromJSON :: Value -> Parser CargoTagFloorSnapshot
@@ -842,12 +892,12 @@ lookupChannelTargets h key fp = do
               Just [(lab, parseEbuildVersion pv) | (lab, pv) <- pvs]
         _ -> Nothing
 
--- | Whether a cached deps plan is usable for this ecosystem. Pre-change Cargo
--- entries without snapshots, or plans produced under a different probe policy,
--- are misses.
-cachedCargoPlanUsable :: EcosystemSpec -> UpdateSource -> RuntimeLanePlan -> Bool
-cachedCargoPlanUsable eco src plan =
-  case (eco, src) of
+-- | Whether a cached deps plan is usable for this ecosystem and source.
+-- Pre-change Cargo entries without snapshots, plans produced under a different
+-- probe policy, and GitHub entries without upstream tags are misses.
+cachedDepsPlanUsable :: EcosystemSpec -> UpdateSource -> RuntimeLanePlan -> Bool
+cachedDepsPlanUsable eco src plan =
+  hasUpstreamTags && case (eco, src) of
     (Cargo mLock mPkg _, GitHub _ _ prefix) ->
       glpFloorPolicy plan == Just (cargoFloorPolicyKey prefix mPkg mLock)
         && snapshotsCover (glpUniquePVs plan) (glpDirectTagFloors plan)
@@ -860,6 +910,9 @@ cachedCargoPlanUsable eco src plan =
     (Bun, _) -> True
     (Sbcl, _) -> True
   where
+    hasUpstreamTags = case src of
+      GitHub {} -> isJust (glpUpstreamTags plan)
+      _ -> True
     snapshotsCover uniquePVs floors =
       all (\pv -> any (\s -> samePV (ctfsPV s) pv) floors) uniquePVs
 

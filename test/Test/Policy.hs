@@ -166,6 +166,7 @@ import Update.GitHub
     fetchGitHubWithHttpLbs,
     listGitHubVersionsWithHttpLbs,
     stripAndParse,
+    versionsFromTags,
   )
 import Update.Go.Lanes
   ( GapLine (..),
@@ -309,6 +310,7 @@ import Update.Types
     splitPackageKey,
     techniqueNeedsAssets,
   )
+import Update.UpstreamTag (UpstreamVersion (..))
 
 tests :: TestTree
 tests =
@@ -1096,7 +1098,7 @@ testStripAndParseVPrefix = do
     "v0.1.11"
     (Right (parseEbuildVersion "0.1.11"))
     (stripAndParse "v" "v0.1.11")
-  case collateVersionTags "v" ["2026.2.2.1", "v2026.2.2.1"] of
+  case collateVersionTags (versionsFromTags "v" [("2026.2.2.1", Nothing), ("v2026.2.2.1", Nothing)]) of
     Left msg ->
       assertEq
         "collision"
@@ -1105,7 +1107,7 @@ testStripAndParseVPrefix = do
     Right other -> do
       hPutStrLn stderr $ "expected tag collision, got " <> show other
       exitFailure
-  case collateVersionTags "v" ["v2026.6.29.1", "v2026.6.29.1", "latest"] of
+  case collateVersionTags (versionsFromTags "v" [("v2026.6.29.1", Nothing), ("v2026.6.29.1", Nothing), ("latest", Nothing)]) of
     Right pairs ->
       assertEq
         "one raw tag"
@@ -1490,7 +1492,7 @@ testListGitHubVersionsWithFake = do
   assertEq
     "newest first"
     [parseEbuildVersion "2.0.0", parseEbuildVersion "1.0.0"]
-    vers
+    (map upVersion vers)
 
   -- Non-GitHub
   errSrc <-
@@ -1552,7 +1554,7 @@ testListGitHubVersionsPagination = do
   assertTrue "page2 query" (any ("page=2" `BSC.isInfixOf`) pages)
   -- Newest-first: v9.9.9 first
   case vers of
-    (newest : _) -> assertEq "newest is 9.9.9" (parseEbuildVersion "9.9.9") newest
+    (newest : _) -> assertEq "newest is 9.9.9" (parseEbuildVersion "9.9.9") (upVersion newest)
     [] -> assertTrue "expected versions" False
   assertEq "101 versions" 101 (length vers)
 

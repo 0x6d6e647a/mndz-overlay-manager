@@ -11,6 +11,7 @@ module Update.Manifest.Dist
     manifestHasExactDist,
     exactDistSHA512,
     exactDistSize,
+    removeDistRecords,
   )
 where
 
@@ -110,3 +111,11 @@ exactDistSize manifestContent distfile =
         Just n | n > 0 -> Just n
         _ -> Nothing
     _ -> Nothing
+
+-- | Drop the DIST records of the named files. Every other line stays as it is.
+removeDistRecords :: [Text] -> Text -> Text
+removeDistRecords names = T.intercalate "\n" . filter keep . T.splitOn "\n"
+  where
+    keep line = case T.words line of
+      "DIST" : name : _ -> name `notElem` names
+      _ -> True

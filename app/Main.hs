@@ -37,7 +37,7 @@ import Config.Loader
 import Config.Types (CacheMaxSize, OverlayConfig (..))
 import Control.Concurrent.MVar (newMVar)
 import Control.Exception (IOException, bracket, finally, handle, throwIO, try)
-import Control.Monad (forM, unless, void, when)
+import Control.Monad (forM, forM_, unless, void, when)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Aeson ((.=))
 import Data.Bifunctor (first)
@@ -45,6 +45,7 @@ import Data.Containers.ListUtils (nubOrd)
 import Data.Either (fromRight)
 import Data.Foldable (for_)
 import Data.IORef (newIORef)
+import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -69,7 +70,7 @@ import Metrics.Startup
 import Overlay.Discovery (collectEbuilds, discoveryErrorMessage)
 import Overlay.Types (Ebuild (..), ebuildAtom)
 import Overlay.Validation (OverlayError (..), validateOverlay)
-import Overlay.Version (EbuildVersion (..), prettyVersion)
+import Overlay.Version (prettyVersion)
 import Process.Priority (EffectivePriority, PriorityRequest)
 import Process.Priority.Apply (applyCommandPriority, productionThreadOps)
 import Smoke.Ceilings (loadHostCeilings)
@@ -135,6 +136,7 @@ import System.IO (hFlush, stdout)
 import System.Posix.Process (getProcessID)
 import System.Posix.User (getRealUserID)
 import Update.Apply (OutcomeCounts (..), failureReason, outcomeCounts, productionEbuildRunner)
+import Update.Apply.Rebuild (selectRebuild)
 import Update.Assets.Release (ReleaseFailure (..), ReleaseOps (..), productionReleaseOpsWithLatch)
 import Update.Assets.Verify (verifyPublishedAsset, verifyUnitAssets)
 import Update.Auth
@@ -226,9 +228,12 @@ import Update.Spine
   ( UpdateSpineDeps (..),
     UpdateSpineResult (..),
     abandonProcess,
+    runRebuildPhases,
     runUpdatePhases,
   )
 import Update.SshAgent (productionSshAgentOps, takeSshSessionSupervisor)
+import Update.TagGuard (tagFindingMessage)
+import Update.TagReport (newTagNotes, observeTags, reportTagFindings)
 import Update.Targets
   ( PackageSelection (..),
     emptySelectionError,
@@ -347,6 +352,7 @@ runCommand rt cmd =
       runOutdated rt refresh pkgs excludeArgs
     Cmd.Update refresh pkgs excludeArgs noCompileCache ->
       runUpdate rt refresh pkgs excludeArgs noCompileCache
+    Cmd.Rebuild pkgs noCompileCache -> runRebuild rt pkgs noCompileCache
     Cmd.Gencache targets force excludeArgs ->
       runGencache rt targets force excludeArgs
     Cmd.Smoke pkgs excludeArgs noCache resetCache types resetPrefix -> runSmokeCommand rt pkgs excludeArgs noCache resetCache types resetPrefix
@@ -463,6 +469,7 @@ runOutdated rt0 refresh pkgArgs excludeArgs = do
         )
     enterPhase rt "check"
     liftIO (mWorkStarted (rtMetrics rt))
+    tagNotes <- liftIO newTagNotes
     reports <-
       liftIO $
         withMultiProgress (rtProgress rt) "Checking packages" total $ \mh ->
@@ -470,7 +477,7 @@ runOutdated rt0 refresh pkgArgs excludeArgs = do
             (rtNetJobs rt)
             mh
             fetch
-            depsOps
+            (observeTags tagNotes depsOps)
             cache
             filteredEbuilds
     liftIO (flushCheckCache cache)
@@ -482,6 +489,7 @@ runOutdated rt0 refresh pkgArgs excludeArgs = do
     mSummary <- liftIO (cacheSummaryLine cache)
     mapM_ logInfo mSummary
     enterPhase rt "report"
+    liftIO (reportTagFindings (rtProgress rt) tagFindingMessage tagNotes byPkg)
     (keep, mAbort) <- liftIO (finishOutdatedReports latch reports)
     mapM_ emitReport keep
     case mAbort of
@@ -501,7 +509,38 @@ runUpdate ::
   -- | @--no-compile-cache@
   Bool ->
   m ()
-runUpdate rt0 refresh pkgArgs excludeArgs noCompileCache = do
+runUpdate rt0 refresh pkgArgs excludeArgs noCompileCache =
+  runSpineCommand rt0 refresh pkgArgs excludeArgs noCompileCache $ \entries ebuilds selected ->
+    Right (\deps -> runUpdatePhases deps entries ebuilds selected)
+
+runRebuild ::
+  (WithLog env Message m, MonadIO m) =>
+  BaseRuntime ->
+  [String] ->
+  -- | @--no-compile-cache@
+  Bool ->
+  m ()
+runRebuild rt0 pkgArgs noCompileCache =
+  -- A rebuild never plans from the check cache.
+  runSpineCommand rt0 True pkgArgs [] noCompileCache $ \entries ebuilds selected -> do
+    selection <- selectRebuild (groupByPackage ebuilds) selected
+    Right (\deps -> runRebuildPhases deps entries ebuilds selection)
+
+-- | Run @update@ or @rebuild@.
+runSpineCommand ::
+  (WithLog env Message m, MonadIO m) =>
+  BaseRuntime ->
+  -- | Ignore the check cache.
+  Bool ->
+  [String] ->
+  [String] ->
+  -- | @--no-compile-cache@
+  Bool ->
+  -- | The command's phases for all entries, all ebuilds and the selection, or
+  -- why it does not accept the selection.
+  ([PackageEntry] -> [Ebuild] -> [PackageEntry] -> Either [T.Text] (UpdateSpineDeps -> IO (Either T.Text UpdateSpineResult))) ->
+  m ()
+runSpineCommand rt0 refresh pkgArgs excludeArgs noCompileCache phasesFor = do
   enterPhase rt0 "config"
   (rt, cfg, overlayPath, ebuilds, priority) <- loadValidatedEbuildsFull rt0
   let entries = groupNewest ebuilds
@@ -520,6 +559,9 @@ runUpdate rt0 refresh pkgArgs excludeArgs noCompileCache = do
               apNeedCargo = False,
               apNeedDocker = False
             }
+    phases <- case phasesFor entries ebuilds selected of
+      Left errs -> mapM_ logError errs >> failRun (T.intercalate "\n" errs)
+      Right run -> pure run
     enterPhase rt "tools"
     preflightOk <- liftIO $ runSpineToolSteps (rtProgress rt) spinePf
     case preflightOk of
@@ -710,7 +752,7 @@ runUpdate rt0 refresh pkgArgs excludeArgs noCompileCache = do
                           usdShutdown = shutdown,
                           usdAbandon = mAbandonRunEnd (rtMetrics rt) >> abandonProcess
                         }
-                runUpdatePhases deps entries ebuilds selected
+                phases deps
             )
     case spineResult of
       Left err -> dieError (T.unpack err)
@@ -775,6 +817,7 @@ withRunToolsSession ::
 withRunToolsSession rt run ensureCfg tree mDist priority k = do
   let workers = case optCommand (rtOptions rt) of
         Just Cmd.Update {} -> rtMakeJobs rt
+        Just Cmd.Rebuild {} -> rtMakeJobs rt
         _ -> rtJobs rt
   cfg <- resolveToolsContainerCfg workers (rtRunId rt) (gentooTreePath tree) (ecOverlayRoot ensureCfg) mDist priority
   baseLock <- newTreeLock
@@ -818,13 +861,13 @@ emitOutcome = \case
       mapM_ (T.putStrLn . formatSuccessLine key) lines_
     mapM_
       ( \sl ->
-          when (slAssetsReused sl) $
+          forM_ (slAssetsReused sl) $ \release ->
             logInfo $
               packageKeyText key
                 <> ": reused release assets for "
                 <> prettyVersion (slTo sl)
                 <> " (tag/asset "
-                <> packageAssetLabel key (slTo sl)
+                <> release
                 <> "); verify complete"
       )
       lines_
@@ -1365,20 +1408,6 @@ runGencache rt0 pkgArgs force excludeArgs = do
             <> T.pack (show (length paths))
             <> " cache path(s)"
 
--- | @{pn}-{pv}@ release tag label for deferred reuse logs.
-packageAssetLabel :: PackageKey -> EbuildVersion -> T.Text
-packageAssetLabel key ver =
-  let pn = case T.breakOnEnd "/" (packageKeyText key) of
-        (_, rest) | not (T.null rest) -> rest
-        _ -> packageKeyText key
-      pn' = T.dropWhile (== '/') pn
-      -- Release tags use PV without leading @v@ and without @-rN@.
-      pv = case ver of
-        Numeric comps _ ->
-          T.intercalate "." (map (T.pack . show) comps)
-        Raw t -> t
-   in pn' <> "-" <> pv
-
 formatSuccessLine :: PackageKey -> SuccessLine -> T.Text
 formatSuccessLine key sl =
   packageKeyText key
@@ -1389,7 +1418,7 @@ formatSuccessLine key sl =
     <> case slLabel sl of
       Nothing -> ""
       Just lab -> " " <> lab
-    <> if slAssetsReused sl then " [assets reused]" else ""
+    <> if isJust (slAssetsReused sl) then " [assets reused]" else ""
 
 loadValidatedEbuilds ::
   (WithLog env Message m, MonadIO m) =>

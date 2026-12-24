@@ -18,7 +18,8 @@ import System.Process (readProcess)
 import Test.Assert (assertEq, assertTrue)
 import Test.Git (withSigningRepo)
 import Test.Support
-  ( mkTestApplyEnv,
+  ( fullyReleased,
+    mkTestApplyEnv,
     unusedReleaseOps,
     unusedVendorOps,
     writeMatchingCachesForPackage,
@@ -128,6 +129,7 @@ runChannels su =
           PlanOps
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
+              poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (Left "unused"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"

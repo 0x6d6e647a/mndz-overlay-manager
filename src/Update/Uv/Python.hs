@@ -487,7 +487,8 @@ planUvFromCandidates inv allowlist locals candidates =
                       [ (ucPV c, ucTag c)
                       | c <- usable,
                         not (T.null (ucTag c))
-                      ]
+                      ],
+                    glpUpstreamTags = Nothing
                   }
 
 inventoryLanes :: [Arch] -> PythonSlotInventory -> [LaneId]

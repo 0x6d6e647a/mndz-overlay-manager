@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE TupleSections #-}
 
 -- | Integration coverage for gated publishing over fakes: the gate before
 -- any publish or commit, overlay push after each commit, the halt on push
@@ -11,13 +12,13 @@ import CLI.Progress (MultiHandle (..), noopMultiHandle)
 import Control.Concurrent.Async (wait, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, newMVar, putMVar, takeMVar, tryReadMVar)
 import Control.Concurrent.STM (atomically)
-import Control.Monad (forM_, when)
+import Control.Monad (forM_, unless, when)
 import Data.Aeson (Value (..), decode, toJSON)
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (isInfixOf, nub)
+import Data.List (isInfixOf, isSuffixOf, nub)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Set qualified as Set
@@ -36,7 +37,9 @@ import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.Git (withSigningRepo)
 import Test.HttpFake (fakeResponse)
 import Test.Support
-  ( mkTestApplyEnv,
+  ( fakeTagArchive,
+    fullyReleased,
+    mkTestApplyEnv,
     testOverlayTarget,
     unusedReleaseOps,
     unusedVendorOps,
@@ -58,6 +61,7 @@ import Update.Apply.TestSupport
     applyPackagePhase1,
     awaitAtomProvider,
     goPublishAndOverlay,
+    materializePlan,
     mkAtomClosureSession,
     mkHold,
     recordAtomClosureTerminal,
@@ -78,11 +82,14 @@ import Update.DiskSpace (DiskSpaceProbe (..), MaterializeClass (..), diskGateWai
 import Update.Distfiles (seedManagerDistfiles)
 import Update.Gate (GateFailure (..), GateHandle (..), GateRequest (..), GateResult (..), passThroughGate)
 import Update.Git (GitOps (..), gitRevParseHead, overlayRecoveryCommand)
+import Update.Go.Lanes (PlannedEbuild (..), RuntimeLanePlan (..), planFromTargets)
 import Update.Go.Plan (PlanOps (..))
 import Update.Go.Vendor (VendorOps (..))
 import Update.Held (AssetRecord (..), GateRunRecord (..), HeldReason (..), ReleaseRecord (..), renderHeldReason)
 import Update.Process (productionCommandRunner)
+import Update.SourceArchive (managerSourceArchives)
 import Update.Types (ApplyOutcome (..), PackageKey, SuccessLine (..), mkPackageKey, packageKeyText)
+import Update.UpstreamTag (UpstreamTags (..), UpstreamVersion (..))
 
 tests :: TestTree
 tests =
@@ -124,6 +131,16 @@ tests =
           testCase "filesystem error writing sidecars holds the unit" testSidecarFailure,
           testCase "reuse gate failure is held with assets published" testReuseGateFailureHeld,
           testCase "verification failure is held as verify" testVerifyFailureHeld
+        ],
+      testGroup
+        "source archive"
+        [ testCase "a cached archive of an earlier commit is downloaded again" testStaleSourceArchive,
+          testCase "a current cached archive is kept" testCurrentSourceArchive,
+          testCase "a tag that moves during the run fails before the gate" (testSourceArchiveRejected (Just movedCommit) [movedCommit, plannedCommit]),
+          testCase "an archive without a commit fails before the gate" (testSourceArchiveRejected Nothing ["could not read the commit of source archive crush-0.84.0.tar.gz"]),
+          testCase "a crates.io source gets no commit line" testNoCommitLine,
+          testCase "a moved tag refuses a content fix before any write" (testTagChangeRefused (Just plannedCommit) ("moved from commit " <> movedCommit <> " to " <> plannedCommit)),
+          testCase "a missing tag refuses a content fix before any write" (testTagChangeRefused Nothing "no longer exists")
         ],
       testGroup
         "verification"
@@ -204,6 +221,7 @@ gatedEnv ev overlayRoot assetsRoot ebuildRun releaseOps vendorOps gateFn = do
         PlanOps
           { poGentooTree = "/nonexistent/gentoo-tree",
             poListVersions = \_ -> pure (Left "unused"),
+            poReleases = fullyReleased,
             poFetchGoMod = \_ -> pure (Right "module x\ngo 1.26.5\n"),
             poWorkBudget = budget,
             poCeilingsCache = ceilings
@@ -695,6 +713,7 @@ runFullPath :: ApplyEnv -> FilePath -> PackageEntry -> IO ApplyOutcome
 runFullPath env overlayRoot entry = do
   steps <- newIORef 0
   goPublishAndOverlay
+    Nothing
     env
     overlayRoot
     entry
@@ -703,10 +722,141 @@ runFullPath env overlayRoot entry = do
     "v"
     Nothing
     ["~amd64"]
-    [SuccessLine (parseEbuildVersion "0.80.0") (parseEbuildVersion "0.84.0") (Just "(dev-lang/go ~amd64)") False]
+    [SuccessLine (parseEbuildVersion "0.80.0") (parseEbuildVersion "0.84.0") (Just "(dev-lang/go ~amd64)") Nothing]
     (parseEbuildVersion "0.84.0")
     steps
     1
+
+-- | The commit planning saw behind the tag of a 'SourceFix'.
+plannedCommit :: Text
+plannedCommit = T.replicate 40 "b"
+
+movedCommit :: Text
+movedCommit = T.replicate 40 "a"
+
+tagArchiveSrcUri, cratesIoSrcUri :: Text
+tagArchiveSrcUri = "https://github.com/charmbracelet/crush/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz"
+cratesIoSrcUri = "https://crates.io/api/v1/crates/crush/${PV}/download -> ${P}.crate"
+
+-- | What a content fix of crush 0.84.0 did over fakes.
+data SourceFix = SourceFix
+  { sfOutcomes :: [ApplyOutcome],
+    sfEvents :: [Text],
+    -- | Ebuild texts by file name afterwards.
+    sfEbuilds :: Map.Map FilePath Text,
+    -- | The source archive in the manager @DISTDIR@ afterwards.
+    sfArchive :: Maybe BS.ByteString
+  }
+
+-- | Fix crush 0.84.0 with the real archive checks. The fake @ebuild manifest@
+-- downloads the source archive only when it is not cached.
+runSourceFix ::
+  -- | Upstream source and commit line of the local ebuild.
+  Text ->
+  Maybe Text ->
+  -- | Commit of the tag when planned; 'Nothing' when the tag is gone.
+  Maybe Text ->
+  -- | Archive in the cache before the run.
+  Maybe BS.ByteString ->
+  -- | Archive that upstream serves.
+  BS.ByteString ->
+  IO SourceFix
+runSourceFix srcUri mRecorded mPlanned mCached served = withFullPath $ \overlayRoot _ entry mkEnv -> do
+  let distDir = fullPathDistDir overlayRoot
+      archive = distDir </> "crush-0.84.0.tar.gz"
+      pkgDir = takeDirectory (pePath entry)
+      ver = parseEbuildVersion "0.84.0"
+      plan =
+        (planFromTargets [])
+          { glpEbuilds = [PlannedEbuild {pePV = ver, peKeywords = ["~amd64"], peLanes = []}],
+            glpUniquePVs = [ver],
+            glpUpstreamTags = Just (UpstreamTags [] [UpstreamVersion ver (Just "v0.84.0") (Just c) | c <- maybe [] pure mPlanned] Nothing)
+          }
+  body <- TIO.readFile (pePath entry)
+  TIO.writeFile (pePath entry) $
+    T.replace
+      "SRC_URI=\"https://example/a-${PV}.tar.gz\""
+      (maybe "" (\c -> "# Upstream commit: " <> c <> "\n") mRecorded <> "SRC_URI=\"" <> srcUri <> "\"")
+      body
+  writeMatchingCachesForPackage overlayRoot "app-misc" "crush" pkgDir
+  mapM_ (BS.writeFile archive) mCached
+  ev <- newIORef []
+  env0 <- mkEnv ev passGate (recordingRelease ev)
+  let env =
+        env0
+          { aeSourceArchives = managerSourceArchives distDir,
+            aeEbuildRunner = \key dir name -> do
+              note ev "manifest"
+              cached <- doesFileExist archive
+              unless cached $ note ev "download" >> BS.writeFile archive served
+              aeEbuildRunner env0 key dir name
+          }
+  outcomes <- materializePlan env overlayRoot entry "charmbracelet" "crush" "v" Nothing plan [ver] [ver] 0
+  events <- readIORef ev
+  names <- filter (".ebuild" `isSuffixOf`) <$> listDirectory pkgDir
+  ebuilds <- Map.fromList <$> mapM (\n -> (n,) <$> TIO.readFile (pkgDir </> n)) names
+  kept <- doesFileExist archive
+  left <- if kept then Just <$> BS.readFile archive else pure Nothing
+  pure (SourceFix outcomes events ebuilds left)
+
+assertFixed :: SourceFix -> IO Text
+assertFixed run = do
+  case sfOutcomes run of
+    [ApplySuccess {}] -> pure ()
+    other -> assertFailure ("expected one success, got " <> show other)
+  case Map.toList (sfEbuilds run) of
+    [("crush-0.84.0-r1.ebuild", body)] -> pure body
+    other -> assertFailure ("unexpected ebuilds " <> show (map fst other))
+
+testStaleSourceArchive :: IO ()
+testStaleSourceArchive = do
+  let fresh = fakeTagArchive (Just plannedCommit)
+  run <- runSourceFix tagArchiveSrcUri Nothing (Just plannedCommit) (Just (fakeTagArchive (Just movedCommit))) fresh
+  body <- assertFixed run
+  assertEq "downloaded once" 1 (length (filter (== "download") (sfEvents run)))
+  assertEq "archive replaced" (Just fresh) (sfArchive run)
+  assertEq
+    "one commit line, directly above SRC_URI"
+    ["# Upstream commit: " <> plannedCommit, "SRC_URI=\"" <> tagArchiveSrcUri <> "\""]
+    (take 2 (dropWhile (not . T.isPrefixOf "# Upstream commit") (T.lines body)))
+  assertEq "no second line" 1 (T.count "# Upstream commit" body)
+
+testCurrentSourceArchive :: IO ()
+testCurrentSourceArchive = do
+  let cached = fakeTagArchive (Just plannedCommit)
+  run <- runSourceFix tagArchiveSrcUri (Just plannedCommit) (Just plannedCommit) (Just cached) "not served"
+  body <- assertFixed run
+  assertTrue "not downloaded" ("download" `notElem` sfEvents run)
+  assertEq "archive kept" (Just cached) (sfArchive run)
+  assertEq "still one commit line" 1 (T.count ("# Upstream commit: " <> plannedCommit) body)
+
+testSourceArchiveRejected :: Maybe Text -> [Text] -> IO ()
+testSourceArchiveRejected served needles = do
+  run <- runSourceFix tagArchiveSrcUri Nothing (Just plannedCommit) Nothing (fakeTagArchive served)
+  case sfOutcomes run of
+    [ApplyHardFail _ msg _ published] -> do
+      forM_ needles $ \needle -> assertTrue ("message has " <> T.unpack needle) (needle `T.isInfixOf` msg)
+      assertTrue "nothing published" (not published)
+    other -> assertFailure ("expected one hard fail, got " <> show other)
+  assertEq "stopped after the Manifest" ["manifest", "download"] (sfEvents run)
+
+testNoCommitLine :: IO ()
+testNoCommitLine = do
+  run <- runSourceFix cratesIoSrcUri Nothing (Just plannedCommit) Nothing "not served"
+  body <- assertFixed run
+  assertTrue "no commit line" (not ("Upstream commit" `T.isInfixOf` body))
+
+testTagChangeRefused :: Maybe Text -> Text -> IO ()
+testTagChangeRefused planned needle = do
+  run <- runSourceFix tagArchiveSrcUri (Just movedCommit) planned Nothing "not served"
+  case sfOutcomes run of
+    [ApplyHardFail _ msg half published] -> do
+      assertTrue "says what changed" (needle `T.isInfixOf` msg)
+      assertTrue "names the rebuild command" ("rebuild app-misc/crush" `T.isInfixOf` msg)
+      assertTrue "nothing written or published" (not half && not published)
+    other -> assertFailure ("expected one hard fail, got " <> show other)
+  assertEq "nothing ran" [] (sfEvents run)
+  assertEq "the ebuild stays" ["crush-0.84.0.ebuild"] (Map.keys (sfEbuilds run))
 
 -- | No release exists yet: the full path; creating one is recorded.
 recordingRelease :: Events -> ReleaseOps

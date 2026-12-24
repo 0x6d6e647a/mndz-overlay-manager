@@ -76,7 +76,8 @@ import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.Support
-  ( mkTestApplyEnv,
+  ( fullyReleased,
+    mkTestApplyEnv,
     mockEgencacheWriteMatching,
     unusedReleaseOps,
     unusedVendorOps,
@@ -480,6 +481,7 @@ testMd5CacheGateBlocksGitMv =
           PlanOps
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
+              poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (Left "unused"),
               poWorkBudget = budget,
               poCeilingsCache = ceilingsCache

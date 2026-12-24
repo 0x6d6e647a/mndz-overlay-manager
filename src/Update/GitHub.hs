@@ -14,7 +14,6 @@ module Update.GitHub
     fetchGitHubWithLatch,
     fetchGitHubWithHttpLbs,
     fetchGitHubWithHttpLbsOn,
-    listGitHubVersionsWithLatch,
     listGitHubVersionsWithHttpLbs,
     listGitHubVersionsWithHttpLbsOn,
     githubHeaders,
@@ -23,8 +22,9 @@ module Update.GitHub
     githubGetJson,
     latchedHttp,
     stripAndParse,
+    versionsFromTags,
     collateVersionTags,
-    listGitHubRawTags,
+    githubReleaseLookup,
     parseGitHubOrigin,
     AssetsPushTransport (..),
     classifyAssetsPushUrl,
@@ -33,7 +33,7 @@ module Update.GitHub
   )
 where
 
-import Data.Aeson (Value, eitherDecode, withArray, withObject, (.:))
+import Data.Aeson (Value, eitherDecode, withArray, withObject, (.:), (.:?))
 import Data.Aeson.Types (Parser, parseMaybe)
 import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy qualified as LBS
@@ -46,6 +46,7 @@ import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8', encodeUtf8)
+import Data.Time.Clock (UTCTime)
 import Network.HTTP.Client
   ( Manager,
     Response,
@@ -72,6 +73,7 @@ import Update.Process
     ProcessResult (..),
   )
 import Update.Types (UpdateSource (..))
+import Update.UpstreamTag (ReleaseLookup (..), UpstreamVersion (..))
 
 -- | Structured @api.github.com@ HTTP error (status, URL, JSON message, quota).
 data GitHubHttpError = GitHubHttpError
@@ -288,22 +290,13 @@ when_ :: Bool -> IO () -> IO ()
 when_ True act = act
 when_ False _ = pure ()
 
--- | List comparable package versions (paginated tags), ordered newest-first by PV.
-listGitHubVersionsWithLatch ::
-  GitHubLatch ->
-  Manager ->
-  Maybe Text ->
-  UpdateSource ->
-  IO (Either Text [EbuildVersion])
-listGitHubVersionsWithLatch latch mgr =
-  listGitHubVersionsWithHttpLbsOn latch (httpLbsEither mgr)
-
--- | Injectable HTTP path for paginated tag listing (fresh latch).
+-- | List comparable package versions (paginated tags), ordered newest-first by
+-- PV, on a fresh latch. Two tags that parse to one PV are both listed.
 listGitHubVersionsWithHttpLbs ::
   HttpLbs ->
   Maybe Text ->
   UpdateSource ->
-  IO (Either Text [EbuildVersion])
+  IO (Either Text [UpstreamVersion])
 listGitHubVersionsWithHttpLbs http mToken src = do
   latch <- newGitHubLatch
   listGitHubVersionsWithHttpLbsOn latch http mToken src
@@ -314,74 +307,46 @@ listGitHubVersionsWithHttpLbsOn ::
   HttpLbs ->
   Maybe Text ->
   UpdateSource ->
-  IO (Either Text [EbuildVersion])
+  IO (Either Text [UpstreamVersion])
 listGitHubVersionsWithHttpLbsOn latch http mToken = \case
   GitHub owner repo prefix -> do
-    let headers = githubHeaders mToken
-    tags <- fetchAllTagNames latch http headers owner repo 1 []
+    tags <- fetchAllTags latch http (githubHeaders mToken) owner repo 1 []
     pure $ case tags of
       Left err -> Left (formatGitHubGetError err)
-      Right allTags ->
-        let versions =
-              mapMaybe
-                ( \tag ->
-                    case stripAndParse prefix tag of
-                      Right v@(Numeric {}) -> Just v
-                      _ -> Nothing
-                )
-                allTags
-            unique = nubOrd versions
-            ordered =
-              sortBy
-                ( \a b ->
-                    case comparePV a b of
-                      Just LT -> GT
-                      Just GT -> LT
-                      Just EQ -> EQ
-                      Nothing -> EQ
-                )
-                unique
-         in Right ordered
+      Right allTags -> Right (versionsFromTags prefix allTags)
   other ->
     pure (Left ("Update.GitHub: not a GitHub source: " <> T.pack (show other)))
 
--- | Tag names for a GitHub source. The caller keeps the raw spelling.
-listGitHubRawTags ::
-  Manager ->
-  Maybe Text ->
-  UpdateSource ->
-  IO (Either Text [Text])
-listGitHubRawTags mgr mToken src = do
-  latch <- newGitHubLatch
-  listGitHubRawTagsOn latch (httpLbsEither mgr) mToken src
-
-listGitHubRawTagsOn ::
-  GitHubLatch ->
-  HttpLbs ->
-  Maybe Text ->
-  UpdateSource ->
-  IO (Either Text [Text])
-listGitHubRawTagsOn latch http mToken = \case
-  GitHub owner repo _prefix -> do
-    tags <- fetchAllTagNames latch http (githubHeaders mToken) owner repo 1 []
-    pure $ case tags of
-      Left err -> Left (formatGitHubGetError err)
-      Right names -> Right names
-  other ->
-    pure (Left ("Update.GitHub: not a GitHub source: " <> T.pack (show other)))
-
--- | Pair each numeric tag with its raw spelling. Two raw tags that parse to
--- one PV fail, and the message names both tags.
-collateVersionTags :: Text -> [Text] -> Either Text [(EbuildVersion, Text)]
-collateVersionTags prefix tags =
-  foldl' add (Right []) (nubOrd tags)
+-- | Tag names and their commits as versions, newest first. Tags that are not
+-- numeric after the prefix are dropped.
+versionsFromTags :: Text -> [(Text, Maybe Text)] -> [UpstreamVersion]
+versionsFromTags prefix tags =
+  sortBy newestFirst (nubOrd (mapMaybe version tags))
   where
-    add (Left err) _ = Left err
-    add (Right acc) tag =
+    version (tag, commit) =
       case stripAndParse prefix tag of
         Right ver@(Numeric {}) ->
-          case lookupTag ver acc of
-            Nothing -> Right ((ver, tag) : acc)
+          Just UpstreamVersion {upVersion = ver, upTag = Just tag, upCommit = commit}
+        _ -> Nothing
+    newestFirst a b =
+      case comparePV (upVersion a) (upVersion b) of
+        Just LT -> GT
+        Just GT -> LT
+        _ -> EQ
+
+-- | Pair each version with its raw tag. Two raw tags that parse to one PV
+-- fail, and the message names both tags.
+collateVersionTags :: [UpstreamVersion] -> Either Text [(EbuildVersion, Text)]
+collateVersionTags =
+  foldl' add (Right [])
+  where
+    add (Left err) _ = Left err
+    add (Right acc) entry =
+      case upTag entry of
+        Nothing -> Right acc
+        Just tag ->
+          case lookupTag (upVersion entry) acc of
+            Nothing -> Right ((upVersion entry, tag) : acc)
             Just other ->
               Left
                 ( "git tags "
@@ -389,13 +354,41 @@ collateVersionTags prefix tags =
                     <> " and "
                     <> tag
                     <> " parse to one PV "
-                    <> renderPV ver
+                    <> renderPV (upVersion entry)
                 )
-        _ -> Right acc
     lookupTag ver acc =
       case [t | (v, t) <- acc, samePV v ver] of
         (t : _) -> Just t
         [] -> Nothing
+
+-- | Release and commit-date lookups on a run-scoped latch.
+githubReleaseLookup :: GitHubLatch -> HttpLbs -> Maybe Text -> ReleaseLookup
+githubReleaseLookup latch http token =
+  ReleaseLookup
+    { rlFullRelease = \owner repo tag -> do
+        result <- httpGetJson latch http headers (repoUrl owner repo <> "/releases/tags/" <> encode tag)
+        pure $ case result of
+          Left (GitHubErrHttp e) | gheStatus e == 404 -> Right False
+          Left err -> Left (formatGitHubGetError err)
+          Right val ->
+            maybe (Left ("could not parse the GitHub release of " <> tag)) Right (parseMaybe fullRelease val),
+      rlCommitDate = \owner repo commit -> do
+        result <- httpGetJson latch http headers (repoUrl owner repo <> "/commits/" <> encode commit)
+        pure (either (const Nothing) (parseMaybe commitDate) result)
+    }
+  where
+    headers = githubHeaders token
+    repoUrl owner repo = "https://api.github.com/repos/" <> T.unpack owner <> "/" <> T.unpack repo
+    encode = BS8.unpack . urlEncode False . encodeUtf8
+    fullRelease = withObject "release" $ \o -> do
+      draft <- o .: "draft"
+      prerelease <- o .: "prerelease"
+      pure (not (draft || prerelease))
+    commitDate :: Value -> Parser UTCTime
+    commitDate = withObject "commit" $ \o -> do
+      commit <- o .: "commit"
+      committer <- commit .: "committer"
+      committer .: "date"
 
 data GitHubGetError
   = GitHubErrHttp GitHubHttpError
@@ -422,17 +415,17 @@ mapLeft f = \case
   Left a -> Left (f a)
   Right c -> Right c
 
--- | Paginate tags via @page=@ until a short page is returned.
-fetchAllTagNames ::
+-- | Tag names and commits, paginated via @page=@ until a short page is returned.
+fetchAllTags ::
   GitHubLatch ->
   HttpLbs ->
   RequestHeaders ->
   Text ->
   Text ->
   Int ->
-  [Text] ->
-  IO (Either GitHubGetError [Text])
-fetchAllTagNames latch http headers owner repo page acc = do
+  [(Text, Maybe Text)] ->
+  IO (Either GitHubGetError [(Text, Maybe Text)])
+fetchAllTags latch http headers owner repo page acc = do
   let url =
         "https://api.github.com/repos/"
           <> T.unpack owner
@@ -444,13 +437,13 @@ fetchAllTagNames latch http headers owner repo page acc = do
   case eres of
     Left err -> pure (Left err)
     Right val ->
-      case parseMaybe parseTagNames val of
+      case parseMaybe parseTags val of
         Nothing -> pure (Left (GitHubErrParse "could not parse tags list"))
         Just tags ->
           let acc' = acc <> tags
            in if length tags < 100
                 then pure (Right acc')
-                else fetchAllTagNames latch http headers owner repo (page + 1) acc'
+                else fetchAllTags latch http headers owner repo (page + 1) acc'
 
 fetchLatestRelease ::
   GitHubLatch ->
@@ -498,28 +491,26 @@ fetchMaxTag latch http headers owner repo prefix = do
   pure $ case eres of
     Left err -> Left err
     Right val ->
-      case parseMaybe parseTagNames val of
+      case parseMaybe parseTags val of
         Nothing -> Left (GitHubErrParse "could not parse tags list")
         Just tags ->
-          let versions =
-                mapMaybe
-                  ( \tag ->
-                      case stripAndParse prefix tag of
-                        Right v@(Numeric {}) -> Just v
-                        _ -> Nothing
-                  )
-                  tags
-           in case maximumByPV versions of
-                Nothing ->
-                  Left (GitHubErrParse "no comparable tags after prefix strip")
-                Just v -> Right v
+          case versionsFromTags prefix tags of
+            [] -> Left (GitHubErrParse "no comparable tags after prefix strip")
+            newest : _ -> Right (upVersion newest)
 
 parseTagName :: Value -> Parser Text
 parseTagName = withObject "release" $ \o -> o .: "tag_name"
 
-parseTagNames :: Value -> Parser [Text]
-parseTagNames = withArray "tags" $ \arr ->
-  mapM (withObject "tag" (.: "name")) (toList arr)
+-- | Tag names with the commit each points to.
+parseTags :: Value -> Parser [(Text, Maybe Text)]
+parseTags = withArray "tags" $ \arr ->
+  mapM parseTag (toList arr)
+  where
+    parseTag = withObject "tag" $ \o -> do
+      name <- o .: "name"
+      commit <- o .:? "commit"
+      sha <- maybe (pure Nothing) (.:? "sha") commit
+      pure (name, if maybe False isGitCommit sha then sha else Nothing)
 
 -- | Parse @github.com/{owner}/{repo}@ from an origin remote URL.
 --
@@ -681,16 +672,6 @@ stripAndParse prefix tag =
    in if T.null stripped
         then Left ("empty version after stripping prefix from tag " <> tag)
         else Right (parseEbuildVersion stripped)
-
-maximumByPV :: [EbuildVersion] -> Maybe EbuildVersion
-maximumByPV [] = Nothing
-maximumByPV (x : xs) = Just (foldl' maxPV x xs)
-  where
-    maxPV a b =
-      case comparePV a b of
-        Just LT -> b
-        Just _ -> a
-        Nothing -> a
 
 httpGetJson ::
   GitHubLatch ->

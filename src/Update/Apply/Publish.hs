@@ -173,7 +173,7 @@ finishUnit env overlayRoot ctx =
 registerInFlight :: ApplyEnv -> UnitCtx -> IO ()
 registerInFlight env ctx =
   atomicModifyIORef' (aeInFlight env) $ \m ->
-    (Map.insert (ucKey ctx) (holdForStop env ctx HeldInterrupted "update was interrupted") m, ())
+    (Map.insert (ucKey ctx) (holdForStop env ctx HeldInterrupted "the run was interrupted") m, ())
 
 finishedInFlight :: ApplyEnv -> UnitCtx -> IO ()
 finishedInFlight env ctx = atomicModifyIORef' (aeInFlight env) (\m -> (Map.delete (ucKey ctx) m, ()))
@@ -245,7 +245,7 @@ runPreparedGate env root ctx candidate mode = do
       FirstGate -> utStepDone (ucTail ctx) smokeTestingStatus
       Regate {} -> pure ()
     registerGated runs logs = atomicModifyIORef' (aeInFlight env) $ \units ->
-      (Map.insert (ucKey ctx) (holdUnitAs env ctx HeldInterrupted runs logs first published [] "update was interrupted") units, ())
+      (Map.insert (ucKey ctx) (holdUnitAs env ctx HeldInterrupted runs logs first published [] "the run was interrupted") units, ())
     first = case mode of
       FirstGate -> Nothing
       Regate _ previous -> Just previous

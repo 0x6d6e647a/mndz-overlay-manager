@@ -16,6 +16,9 @@ module Update.Apply.Plan
     PlanEnv (..),
     planPackages,
     planPackage,
+    planEach,
+    planProgress,
+    loadNpmDonor,
 
     -- * Classify
     ClassifiedPvUnit (..),
@@ -57,7 +60,10 @@ import System.Directory (doesFileExist)
 import System.FilePath ((</>))
 import Update.Adequacy (requiredAssetBasenames)
 import Update.Assets.Layout
-  ( releaseTag,
+  ( AssetsPlan (..),
+    assetVersion,
+    localAssets,
+    releaseTag,
   )
 import Update.Assets.Release
   ( ReleaseAsset (..),
@@ -79,7 +85,7 @@ import Update.Check
   )
 import Update.CheckCache
   ( CheckCacheHandle,
-    cachedCargoPlanUsable,
+    cachedDepsPlanUsable,
     computeFingerprint,
     lookupDeps,
     recordFetch,
@@ -176,6 +182,10 @@ data PlannedWork
         pdContentFix :: [EbuildVersion],
         -- | PVs that must take the full path (no reuse-write floor).
         pdForceFull :: [EbuildVersion],
+        pdAssets :: AssetsPlan,
+        -- | Versions that @rebuild@ selected but cannot build, each with a
+        -- message. They fail; the package's other versions go on.
+        pdRefused :: [(EbuildVersion, Text)],
         -- | Working plan used hypothetical provider-at-remote ceilings.
         pdHypoProvider :: Maybe (PackageKey, EbuildVersion)
       }
@@ -207,7 +217,7 @@ needsWorkDepsAssets = \case
 
 needsWorkCargo :: PackagePlanResult -> Bool
 needsWorkCargo = \case
-  PlanNeedsWork _ (PlannedDeps eco _ _ _ _ _ _) -> ecosystemIsCargo eco
+  PlanNeedsWork _ PlannedDeps {pdEco = eco} -> ecosystemIsCargo eco
   _ -> False
 
 ------------------------------------------------------------------------
@@ -238,34 +248,40 @@ planPackages ::
   Map.Map PackageKey [Ebuild] ->
   IO [PackagePlanResult]
 planPackages pcfg fetch depsOps cache netJobs observe selected byPkg =
-  withMultiProgress pcfg "Planning packages" (length selected) $ \mh ->
-    let env =
-          PlanEnv
-            { peFetcher = fetch,
-              peDepsPlanOps = depsOps,
-              peCheckCache = cache,
-              peNetJobs = netJobs,
-              peMulti = mh,
-              peSelectedKeys = map peKey selected,
-              peObserveTree = observe
-            }
-     in mapConcurrentlyKind "net" (mhMetrics mh) netJobs (planPackageTracked env byPkg) selected
+  planEach pcfg netJobs peKey (\mh -> planPackage (env mh) byPkg) selected
+  where
+    env mh =
+      PlanEnv
+        { peFetcher = fetch,
+          peDepsPlanOps = depsOps,
+          peCheckCache = cache,
+          peNetJobs = netJobs,
+          peMulti = mh,
+          peSelectedKeys = map peKey selected,
+          peObserveTree = observe
+        }
 
-planPackageTracked ::
-  PlanEnv ->
-  Map.Map PackageKey [Ebuild] ->
-  PackageEntry ->
-  IO PackagePlanResult
-planPackageTracked env byPkg entry = do
-  let key = peKey entry
-      mh = peMulti env
-  mhStart mh key
-  result <- planPackage env byPkg entry
-  case result of
-    PlanSoftSkip _ reason -> mhSkip mh key reason
-    PlanHardFail _ msg -> mhFail mh key msg
-    PlanNeedsWork _ _ -> mhSuccess mh key
-  pure result
+-- | Plan packages concurrently, each with its line of progress.
+planEach ::
+  ProgressConfig ->
+  Int ->
+  (a -> PackageKey) ->
+  (MultiHandle PackageKey -> a -> IO PackagePlanResult) ->
+  [a] ->
+  IO [PackagePlanResult]
+planEach pcfg netJobs keyOf plan selected =
+  withMultiProgress pcfg "Planning packages" (length selected) $ \mh ->
+    mapConcurrentlyKind "net" (mhMetrics mh) netJobs (tracked mh) selected
+  where
+    tracked mh item = do
+      let key = keyOf item
+      mhStart mh key
+      result <- plan mh item
+      case result of
+        PlanSoftSkip _ reason -> mhSkip mh key reason
+        PlanHardFail _ msg -> mhFail mh key msg
+        PlanNeedsWork _ _ -> mhSuccess mh key
+      pure result
 
 planPackage ::
   PlanEnv ->
@@ -352,10 +368,9 @@ planDeps ::
   IO PackagePlanResult
 planDeps env entry locals src eco = do
   let key = peKey entry
-      mh = peMulti env
       cache = peCheckCache env
       depsOps = peDepsPlanOps env
-      progress = planProgress mh key eco
+      progress = planProgress (peMulti env) (peDepsPlanOps env) key eco
       localPVs = localNonLivePVs locals
       tech = DepsAndAssets eco
       provider = overlayCeilingProvider tech
@@ -391,12 +406,13 @@ planDeps env entry locals src eco = do
           _ -> lookupDeps cache key fp lookupProv
       planResult <- case mCached of
         Just plan
-          | cachedCargoPlanUsable eco src plan -> do
+          | cachedDepsPlanUsable eco src plan -> do
               recordHit cache
+              mapM_ (dpoOnUpstreamTags depsOps key True) (glpUpstreamTags plan)
               pure (Right plan)
         _ -> do
           recordFetch cache
-          eDonor <- loadNpmDonor env eco locals
+          eDonor <- loadNpmDonor (peObserveTree env) eco locals
           case eDonor of
             Left err -> pure (Left (PlanFailed err))
             Right mDonor ->
@@ -449,6 +465,8 @@ planDeps env entry locals src eco = do
                               pdLocalPVs = localPVs,
                               pdContentFix = contentFix,
                               pdForceFull = forceFull,
+                              pdAssets = localAssets (caAssetsRevs ca),
+                              pdRefused = [],
                               pdHypoProvider = Nothing
                             }
 
@@ -491,7 +509,7 @@ planDepsHypo env entry locals src eco localPVs =
     (Just provider, Just overlayRoot) -> do
       let key = peKey entry
           depsOps = peDepsPlanOps env
-          progress = planProgress (peMulti env) key eco
+          progress = planProgress (peMulti env) (peDepsPlanOps env) key eco
       eRemote <-
         fetchOverlayProviderLatest
           (peObserveTree env)
@@ -521,25 +539,28 @@ planDepsHypo env entry locals src eco localPVs =
                   ("runtime-lane plan failed: " <> planErrorMessage err)
             Right hypoPlan -> do
               -- Hypothetical-ceiling plans are not stored (check-cache option A).
-              contentFix <-
+              fixes <-
                 peObserveTree env $ \tree ->
                   contentFixPVs tree depsOps eco src locals hypoPlan
-              let hypoNeed = planNeedsWork localPVs contentFix hypoPlan
-              if not hypoNeed
-                then pure $ PlanSoftSkip key "already matches runtime-lane plan"
-                else
-                  pure $
-                    PlanNeedsWork
-                      key
-                      PlannedDeps
-                        { pdEco = eco,
-                          pdSource = src,
-                          pdPlan = hypoPlan,
-                          pdLocalPVs = localPVs,
-                          pdContentFix = contentFix,
-                          pdForceFull = [],
-                          pdHypoProvider = Just (provider, remote)
-                        }
+              pure $ case fixes of
+                Left err -> PlanHardFail key err
+                Right (contentFix, assets)
+                  | not (planNeedsWork localPVs contentFix hypoPlan) ->
+                      PlanSoftSkip key "already matches runtime-lane plan"
+                  | otherwise ->
+                      PlanNeedsWork
+                        key
+                        PlannedDeps
+                          { pdEco = eco,
+                            pdSource = src,
+                            pdPlan = hypoPlan,
+                            pdLocalPVs = localPVs,
+                            pdContentFix = contentFix,
+                            pdForceFull = [],
+                            pdAssets = assets,
+                            pdRefused = [],
+                            pdHypoProvider = Just (provider, remote)
+                          }
         _ ->
           -- Provider is selected; fall back to on-disk planning if latest/metas fail.
           -- The provider's own GitMv plan will hard-fail and cascade.
@@ -548,14 +569,14 @@ planDepsHypo env entry locals src eco localPVs =
 
 -- | Highest non-live ebuild body for npm donor-floor planning.
 loadNpmDonor ::
-  PlanEnv ->
+  ObserveOverlay ->
   EcosystemSpec ->
   [Ebuild] ->
   IO (Either Text (Maybe Text))
-loadNpmDonor env eco locals =
+loadNpmDonor observe eco locals =
   case eco of
     NpmEco ->
-      peObserveTree env $ \tree ->
+      observe $ \tree ->
         readNpmDonorBody locals (readEbuild tree)
     Go _ -> pure (Right Nothing)
     Bun -> pure (Right Nothing)
@@ -576,9 +597,9 @@ planDepsOnDiskFallback ::
 planDepsOnDiskFallback env entry locals src eco localPVs = do
   let key = peKey entry
       depsOps = peDepsPlanOps env
-      progress = planProgress (peMulti env) key eco
+      progress = planProgress (peMulti env) (peDepsPlanOps env) key eco
   recordFetch (peCheckCache env)
-  eDonor <- loadNpmDonor env eco locals
+  eDonor <- loadNpmDonor (peObserveTree env) eco locals
   planResult <- case eDonor of
     Left err -> pure (Left (PlanFailed err))
     Right mDonor ->
@@ -597,25 +618,28 @@ planDepsOnDiskFallback env entry locals src eco localPVs = do
           key
           ("runtime-lane plan failed: " <> planErrorMessage err)
     Right plan -> do
-      contentFix <-
+      fixes <-
         peObserveTree env $ \tree ->
           contentFixPVs tree depsOps eco src locals plan
-      let need = planNeedsWork localPVs contentFix plan
-      if not need
-        then pure $ PlanSoftSkip key "already matches runtime-lane plan"
-        else
-          pure $
-            PlanNeedsWork
-              key
-              PlannedDeps
-                { pdEco = eco,
-                  pdSource = src,
-                  pdPlan = plan,
-                  pdLocalPVs = localPVs,
-                  pdContentFix = contentFix,
-                  pdForceFull = [],
-                  pdHypoProvider = Nothing
-                }
+      pure $ case fixes of
+        Left err -> PlanHardFail key err
+        Right (contentFix, assets)
+          | not (planNeedsWork localPVs contentFix plan) ->
+              PlanSoftSkip key "already matches runtime-lane plan"
+          | otherwise ->
+              PlanNeedsWork
+                key
+                PlannedDeps
+                  { pdEco = eco,
+                    pdSource = src,
+                    pdPlan = plan,
+                    pdLocalPVs = localPVs,
+                    pdContentFix = contentFix,
+                    pdForceFull = [],
+                    pdAssets = assets,
+                    pdRefused = [],
+                    pdHypoProvider = Nothing
+                  }
 
 -- | When the overlay ceiling provider is not in this selection, refuse on
 -- plan-delta or fail-closed if its GitMv latest cannot be fetched.
@@ -663,7 +687,7 @@ refuseUnselectedProvider env key eco src localPVs locals onDiskPlan onDiskNeed =
                           hypoResult <-
                             planDepsPackageWithCeilingsFor
                               (peDepsPlanOps env)
-                              (planProgress (peMulti env) key eco)
+                              (planProgress (peMulti env) (peDepsPlanOps env) key eco)
                               eco
                               src
                               localPVs
@@ -682,7 +706,7 @@ refuseUnselectedProvider env key eco src localPVs locals onDiskPlan onDiskNeed =
                                     src
                                     locals
                                     hypoPlan
-                              let hypoNeed = planNeedsWork localPVs hypoFix hypoPlan
+                              let hypoNeed = planNeedsWork localPVs (either (const []) fst hypoFix) hypoPlan
                               if planDeltaHolds
                                 (glpUniquePVs onDiskPlan)
                                 onDiskNeed
@@ -691,8 +715,8 @@ refuseUnselectedProvider env key eco src localPVs locals onDiskPlan onDiskNeed =
                                 then pure $ Just (overlayRefuseMessage provider)
                                 else pure Nothing
 
-planProgress :: MultiHandle PackageKey -> PackageKey -> EcosystemSpec -> PlanProgress
-planProgress mh key eco =
+planProgress :: MultiHandle PackageKey -> DepsPlanOps -> PackageKey -> EcosystemSpec -> PlanProgress
+planProgress mh depsOps key eco =
   let ceilLabel = case eco of
         Go _ -> "discovering go ceilings"
         NpmEco -> "discovering nodejs ceilings"
@@ -717,7 +741,9 @@ planProgress mh key eco =
           ppOnListStart = mhStatus mh key "listing versions",
           ppOnListDone = \_n -> mhComplete mh key "listing versions",
           ppOnProbeStart = mhStatus mh key probeLabel,
-          ppOnProbeDone = mhComplete mh key probeLabel
+          ppOnProbeDone = mhComplete mh key probeLabel,
+          ppOnRequirement = \_ _ -> pure (),
+          ppOnUpstreamTags = dpoOnUpstreamTags depsOps key False
         }
 
 ------------------------------------------------------------------------
@@ -804,7 +830,7 @@ classifyPackageUnits releaseOps owner repo overlayRoot distDir key pn work =
   case work of
     PlannedGitMv {} -> pure (ClassifyOk key [])
     PlannedChannels {} -> pure (ClassifyOk key [])
-    PlannedDeps eco _src plan localPVs contentFix forceFull _hypo -> do
+    PlannedDeps {pdEco = eco, pdPlan = plan, pdLocalPVs = localPVs, pdContentFix = contentFix, pdForceFull = forceFull, pdAssets = assets} -> do
       let needPVs = missingTargets localPVs plan <> contentFix
           pkgDir = case splitPackageKey key of
             Just (cat, p) -> overlayRoot </> T.unpack cat </> T.unpack p
@@ -813,8 +839,8 @@ classifyPackageUnits releaseOps owner repo overlayRoot distDir key pn work =
         then pure (ClassifyOk key []) -- prune-only: no heavy unit
         else do
           mMan <- readManifestMaybe pkgDir
-          let fetchFor = manifestFetchForPv (assetsDownloadPrefix owner repo) overlayRoot distDir key mMan localPVs
-          classified <- mapM (classifyPv releaseOps owner repo eco key pn mMan forceFull fetchFor) needPVs
+          let fetchFor = manifestFetchForPv (assetsDownloadPrefix owner repo) overlayRoot distDir key mMan localPVs (aplRebuild assets)
+          classified <- mapM (classifyPv releaseOps owner repo eco key pn mMan forceFull assets fetchFor) needPVs
           pure $ case sequence classified of
             Left err -> ClassifyHardFail key err
             Right units -> ClassifyOk key units
@@ -828,13 +854,14 @@ classifyPv ::
   Text ->
   Maybe Text ->
   [EbuildVersion] ->
+  AssetsPlan ->
   (EbuildVersion -> IO FetchEstimate) ->
   EbuildVersion ->
   IO (Either Text ClassifiedPvUnit)
-classifyPv releaseOps owner repo eco key pn mMan forceFull fetchFor pv = do
-  let pvNoRev = renderPVNoRev pv
-      assetNames = map T.pack (requiredAssetBasenames key eco pn pvNoRev)
-      tag = releaseTag pn pvNoRev
+classifyPv releaseOps owner repo eco key pn mMan forceFull assetsPlan fetchFor pv = do
+  let assetPv = assetVersion assetsPlan pv
+      assetNames = map T.pack (requiredAssetBasenames key eco pn assetPv)
+      tag = releaseTag pn assetPv
       fullCls = materializeClassFullFor key eco
       forced = any (samePV pv) forceFull
   eres <- roGetReleaseByTag releaseOps owner repo tag
@@ -880,16 +907,18 @@ manifestFetchForPv ::
   PackageKey ->
   Maybe Text ->
   [EbuildVersion] ->
+  -- | Files already present are downloaded again (@rebuild@).
+  Bool ->
   EbuildVersion ->
   IO FetchEstimate
-manifestFetchForPv assetsPrefix overlayRoot distDir key mMan localPVs target = do
+manifestFetchForPv assetsPrefix overlayRoot distDir key mMan localPVs refetch target = do
   let entries = maybe [] parseManifestDistEntries mMan
   files <- case (newestPV localPVs, splitPackageKey key) of
     (Just newest, Just (cat, pn)) -> do
       let cacheFile = overlayRoot </> "metadata" </> "md5-cache" </> T.unpack cat </> T.unpack (pn <> "-" <> renderPV newest)
       fmap (manifestFetchFiles assetsPrefix (renderPVNoRev newest) (renderPVNoRev target)) <$> readMd5CacheSrcUri cacheFile
     _ -> pure Nothing
-  checked <- traverse (traverse (\f -> (f,) <$> doesFileExist (distDir </> T.unpack (ffNew f)))) files
+  checked <- traverse (traverse (\f -> (f,) . (&& not refetch) <$> doesFileExist (distDir </> T.unpack (ffNew f)))) files
   pure (estimateManifestFetch entries checked)
 
 -- | The newest local PV by numeric components; incomparable versions never win.

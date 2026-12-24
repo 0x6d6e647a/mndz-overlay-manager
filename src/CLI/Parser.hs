@@ -66,6 +66,11 @@ data Command
         -- | @--no-compile-cache@ for the gate's smoke runs.
         updateNoCompileCache :: Bool
       }
+  | Rebuild
+      { rebuildTargets :: [String],
+        -- | @--no-compile-cache@ for the gate's smoke runs.
+        rebuildNoCompileCache :: Bool
+      }
   | Gencache
       { gencacheTargets :: [String],
         gencacheForce :: Bool,
@@ -190,7 +195,7 @@ noMetricsParser =
     ( long "no-metrics"
         <> help
           "Turn off run metrics recording for this invocation (outdated, \
-          \update, gencache, and eclean otherwise record a run and require \
+          \update, rebuild, gencache, and eclean otherwise record a run and require \
           \GNU /usr/bin/time)"
     )
 
@@ -293,6 +298,7 @@ commandTreeSync :: Command -> Maybe Bool
 commandTreeSync = \case
   Outdated {outdatedRefresh} -> Just outdatedRefresh
   Update {updateRefresh} -> Just updateRefresh
+  Rebuild {} -> Just False
   Gencache {} -> Just False
   Smoke {} -> Just False
   List -> Nothing
@@ -348,12 +354,29 @@ updateParser =
           )
       )
     <*> excludeTokens
-    <*> switch
-      ( long "no-compile-cache"
-          <> help
-            "Run the smoke gate's runs without the per-package compile cache \
-            \(as smoke --no-compile-cache does)"
+    <*> gateNoCompileCache
+
+gateNoCompileCache :: Parser Bool
+gateNoCompileCache =
+  switch
+    ( long "no-compile-cache"
+        <> help
+          "Run the smoke gate's runs without the per-package compile cache \
+          \(as smoke --no-compile-cache does)"
+    )
+
+rebuildParser :: Parser Command
+rebuildParser =
+  Rebuild
+    <$> some
+      ( strArgument
+          ( metavar "PACKAGE..."
+              <> help
+                "Packages to rebuild, at least one, as category/package or an \
+                \unambiguous package name"
+          )
       )
+    <*> gateNoCompileCache
 
 gencacheParser :: Parser Command
 gencacheParser =
@@ -446,6 +469,33 @@ updateInfo =
             \when any package needs work. "
               <> "--net-jobs limits concurrent package planning (default host CPUs), separately from --jobs, which limits package execution slots (default up to two host CPUs). --make-jobs sets build workers and --xz-threads sets compression threads, each defaulting to CPUs divided by slots, at least one. "
               <> excludeFooter
+              <> globalsFooter
+          )
+    )
+
+rebuildInfo :: ParserInfo Command
+rebuildInfo =
+  info
+    rebuildParser
+    ( fullDesc
+        <> progDesc "Rebuild the overlay's versions of packages with new assets"
+        <> footer
+          ( "Rebuild versions that are already in the overlay as new ebuild \
+            \revisions with newly built dependency assets. Needs at least one \
+            \PACKAGE, and each must publish dependency assets. When the \
+            \upstream tag of a version has moved to another commit or is gone, \
+            \only such versions are rebuilt; otherwise every non-live version \
+            \is. A newer upstream version is not applied. \
+            \Running rebuild accepts a moved upstream tag: the new source is \
+            \downloaded and recorded without a prompt, after a warning that \
+            \names both commits and a URL that compares them. A moved tag needs \
+            \a full GitHub release, and a version whose tag is gone fails. \
+            \The new assets are published as a new release named after the new \
+            \revision; rebuild never deletes a release. Smoke tests, signing, \
+            \publishing and requirements are those of update. \
+            \--no-compile-cache runs the gate's smoke runs without the \
+            \per-package compile cache. "
+              <> "--jobs, --net-jobs, --make-jobs and --xz-threads work as for update. "
               <> globalsFooter
           )
     )
@@ -594,6 +644,7 @@ commandParser =
       ( command "list" listInfo
           <> command "outdated" outdatedInfo
           <> command "update" updateInfo
+          <> command "rebuild" rebuildInfo
           <> command "gencache" gencacheInfo
           <> command "smoke" smokeInfo
           <> command "eclean" ecleanInfo
@@ -608,9 +659,9 @@ optionsParser = do
   optDistfilesPath <- distfilesPathParser
   optVerbosity <- verbosityParser
   optJobs <- countParser "jobs" "Package execution slots (egencache workers for gencache)"
-  optNetJobs <- countParser "net-jobs" "Concurrent package checks (outdated) and planning (update)"
-  optMakeJobs <- countParser "make-jobs" "Build workers for update and smoke"
-  optXzThreads <- countParser "xz-threads" "Compression threads for update"
+  optNetJobs <- countParser "net-jobs" "Concurrent package checks (outdated) and planning (update, rebuild)"
+  optMakeJobs <- countParser "make-jobs" "Build workers for update, rebuild and smoke"
+  optXzThreads <- countParser "xz-threads" "Compression threads for update and rebuild"
   optNoProgress <- noProgressParser
   optNoColor <- noColorParser
   optNoMetrics <- noMetricsParser
@@ -698,6 +749,7 @@ countsApply cmd = CountApplies jobsApply netApply builds update
   where
     update = case cmd of
       Update {} -> True
+      Rebuild {} -> True
       _ -> False
     builds =
       update || case cmd of
@@ -758,6 +810,7 @@ resolveCounts processors cmd Options {..} CountSettings {..} =
       (Nothing, Nothing) -> CountFromDefault
     defaultJobs = case cmd of
       Update {} -> min 2 cpus
+      Rebuild {} -> min 2 cpus
       Smoke {} -> 1
       _ -> cpus
     toolDefault = max 1 (cpus `div` jobs)

@@ -2,6 +2,7 @@
 
 module Update.Deps.Plan
   ( DepsPlanOps (..),
+    UvFetch (..),
     BunProbe (..),
     minimumBunProbe,
     productionDepsPlanOps,
@@ -11,6 +12,7 @@ module Update.Deps.Plan
     planDepsPackageWithProgressDonor,
     planDepsPackageWithCeilingsFor,
     readNpmDonorBody,
+    listUpstreamVersions,
     toGoPlanOps,
     withListVersionsSuccessCache,
     withBunEnginesSuccessCache,
@@ -21,6 +23,7 @@ import CLI.Jobs (WorkBudget, newWorkBudget, withWorkSlot, workBudgetWithMetrics)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar, withMVar)
 import Control.Exception (SomeException, catch)
 import Data.ByteString.Lazy qualified as BL
+import Data.Containers.ListUtils (nubOrd)
 import Data.List (sortBy)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust, mapMaybe)
@@ -56,8 +59,8 @@ import Update.EbuildSelection
 import Update.GitHub
   ( GitHubLatch,
     collateVersionTags,
-    listGitHubRawTags,
-    listGitHubVersionsWithLatch,
+    githubReleaseLookup,
+    listGitHubVersionsWithHttpLbsOn,
     newGitHubLatch,
   )
 import Update.Go.Lanes
@@ -84,12 +87,13 @@ import Update.Go.ModFetch
 import Update.Go.Plan
   ( PlanOps (..),
     PlanProgress (..),
+    withUpstreamTags,
   )
 import Update.Go.Vendor (versionTag)
-import Update.Http (newMetricsManager)
+import Update.Http (HttpLbs, httpLbsEither, newMetricsManager)
 import Update.Npm.Cache
   ( fetchNpmEnginesNode,
-    listNpmVersions,
+    listNpmVersionsHttpLbs,
     resolveNpmNodeRequirement,
   )
 import Update.OverlayTree (withNewTreeLock)
@@ -103,7 +107,15 @@ import Update.Runtime.Ceilings
     discoverSbclCeilingsWith,
   )
 import Update.Sbcl.Deps (parseSbclVersionFloor)
-import Update.Types (EcosystemSpec (..), UpdateSource (..))
+import Update.TagGuard (VersionGate (..), gateVersion)
+import Update.Types (EcosystemSpec (..), PackageKey, UpdateSource (..))
+import Update.UpstreamTag
+  ( ReleaseLookup (..),
+    SkippedVersion,
+    UpstreamTags,
+    UpstreamVersion (..),
+    untaggedVersion,
+  )
 import Update.Uv.Deps (productionProbeUvSync)
 import Update.Uv.Lock
   ( lockRequiresPython,
@@ -111,7 +123,8 @@ import Update.Uv.Lock
     parseUvLock,
   )
 import Update.Uv.Python
-  ( UvCandidate (..),
+  ( PythonSlotInventory,
+    UvCandidate (..),
     discoverPythonSlotInventory,
     parseRequiresPython,
     pdmRecordedSync,
@@ -123,7 +136,13 @@ import Update.Uv.Python
 data DepsPlanOps = DepsPlanOps
   { -- | Managed Gentoo tree root (ceilings and Python slot inventory).
     dpoGentooTree :: FilePath,
-    dpoListVersions :: UpdateSource -> IO (Either Text [EbuildVersion]),
+    -- | Every version an update source offers, newest first. Two git tags that
+    -- parse to one PV are both listed.
+    dpoListVersions :: UpdateSource -> IO (Either Text [UpstreamVersion]),
+    dpoReleases :: ReleaseLookup,
+    -- | Told of a package's upstream tags, and whether they come from the check
+    -- cache, each time a check or plan sees them.
+    dpoOnUpstreamTags :: PackageKey -> Bool -> UpstreamTags -> IO (),
     dpoFetchGoMod :: GoModFetcher,
     dpoFetchNpmEngines :: Text -> Text -> IO (Either Text Text),
     dpoFetchBunEngines :: Text -> Text -> Text -> Text -> IO (Either Text BunProbe),
@@ -140,9 +159,8 @@ data DepsPlanOps = DepsPlanOps
     dpoRustCeilingsCache :: MVar (Maybe RuntimeCeilings),
     dpoSbclCeilingsCache :: MVar (Maybe RuntimeCeilings),
     dpoOverlayRoot :: Maybe FilePath,
-    dpoManager :: Manager,
-    -- | GitHub token for raw tag and lock probes. 'Nothing' is anonymous.
-    dpoGitHubToken :: Maybe Text,
+    -- | Fetch a file of a Uv or Pdm source tree: owner, repo, raw tag, path.
+    dpoFetchUvFile :: Text -> Text -> Text -> FilePath -> IO UvFetch,
     -- | Frozen @uv sync@ on slots in probe order. 'Left' is a missing interpreter
     -- or another probe failure. 'Right' is the winning slot, or empty when every
     -- present interpreter rejected the lock.
@@ -161,6 +179,7 @@ toGoPlanOps d =
   PlanOps
     { poGentooTree = dpoGentooTree d,
       poListVersions = dpoListVersions d,
+      poReleases = dpoReleases d,
       poFetchGoMod = dpoFetchGoMod d,
       poWorkBudget = dpoWorkBudget d,
       poCeilingsCache = dpoGoCeilingsCache d
@@ -171,8 +190,8 @@ toGoPlanOps d =
 -- The cache lock is not held across the network fetch on miss. First successful
 -- insert wins on same-key races.
 withListVersionsSuccessCache ::
-  (UpdateSource -> IO (Either Text [EbuildVersion])) ->
-  IO (UpdateSource -> IO (Either Text [EbuildVersion]))
+  (UpdateSource -> IO (Either Text [UpstreamVersion])) ->
+  IO (UpdateSource -> IO (Either Text [UpstreamVersion]))
 withListVersionsSuccessCache = withSuccessCache
 
 -- | Process-lifetime memo of successful bun engine probes. Failures are not stored.
@@ -221,11 +240,7 @@ productionDepsPlanOpsWithLatch m latch gentooTree mToken netJobs mOverlay = do
   mgr <- newMetricsManager m
   baseMod <- productionGoModFetcher m mToken
   cachedMod <- withGoModCache baseMod
-  cachedList <-
-    withListVersionsSuccessCache $ \src -> case src of
-      GitHub {} -> listGitHubVersionsWithLatch latch mgr mToken src
-      Npm pkg -> listNpmVersions mgr pkg
-      _ -> pure (Left "unsupported update source for deps planning")
+  cachedList <- withListVersionsSuccessCache (listUpstreamVersions latch (httpLbsEither mgr) mToken)
   cachedBun <- withBunEnginesSuccessCache (fetchBunEnginesAtTag mgr mToken)
   budget <- workBudgetWithMetrics m <$> newWorkBudget netJobs
   goCache <- newMVar Nothing
@@ -237,6 +252,8 @@ productionDepsPlanOpsWithLatch m latch gentooTree mToken netJobs mOverlay = do
     DepsPlanOps
       { dpoGentooTree = gentooTree,
         dpoListVersions = cachedList,
+        dpoOnUpstreamTags = \_ _ _ -> pure (),
+        dpoReleases = slottedReleases budget (githubReleaseLookup latch (httpLbsEither mgr) mToken),
         dpoFetchGoMod = cachedMod,
         dpoFetchNpmEngines = fetchNpmEnginesNode mgr,
         dpoFetchBunEngines = cachedBun,
@@ -250,10 +267,24 @@ productionDepsPlanOpsWithLatch m latch gentooTree mToken netJobs mOverlay = do
         dpoRustCeilingsCache = rustCache,
         dpoSbclCeilingsCache = sbclCache,
         dpoOverlayRoot = mOverlay,
-        dpoManager = mgr,
-        dpoGitHubToken = mToken,
+        dpoFetchUvFile = fetchUvFileAtTag mgr mToken,
         dpoProbeUvSync = productionProbeUvSync m
       }
+
+-- | Every version a deps source offers, newest first.
+listUpstreamVersions :: GitHubLatch -> HttpLbs -> Maybe Text -> UpdateSource -> IO (Either Text [UpstreamVersion])
+listUpstreamVersions latch http mToken src = case src of
+  GitHub {} -> listGitHubVersionsWithHttpLbsOn latch http mToken src
+  Npm pkg -> fmap (map untaggedVersion) <$> listNpmVersionsHttpLbs http pkg
+  _ -> pure (Left "unsupported update source for deps planning")
+
+-- | Take a work slot for each lookup.
+slottedReleases :: WorkBudget -> ReleaseLookup -> ReleaseLookup
+slottedReleases budget lookups =
+  ReleaseLookup
+    { rlFullRelease = \owner repo -> withWorkSlot budget . rlFullRelease lookups owner repo,
+      rlCommitDate = \owner repo -> withWorkSlot budget . rlCommitDate lookups owner repo
+    }
 
 planDepsPackageWithProgress ::
   DepsPlanOps ->
@@ -642,60 +673,9 @@ planUv ::
   [EbuildVersion] ->
   [Text] ->
   IO (Either PlanError RuntimeLanePlan)
-planUv ops progress src mSub locals allowlist =
-  case src of
-    GitHub owner repo prefix -> do
-      ppOnCeilingsStart progress
-      invE <- discoverPythonSlotInventory (dpoGentooTree ops)
-      case invE of
-        Left err -> pure (Left (PlanCeilingFailed err))
-        Right inv -> do
-          ppOnCeilingsDone progress
-          ppOnListStart progress
-          tagsE <-
-            withWorkSlot (dpoWorkBudget ops) $
-              listGitHubRawTags (dpoManager ops) (dpoGitHubToken ops) src
-          case tagsE of
-            Left err -> pure (Left (PlanListVersionsFailed err))
-            Right rawTags -> do
-              ppOnListDone progress (length rawTags)
-              case collateVersionTags prefix rawTags of
-                Left err -> pure (Left (PlanFailed err))
-                Right pairs ->
-                  case filterCandidateVersions locals (map fst pairs) of
-                    Left err -> pure (Left err)
-                    Right wanted ->
-                      case missingTag wanted pairs of
-                        Just pv ->
-                          pure
-                            ( Left
-                                ( PlanFailed
-                                    ( "no git tag parses to PV "
-                                        <> renderPV pv
-                                    )
-                                )
-                            )
-                        Nothing -> do
-                          let ordered = sortNewestFirstPairs pairs wanted
-                          ppOnProbeStart progress
-                          walked <- walk inv owner repo [] ordered
-                          traverse (\plan -> plan <$ ppOnProbeDone progress) walked
-    _ -> pure (Left (PlanFailed "DepsAndAssets Uv requires a GitHub update source"))
+planUv ops progress src mSub =
+  planPythonTags ops progress src "Uv" probeOne
   where
-    walk inv _owner _repo acc [] =
-      pure (planUvFromCandidates inv allowlist locals (reverse acc))
-    walk inv owner repo acc ((pv, tag) : rest) = do
-      one <- withWorkSlot (dpoWorkBudget ops) (probeOne inv owner repo pv tag)
-      case one of
-        Left err -> pure (Left err)
-        Right cand ->
-          let acc' = cand : acc
-              soFar = planUvFromCandidates inv allowlist locals (reverse acc')
-           in case soFar of
-                Right plan
-                  | all (isJust . ltPackagePV) (glpLanes plan) ->
-                      pure (Right plan)
-                _ -> walk inv owner repo acc' rest
     probeOne inv owner repo pv tag = do
       lockRes <- fetchUvFile ops owner repo tag mSub "uv.lock"
       case lockRes of
@@ -707,45 +687,105 @@ planUv ops progress src mSub locals allowlist =
             Left err ->
               pure (Left (PlanProbeFailed (err <> " at tag " <> tag)))
             Right lock -> do
-              spec <- requiresOf owner repo tag lock
+              spec <- requiresPythonOf ops owner repo tag mSub (lockRequiresPython lock)
               synced <- syncedSlots inv owner repo tag spec
-              case synced of
-                Left err -> pure (Left (PlanProbeFailed err))
+              pure $ case synced of
+                Left err -> Left (PlanProbeFailed err)
                 Right ok ->
-                  pure
-                    ( Right
-                        ( UvCandidate
-                            { ucPV = pv,
-                              ucTag = tag,
-                              ucRequires = spec,
-                              ucSynced = ok
-                            }
-                        )
-                    )
-    requiresOf owner repo tag lock =
-      case lockRequiresPython lock of
-        Just req -> pure (acceptSpec req)
-        Nothing -> do
-          py <- fetchUvFile ops owner repo tag mSub "pyproject.toml"
-          pure $ case py of
-            UvBody body ->
-              case parsePyprojectRequiresPython body of
-                Right (Just req) -> acceptSpec req
-                _ -> Nothing
-            _ -> Nothing
-    acceptSpec req =
-      case parseRequiresPython req of
-        Right _ -> Just req
-        Left _ -> Nothing
+                  Right
+                    UvCandidate
+                      { ucPV = pv,
+                        ucTag = tag,
+                        ucRequires = spec,
+                        ucSynced = ok
+                      }
     syncedSlots inv owner repo tag mSpec =
-      case mSpec >>= eitherToMaybe . parseRequiresPython of
+      case mSpec >>= either (const Nothing) Just . parseRequiresPython of
         Nothing -> pure (Right Set.empty)
         Just clauses ->
           let slots = slotsInProbeOrder inv clauses
            in if null slots
                 then pure (Right Set.empty)
                 else dpoProbeUvSync ops owner repo tag mSub slots
-    eitherToMaybe = either (const Nothing) Just
+
+-- | Newest-first walk over a Python source's raw tags, shared by Uv and Pdm.
+planPythonTags ::
+  DepsPlanOps ->
+  PlanProgress ->
+  UpdateSource ->
+  -- | Ecosystem name for error messages.
+  Text ->
+  -- | Probe one version: inventory, owner, repo, PV, raw tag.
+  (PythonSlotInventory -> Text -> Text -> EbuildVersion -> Text -> IO (Either PlanError UvCandidate)) ->
+  [EbuildVersion] ->
+  [Text] ->
+  IO (Either PlanError RuntimeLanePlan)
+planPythonTags ops progress src ecoName probeOne locals allowlist =
+  case src of
+    GitHub owner repo _prefix -> do
+      ppOnCeilingsStart progress
+      invE <- discoverPythonSlotInventory (dpoGentooTree ops)
+      case invE of
+        Left err -> pure (Left (PlanCeilingFailed err))
+        Right inv -> do
+          ppOnCeilingsDone progress
+          ppOnListStart progress
+          listedE <- withWorkSlot (dpoWorkBudget ops) (dpoListVersions ops src)
+          case listedE of
+            Left err -> pure (Left (PlanListVersionsFailed err))
+            Right listed -> do
+              ppOnListDone progress (length listed)
+              walked <- case orderedTags listed of
+                Left err -> pure ([], Left err)
+                Right ordered -> do
+                  ppOnProbeStart progress
+                  (skipped, result) <- walk inv owner repo listed [] [] ordered
+                  (skipped,) <$> traverse (\plan -> plan <$ ppOnProbeDone progress) result
+              withUpstreamTags (dpoReleases ops) progress src locals listed walked
+    _ -> pure (Left (PlanFailed ("DepsAndAssets " <> ecoName <> " requires a GitHub update source")))
+  where
+    orderedTags listed = do
+      pairs <- either (Left . PlanFailed) Right (collateVersionTags listed)
+      wanted <- filterCandidateVersions locals (map fst pairs)
+      case missingTag wanted pairs of
+        Just pv -> Left (PlanFailed ("no git tag parses to PV " <> renderPV pv))
+        Nothing -> Right (sortNewestFirstPairs pairs wanted)
+    planSoFar inv acc = planUvFromCandidates inv allowlist locals (reverse acc)
+    walk inv _ _ _ skipped acc [] = pure (reverse skipped, planSoFar inv acc)
+    walk inv owner repo listed skipped acc ((pv, tag) : rest) = do
+      gated <- gateVersion (dpoReleases ops) src locals listed pv
+      case gated of
+        Left err -> pure (reverse skipped, Left (PlanProbeFailed err))
+        Right (SkipVersion skip) -> walk inv owner repo listed (skip : skipped) acc rest
+        Right TryVersion -> do
+          one <- withWorkSlot (dpoWorkBudget ops) (probeOne inv owner repo pv tag)
+          case one of
+            Left err -> pure (reverse skipped, Left err)
+            Right cand -> do
+              ppOnRequirement progress pv (("Python " <>) <$> ucRequires cand)
+              let acc' = cand : acc
+              case planSoFar inv acc' of
+                Right plan
+                  | all (isJust . ltPackagePV) (glpLanes plan) ->
+                      pure (reverse skipped, Right plan)
+                _ -> walk inv owner repo listed skipped acc' rest
+
+-- | The lock's Python requirement, else the one in @pyproject.toml@. One that
+-- does not parse counts as none.
+requiresPythonOf ::
+  DepsPlanOps -> Text -> Text -> Text -> Maybe FilePath -> Maybe Text -> IO (Maybe Text)
+requiresPythonOf ops owner repo tag mSub = \case
+  Just req -> pure (acceptSpec req)
+  Nothing -> do
+    py <- fetchUvFile ops owner repo tag mSub "pyproject.toml"
+    pure $ case py of
+      UvBody body ->
+        case parsePyprojectRequiresPython body of
+          Right (Just req) -> acceptSpec req
+          _ -> Nothing
+      _ -> Nothing
+  where
+    acceptSpec req = either (const Nothing) (const (Just req)) (parseRequiresPython req)
 
 missingTag :: [EbuildVersion] -> [(EbuildVersion, Text)] -> Maybe EbuildVersion
 missingTag wanted pairs =
@@ -764,6 +804,7 @@ sortNewestFirstPairs pairs wanted =
     samePV p pv
   ]
 
+-- | Body of a fetched source file, or why there is none.
 data UvFetch = UvMissing | UvFailed Text | UvBody Text
 
 fetchUvFile ::
@@ -772,22 +813,22 @@ fetchUvFile ::
   Text ->
   Text ->
   Maybe FilePath ->
-  String ->
+  FilePath ->
   IO UvFetch
-fetchUvFile ops owner repo tag mSub file = do
-  let rel = case mSub of
-        Nothing -> file
-        Just sub -> sub </> file
-      url =
-        "https://raw.githubusercontent.com/"
-          <> T.unpack owner
-          <> "/"
-          <> T.unpack repo
-          <> "/"
-          <> T.unpack tag
-          <> "/"
-          <> rel
-  fetchUvUrl (dpoManager ops) (dpoGitHubToken ops) url
+fetchUvFile ops owner repo tag mSub file =
+  dpoFetchUvFile ops owner repo tag (maybe file (</> file) mSub)
+
+fetchUvFileAtTag :: Manager -> Maybe Text -> Text -> Text -> Text -> FilePath -> IO UvFetch
+fetchUvFileAtTag mgr mToken owner repo tag rel =
+  fetchUvUrl mgr mToken $
+    "https://raw.githubusercontent.com/"
+      <> T.unpack owner
+      <> "/"
+      <> T.unpack repo
+      <> "/"
+      <> T.unpack tag
+      <> "/"
+      <> rel
 
 fetchUvUrl :: Manager -> Maybe Text -> String -> IO UvFetch
 fetchUvUrl mgr mToken url = do
@@ -831,60 +872,9 @@ planPdm ::
   [EbuildVersion] ->
   [Text] ->
   IO (Either PlanError RuntimeLanePlan)
-planPdm ops progress src mSub locals allowlist =
-  case src of
-    GitHub owner repo prefix -> do
-      ppOnCeilingsStart progress
-      invE <- discoverPythonSlotInventory (dpoGentooTree ops)
-      case invE of
-        Left err -> pure (Left (PlanCeilingFailed err))
-        Right inv -> do
-          ppOnCeilingsDone progress
-          ppOnListStart progress
-          tagsE <-
-            withWorkSlot (dpoWorkBudget ops) $
-              listGitHubRawTags (dpoManager ops) (dpoGitHubToken ops) src
-          case tagsE of
-            Left err -> pure (Left (PlanListVersionsFailed err))
-            Right rawTags -> do
-              ppOnListDone progress (length rawTags)
-              case collateVersionTags prefix rawTags of
-                Left err -> pure (Left (PlanFailed err))
-                Right pairs ->
-                  case filterCandidateVersions locals (map fst pairs) of
-                    Left err -> pure (Left err)
-                    Right wanted ->
-                      case missingTag wanted pairs of
-                        Just pv ->
-                          pure
-                            ( Left
-                                ( PlanFailed
-                                    ( "no git tag parses to PV "
-                                        <> renderPV pv
-                                    )
-                                )
-                            )
-                        Nothing -> do
-                          let ordered = sortNewestFirstPairs pairs wanted
-                          ppOnProbeStart progress
-                          walked <- walk inv owner repo [] ordered
-                          traverse (\plan -> plan <$ ppOnProbeDone progress) walked
-    _ -> pure (Left (PlanFailed "DepsAndAssets Pdm requires a GitHub update source"))
+planPdm ops progress src mSub =
+  planPythonTags ops progress src "Pdm" probeOne
   where
-    walk inv _owner _repo acc [] =
-      pure (planUvFromCandidates inv allowlist locals (reverse acc))
-    walk inv owner repo acc ((pv, tag) : rest) = do
-      one <- withWorkSlot (dpoWorkBudget ops) (probeOne inv owner repo pv tag)
-      case one of
-        Left err -> pure (Left err)
-        Right cand ->
-          let acc' = cand : acc
-              soFar = planUvFromCandidates inv allowlist locals (reverse acc')
-           in case soFar of
-                Right plan
-                  | all (isJust . ltPackagePV) (glpLanes plan) ->
-                      pure (Right plan)
-                _ -> walk inv owner repo acc' rest
     probeOne inv owner repo pv tag = do
       lockRes <- fetchUvFile ops owner repo tag mSub "pdm.lock"
       case lockRes of
@@ -896,32 +886,14 @@ planPdm ops progress src mSub locals allowlist =
             Left err ->
               pure (Left (PlanProbeFailed (err <> " at tag " <> tag)))
             Right lock -> do
-              spec <- requiresOf owner repo tag lock
-              pure
-                ( Right
-                    ( UvCandidate
-                        { ucPV = pv,
-                          ucTag = tag,
-                          ucRequires = spec,
-                          ucSynced = pdmRecordedSync inv spec
-                        }
-                    )
-                )
-    requiresOf owner repo tag lock =
-      case pdmLockRequiresPython lock of
-        Just req -> pure (acceptSpec req)
-        Nothing -> do
-          py <- fetchUvFile ops owner repo tag mSub "pyproject.toml"
-          pure $ case py of
-            UvBody body ->
-              case parsePyprojectRequiresPython body of
-                Right (Just req) -> acceptSpec req
-                _ -> Nothing
-            _ -> Nothing
-    acceptSpec req =
-      case parseRequiresPython req of
-        Right _ -> Just req
-        Left _ -> Nothing
+              spec <- requiresPythonOf ops owner repo tag mSub (pdmLockRequiresPython lock)
+              pure . Right $
+                UvCandidate
+                  { ucPV = pv,
+                    ucTag = tag,
+                    ucRequires = spec,
+                    ucSynced = pdmRecordedSync inv spec
+                  }
 
 ------------------------------------------------------------------------
 -- Shared spine
@@ -949,32 +921,32 @@ planWith ops progress src locals allowlist discoverCeilings fetchReq = do
           dpoListVersions ops src
       case versResult of
         Left err -> pure (Left (PlanListVersionsFailed err))
-        Right versions -> do
+        Right listed -> do
+          let versions = nubOrd (map upVersion listed)
           ppOnListDone progress (length versions)
           case filterCandidateVersions locals versions of
             Left err -> pure (Left err)
             Right candidatePVs -> do
               let ordered = sortNewestFirst candidatePVs
                   restricted = restrictCeilings allowlist ceilings
-              candResult <-
+              (skipped, candResult) <-
                 buildCandidates
                   ops
                   progress
                   restricted
+                  (gateVersion (dpoReleases ops) src locals listed)
                   ordered
                   fetchReq
-              case candResult of
-                Left err -> pure (Left err)
-                Right candidates -> do
-                  let targets = selectAllLaneTargets restricted candidates
-                      plan =
-                        planFromTargetsWithAtomFor
-                          allowlist
-                          (rcAtom ceilings)
-                          targets
-                  if null (glpUniquePVs plan)
-                    then pure (Left PlanZeroPlannedPVs)
-                    else pure (Right plan)
+              withUpstreamTags (dpoReleases ops) progress src locals listed . (skipped,) $ do
+                targets <- selectAllLaneTargets restricted <$> candResult
+                let plan =
+                      planFromTargetsWithAtomFor
+                        allowlist
+                        (rcAtom ceilings)
+                        targets
+                if null (glpUniquePVs plan)
+                  then Left PlanZeroPlannedPVs
+                  else Right plan
 
 discoverCeilingsCached ::
   MVar (Maybe RuntimeCeilings) ->
@@ -998,34 +970,44 @@ discoverCeilingsCached cacheVar discover = do
             Just c' -> Right c'
             Nothing -> Right c
 
+-- | Newest-first probes until every ceilinged lane has a target. The versions
+-- the release gate skipped are returned with the result.
 buildCandidates ::
   DepsPlanOps ->
   PlanProgress ->
   RuntimeCeilings ->
+  (EbuildVersion -> IO (Either Text VersionGate)) ->
   [EbuildVersion] ->
   (EbuildVersion -> IO (Either PlanError (Maybe Text))) ->
-  IO (Either PlanError [VersionCandidate])
-buildCandidates ops progress ceilings versions fetchReq = do
+  IO ([SkippedVersion], Either PlanError [VersionCandidate])
+buildCandidates ops progress ceilings gate versions fetchReq = do
   ppOnProbeStart progress
-  result <- walk [] versions
-  traverse (\candidates -> candidates <$ ppOnProbeDone progress) result
+  (skipped, result) <- walk [] [] versions
+  (skipped,) <$> traverse (\candidates -> candidates <$ ppOnProbeDone progress) result
   where
-    walk acc [] = pure (Right (reverse acc))
-    walk acc (pv : rest)
-      | allCeilingedLanesFilled ceilings acc = pure (Right (reverse acc))
+    walk skipped acc [] = pure (reverse skipped, Right (reverse acc))
+    walk skipped acc (pv : rest)
+      | allCeilingedLanesFilled ceilings acc = pure (reverse skipped, Right (reverse acc))
       | otherwise = do
-          oneResult <- withWorkSlot (dpoWorkBudget ops) (fetchReq pv)
-          case oneResult of
-            Left err -> pure (Left err)
-            Right mReq ->
-              walk
-                ( VersionCandidate
-                    { vcPV = stripRev pv,
-                      vcGoReq = mReq
-                    }
-                    : acc
-                )
-                rest
+          gated <- gate pv
+          case gated of
+            Left err -> pure (reverse skipped, Left (PlanProbeFailed err))
+            Right (SkipVersion skip) -> walk (skip : skipped) acc rest
+            Right TryVersion -> do
+              oneResult <- withWorkSlot (dpoWorkBudget ops) (fetchReq pv)
+              case oneResult of
+                Left err -> pure (reverse skipped, Left err)
+                Right mReq -> do
+                  ppOnRequirement progress pv (((rcAtom ceilings <> " ") <>) <$> mReq)
+                  walk
+                    skipped
+                    ( VersionCandidate
+                        { vcPV = stripRev pv,
+                          vcGoReq = mReq
+                        }
+                        : acc
+                    )
+                    rest
 
 allCeilingedLanesFilled :: RuntimeCeilings -> [VersionCandidate] -> Bool
 allCeilingedLanesFilled ceilings candidates =

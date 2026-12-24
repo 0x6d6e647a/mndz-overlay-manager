@@ -46,7 +46,8 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.Support
-  ( mkTestApplyEnv,
+  ( fullyReleased,
+    mkTestApplyEnv,
     unusedReleaseOps,
     unusedVendorOps,
   )
@@ -4266,6 +4267,7 @@ testApplyEnvFakeEcoOps =
           PlanOps
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
+              poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (Left "unused"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"

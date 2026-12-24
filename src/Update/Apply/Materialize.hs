@@ -64,13 +64,16 @@ import Update.Apply.Errors
     applyUnitHardFail,
   )
 import Update.Apply.GitMv (requirePackageMd5Cache)
-import Update.Apply.OverlayWrite (CodexV8Overlay (..), findTemplate, overlayAfterAssets)
+import Update.Apply.OverlayWrite (CodexV8Overlay (..), WriteSource (..), findTemplate, overlayAfterAssets)
 import Update.Apply.Prune (runPruneUnit)
 import Update.Apply.Publish (AfterGateStop (..), UnitTail (..), publicationStages)
 import Update.Assets.Hash (FileDigests (..), hashFile, writeSidecars)
 import Update.Assets.Layout
-  ( SidecarPaths (..),
+  ( AssetsPlan (..),
+    SidecarPaths (..),
+    assetVersion,
     commitMessage,
+    localAssets,
     releaseName,
     releaseTag,
     rustyV8CommitMessage,
@@ -120,7 +123,7 @@ import Update.Check
     assessOverlayContent,
   )
 import Update.CheckCache
-  ( cachedCargoPlanUsable,
+  ( cachedDepsPlanUsable,
     computeFingerprintFromDir,
     lookupDeps,
     recordFetch,
@@ -214,6 +217,7 @@ import Update.Sbcl.Deps
     mkSbclDepsOps,
     parseSbclVersionFloor,
   )
+import Update.TagGuard (TagChange, ebuildTagChange, tagChangeRefusal)
 import Update.TempWorkspace
   ( UnitDirs (..),
     UnitKind (..),
@@ -232,6 +236,7 @@ import Update.Types
     packageKeyText,
     splitPackageKey,
   )
+import Update.UpstreamTag (UpstreamTags)
 import Update.Uv.Deps
   ( UvDepsProgress (..),
     buildUvDepsTarball,
@@ -269,7 +274,7 @@ applyDepsAndAssets env overlayRoot entry src eco = do
           (Nothing, _) -> lookupDeps cache key fp Nothing
       planResult <- case mCached of
         Just plan
-          | cachedCargoPlanUsable eco src plan -> do
+          | cachedDepsPlanUsable eco src plan -> do
               recordHit cache
               pure (Right plan)
         _ -> do
@@ -331,6 +336,7 @@ applyDepsAndAssets env overlayRoot entry src eco = do
                         localPVs
                         contentFix
                         forceFull
+                        (localAssets (caAssetsRevs ca))
                         Nothing
                         =<< readIORef planDoneRef
 
@@ -345,6 +351,7 @@ applyDepsAndAssetsFromPlan ::
   [EbuildVersion] ->
   [EbuildVersion] ->
   [EbuildVersion] ->
+  AssetsPlan ->
   -- | Hypothetical provider + assumed remote PV, when the working plan used hypo ceilings.
   Maybe (PackageKey, EbuildVersion) ->
   Int ->
@@ -359,6 +366,7 @@ applyDepsAndAssetsFromPlan
   localPVs
   contentFix
   forceFull
+  assets
   mHypo
   planDone = do
     let key = peKey entry
@@ -395,8 +403,10 @@ applyDepsAndAssetsFromPlan
                         localPVs
                         contentFix
                         forceFull
+                        assets
                         planDone
-                    when (any isApplySuccess outcomes) $ do
+                    -- A rebuild's plan leaves out newer upstream versions.
+                    when (any isApplySuccess outcomes && not (aplRebuild assets)) $ do
                       eFp' <-
                         underTree env $ \tree -> do
                           fp' <- computeFingerprintFromDir tree src pkgDir pn
@@ -524,7 +534,10 @@ depsApplyPlanProgress mh key eco doneRef =
           ppOnProbeStart = mhStatus mh key probeLabel,
           ppOnProbeDone = do
             atomicModifyIORef' doneRef (\n -> (n + 1, ()))
-            mhComplete mh key probeLabel
+            mhComplete mh key probeLabel,
+          -- Reported once, from the plan phase.
+          ppOnUpstreamTags = \_ -> pure (),
+          ppOnRequirement = \_ _ -> pure ()
         }
 
 listLocalNonLivePVs :: FilePath -> Text -> IO [EbuildVersion]
@@ -683,9 +696,10 @@ materializeDepsPlan ::
   [EbuildVersion] ->
   [EbuildVersion] ->
   [EbuildVersion] ->
+  AssetsPlan ->
   Int ->
   IO [ApplyOutcome]
-materializeDepsPlan env overlayRoot entry src eco plan localPVs contentFix forceFull planDone = do
+materializeDepsPlan env overlayRoot entry src eco plan localPVs contentFix forceFull assets planDone = do
   let key = peKey entry
       mh = aeMulti env
       needPVs =
@@ -703,7 +717,8 @@ materializeDepsPlan env overlayRoot entry src eco plan localPVs contentFix force
   results <- materializeUntilFail stepsDoneRef sortedPlanned
   let failures = [o | o@ApplyHardFail {} <- results]
       successes = [o | o@ApplySuccess {} <- results]
-  if not (null failures)
+  -- A rebuild leaves the versions it did not select alone.
+  if not (null failures) || aplRebuild assets
     then pure (successes <> failures)
     else do
       mPrune <-
@@ -736,6 +751,7 @@ materializeDepsPlan env overlayRoot entry src eco plan localPVs contentFix force
             localPVs
             plan
             forceFull
+            assets
             pe
             stepsDoneRef
             (length remaining)
@@ -789,6 +805,7 @@ materializePlan env overlayRoot entry owner repo prefix mSub plan localPVs conte
     localPVs
     contentFix
     []
+    (localAssets [])
 
 gapSuccessLines :: [EbuildVersion] -> [EbuildVersion] -> RuntimeLanePlan -> [SuccessLine]
 gapSuccessLines localPVs needs plan =
@@ -796,14 +813,14 @@ gapSuccessLines localPVs needs plan =
       { slFrom = glFrom g,
         slTo = glTo g,
         slLabel = Just (glLabel g),
-        slAssetsReused = False
+        slAssetsReused = Nothing
       }
   | g <- buildGapLines localPVs needs plan
   ]
 
--- | Mark success lines as completed via the release-asset reuse path.
-markSuccessLinesReused :: [SuccessLine] -> [SuccessLine]
-markSuccessLinesReused = map (\sl -> sl {slAssetsReused = True})
+-- | Mark success lines as completed from the assets of an existing release.
+markSuccessLinesReused :: Text -> [SuccessLine] -> [SuccessLine]
+markSuccessLinesReused release = map (\sl -> sl {slAssetsReused = Just release})
 
 materializeOneDeps ::
   ApplyEnv ->
@@ -814,11 +831,12 @@ materializeOneDeps ::
   [EbuildVersion] ->
   RuntimeLanePlan ->
   [EbuildVersion] ->
+  AssetsPlan ->
   PlannedEbuild ->
   IORef Int ->
   Int ->
   IO ApplyOutcome
-materializeOneDeps env overlayRoot entry src eco localPVs plan forceFull pe stepsDoneRef remainingPVs = do
+materializeOneDeps env overlayRoot entry src eco localPVs plan forceFull assets pe stepsDoneRef remainingPVs = do
   let targetVer = plannedTargetVersion pe
       writeVer = plannedWriteVersion localPVs pe
       forced = any (samePV targetVer) forceFull
@@ -826,19 +844,56 @@ materializeOneDeps env overlayRoot entry src eco localPVs plan forceFull pe step
         filter
           (\sl -> samePV (slTo sl) targetVer)
           (gapSuccessLines localPVs [targetVer] plan)
-  depsPublishAndOverlay
-    env
-    overlayRoot
-    entry
-    src
-    eco
-    plan
-    forced
-    (peKeywords pe)
-    lines_
-    writeVer
-    stepsDoneRef
-    remainingPVs
+  -- A new revision would publish whatever the tag names now. A rebuild was
+  -- asked to do that.
+  changed <- if aplRebuild assets then pure (Right Nothing) else localTagChange env entry localPVs plan targetVer
+  case changed of
+    Left err -> pure (ApplyHardFail (peKey entry) err False False)
+    Right (Just change) ->
+      pure (ApplyHardFail (peKey entry) (tagChangeRefusal (peKey entry) change) False False)
+    Right Nothing ->
+      depsPublishAndOverlay
+        env
+        overlayRoot
+        entry
+        src
+        eco
+        plan
+        forced
+        assets
+        (peKeywords pe)
+        lines_
+        writeVer
+        stepsDoneRef
+        remainingPVs
+
+-- | Whether the upstream tag of a version that is already in the overlay has
+-- changed since its ebuild was written.
+localTagChange ::
+  ApplyEnv ->
+  PackageEntry ->
+  [EbuildVersion] ->
+  RuntimeLanePlan ->
+  EbuildVersion ->
+  IO (Either Text (Maybe TagChange))
+localTagChange env entry localPVs plan targetVer
+  | Just tags <- glpUpstreamTags plan,
+    any (samePV targetVer) localPVs = do
+      donor <- readDonorEbuild env (takeDirectory (pePath entry)) (pePN entry) targetVer (pePath entry)
+      pure $ case donor of
+        Left err -> Left err
+        Right (Left _) -> Right Nothing
+        Right (Right (_, body)) -> Right (ebuildTagChange tags (pePN entry) targetVer body)
+  | otherwise = pure (Right Nothing)
+
+-- | The upstream source facts of one version's plan.
+writeSource :: RuntimeLanePlan -> AssetsPlan -> EbuildVersion -> WriteSource
+writeSource plan assets ver =
+  WriteSource
+    { wsPythonTag = lookupUvRawTag plan ver,
+      wsUpstreamTags = glpUpstreamTags plan,
+      wsAssets = assets
+    }
 
 -- | A planned unit's version without its revision.
 plannedTargetVersion :: PlannedEbuild -> EbuildVersion
@@ -881,16 +936,15 @@ npmPlanDonor env eco key pn pkgDir =
 -- | Reuse of a Storytold craft app's crates release needs the vendored git
 -- layout when the PV's lock records git packages, and the app's catalogs when
 -- its tag has a @craft-i18n.rev@. Returns the @CRAFT_LANGS@ tags.
-reuseCraftLayout :: ApplyEnv -> PackageKey -> Text -> Text -> [FilePath] -> IO (Either Text [Text])
-reuseCraftLayout env key pn pvNoRev localPaths
+reuseCraftLayout :: ApplyEnv -> PackageKey -> Text -> Text -> Text -> [FilePath] -> IO (Either Text [Text])
+reuseCraftLayout env key pn pvNoRev release localPaths
   | not (isStorytoldCraftApp pn) = pure (Right [])
   | not (hasGit || hasPin) = pure (Right [])
   | otherwise =
       case [p | p <- localPaths, "-crates.tar.xz" `isSuffixOf` p] of
         tarball : _ -> do
           listed <- tarballMembers (mhMetrics (aeMulti env)) tarball
-          let release = releaseTag pn pvNoRev
-              checked = do
+          let checked = do
                 members <- listed
                 when hasGit (checkReuseVendoredLayout release tarball members)
                 if hasPin then reuseLanguageLocales release pn tarball members else Right []
@@ -964,18 +1018,20 @@ depsPublishAndOverlay ::
   EcosystemSpec ->
   RuntimeLanePlan ->
   Bool ->
+  AssetsPlan ->
   [Text] ->
   [SuccessLine] ->
   EbuildVersion ->
   IORef Int ->
   Int ->
   IO ApplyOutcome
-depsPublishAndOverlay env overlayRoot entry src eco plan forced keywords lines_ targetVer stepsDoneRef remainingPVs = do
+depsPublishAndOverlay env overlayRoot entry src eco plan forced assets keywords lines_ targetVer stepsDoneRef remainingPVs = do
   let key = peKey entry
       pn = pePN entry
       pvNoRev = renderPVNoRev targetVer
-      assetNames = requiredAssetBasenames key eco pn pvNoRev
-      tag = releaseTag pn pvNoRev
+      assetPv = assetVersion assets targetVer
+      assetNames = requiredAssetBasenames key eco pn assetPv
+      tag = releaseTag pn assetPv
       mh = aeMulti env
       remainingAfter = max 0 (remainingPVs - 1)
   case (aeAssetsRoot env, aeGitHubToken env) of
@@ -1044,6 +1100,7 @@ depsPublishAndOverlay env overlayRoot entry src eco plan forced keywords lines_ 
                 src
                 eco
                 plan
+                assets
                 keywords
                 lines_
                 targetVer
@@ -1070,6 +1127,7 @@ depsPublishAndOverlay env overlayRoot entry src eco plan forced keywords lines_ 
                 src
                 eco
                 plan
+                assets
                 keywords
                 lines_
                 targetVer
@@ -1086,6 +1144,7 @@ depsPublishAndOverlay env overlayRoot entry src eco plan forced keywords lines_ 
                 ApplyHardFail key conflictMsg False False
 
 goPublishAndOverlay ::
+  Maybe UpstreamTags ->
   ApplyEnv ->
   FilePath ->
   PackageEntry ->
@@ -1099,15 +1158,16 @@ goPublishAndOverlay ::
   IORef Int ->
   Int ->
   IO ApplyOutcome
-goPublishAndOverlay env overlayRoot entry owner repo prefix mSub =
+goPublishAndOverlay mTags env overlayRoot entry owner repo prefix mSub =
   depsPublishAndOverlay
     env
     overlayRoot
     entry
     (GitHub owner repo prefix)
     (Go mSub)
-    (planFromTargets [])
+    (planFromTargets []) {glpUpstreamTags = mTags}
     False
+    (localAssets [])
 
 fullDepsPublishAndOverlay ::
   ApplyEnv ->
@@ -1116,6 +1176,7 @@ fullDepsPublishAndOverlay ::
   UpdateSource ->
   EcosystemSpec ->
   RuntimeLanePlan ->
+  AssetsPlan ->
   [Text] ->
   [SuccessLine] ->
   EbuildVersion ->
@@ -1135,6 +1196,7 @@ fullDepsPublishAndOverlay
   src
   eco
   plan
+  assets
   keywords
   lines_
   targetVer
@@ -1193,9 +1255,12 @@ fullDepsPublishAndOverlay
                 pure $
                   ApplyHardFail key (retainUnitError unit err) False False
               Right (mHarvestPath, mCodexV8) -> do
-                let cratesTag = releaseTag pn pvNoRev
+                let assetPv = assetVersion assets targetVer
+                    cratesTag = releaseTag pn assetPv
                     rustyTag = rustyV8ReleaseTag . cvoVer <$> (mHarvestPath *> mCodexV8)
-                    cratesMsg = commitMessage category pn (renderPV targetVer)
+                    -- Without an assets revision, the ebuild revision that
+                    -- first needed the release.
+                    cratesMsg = commitMessage category pn (if assetPv == pvNoRev then renderPV targetVer else assetPv)
                     cratesRel =
                       [ T.unpack category </> T.unpack pn </> takeFileName p <> ext
                       | p <- paths,
@@ -1206,7 +1271,7 @@ fullDepsPublishAndOverlay
                         { rmOwner = aeAssetsOwner env,
                           rmRepo = aeAssetsRepo env,
                           rmTag = cratesTag,
-                          rmName = releaseName category pn pvNoRev,
+                          rmName = releaseName category pn assetPv,
                           rmBody = cratesMsg,
                           rmTargetCommitish = sha
                         }
@@ -1310,7 +1375,7 @@ fullDepsPublishAndOverlay
                       targetVer
                       distDigests
                       mReqVer
-                      (lookupUvRawTag plan targetVer)
+                      (writeSource plan assets targetVer)
                       mEbuildBody
                       (maybe [] snd mCargo)
                       mCodexV8
@@ -1887,6 +1952,7 @@ reuseDepsReleaseAsset ::
   UpdateSource ->
   EcosystemSpec ->
   RuntimeLanePlan ->
+  AssetsPlan ->
   [Text] ->
   [SuccessLine] ->
   EbuildVersion ->
@@ -1905,6 +1971,7 @@ reuseDepsReleaseAsset
   src
   eco
   plan
+  assets
   keywords
   lines_
   targetVer
@@ -1916,7 +1983,8 @@ reuseDepsReleaseAsset
   stepsDoneRef = do
     let key = peKey entry
         mh = aeMulti env
-        reusedLines = markSuccessLinesReused lines_
+        release = releaseTag pn (assetVersion assets targetVer)
+        reusedLines = markSuccessLinesReused release lines_
         verifyLabel = case eco of
           Go _ -> "verifying vendor asset"
           Cargo {} -> "verifying crates asset"
@@ -1953,7 +2021,7 @@ reuseDepsReleaseAsset
                 pure $
                   ApplyHardFail key (retainUnitError unit err) False True
               Right () -> do
-                craftLayout <- reuseCraftLayout env key pn pvNoRev localPaths
+                craftLayout <- reuseCraftLayout env key pn pvNoRev release localPaths
                 reqResult <- case eco of
                   Go mSub ->
                     fmap Right $ case src of
@@ -2053,7 +2121,7 @@ reuseDepsReleaseAsset
                             targetVer
                             distDigests
                             mReq
-                            (lookupUvRawTag plan targetVer)
+                            (writeSource plan assets targetVer)
                             Nothing
                             (fromRight [] craftLayout)
                             Nothing
@@ -2063,9 +2131,9 @@ reuseDepsReleaseAsset
                                 utPath = Just "reuse",
                                 utStaged = [],
                                 utPublishTags = [],
-                                utRelease = Just (releaseTag pn pvNoRev),
+                                utRelease = Just release,
                                 utAssetNames = map (T.pack . fst) namedUrls,
-                                utReleasePlans = [(releaseTag pn pvNoRev, map (T.pack . fst) namedUrls)],
+                                utReleasePlans = [(release, map (T.pack . fst) namedUrls)],
                                 utPublishedBefore = True,
                                 utAfterGate = pure (Right ()),
                                 utStepDone = markMaterializeStep stepsDoneRef mh key
