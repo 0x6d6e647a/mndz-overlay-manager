@@ -96,6 +96,7 @@ library
       , Overlay.Types
       , Overlay.Validation
       , Overlay.Version
+      , Process.Owner
       , Process.Priority
       , Process.Priority.Apply
       , Smoke.Ceilings
@@ -356,6 +357,7 @@ test-suite mndz-overlay-manager-test
         Test.Md5Cache
         Test.Metrics
         Test.Overlay
+        Test.Owner
         Test.OverlayTree
         Test.OverlayWaves
         Test.Pdm

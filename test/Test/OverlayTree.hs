@@ -180,6 +180,8 @@ nonEbuildAllowlist =
     "src/Overlay/Validation.hs",
     -- Reads /proc/self/status for the SIGHUP disposition; no overlay files.
     "src/Process/Hangup.hs",
+    -- Reads /proc/<pid>/stat; no overlay files.
+    "src/Process/Owner.hs",
     "src/Smoke/Container.hs",
     "src/Smoke/Image.hs",
     -- Embeds data/prefix at compile time.

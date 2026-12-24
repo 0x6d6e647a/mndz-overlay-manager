@@ -91,6 +91,7 @@ import Overlay.Version
     parseEbuildVersion,
     prettyVersion,
   )
+import Process.Owner (Owner (..))
 import Process.Priority (defaultEffectivePriority)
 import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute, removeFile)
 import System.Exit (ExitCode (..), exitFailure)
@@ -914,7 +915,7 @@ testGitMvCommitsOnSuccess =
               mdcUser = "1000:1000",
               mdcRunId = "test-run",
               mdcJobs = 4,
-              mdcCliPid = "1",
+              mdcOwner = Owner 1 (Just 100),
               mdcTimeDir = Nothing,
               mdcGentooTree = "/managed/gentoo",
               mdcPriority = defaultEffectivePriority,
@@ -2203,7 +2204,7 @@ testReusePathApplyProgressSequence =
               mdcUser = "1000:1000",
               mdcRunId = "test-run",
               mdcJobs = 4,
-              mdcCliPid = "1",
+              mdcOwner = Owner 1 (Just 100),
               mdcTimeDir = Nothing,
               mdcGentooTree = "/managed/gentoo",
               mdcPriority = defaultEffectivePriority,

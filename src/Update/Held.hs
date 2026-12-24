@@ -71,15 +71,17 @@ import Update.Types (PackageKey, packageKeyText)
 -- Metadata
 
 heldSchemaVersion :: Int
-heldSchemaVersion = 3
+heldSchemaVersion = 5
 
 -- | The schema version of a held prune unit.
 heldPruneSchemaVersion :: Int
-heldPruneSchemaVersion = 4
+heldPruneSchemaVersion = 6
 
 -- | Why a unit was held.
 data HeldReason
   = HeldGate
+  | -- | A gated run's container failed or was stopped, not its package.
+    HeldContainer
   | HeldPublish
   | HeldVerify
   | HeldInterrupted
@@ -91,6 +93,7 @@ data HeldReason
 renderHeldReason :: HeldReason -> Text
 renderHeldReason = \case
   HeldGate -> "gate"
+  HeldContainer -> "container"
   HeldPublish -> "publish"
   HeldVerify -> "verify"
   HeldInterrupted -> "interrupted"

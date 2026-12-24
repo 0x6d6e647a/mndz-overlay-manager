@@ -127,6 +127,7 @@ import Network.HTTP.Client.Internal (makeConnection)
 import Options.Applicative (getParseResult)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (parseEbuildVersion)
+import Process.Owner (Owner (..), OwnerVerdict (..))
 import Process.Priority (EffectivePriority (..), IoPriority (..), defaultEffectivePriority)
 import Smoke.Check (argv, check, exitsWith, smokeDef, step)
 import Smoke.CompileCache
@@ -159,6 +160,7 @@ import Smoke.Container
     parseDiskReport,
     performRun,
     runSetupScript,
+    smokeContainerName,
     withSmokeContainer,
   )
 import Smoke.Plan (SmokeRun (..))
@@ -194,6 +196,7 @@ import Update.Process
     ProcessMode (..),
     ProcessRequest (..),
     ProcessResult (..),
+    RemovalClock (..),
     Teardown (..),
     observeStderr,
     plainTeardown,
@@ -202,10 +205,14 @@ import Update.Process
 import Update.Process.Docker
   ( MaterializeDockerCfg (..),
     MaterializeUnitRef (..),
+    SweepKind (..),
+    SweepResult (..),
+    SweptItem (..),
     ToolsContainerCfg (..),
     materializeCreateArgs,
     materializeExecArgs,
     materializeSessionName,
+    reportSweep,
     toolsSessionRunner,
     withToolsSession,
     withUnitMaterializeSession,
@@ -313,6 +320,10 @@ unitTests =
           testCase "tools and failed starts excluded from package samples" testPackageSamples,
           testCase "package sessions across jobs 1 and 2" testPackageBound,
           testCase "package removal failure closes admission" testRemovalFailure,
+          testCase "removal confirmed after a wait frees the job" testRemovalConfirmedLate,
+          testCase "removal failure keeps the body's failure" testRemovalKeepsFailure,
+          testCase "removal failure in standalone smoke" testRemovalStandalone,
+          testCase "sweep report: warnings and events" testSweepReport,
           testCase "pack contention and short overlap" (testPackMetrics False),
           testCase "interrupted pack and missing current memory" (testPackMetrics True),
           testCase "recorded exec at a priority: inner still names the command" testSessionRecordedPriority,
@@ -1730,7 +1741,7 @@ dockerCfg timeDir =
       mdcUser = "1000:1000",
       mdcRunId = sampleRunId,
       mdcJobs = 4,
-      mdcCliPid = "4242",
+      mdcOwner = Owner 4242 (Just 100),
       mdcTimeDir = timeDir,
       mdcGentooTree = "/managed/gentoo",
       mdcPriority = defaultEffectivePriority,
@@ -1832,7 +1843,7 @@ testSessionHurried =
     (run, seen) <- fakeDocker "time (GNU Time) 1.9\n"
     sd <- newShutdown
     setHurry sd
-    let hurried = (dockerCfg Nothing) {mdcTeardown = Teardown (guardTeardown sd)}
+    let hurried = (dockerCfg Nothing) {mdcTeardown = plainTeardown {runTeardown = guardTeardown sd}}
     result <- withUnitMaterializeSession noopMetrics productionCgroupRoots run hurried unitRef (unitDirsAt tmp) $ \runner ->
       Right <$> runner (execReq "go" ["mod", "vendor"])
     either (assertFailure . T.unpack) (assertEq "exec ok" ExitSuccess . prExitCode) result
@@ -1929,7 +1940,7 @@ testPackageSamples = do
   old <- decodeEvent "{\"ev\":\"sample\",\"t_ns\":42}"
   assertEq "pre-extension sample" ("sample", Nothing) (evKind old, intField "package_containers_peak" old)
   (base, _) <- fakeDocker ""
-  let tools = ToolsContainerCfg "1000:1000" "test" 1 "1234" "/tree" "/overlay" Nothing defaultEffectivePriority
+  let tools = ToolsContainerCfg "1000:1000" "test" 1 (Owner 1234 Nothing) "/tree" "/overlay" Nothing defaultEffectivePriority
       failStart req = do
         result <- base req
         pure $ case prMode req of
@@ -1962,8 +1973,8 @@ testPackageBound = forM_ [1, 2] $ \jobs -> do
       work i =
         withReadyStep pool (Just i) OrdinaryStep $
           if i == (0 :: Int)
-            then withSmokeContainer noopMetrics roots run (smokeCfg Nothing) {sccTeardown = updateTeardown sd} smokeRun (\_ -> pure ())
-            else withUnitMaterializeSession noopMetrics roots run (dockerCfg Nothing) {mdcTeardown = updateTeardown sd} unitRef {murPV = T.pack (show i)} (unitDirsAt "/tmp") $ \runner -> do
+            then withSmokeContainer noopMetrics roots run (smokeCfg Nothing) {sccTeardown = updateTeardown sd (\_ -> pure ())} smokeRun (\_ -> pure ())
+            else withUnitMaterializeSession noopMetrics roots run (dockerCfg Nothing) {mdcTeardown = updateTeardown sd (\_ -> pure ())} unitRef {murPV = T.pack (show i)} (unitDirsAt "/tmp") $ \runner -> do
               void (runner (execReq "go" ["mod", "vendor"]))
               void (withPackSlot slot (runner (execReq "tar" [])))
               pure (Right ())
@@ -1977,27 +1988,174 @@ testPackageBound = forM_ [1, 2] $ \jobs -> do
     let name = materializeSessionName (dockerCfg Nothing) unitRef {murPV = T.pack (show i)}
     assertEq "same container for preparation and compression" ["go", "tar"] [cmd | ProcessRequest {prMode = ExecCmd "docker" ("exec" : args)} <- reqs, _ : cmd : _ <- [dropWhile (/= name) args], cmd `elem` ["go", "tar"]]
 
-testRemovalFailure :: IO ()
-testRemovalFailure = forM_ ["start", "rm", "hurry"] $ \mode -> do
-  sd <- newShutdown
+-- | A clock that only its own delays move, so waiting takes no time.
+steppedClock :: IO RemovalClock
+steppedClock = do
+  now <- newIORef 0
+  pure RemovalClock {rcNow = readIORef now, rcDelay = \us -> atomicModifyIORef' now (\t -> (t + fromIntegral us * 1000, ()))}
+
+-- | 'fakeDocker' whose @rm@ reports a removal already in progress, and which
+-- still lists the container in the first @listings@ listings ('Nothing': in
+-- all of them).
+stuckDocker :: Maybe Int -> IO (ProcessRequest -> IO ProcessResult, IO [ProcessRequest])
+stuckDocker listings = do
   (base, seen) <- fakeDocker ""
+  removing <- newIORef []
+  polls <- newIORef 0
+  let run req = do
+        result <- base req
+        case prMode req of
+          ExecCmd "docker" ["rm", "-f", name] -> do
+            atomicModifyIORef' removing (\names -> (name : names, ()))
+            pure result {prExitCode = ExitFailure 1, prStderr = "removal of container " <> name <> " is already in progress"}
+          ExecCmd "docker" ("ps" : _) -> do
+            n <- atomicModifyIORef' polls (\n -> (n + 1, n))
+            names <- readIORef removing
+            pure result {prStdout = if maybe True (n <) listings then unlines names else ""}
+          _ -> pure result
+  pure (run, seen)
+
+-- | Metrics that count live package containers.
+countingMetrics :: IO (Metrics, IO Int)
+countingMetrics = do
+  live <- newIORef 0
+  pure (noopMetrics {mPackageDelta = \d -> atomicModifyIORef' live (\n -> (n + d, ()))}, readIORef live)
+
+dockerVerbs :: [ProcessRequest] -> [String]
+dockerVerbs reqs = [verb | ProcessRequest {prMode = ExecCmd "docker" (verb : _)} <- reqs]
+
+testRemovalFailure :: IO ()
+testRemovalFailure = forM_ ["start", "rm", "hurry" :: Text] $ \mode -> do
+  sd <- newShutdown
+  clock <- steppedClock
+  (m, live) <- countingMetrics
+  warnings <- newIORef []
+  (base, seen) <- if mode == "rm" then stuckDocker Nothing else fakeDocker ""
   let run req = do
         result <- base req
         pure $ case prMode req of
-          ExecCmd "docker" (cmd : args) | cmd == mode && (mode /= "start" || any (T.isPrefixOf "mndz-mat-" . T.pack) args) -> result {prExitCode = ExitFailure 1}
+          ExecCmd "docker" ("start" : args) | mode == "start" && any (T.isPrefixOf "mndz-mat-" . T.pack) args -> result {prExitCode = ExitFailure 1}
           _ -> result
-      cfg = (dockerCfg Nothing) {mdcTeardown = updateTeardown sd}
+      teardown = (updateTeardown sd (\w -> atomicModifyIORef' warnings (\ws -> (ws <> [w], ())))) {removalClock = clock}
+      cfg = (dockerCfg Nothing) {mdcTeardown = teardown}
       roots = productionCgroupRoots
-  first <- withUnitMaterializeSession noopMetrics roots run cfg unitRef (unitDirsAt "/tmp") $ \_ -> do
+      stuck = "materialize container " <> T.pack (materializeSessionName cfg unitRef)
+  first <- withUnitMaterializeSession m roots run cfg unitRef (unitDirsAt "/tmp") $ \_ -> do
     when (mode == "hurry") (setHurry sd)
     pure (Right ())
-  assertEq "failure reported" (mode == "hurry") (first == Right ())
-  next <- withSmokeContainer noopMetrics roots run (smokeCfg Nothing) {sccTeardown = updateTeardown sd} smokeRun (\_ -> pure ())
-  assertEq "only successful teardown allows replacement" (mode == "start") (next == Right ())
-  reqs <- seen
-  let count cmd = length [() | ProcessRequest {prMode = ExecCmd "docker" (op : _)} <- reqs, op == cmd]
+  assertEq "a removal does not change a pass" (mode /= "start") (first == Right ())
+  assertEq "the count drops only with a confirmed removal" (if mode == "start" then 0 else 1) =<< live
+  next <- withSmokeContainer m roots run (smokeCfg Nothing) {sccTeardown = teardown} smokeRun (\_ -> pure ())
+  assertEq
+    "only a confirmed removal lets the next container start"
+    ( case mode of
+        "start" -> Right ()
+        "rm" -> Left ("container not started: the removal of " <> stuck <> " could not be confirmed")
+        _ -> Left "container not started: shutdown in progress"
+    )
+    next
+  logged <- readIORef warnings
+  case (mode, logged) of
+    ("rm", [w]) -> do
+      assertTrue "names the container" (("could not confirm the removal of " <> stuck <> ": ") `T.isPrefixOf` w)
+      assertTrue "says why" ("already in progress; still listed after 60 seconds" `T.isInfixOf` w)
+      assertTrue "says what follows" ("no further package container starts in this run" `T.isSuffixOf` w)
+    _ -> assertEq "no warning" [] logged
+  verbs <- dockerVerbs <$> seen
+  let count verb = length (filter (== verb) verbs)
   assertEq "admission" (if mode == "start" then 2 else 1) (count "create")
   assertEq "partial startup also cleaned" (case mode of "start" -> 2; "rm" -> 1; _ -> 0) (count "rm")
+
+-- | A removal that Docker completes a few seconds after its error.
+testRemovalConfirmedLate :: IO ()
+testRemovalConfirmedLate = do
+  sd <- newShutdown
+  clock <- steppedClock
+  (m, live) <- countingMetrics
+  (base, _) <- stuckDocker (Just 5)
+  duringWait <- newIORef []
+  let run req = do
+        case prMode req of
+          ExecCmd "docker" ("ps" : _) -> live >>= \n -> atomicModifyIORef' duringWait (\ns -> (ns <> [n], ()))
+          _ -> pure ()
+        base req
+      teardown = (updateTeardown sd (\w -> assertFailure ("unexpected warning: " <> T.unpack w))) {removalClock = clock}
+      roots = productionCgroupRoots
+      smoke = withSmokeContainer m roots run (smokeCfg Nothing) {sccTeardown = teardown} smokeRun (const live)
+  assertEq "passes" (Right 1) =<< smoke
+  assertEq "counted while Docker lists it" (replicate 6 1) =<< readIORef duringWait
+  assertEq "no longer counted" 0 =<< live
+  assertEq "the next container starts" (Right 1) =<< smoke
+
+-- | A failed or thrown body keeps its own result when the removal fails too.
+testRemovalKeepsFailure :: IO ()
+testRemovalKeepsFailure = do
+  clock <- steppedClock
+  (run, _) <- stuckDocker Nothing
+  let session sd = withUnitMaterializeSession noopMetrics productionCgroupRoots run (dockerCfg Nothing) {mdcTeardown = (updateTeardown sd (\_ -> throwIO (userError "log is closed"))) {removalClock = clock}} unitRef (unitDirsAt "/tmp")
+  failing <- newShutdown
+  assertEq "the body's failure" (Left "go build failed" :: Either Text ()) =<< session failing (\_ -> pure (Left "go build failed"))
+  throwing <- newShutdown
+  raised <- try @IOException (session throwing (\_ -> throwIO (userError "boom")) :: IO (Either Text ()))
+  assertTrue "the body's exception" (either (("boom" `T.isInfixOf`) . T.pack . show) (const False) raised)
+
+-- | Standalone @smoke@ logs an unconfirmed removal and goes on.
+testRemovalStandalone :: IO ()
+testRemovalStandalone = do
+  clock <- steppedClock
+  warnings <- newIORef []
+  (run, seen) <- stuckDocker Nothing
+  let teardown = plainTeardown {removalClock = clock, warnTeardown = \w -> atomicModifyIORef' warnings (\ws -> (ws <> [w], ()))}
+      cfg = (smokeCfg Nothing) {sccTeardown = teardown}
+      smoke = withSmokeContainer noopMetrics productionCgroupRoots run cfg smokeRun (\_ -> pure ())
+  assertEq "first run passes" (Right ()) =<< smoke
+  assertEq "next run starts and passes" (Right ()) =<< smoke
+  logged <- readIORef warnings
+  assertEq "one warning per container" 2 (length logged)
+  assertTrue "names the container" (all (T.isInfixOf (T.pack (smokeContainerName cfg smokeRun))) logged)
+  verbs <- dockerVerbs <$> seen
+  assertEq "both started" 2 (length (filter (== "start") verbs))
+
+-- | A sweep logs its removals and records every item it examined.
+testSweepReport :: IO ()
+testSweepReport = do
+  warnings <- newIORef []
+  let runId = "20261222T214533-0800-1613192.b01c"
+      owner = Owner 1613192 (Just 77)
+      item name = SweptItem SweepContainer name (Just runId) (Just owner)
+      items =
+        [ item "gone" OwnerGone SweepRemoved,
+          item "reused" OwnerPidReused SweepRemoved,
+          SweptItem SweepSnapshot "smoke-tree:x" Nothing Nothing OwnerUnrecorded SweepRemoved,
+          item "live" OwnerAlive SweepKept,
+          item "old" OwnerUnverified SweepKept,
+          item "stuck" OwnerGone (SweepFailed "denied for s3cr3t")
+        ]
+  (_, evs) <- recordBody $ \m -> do
+    mAddSecret m "s3cr3t"
+    reportSweep m (\w -> atomicModifyIORef' warnings (\ws -> (ws <> [w], ()))) items
+  assertEq
+    "one warning per removal, none for the rest"
+    [ "removed leftover container gone of run " <> runId <> ": process 1613192 is not running",
+      "removed leftover container reused of run " <> runId <> ": process 1613192 is now another program",
+      "removed leftover snapshot smoke-tree:x: it records no process id"
+    ]
+    =<< readIORef warnings
+  let owned kind name result cause = [("kind", String kind), ("name", String name), ("owner_run", String runId), ("owner_pid", Number 1613192), ("result", String result), ("cause", String cause)]
+  assertEq
+    "one event per item"
+    ( map
+        KM.fromList
+        [ owned "container" "gone" "removed" "owner-gone",
+          owned "container" "reused" "removed" "pid-reused",
+          [("kind", String "snapshot"), ("name", String "smoke-tree:x"), ("result", String "removed"), ("cause", String "no-owner")],
+          owned "container" "live" "kept" "alive",
+          owned "container" "old" "kept" "unverified",
+          owned "container" "stuck" "failed" "owner-gone" <> [("reason", String "denied for <redacted>")]
+        ]
+    )
+    [KM.delete "ev" (KM.delete "t_ns" e) | e <- evs, evKind e == "sweep"]
+  assertEq "schema" [Just 3] [intField "schema" e | e <- evs, evKind e == "run_start"]
 
 testPackMetrics :: Bool -> IO ()
 testPackMetrics interrupted = withCgroupFixture $ \roots -> do
@@ -2109,7 +2267,7 @@ smokeCfg :: Maybe FilePath -> SmokeContainerCfg
 smokeCfg timeDir =
   SmokeContainerCfg
     { sccRunId = "r1",
-      sccCliPid = "4242",
+      sccOwner = Owner 4242 (Just 100),
       sccImage = "mndz-overlay-manager/smoke:local",
       sccSnapshot = "mndz-overlay-manager/smoke-tree:r1",
       sccOverlay = WorktreeMount "/ov",
@@ -2634,7 +2792,7 @@ testCompileCacheOptOut =
           PrepareCfg
             { pcRun = run,
               pcTypes = [Native],
-              pcHelper = HelperCfg "mndz-overlay-manager/smoke:local" 1000 "r1" "4242",
+              pcHelper = HelperCfg "mndz-overlay-manager/smoke:local" 1000 "r1" (Owner 4242 Nothing),
               pcLockPath = tmp </> "compile-cache.lock",
               pcNow = pure 0,
               pcMaxSize = CacheBytes 1,

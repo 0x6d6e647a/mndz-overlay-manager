@@ -204,7 +204,7 @@ When a PV unit's PV would be skipped by `smoke` because its `KEYWORDS` lack the 
 
 ### Requirement: Gate failures are final within the command
 
-A failed gated run SHALL NOT be retried in the same `update` command, including when it failed in its dependencies stage or because storage was exhausted. A gate that passed and then became stale is not a failed run and follows the re-gate requirement. `update` SHALL NOT estimate or reserve free space for gated builds.
+A failed gated run SHALL NOT be retried in the same `update` command, including when it failed in its dependencies stage, because storage was exhausted, or because its container stopped. A gate that passed and then became stale is not a failed run and follows the re-gate requirement. `update` SHALL NOT estimate or reserve free space for gated builds.
 
 #### Scenario: Mirror timeout in dependencies
 
@@ -220,6 +220,11 @@ A failed gated run SHALL NOT be retried in the same `update` command, including 
 
 - **WHEN** a unit's re-gate fails a gated run
 - **THEN** the gate fails as for any gate failure and no further attempt is made
+
+#### Scenario: Container removed from outside
+
+- **WHEN** a gated run's container is removed by another program while the run is in progress
+- **THEN** the gate fails, no replacement container is started for it, and other units continue
 
 ### Requirement: Gate prerequisites are set up only when work exists
 

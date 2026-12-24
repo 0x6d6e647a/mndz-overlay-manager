@@ -13,6 +13,8 @@ module Update.Process
     groupedCommandRunner,
     Teardown (..),
     plainTeardown,
+    RemovalClock (..),
+    productionRemovalClock,
     executableOnPathOf,
     findOnPathOf,
     observeStderr,
@@ -20,6 +22,7 @@ module Update.Process
   )
 where
 
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently, withAsync)
 import Control.Concurrent.STM (atomically, flushTBQueue, isFullTBQueue, newTBQueueIO, readTBQueue, writeTBQueue)
 import Control.Exception (IOException, finally, onException, try)
@@ -32,6 +35,8 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
+import Data.Word (Word64)
+import GHC.Clock (getMonotonicTimeNSec)
 import System.Directory (findExecutablesInDirectories)
 import System.Exit (ExitCode)
 import System.FilePath (splitSearchPath)
@@ -100,13 +105,21 @@ data ProcessResult = ProcessResult
 -- | Injectable process runner.
 type CommandRunner = ProcessRequest -> IO ProcessResult
 
--- | How cleanup that a second stop press may skip is run: removing a
--- container or an image. Called with the step's name (for the waiting-on
--- report) and the removal. @update@ passes one that skips the removal once
--- cleanup is being skipped; everything else runs it unchanged.
-data Teardown
-  = Teardown {runTeardown :: Text -> IO () -> IO ()}
-  | UpdateTeardown {runTeardown :: Text -> IO () -> IO (), admissionError :: IO (Maybe Text), blockAdmission :: Text -> IO ()}
+-- | How containers and images are removed. @update@ passes one whose removals
+-- a second stop press may skip, and which starts no further package container
+-- once a removal could not be confirmed.
+data Teardown = Teardown
+  { -- | Run a removal, given the step's name (for the waiting-on report).
+    runTeardown :: Text -> IO () -> IO (),
+    -- | Log a removal that could not be confirmed.
+    warnTeardown :: Text -> IO (),
+    -- | Paces the confirmation of a removal.
+    removalClock :: RemovalClock,
+    -- | Why no package container may start now, if that is so.
+    admissionError :: IO (Maybe Text),
+    -- | Told the container whose removal could not be confirmed.
+    blockAdmission :: Text -> IO ()
+  }
 
 -- | Configuration records holding a 'Teardown' keep their 'Eq' and 'Show':
 -- every teardown compares equal.
@@ -116,9 +129,26 @@ instance Eq Teardown where
 instance Show Teardown where
   show _ = "Teardown"
 
--- | Run every removal unchanged.
+-- | Run every removal unchanged, log nothing, and never stop containers from
+-- starting.
 plainTeardown :: Teardown
-plainTeardown = Teardown (\_ act -> act)
+plainTeardown =
+  Teardown
+    { runTeardown = \_ act -> act,
+      warnTeardown = \_ -> pure (),
+      removalClock = productionRemovalClock,
+      admissionError = pure Nothing,
+      blockAdmission = \_ -> pure ()
+    }
+
+-- | Monotonic nanoseconds, and a delay in microseconds.
+data RemovalClock = RemovalClock
+  { rcNow :: IO Word64,
+    rcDelay :: Int -> IO ()
+  }
+
+productionRemovalClock :: RemovalClock
+productionRemovalClock = RemovalClock getMonotonicTimeNSec threadDelay
 
 -- | Production runner mapping to @readCreateProcessWithExitCode@.
 productionCommandRunner :: CommandRunner

@@ -6,12 +6,12 @@ module Test.SmokeContainer (tests) where
 
 import CLI.Jobs (directSmokeSetup)
 import Control.Exception (ErrorCall (..), throwIO, try)
-import Control.Monad (forM_, when)
+import Control.Monad (forM_, join, when)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
-import Data.List (isInfixOf, isPrefixOf, isSuffixOf)
+import Data.List (intercalate, isInfixOf, isPrefixOf, isSuffixOf, nub, stripPrefix)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isNothing)
+import Data.Maybe (fromMaybe, isNothing, listToMaybe, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -19,6 +19,7 @@ import Metrics.Container (CgroupRoots (..))
 import Metrics.Core (noopMetrics)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (parseEbuildVersion)
+import Process.Owner
 import Process.Priority (EffectivePriority (..), IoPriority (..), defaultEffectivePriority)
 import Smoke.Check
   ( Check (..),
@@ -63,6 +64,8 @@ import Smoke.Container
     packageArgv,
     performRun,
     portageConfigFiles,
+    renderFailStage,
+    runNotStarted,
     runSandboxProbe,
     runSetupScript,
     setupScript,
@@ -72,10 +75,13 @@ import Smoke.Container
     smokeExecArgs,
     withSmokeContainer,
   )
-import Smoke.Plan (LaneRuntime (..), RuntimeCap (..), SmokeRun (..))
+import Smoke.Plan (LaneRuntime (..), PlannedItem (..), RuntimeCap (..), SmokeRun (..))
+import Smoke.Run (ItemOutcome (..), resultLine)
 import Smoke.Tree
   ( SnapshotCfg (..),
     createSnapshot,
+    dockerSafe,
+    shellQuote,
     snapshotPipeline,
     snapshotTag,
     sweepStaleSnapshots,
@@ -88,9 +94,11 @@ import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (readProcessWithExitCode)
 import Test.Assert (assertEq, assertLeft, assertTrue)
+import Test.Owner (goneOwner, sampleLabelFlags, withForeignProcess)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Process (Measure (..), ProcessMode (..), ProcessRequest (..), ProcessResult (..), Teardown (..), plainTeardown)
+import Update.Process.Docker (SweepKind (..), SweepResult (..), SweptItem (..), sweepStaleContainers)
 import Update.Runtime.Ceilings (KeywordTier (..))
 import Update.Shutdown (guardTeardown, newShutdown, setHurry)
 import Update.Types (PackageKey, mkPackageKey)
@@ -105,7 +113,9 @@ tests =
           testCase "snapshot removed on normal exit" testSnapshotRemovedNormal,
           testCase "snapshot removed on exception" testSnapshotRemovedException,
           testCase "failed tar fails the snapshot" testSnapshotTarFails,
-          testCase "leftover removed, live command's snapshot kept" testSweep,
+          testCase "leftovers removed, live command's snapshot kept" testSweep,
+          testCase "sweep goes on after a failed removal" testSweepFailures,
+          testCase "a command run from another path loses nothing" testSweepOtherPath,
           testCase "skipped cleanup leaves the snapshot image and tar container" testSnapshotHurried
         ],
       testGroup
@@ -131,6 +141,8 @@ tests =
           testCase "setup script: make.conf and check user" testSetupScript,
           testCase "sandbox probe failure names the requirement" testProbeFails,
           testCase "emerge steps: overlay names and empty DISTDIR" testEmergeArgv,
+          testCase "container not started: stage container, reason in a log" testNotStarted,
+          testCase "container stopped during a step: stage container" testStoppedDuring,
           testCase "dependency failure skips the package step" testDepsFailure,
           testCase "Priority tool check leads the setup script" testSetupPriorityCheck,
           testCase "Missing priority tool fails setup" testSetupPriorityToolMissing,
@@ -212,7 +224,7 @@ snapCfg :: SnapshotCfg
 snapCfg =
   SnapshotCfg
     { scRunId = "20261115T120000+0100-4242.ab12",
-      scCliPid = "4242",
+      scOwner = Owner 4242 (Just 100),
       scImage = "mndz-overlay-manager/smoke:local",
       scTree = "/cache/gentoo",
       scTeardown = plainTeardown
@@ -230,8 +242,8 @@ testSnapshotArgv = do
       "'--exclude=./.git'",
       "'--owner=0' '--group=0'",
       " | 'docker' 'import'",
-      "'--change' 'LABEL mndz.overlay-manager=1'",
-      "'--change' 'LABEL mndz.overlay-manager.pid=4242'",
+      unwords (map shellQuote (sampleLabelFlags (scRunId snapCfg))),
+      "'--change' 'LABEL mndz.overlay-manager=1' '--change' 'LABEL mndz.overlay-manager.run=20261115T120000+0100-4242.ab12' '--change' 'LABEL mndz.overlay-manager.pid=4242' '--change' 'LABEL mndz.overlay-manager.start=100'",
       "'-' 'mndz-overlay-manager/smoke-tree:"
     ]
   fake <- newFake tarOk
@@ -265,7 +277,7 @@ testSnapshotHurried :: IO ()
 testSnapshotHurried = do
   sd <- newShutdown
   setHurry sd
-  let hurried = snapCfg {scTeardown = Teardown (guardTeardown sd)}
+  let hurried = snapCfg {scTeardown = plainTeardown {runTeardown = guardTeardown sd}}
   fake <- newFake tarOk
   got <- withSnapshot directSmokeSetup (runFake fake) hurried (pure . length)
   assertTrue "ran" (either (const False) (> 0) got)
@@ -284,22 +296,99 @@ testSnapshotTarFails = do
   assertTrue "tar container removed" (any (\c -> take 2 c == ["rm", "-f"]) calls)
   assertTrue "partial image removed" (["rmi", snapshotTag (scRunId snapCfg)] `elem` calls)
 
+-- | The value of @key@ in a list of @key=value@ labels, as Docker prints it.
+labelValue :: [String] -> String -> String
+labelValue labels key = fromMaybe "" (listToMaybe (mapMaybe (stripPrefix (key <> "=")) labels))
+
+-- | What Docker prints for the run, pid and start labels of an item.
+labelRow :: [String] -> String
+labelRow labels = intercalate "\t" (map (labelValue labels) ["mndz.overlay-manager.run", "mndz.overlay-manager.pid", "mndz.overlay-manager.start"])
+
+-- | A fake holding snapshots by tag, each with its labels or an inspect
+-- failure.
+snapshotStore :: [(String, Maybe [String])] -> [String] -> Maybe ProcessResult
+snapshotStore store = \case
+  "docker" : "images" : _ -> Just (ok (unlines [snapshotRef tag | (tag, _) <- store]))
+  ["docker", "image", "inspect", "--format", _, ref] ->
+    Just (maybe (failWith 1 "No such image") (ok . (<> "\n") . labelRow) (join (lookup ref [(snapshotRef tag, labels) | (tag, labels) <- store])))
+  _ -> Nothing
+
+snapshotRef :: String -> String
+snapshotRef tag = "mndz-overlay-manager/smoke-tree:" <> tag
+
 testSweep :: IO ()
-testSweep = do
-  fake <- newFake $ \case
-    "docker" : "images" : _ -> Just (ok "mndz-overlay-manager/smoke-tree:dead\nmndz-overlay-manager/smoke-tree:live\n")
-    ["docker", "image", "inspect", "--format", _, "mndz-overlay-manager/smoke-tree:dead"] -> Just (ok "111\n")
-    ["docker", "image", "inspect", "--format", _, "mndz-overlay-manager/smoke-tree:live"] -> Just (ok "222\n")
-    _ -> Nothing
-  sweepStaleSnapshots (runFake fake) (pure . (== "222"))
+testSweep = withForeignProcess $ \_ live -> do
+  self <- currentOwner
+  let reused = live {ownerStart = succ <$> ownerStart live}
+      unverified = live {ownerStart = Nothing}
+  fake <-
+    newFake $
+      snapshotStore
+        [ ("alive", Just (ownerLabels "r1" live)),
+          ("unverified", Just (ownerLabels "r2" unverified)),
+          ("gone", Just (ownerLabels "r3" goneOwner)),
+          ("reused", Just (ownerLabels "r4" reused)),
+          ("unlabelled", Just []),
+          ("own", Just (ownerLabels "r6" self)),
+          ("unreadable", Nothing)
+        ]
+  swept <- sweepStaleSnapshots (runFake fake) self
+  let item tag = SweptItem SweepSnapshot (T.pack (snapshotRef tag))
+  assertEq
+    "every snapshot but the sweeping process's own and the unreadable one"
+    [ item "alive" (Just "r1") (Just live) OwnerAlive SweepKept,
+      item "unverified" (Just "r2") (Just unverified) OwnerUnverified SweepKept,
+      item "gone" (Just "r3") (Just goneOwner) OwnerGone SweepRemoved,
+      item "reused" (Just "r4") (Just reused) OwnerPidReused SweepRemoved,
+      item "unlabelled" Nothing Nothing OwnerUnrecorded SweepRemoved
+    ]
+    swept
   calls <- dockerCalls fake
   listing <- case [c | c@("images" : _) <- calls] of
-    c : _ -> pure c
-    [] -> assertFailure "no images listing"
+    [c] -> pure c
+    other -> assertFailure ("expected one images listing, got " <> show (length other))
   assertTrue "filters by product label" ("label=mndz.overlay-manager" `elem` listing)
   assertTrue "filters by repository" ("reference=mndz-overlay-manager/smoke-tree:*" `elem` listing)
-  assertTrue "dead removed" (["rmi", "mndz-overlay-manager/smoke-tree:dead"] `elem` calls)
-  assertTrue "live kept" (["rmi", "mndz-overlay-manager/smoke-tree:live"] `notElem` calls)
+  assertEq "one inspect per image" 7 (length [() | "image" : "inspect" : _ <- calls])
+  assertEq
+    "inspect reads all labels"
+    ["{{index .Config.Labels \"mndz.overlay-manager.run\"}}\t{{index .Config.Labels \"mndz.overlay-manager.pid\"}}\t{{index .Config.Labels \"mndz.overlay-manager.start\"}}"]
+    (nub [f | ["image", "inspect", "--format", f, _] <- calls])
+  assertEq "removals" (map snapshotRef ["gone", "reused", "unlabelled"]) [ref | ["rmi", ref] <- calls]
+
+testSweepFailures :: IO ()
+testSweepFailures = do
+  self <- currentOwner
+  fake <- newFake $ \case
+    ["docker", "rmi", ref] | ref == snapshotRef "first" -> Just (failWith 1 "image is in use")
+    args -> snapshotStore [(tag, Just (ownerLabels "r1" goneOwner)) | tag <- ["first", "second"]] args
+  swept <- sweepStaleSnapshots (runFake fake) self
+  assertEq "results" [SweepFailed "image is in use", SweepRemoved] (map swResult swept)
+  down <- newFake (const (Just (failWith 1 "docker daemon down")))
+  assertEq "failed listing" [] =<< sweepStaleSnapshots (runFake down) self
+  assertEq "nothing after a failed listing" 1 . length =<< dockerCalls down
+
+-- | The incident of 2026-12-22: an @update@ had two gate containers, its
+-- tools container and its tree snapshot when a copy of the program at
+-- another path started @smoke@.
+testSweepOtherPath :: IO ()
+testSweepOtherPath = withForeignProcess $ \_ update -> do
+  self <- currentOwner
+  let runId = "20261222T214533-0800-1613192.b01c"
+      gate = cfg {sccRunId = runId, sccOwner = update}
+      labelsIn args = [l | ("--label", l) <- zip args (drop 1 args)]
+      containers =
+        [ (smokeContainerName gate crushTilde, labelsIn (smokeCreateArgs gate crushTilde)),
+          (smokeContainerName gate crushPlain, labelsIn (smokeCreateArgs gate crushPlain)),
+          ("mndz-tools-" <> runId, ownerLabels runId update)
+        ]
+  fake <- newFake $ \case
+    "docker" : "ps" : _ -> Just (ok (unlines [intercalate "\t" ["id-" <> name, name, labelRow labels] | (name, labels) <- containers]))
+    args -> snapshotStore [(dockerSafe runId, Just (ownerLabels runId update))] args
+  swept <- (<>) <$> sweepStaleContainers (runFake fake) self <*> sweepStaleSnapshots (runFake fake) self
+  assertEq "all kept" (replicate 4 (OwnerAlive, SweepKept)) (map (\i -> (swVerdict i, swResult i)) swept)
+  calls <- dockerCalls fake
+  assertEq "nothing removed" [] [c | c@(verb : _) <- calls, verb `elem` ["rm", "rmi"]]
 
 ------------------------------------------------------------------------
 -- Container
@@ -308,7 +397,7 @@ cfg :: SmokeContainerCfg
 cfg =
   SmokeContainerCfg
     { sccRunId = "r1",
-      sccCliPid = "4242",
+      sccOwner = Owner 4242 (Just 100),
       sccImage = "mndz-overlay-manager/smoke:local",
       sccSnapshot = "mndz-overlay-manager/smoke-tree:r1",
       sccOverlay = WorktreeMount "/ov",
@@ -352,7 +441,7 @@ testCreateArgs = do
   assertTrue "overlay read-only" (isSub ["--mount", "type=bind,src=/ov,dst=/var/db/repos/mndz,readonly"] args)
   assertTrue "binpkgs volume" (isSub ["--mount", "type=volume,src=mndz-smoke-binpkgs,dst=/var/cache/binpkgs"] args)
   assertTrue "distfiles volume" (isSub ["--mount", "type=volume,src=mndz-smoke-distfiles,dst=/var/cache/distfiles"] args)
-  assertTrue "product label" (isSub ["--label", "mndz.overlay-manager=1"] args)
+  assertTrue "owner labels" (isSub (sampleLabelFlags "r1") args)
   assertTrue "no secrets" (not (any (\a -> any (`isInfixOf` a) ["GITHUB_TOKEN", "GH_TOKEN", "GNUPGHOME", "SSH_AUTH_SOCK", "SSH_AGENT_PID"]) args))
   assertTrue "no env at all" ("--env" `notElem` args)
   assertTrue "no time bind" (length (filter (== "--mount") args) == 4)
@@ -487,7 +576,7 @@ testRemovalHurried = do
   sd <- newShutdown
   setHurry sd
   fake <- newFake (const Nothing)
-  r <- withSmokeContainer noopMetrics noRoots (runFake fake) cfg {sccTeardown = Teardown (guardTeardown sd)} crushTilde (\_ -> pure ())
+  r <- withSmokeContainer noopMetrics noRoots (runFake fake) cfg {sccTeardown = plainTeardown {runTeardown = guardTeardown sd}} crushTilde (\_ -> pure ())
   assertEq "ok" (Right ()) r
   calls <- dockerCalls fake
   assertTrue "no rm" (["rm", "-f", smokeContainerName cfg crushTilde] `notElem` calls)
@@ -634,6 +723,7 @@ testProbeFails = do
   case calls of
     [args] -> do
       assertTrue "same capability" (isSub ["--cap-add", "SYS_ADMIN"] args)
+      assertTrue "owner labels" (isSub (sampleLabelFlags "r1") args)
       assertTrue "probes three namespaces" (any ("unshare --pid --fork true" `isInfixOf`) args)
     other -> assertFailure ("expected one probe call, got " <> show other)
 
@@ -687,7 +777,8 @@ scriptedSession respond = do
             ssName = "c",
             ssExec = exec,
             ssSetup = exec AsRoot,
-            ssNetwork = \_ -> pure (Right ())
+            ssNetwork = \_ -> pure (Right ()),
+            ssRunning = pure True
           }
   pure (session, readIORef seen)
 
@@ -716,10 +807,98 @@ testSetupPriorityToolMissing =
       _ -> Nothing
     r <- runPlain session low (srKey crushTilde) defOneCheck crushTilde tmp (\_ -> pure ())
     case r of
-      RunFail FailDependencies why _ -> assertTrue "names the tool" ("container setup failed" `T.isInfixOf` why && "ionice not found" `T.isInfixOf` why)
+      RunFail FailContainer why file -> do
+        assertTrue "names the setup and the tool" ("container setup failed: " `T.isPrefixOf` why && "ionice not found" `T.isInfixOf` why)
+        assertEq "log" (tmp </> "setup.log") file
+        assertEq "result line" "dev-util/crush-0.101.0 [native]: fail: container" (failLine FailContainer)
       other -> assertFailure ("expected a setup failure, got " <> show other)
     reqs <- seen
     assertEq "no workload" 0 (length (filter (isEmerge . snd) reqs))
+
+-- | The result line of a native run of crush that failed at a stage.
+failLine :: FailStage -> Text
+failLine stage = resultLine Native (PlannedRun crushTilde {srCap = Nothing}) (Failed (renderFailStage stage) "why" Nothing)
+
+testNotStarted :: IO ()
+testNotStarted =
+  withSystemTempDirectory "om-smoke-not-started" $ \tmp -> do
+    let outcome teardown verb = do
+          fake <- newFake $ \case
+            "docker" : v : _ | v == verb -> Just (failWith 1 (verb <> " refused by the daemon"))
+            _ -> Nothing
+          got <- withSmokeContainer noopMetrics noRoots (runFake fake) cfg {sccTeardown = teardown} crushTilde (\_ -> pure ())
+          why <- assertLeft verb got
+          let dir = tmp </> ("run-" <> verb)
+          res <- roResult <$> runNotStarted dir why
+          case res of
+            RunFail stage reason file -> do
+              assertEq "result line" "dev-util/crush-0.101.0 [native]: fail: container" (failLine stage)
+              assertEq "log" (dir </> "container.log") file
+              assertEq "the log has the reason" reason =<< TIO.readFile file
+              calls <- dockerCalls fake
+              pure (reason, length [() | "exec" : _ <- calls], map (take 1) calls)
+            other -> assertFailure ("expected a container failure, got " <> show other)
+    forM_ [("create", "could not create smoke container: "), ("start", "could not start smoke container: "), ("inspect", "could not start smoke container: ")] $ \(verb, prefix) -> do
+      (reason, execs, _) <- outcome plainTeardown verb
+      assertTrue ("names the failed " <> verb) (prefix `T.isPrefixOf` reason && T.pack (verb <> " refused by the daemon") `T.isInfixOf` reason)
+      assertEq "nothing ran in it" 0 execs
+    (reason, _, calls) <- outcome plainTeardown {admissionError = pure (Just "the removal of smoke container old could not be confirmed")} "none"
+    assertEq "refused start" "container not started: the removal of smoke container old could not be confirmed" reason
+    assertEq "no container was created" [] calls
+
+-- | Docker as another program leaves it when it removes the container while
+-- the first command matching the predicate runs.
+runStopping :: Fake -> ([String] -> Bool) -> IO (ProcessRequest -> IO ProcessResult)
+runStopping fake hits = do
+  stopped <- newIORef False
+  pure $ \req -> do
+    let args = case prMode req of
+          ExecCmd c as -> c : as
+          ShellCmd s -> ["sh", "-c", s]
+    when (hits args) (modifyIORef' stopped (const True))
+    result <- runFake fake req
+    gone <- readIORef stopped
+    pure $ case args of
+      "docker" : verb : _
+        | gone && verb == "inspect" -> failWith 1 "Error: No such object"
+        | gone && verb `elem` ["exec", "network"] -> failWith 137 "container is not running"
+      _ -> result
+
+testStoppedDuring :: IO ()
+testStoppedDuring =
+  withSystemTempDirectory "om-smoke-stopped" $ \tmp -> do
+    let emerge flag args = all (`elem` args) ["docker", "exec", "emerge", flag] && "--pretend" `notElem` args
+        cases =
+          [ ("setup", "setup.log", \args -> drop (length args - 2) args == ["sh", "-s"]),
+            ("dependencies", "dependencies.log", emerge "--onlydeps"),
+            ("build", "build.log", emerge "--usepkg=n"),
+            ("check network", "network.log", \args -> take 3 args == ["docker", "network", "disconnect"]),
+            ("check version", "check-version.log", \args -> drop (length args - 2) args == ["crush", "--version"])
+          ]
+    forM_ cases $ \(step', logName, hits) -> do
+      fake <- newFake (const Nothing)
+      run <- runStopping fake hits
+      let dir = tmp </> map (\c -> if c == ' ' then '-' else c) step'
+      got <-
+        withSmokeContainer noopMetrics noRoots run cfg crushTilde $ \session ->
+          runPlain session cfg (srKey crushTilde) defOneCheck crushTilde dir (\_ -> pure ())
+      case got of
+        Right (RunFail FailContainer why file) -> do
+          assertTrue (step' <> " is named: " <> T.unpack why) (("container stopped during " <> T.pack step' <> ": ") `T.isPrefixOf` why)
+          assertTrue ("the step's own diagnostic: " <> T.unpack why) ("container is not running" `T.isInfixOf` why)
+          assertEq "the step's own log" (dir </> logName) file
+          assertTrue "the log exists" =<< doesFileExist file
+        other -> assertFailure ("expected a container failure during " <> step' <> ", got " <> show other)
+      calls <- dockerCalls fake
+      assertEq "one container" 1 (length [() | "create" : _ <- calls])
+    -- The same failures in a container that still runs keep their stage.
+    fake <- newFake $ \args -> if emerge "--usepkg=n" args then Just (failWith 1 "ERROR: compile phase") else Nothing
+    got <-
+      withSmokeContainer noopMetrics noRoots (runFake fake) cfg crushTilde $ \session ->
+        runPlain session cfg (srKey crushTilde) defOneCheck crushTilde (tmp </> "healthy") (\_ -> pure ())
+    case got of
+      Right (RunFail FailBuild why _) -> assertTrue "the build's own reason" (not ("container" `T.isInfixOf` why))
+      other -> assertFailure ("expected a build failure, got " <> show other)
 
 testDepsFailure :: IO ()
 testDepsFailure =

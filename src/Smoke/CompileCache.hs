@@ -116,6 +116,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Read qualified as TR
 import Metrics.Core (Metrics (..), SpanId (..))
+import Process.Owner (Owner, labelFlags)
 import Smoke.CompileCache.Plan
 import Smoke.Prefix.Recipe (prefixEprefix, prefixOwner, prefixRustcWrapper, prefixSccacheBinary)
 import Smoke.Recipe (rustcWrapper, sccacheBinary)
@@ -134,11 +135,6 @@ import Update.Process
     ProcessMode (..),
     ProcessRequest (..),
     ProcessResult (..),
-  )
-import Update.Process.Docker
-  ( materializePidLabelKey,
-    materializeProductLabel,
-    materializeRunLabelKey,
   )
 import Update.Runtime.Ceilings (KeywordTier (..))
 import Update.Types (PackageKey, packageKeyText)
@@ -875,7 +871,8 @@ data HelperCfg = HelperCfg
     -- | Owner of the prefix's private cache directories (the prefix owner).
     hcPrefixUid :: Int,
     hcRunId :: String,
-    hcCliPid :: String
+    -- | This command, recorded on the owner labels.
+    hcOwner :: Owner
   }
   deriving (Eq, Show)
 
@@ -887,20 +884,16 @@ helperArgs cfg script =
   [ "run",
     "--rm",
     "--network",
-    "none",
-    "--label",
-    materializeProductLabel,
-    "--label",
-    materializeRunLabelKey <> "=" <> hcRunId cfg,
-    "--label",
-    materializePidLabelKey <> "=" <> hcCliPid cfg,
-    "--mount",
-    "type=volume,src=" <> compileCacheVolume <> ",dst=/cache",
-    hcImage cfg,
-    "sh",
-    "-c",
-    T.unpack script
+    "none"
   ]
+    <> labelFlags (hcRunId cfg) (hcOwner cfg)
+    <> [ "--mount",
+         "type=volume,src=" <> compileCacheVolume <> ",dst=/cache",
+         hcImage cfg,
+         "sh",
+         "-c",
+         T.unpack script
+       ]
 
 -- | Numeric ids work in either image, including one with no portage group.
 applyScript :: Int -> Apply -> Text

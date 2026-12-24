@@ -10,9 +10,11 @@ import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf, isPrefixOf)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Process.Owner (Owner (..))
 import Process.Priority (EffectivePriority (..), IoPriority (..), defaultEffectivePriority)
 import System.Exit (ExitCode (..))
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
+import Test.Owner (sampleLabelFlags)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.Apply (productionEbuildRunner)
@@ -25,7 +27,6 @@ import Update.Process (CommandRunner, Measure (..), ProcessMode (..), ProcessReq
 import Update.Process.Docker
   ( ToolsContainerCfg (..),
     closeToolsSession,
-    materializeProductLabel,
     newToolsSession,
     secretMaterializeEnvKeys,
     toolsContainerName,
@@ -69,7 +70,7 @@ cfg =
     { tccUser = "1000:1000",
       tccRunId = "run42",
       tccJobs = 4,
-      tccCliPid = "4242",
+      tccOwner = Owner 4242 (Just 100),
       tccGentooTree = "/home/op/.cache/mndz/overlay-manager/gentoo",
       tccOverlay = "/home/op/overlay",
       tccDistDir = Just "/home/op/.cache/mndz/overlay-manager/distfiles",
@@ -116,9 +117,7 @@ testCreateArgs = do
   assertEq "name" "mndz-tools-run42" (toolsContainerName cfg)
   assertTrue "removed with --rm" ("--rm" `elem` args)
   assertTrue "operator user" (("--user", "1000:1000") `elem` pairs)
-  assertTrue "product label" (("--label", materializeProductLabel) `elem` pairs)
-  assertTrue "run label" (("--label", "mndz.overlay-manager.run=run42") `elem` pairs)
-  assertTrue "pid label" (("--label", "mndz.overlay-manager.pid=4242") `elem` pairs)
+  assertTrue "owner labels" (sampleLabelFlags "run42" `isInfixOf` args)
   assertTrue
     "tree read-only at /var/db/repos/gentoo"
     (("--mount", "type=bind,src=" <> tccGentooTree cfg <> ",dst=/var/db/repos/gentoo,readonly") `elem` pairs)

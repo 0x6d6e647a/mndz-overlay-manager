@@ -4,8 +4,8 @@
 -- image, mounted read-only into every smoke container of the command.
 --
 -- @tar@ runs in a container from the smoke image (the host needs no @tar@)
--- and pipes into @docker import@. The image carries the product, run, and
--- pid labels so a later command can remove leftovers of a dead one.
+-- and pipes into @docker import@. The image carries the owner
+-- labels so a later command can remove leftovers of a dead one.
 module Smoke.Tree
   ( dockerSafe,
     snapshotTag,
@@ -23,9 +23,11 @@ where
 
 import CLI.Jobs (SmokeSetup (..), SmokeStage (CreateSnapshot))
 import Control.Exception (SomeException, finally, mask, onException, try)
-import Control.Monad (forM_, void)
+import Control.Monad (void)
+import Data.Maybe (catMaybes)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Process.Owner (Owner, labelFlags, materializeProductLabelKey, ownerLabels)
 import System.Exit (ExitCode (..))
 import Update.Process
   ( CommandRunner,
@@ -35,12 +37,7 @@ import Update.Process
     ProcessResult (..),
     Teardown (..),
   )
-import Update.Process.Docker
-  ( materializePidLabelKey,
-    materializeProductLabel,
-    materializeProductLabelKey,
-    materializeRunLabelKey,
-  )
+import Update.Process.Docker (SweepKind (..), SweptItem, ownerLabelFields, sweepItem, tryDocker)
 
 -- | Replace characters Docker rejects in names and tags (a run id may carry
 -- a @+@ time zone offset).
@@ -56,7 +53,8 @@ snapshotTag runId = snapshotRepository <> ":" <> dockerSafe runId
 
 data SnapshotCfg = SnapshotCfg
   { scRunId :: String,
-    scCliPid :: String,
+    -- | This command, recorded on the owner labels.
+    scOwner :: Owner,
     -- | Image whose @tar@ writes the archive (the smoke image).
     scImage :: String,
     -- | Managed tree root.
@@ -71,13 +69,6 @@ data SnapshotCfg = SnapshotCfg
 snapshotTarName :: SnapshotCfg -> String
 snapshotTarName cfg = "mndz-smoke-" <> dockerSafe (scRunId cfg) <> "-snapshot"
 
-labels :: SnapshotCfg -> [String]
-labels cfg =
-  [ materializeProductLabel,
-    materializeRunLabelKey <> "=" <> scRunId cfg,
-    materializePidLabelKey <> "=" <> scCliPid cfg
-  ]
-
 -- | Host shell pipeline: @docker run … tar … | docker import … -@.
 snapshotPipeline :: SnapshotCfg -> String
 snapshotPipeline cfg =
@@ -85,7 +76,7 @@ snapshotPipeline cfg =
   where
     tarArgv =
       ["docker", "run", "--name", snapshotTarName cfg]
-        <> concat [["--label", l] | l <- labels cfg]
+        <> labelFlags (scRunId cfg) (scOwner cfg)
         <> [ "--network",
              "none",
              "--mount",
@@ -103,7 +94,7 @@ snapshotPipeline cfg =
            ]
     importArgv =
       ["docker", "import"]
-        <> concat [["--change", "LABEL " <> l] | l <- labels cfg]
+        <> concat [["--change", "LABEL " <> l] | l <- ownerLabels (scRunId cfg) (scOwner cfg)]
         <> ["-", snapshotTag (scRunId cfg)]
 
 -- | POSIX single-quote a word.
@@ -163,36 +154,28 @@ withSnapshot setup run cfg k = mask $ \restore -> do
     Left err -> pure (Left err)
     Right tag -> Right <$> (restore (k tag) `finally` removeSnapshot run cfg tag)
 
--- | Remove snapshot images whose labeled pid is not a live overlay-manager.
--- Best effort; never throws.
-sweepStaleSnapshots :: CommandRunner -> (String -> IO Bool) -> IO ()
-sweepStaleSnapshots run isLive = do
+-- | Remove the snapshot images of commands that no longer run. Best effort,
+-- as 'sweepStaleContainers'; a snapshot that cannot be inspected stays.
+sweepStaleSnapshots :: CommandRunner -> Owner -> IO [SweptItem]
+sweepStaleSnapshots run self = do
   listed <-
-    try @SomeException $
-      docker
-        run
-        [ "images",
-          "--filter",
-          "label=" <> materializeProductLabelKey,
-          "--filter",
-          "reference=" <> snapshotRepository <> ":*",
-          "--format",
-          "{{.Repository}}:{{.Tag}}"
-        ]
-  case listed of
-    Right (Right out) ->
-      forM_ (filter (not . null) (lines out)) $ \ref -> do
-        pidOut <-
-          docker
-            run
-            ["image", "inspect", "--format", "{{index .Config.Labels \"" <> materializePidLabelKey <> "\"}}", ref]
-        keep <- case pidOut of
-          Right p | not (null (trim p)) -> isLive (trim p)
-          _ -> pure False
-        if keep then pure () else removeImage run ref
-    _ -> pure ()
+    tryDocker
+      run
+      [ "images",
+        "--filter",
+        "label=" <> materializeProductLabelKey,
+        "--filter",
+        "reference=" <> snapshotRepository <> ":*",
+        "--format",
+        "{{.Repository}}:{{.Tag}}"
+      ]
+  catMaybes <$> traverse sweepOne (filter (not . null) (either (const []) lines listed))
   where
-    trim = T.unpack . T.strip . T.pack
+    sweepOne ref = do
+      labels <- tryDocker run ["image", "inspect", "--format", ownerLabelFields (\key -> "{{index .Config.Labels \"" <> key <> "\"}}"), ref]
+      case labels of
+        Left _ -> pure Nothing
+        Right out -> sweepItem SweepSnapshot self (void <$> tryDocker run ["rmi", ref]) (T.pack ref) (T.splitOn "\t" (T.dropWhileEnd (== '\n') (T.pack out)))
 
 docker :: CommandRunner -> [String] -> IO (Either Text String)
 docker run args = do

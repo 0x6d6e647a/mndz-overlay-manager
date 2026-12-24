@@ -43,9 +43,9 @@ When at least one classified unit is full path and will mutate, preflight SHALL 
 
 When `update` full-path materializes a DepsAndAssets unit, the program SHALL use **one** Docker container session for that unit’s language work (clone, ecosystem toolchain, pack to unit `out/`). The session SHALL be created and started before those commands, each language/`git`/`tar`/`pycargoebuild` (and equivalent) invocation SHALL run as `docker exec` into that session (not a new `docker run` per command), and the session SHALL be removed when that unit’s materialize ends (success or hard-fail). Sequential PVs of the same package SHALL use sequential sessions (a new session per unit). Concurrent package jobs under `--jobs` MAY have one live session each. Reuse-path units SHALL NOT start a materialize session. PID 1 in the session MAY be a long-sleep (or equivalent) so exec can attach; the program SHALL NOT use a restart policy that brings the container back after remove.
 
-The session SHALL be named so an operator can identify it while it runs (name containing a product prefix, the run id, category, package, and PV, with `/` replaced so the name is a legal Docker name). The session SHALL carry product labels including a run id and the host CLI process id so leftovers can be swept. After start, the program SHALL wait until the session is running before the first exec, or hard-fail that unit. If session create/start fails, that unit SHALL hard-fail. If an exec fails because the session is not running, that unit SHALL hard-fail; the program SHALL NOT silently open a replacement session for that unit.
+The session SHALL be named so an operator can identify it while it runs (name containing a product prefix, the run id, category, package, and PV, with `/` replaced so the name is a legal Docker name). The session SHALL carry the owner labels specified by `leftover-sweep` so leftovers can be swept. After start, the program SHALL wait until the session is running before the first exec, or hard-fail that unit. If session create/start fails, that unit SHALL hard-fail. If an exec fails because the session is not running, that unit SHALL hard-fail; the program SHALL NOT silently open a replacement session for that unit.
 
-At the start of a mutate that will full-path materialize, the program SHALL best-effort remove leftover product-labeled materialize sessions whose recorded CLI pid is not a live overlay-manager process. Sweep SHALL NOT hard-fail the run. Sweep SHALL NOT remove sessions labeled with a still-live overlay-manager pid (another concurrent run). At unit end the program SHALL `docker rm -f` that session (and `--rm` MAY also be set on create). Failed units keep the host unit directory as specified by `temp-workspace`; the program SHALL NOT keep the container after the unit ends solely for debugging.
+At the start of a mutate that will full-path materialize, the program SHALL best-effort remove leftover product-labeled materialize sessions whose owner is gone, as specified by `leftover-sweep`. Sweep SHALL NOT hard-fail the run. Sweep SHALL NOT remove sessions whose owner is alive (another concurrent run). At unit end the program SHALL `docker rm -f` that session (and `--rm` MAY also be set on create). Failed units keep the host unit directory as specified by `temp-workspace`; the program SHALL NOT keep the container after the unit ends solely for debugging.
 
 #### Scenario: Cargo extract uses one session
 
@@ -79,13 +79,13 @@ At the start of a mutate that will full-path materialize, the program SHALL best
 
 #### Scenario: Leftover session from a dead CLI is swept
 
-- **WHEN** mutate starts and a product-labeled materialize container exists whose labeled CLI pid is not a live overlay-manager process
+- **WHEN** mutate starts and a product-labeled materialize container exists whose owner is gone
 - **THEN** the program removes that container
 - **AND** mutate does not hard-fail solely because that leftover existed
 
 #### Scenario: Live concurrent run is not swept
 
-- **WHEN** mutate starts and a product-labeled materialize container exists whose labeled CLI pid is a live overlay-manager process
+- **WHEN** mutate starts and a product-labeled materialize container exists whose owner is alive, whatever path that command was started from
 - **THEN** the program does not remove that container as a leftover
 
 ### Requirement: Container identity and bind-mount ownership

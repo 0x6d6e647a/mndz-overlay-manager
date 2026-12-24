@@ -358,8 +358,11 @@ candidateRejection ctx published err dirty =
 
 gateFailureText :: GateFailure -> Text
 gateFailureText failure = case gfReason failure of
-  HeldGate -> applyUnitErrorMessage (ApplyGateFailed (gfMessage failure))
+  HeldGate -> gateFailed
+  HeldContainer -> gateFailed
   _ -> gfMessage failure
+  where
+    gateFailed = applyUnitErrorMessage (ApplyGateFailed (gfMessage failure))
 
 -- | Hold the unit for a reason found outside its gate (an interrupt).
 holdForStop :: ApplyEnv -> UnitCtx -> HeldReason -> Text -> IO ApplyOutcome

@@ -46,6 +46,7 @@ tests =
     [ testCase "entry path under the cache home" testEntryPath,
       testCase "patch round-trips with git apply" testRoundTrip,
       testCase "held.json has every field" testMetadata,
+      testCase "container reason: versions 5 and 6" testContainerMetadata,
       testCase "stale-gate entries record both gates and the new schema" testStaleGateMetadata,
       testCase "a stale prune hold uses the package-level identity" testPruneStaleHold,
       testCase "prune hold coexists with PV hold and records deletions" testPruneHold,
@@ -178,7 +179,7 @@ testMetadata = withUnit $ \_ _ input -> do
     Just (Object o) -> do
       forM_ ["version", "package", "pv", "technique", "path", "runs", "reason", "detail", "base_head", "release", "assets", "paths", "run_id", "time"] $ \k ->
         assertTrue ("field " <> show k) (KM.member k o)
-      assertEq "version" (Just (Number 3)) (KM.lookup "version" o)
+      assertEq "version" (Just (Number 5)) (KM.lookup "version" o)
       assertTrue "no first-gate runs for a unit gated once" (not (KM.member "first_gate_runs" o))
       assertEq "reason" (Just (String "gate")) (KM.lookup "reason" o)
       assertEq "package" (Just (String "dev-util/hk")) (KM.lookup "package" o)
@@ -198,13 +199,41 @@ testStaleGateMetadata = withUnit $ \_ _ input -> do
   case decode raw of
     Just (Object o) -> do
       assertEq "reason" (Just (String "stale-gate")) (KM.lookup "reason" o)
-      assertEq "version" (Just (Number 3)) (KM.lookup "version" o)
+      assertEq "version" (Just (Number 5)) (KM.lookup "version" o)
       assertEq "re-gate runs" (Just (toJSON [object ["lane" .= Null, "outcome" .= ("pass" :: T.Text)]])) (KM.lookup "runs" o)
       assertEq
         "first gate runs"
         (Just (toJSON [object ["lane" .= Null, "outcome" .= ("pass" :: T.Text)], object ["lane" .= ("plain" :: T.Text), "outcome" .= ("pass" :: T.Text)]]))
         (KM.lookup "first_gate_runs" o)
     other -> assertFailure ("held.json is not an object: " <> show other)
+
+-- | Both kinds of unit can carry reason @container@.
+testContainerMetadata :: IO ()
+testContainerMetadata = withUnit $ \tmp _ input -> do
+  assertEq "rendered name" "container" (renderHeldReason HeldContainer)
+  let key = mkPackageKey "dev-util" "hk"
+      failed = (hiMeta input) {hmReason = HeldContainer, hmDetail = "container stopped during build"}
+      pruneMeta =
+        failed
+          { hmIdentity = GatePrune,
+            hmRetainedPvs = ["2.13.0"],
+            hmPath = Nothing,
+            hmRelease = Nothing,
+            hmAssets = [],
+            hmRuns = [PruneGateRunRecord "2.13.0" Nothing "fail: container"]
+          }
+      pv = input {hiMeta = failed {hmRuns = [GateRunRecord Nothing "fail: container"]}}
+      pruned = input {hiEntry = heldPruneEntryPath (tmp </> "held") "r1" key, hiMeta = pruneMeta, hiDistfiles = [], hiLogDirs = []}
+  forM_ [(pv, 5), (pruned, 6)] $ \(unit, version) -> do
+    _ <- assertRight "capture" =<< captureHeld productionCommandRunner unit
+    raw <- BL.readFile (hiEntry unit </> "held.json")
+    case decode raw of
+      Just (Object o) -> do
+        assertEq "reason" (Just (String "container")) (KM.lookup "reason" o)
+        assertEq "version" (Just (Number version)) (KM.lookup "version" o)
+        assertEq "detail" (Just (String "container stopped during build")) (KM.lookup "detail" o)
+        assertTrue "outcome" ("fail: container" `T.isInfixOf` T.pack (show (KM.lookup "runs" o)))
+      other -> assertFailure ("held.json is not an object: " <> show other)
 
 testPruneHold :: IO ()
 testPruneHold = withUnit $ \tmp repo input -> do
@@ -219,7 +248,7 @@ testPruneHold = withUnit $ \tmp repo input -> do
   raw <- BL.readFile (entry </> "held.json")
   case decode raw of
     Just (Object o) -> do
-      assertEq "prune schema" (Just (Number 4)) (KM.lookup "version" o)
+      assertEq "prune schema" (Just (Number 6)) (KM.lookup "version" o)
       assertEq "unit identity" (Just (String "prune")) (KM.lookup "unit" o)
       assertTrue "no invented PV" (not (KM.member "pv" o))
       assertTrue "no path classification" (not (KM.member "path" o))
@@ -413,7 +442,7 @@ testPruneStaleHold = withSystemTempDirectory "om-held-prune-stale" $ \tmp -> do
     Just (Object o) -> do
       assertEq "unit" (Just (String "prune")) (KM.lookup "unit" o)
       assertEq "reason" (Just (String "stale-gate")) (KM.lookup "reason" o)
-      assertEq "prune schema" (Just (Number 4)) (KM.lookup "version" o)
+      assertEq "prune schema" (Just (Number 6)) (KM.lookup "version" o)
       assertTrue "both gates recorded" (KM.member "first_gate_runs" o && KM.member "runs" o)
       assertTrue "no invented PV" (not (KM.member "pv" o))
     other -> assertFailure ("held.json is not an object: " <> show other)

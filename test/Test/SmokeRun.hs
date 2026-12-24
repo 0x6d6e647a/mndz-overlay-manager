@@ -28,6 +28,7 @@ import Metrics.Core (Metrics (..), Outcome (..), noopMetrics)
 import Metrics.Recorder (RunEnd (..), classifyRunEnd)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (parseEbuildVersion)
+import Process.Owner (Owner (..))
 import Smoke.Check (SmokeDef, prefixUnsupported)
 import Smoke.CompileCache (CacheReport (..), CacheUse (..), HelperCfg (..), PrepareCfg (..), PrepareResult (..), TrimCheck (..), prepareCompileCache)
 import Smoke.CompileCache qualified as CC
@@ -379,7 +380,7 @@ testInterruptedPrepare = withSystemTempDirectory "om-smoke-interrupt" $ \tmp -> 
         PrepareCfg
           { pcRun = \_ -> void (tryPutMVar started ()) >> readMVar never,
             pcTypes = [Native],
-            pcHelper = HelperCfg {hcImage = "smoke:local", hcPrefixUid = 1000, hcRunId = "r1", hcCliPid = "1"},
+            pcHelper = HelperCfg {hcImage = "smoke:local", hcPrefixUid = 1000, hcRunId = "r1", hcOwner = Owner 1 (Just 100)},
             pcLockPath = tmp </> "compile-cache.lock",
             pcNow = pure 0,
             pcMaxSize = CacheBytes 1024,
@@ -573,7 +574,7 @@ testSmokeAdvice = forM_ [True, False] $ \enabled ->
     state <- CC.newCacheState
     let base = fakeOps t (const (pure (RunFail FailBuild "failure" "build.log")))
         runner _ = note t "helper" >> pure (ProcessResult ExitSuccess "pkg 1073741824 1000 dev-util/hk\nfs 64424509440 107374182400\n" "")
-        prep = PrepareCfg runner [Native] (HelperCfg "image" 1000 "r" "1") (CC.compileCacheLockPath tmp) (pure 100000) (CacheBytes 0) ["dev-util/hk", "dev-util/beads", "dev-lang/deno-bin"] ["dev-util/beads", "dev-lang/deno-bin"] [] True
+        prep = PrepareCfg runner [Native] (HelperCfg "image" 1000 "r" (Owner 1 Nothing)) (CC.compileCacheLockPath tmp) (pure 100000) (CacheBytes 0) ["dev-util/hk", "dev-util/beads", "dev-lang/deno-bin"] ["dev-util/beads", "dev-lang/deno-bin"] [] True
         ops =
           base
             { soPrepareCache = \setup -> do
@@ -602,7 +603,7 @@ testSharing = withSystemTempDirectory "om-smoke-sharing" $ \tmp -> do
   let base = fakeOps t (const (pure RunPass))
       runner _ = note t "helper" >> pure (ProcessResult ExitSuccess "converted\nfs 64424509440 107374182400\n" "")
       selected = ["dev-util/beads", "dev-lang/deno-bin"]
-      prep = PrepareCfg runner [Native, Prefix] (HelperCfg "image" 1000 "r" "1") (CC.compileCacheLockPath tmp) (pure 100000) CacheAuto selected selected [] True
+      prep = PrepareCfg runner [Native, Prefix] (HelperCfg "image" 1000 "r" (Owner 1 Nothing)) (CC.compileCacheLockPath tmp) (pure 100000) CacheAuto selected selected [] True
   state <- CC.newCacheStateWithWarning (soLogWarning base)
   let ops =
         base

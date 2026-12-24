@@ -16,6 +16,7 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime (..), addUTCTime, fromGregorian)
 import Network.HTTP.Client (requestHeaders)
+import Process.Owner (Owner (..))
 import Smoke.CompileCache (prefixBindScript)
 import Smoke.Prefix.Data
 import Smoke.Prefix.Image
@@ -29,6 +30,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess, readProcessWithExitCode)
 import Test.Assert (assertEq, assertTrue)
 import Test.HttpFake (fakeResponse)
+import Test.Owner (sampleLabelFlags)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Assets.Hash (FileDigests (..), hashFile)
@@ -501,7 +503,9 @@ fakeRun fake req = case prMode req of
                   modifyIORef' (fImages fake) (Map.insert tag ("sha256:" <> (if isBoot then "boot" else "ref") <> show (n + 1)))
                   pure (ok "")
                 else pure (ProcessResult (ExitFailure 1) "" (if isBoot then fBootOutput fake else "emerge -uDN @world failed"))
-        ["run", "--rm", "--network", "none", "--entrypoint", "cat", _, _] -> pure (ok "key=glibc-2.43-gcc16\nglibc=2.43\ngcc=16.2.1\n")
+        "run" : "--rm" : rest
+          | Just ["--network", "none", "--entrypoint", "cat", _, _] <- stripPrefix (sampleLabelFlags "r1") rest ->
+              pure (ok "key=glibc-2.43-gcc16\nglibc=2.43\ngcc=16.2.1\n")
         "rmi" : _ -> pure (ok "")
         _ -> pure (bad ("unexpected docker " <> unwords args))
     tagOf ("-t" : t : _) = Just t
@@ -560,6 +564,8 @@ cfgFor :: Env -> Fake -> PrefixImageConfig
 cfgFor env fake =
   PrefixImageConfig
     { picRun = fakeRun fake,
+      picRunId = "r1",
+      picOwner = Owner 4242 (Just 100),
       picProbe = plenty,
       picCacheDir = eCache env,
       picUname = "x86_64",

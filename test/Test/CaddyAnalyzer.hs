@@ -17,6 +17,7 @@ import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
 import Network.HTTP.Client (path, requestHeaders)
 import Overlay.Version (EbuildVersion, parseEbuildVersion)
+import Process.Owner (Owner (..))
 import Process.Priority (defaultEffectivePriority)
 import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.Exit (ExitCode (..))
@@ -668,7 +669,7 @@ publish overlayRoot assetsRoot ent probe releaseOps vendorOps dockerArmed manife
             mdcUser = "1000:1000",
             mdcRunId = "caddy-test",
             mdcJobs = 4,
-            mdcCliPid = "1",
+            mdcOwner = Owner 1 (Just 100),
             mdcTimeDir = Nothing,
             mdcGentooTree = "/managed/gentoo",
             mdcPriority = defaultEffectivePriority,

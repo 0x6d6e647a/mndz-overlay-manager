@@ -71,6 +71,7 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (NominalDiffTime, UTCTime, diffUTCTime)
 import Data.Time.Format.ISO8601 (iso8601ParseM, iso8601Show)
+import Process.Owner (Owner, labelFlags)
 import Smoke.Image (overlaySccacheVersion)
 import Smoke.Prefix.Data
   ( BootstrapIdentity (..),
@@ -379,6 +380,9 @@ stalePinWarning pin sp =
 
 data PrefixImageConfig = PrefixImageConfig
   { picRun :: CommandRunner,
+    picRunId :: String,
+    -- | This command, recorded on the owner labels.
+    picOwner :: Owner,
     picProbe :: DiskSpaceProbe,
     -- | @smoke/@ cache directory.
     picCacheDir :: FilePath,
@@ -563,7 +567,7 @@ refresh cfg arch digest side sccacheVer eOld outcome = do
                   <> "); the previous prefix image is kept. If it keeps failing, run smoke --type prefix --reset-prefix-image to bootstrap a new prefix"
             else do
               eNew <- inspectImageId (picRun cfg) prefixImageTag
-              tc <- readToolchain (picRun cfg)
+              tc <- readToolchain cfg
               case (eNew, tc) of
                 (Left err, _) -> pure (failed err)
                 (_, Left err) -> pure (failed err)
@@ -719,9 +723,13 @@ dockerBuildLogged cfg logPath args = do
   where
     lastN n xs = drop (length xs - n) xs
 
-readToolchain :: CommandRunner -> IO (Either Text Toolchain)
-readToolchain run = do
-  res <- docker run ["run", "--rm", "--network", "none", "--entrypoint", "cat", prefixImageTag, T.unpack prefixToolchainFile]
+readToolchain :: PrefixImageConfig -> IO (Either Text Toolchain)
+readToolchain cfg = do
+  res <-
+    docker (picRun cfg) $
+      ["run", "--rm"]
+        <> labelFlags (picRunId cfg) (picOwner cfg)
+        <> ["--network", "none", "--entrypoint", "cat", prefixImageTag, T.unpack prefixToolchainFile]
   pure $
     if prExitCode res /= ExitSuccess
       then Left ("could not read the prefix toolchain record: " <> T.strip (T.pack (prStderr res)))

@@ -7,12 +7,17 @@ import Control.Concurrent.Async (async, wait)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Exception (finally, mask_)
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
+import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Word (Word64)
+import Metrics.Core (noopMetrics)
+import System.Exit (ExitCode (..))
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertTrue)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
+import Update.Process (ProcessMode (..), ProcessRequest (..), ProcessResult (..), RemovalClock (..), Teardown (..))
+import Update.Process.Docker (withPackageContainer)
 import Update.Shutdown
 
 tests :: TestTree
@@ -37,7 +42,8 @@ tests =
         "teardown guard"
         [ testCase "skipped once hurry is set" testGuardSkips,
           testCase "a blocked step is cancelled when hurry is set, inside mask_" testGuardHurry,
-          testCase "a finished step is registered, then finished" testGuardCompletes
+          testCase "a finished step is registered, then finished" testGuardCompletes,
+          testCase "a second press ends the confirmation of a removal" testHurryEndsConfirmation
         ]
     ]
 
@@ -146,6 +152,35 @@ testGuardHurry = do
   assertEq "the step was cancelled" (Just ()) cancelled
   left <- oldestStep sd
   assertEq "the step left the registry" Nothing (fst <$> left)
+
+-- | Docker reports an error for a removal and goes on listing the container.
+-- The step is named while it waits, and a second press ends it without
+-- changing the result.
+testHurryEndsConfirmation :: IO ()
+testHurryEndsConfirmation = do
+  sd <- newShutdown
+  waiting <- newEmptyMVar
+  never <- newEmptyMVar
+  warnings <- newIORef []
+  let teardown =
+        (updateTeardown sd (\w -> modifyIORef' warnings (w :)))
+          { removalClock = RemovalClock {rcNow = pure 0, rcDelay = \_ -> putMVar waiting () >> readMVar never}
+          }
+      docker req = pure $ case prMode req of
+        ExecCmd _ ("rm" : _) -> ProcessResult (ExitFailure 1) "" "removal is already in progress"
+        ExecCmd _ ("ps" : _) -> ProcessResult ExitSuccess "mndz-smoke-r1-hk\n" ""
+        _ -> ProcessResult ExitSuccess "" ""
+      container = withPackageContainer noopMetrics teardown docker "smoke container" "mndz-smoke-r1-hk" (pure (Right ())) (pure (Right ()))
+  _ <- registerPress sd SigInt
+  run <- async (container (pure (Right ("held" :: Text))))
+  takeMVar waiting
+  assertEq "the wait is a named step" (Just "removing smoke container mndz-smoke-r1-hk") . fmap fst =<< oldestStep sd
+  _ <- registerPress sd SigInt
+  setHurry sd
+  assertEq "the run returns at once with its own result" (Just (Right "held")) =<< timeout 200_000 (wait run)
+  assertEq "the step left the registry" Nothing . fmap fst =<< oldestStep sd
+  assertEq "no warning" [] =<< readIORef warnings
+  assertEq "no container starts now" (Left "container not started: shutdown in progress") =<< container (pure (Right "ran"))
 
 testGuardCompletes :: IO ()
 testGuardCompletes = do

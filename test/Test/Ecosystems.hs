@@ -24,6 +24,7 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Metrics.Container (productionCgroupRoots)
 import Metrics.Core (noopMetrics)
+import Process.Owner
 import Process.Priority (defaultEffectivePriority)
 import System.Directory
   ( Permissions (executable, readable, searchable, writable),
@@ -45,6 +46,7 @@ import System.IO.Error (userError)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
+import Test.Owner (goneOwner, sampleLabelFlags, withForeignProcess)
 import Test.Support
   ( fullyReleased,
     mkTestApplyEnv,
@@ -131,22 +133,23 @@ import Update.Process
     ProcessMode (..),
     ProcessRequest (..),
     ProcessResult (..),
+    RemovalClock (..),
     plainTeardown,
     productionCommandRunner,
   )
 import Update.Process.Docker
   ( MaterializeDockerCfg (..),
     MaterializeUnitRef (..),
+    SweepKind (..),
+    SweepResult (..),
+    SweptItem (..),
     defaultMaterializeImage,
     materializeBuilderHome,
     materializeCreateArgs,
     materializeExecArgs,
-    materializePidLabelKey,
-    materializeProductLabel,
-    materializeProductLabelKey,
-    materializeRunLabelKey,
     materializeSessionName,
-    sweepStaleMaterializeSessions,
+    removeContainer,
+    sweepStaleContainers,
     withUnitMaterializeSession,
     wrapMaterializeExecRequest,
   )
@@ -289,7 +292,9 @@ unitTests =
           testCase "session configuration failure removes override container" testDockerSessionSetupFail,
           testCase "exec into a dead session hard-fails without a new create" testDockerSessionDeadExec,
           testCase "sequential unit sessions are two create/rm pairs" testDockerSequentialSessions,
-          testCase "sweep removes dead pid, keeps live overlay-manager, ignores errors" testDockerSweep
+          testCase "sweep keeps live owners and removes the rest" testDockerSweep,
+          testCase "sweep goes on after a failed removal" testDockerSweepFailures,
+          testCase "removal is confirmed by the listing after an error" testConfirmedRemoval
         ]
     ]
 
@@ -3260,7 +3265,7 @@ sampleDockerCfg =
       mdcUser = "1000:1000",
       mdcRunId = "20260810T154207-0700-4242.a8f3",
       mdcJobs = 4,
-      mdcCliPid = "4242",
+      mdcOwner = Owner 4242 (Just 100),
       mdcTimeDir = Nothing,
       mdcGentooTree = "/managed/gentoo",
       mdcPriority = defaultEffectivePriority,
@@ -3376,9 +3381,7 @@ testDockerCreateArgs =
       (["--mount", "type=bind,src=/managed/gentoo,dst=/var/db/repos/gentoo,readonly"] `isInfixOf` args)
     assertTrue "PID 1 sleep infinity" (["sleep", "infinity"] `isInfixOf` args)
     assertTrue "image tag" (defaultMaterializeImage `elem` args)
-    assertTrue
-      "product label"
-      (["--label", materializeProductLabel] `isInfixOf` args)
+    assertTrue "owner labels" (sampleLabelFlags (mdcRunId sampleDockerCfg) `isInfixOf` args)
 
 testDockerExecGoVersion :: IO ()
 testDockerExecGoVersion = do
@@ -3422,21 +3425,7 @@ testDockerSessionNameAndLabels =
     assertTrue "slash became dash" ("go-compiler" `isInfixOf` name)
     assertTrue "no slash in name" ('/' `notElem` name)
     assertTrue "pv" ("1.22.0" `isInfixOf` name)
-    assertTrue
-      "product label key"
-      (materializeProductLabelKey `isInfixOf` materializeProductLabel)
-    assertTrue
-      "run label"
-      ( any
-          (isInfixOf (materializeRunLabelKey <> "=" <> mdcRunId sampleDockerCfg))
-          args
-      )
-    assertTrue
-      "pid label"
-      ( any
-          (isInfixOf (materializePidLabelKey <> "=" <> mdcCliPid sampleDockerCfg))
-          args
-      )
+    assertTrue "owner labels" (sampleLabelFlags (mdcRunId sampleDockerCfg) `isInfixOf` args)
 
 testDockerSessionBracket :: IO ()
 testDockerSessionBracket =
@@ -3648,50 +3637,106 @@ nameFlags [] = []
 nameFlags ("--name" : n : rest) = n : nameFlags rest
 nameFlags (_ : rest) = nameFlags rest
 
+-- | One line of the sweep's container listing.
+sweepRow :: String -> String -> String -> Maybe Owner -> String
+sweepRow cid name runId owner =
+  intercalate "\t" [cid, name, runId, maybe "" (show . ownerPid) owner, maybe "" show (ownerStart =<< owner)] <> "\n"
+
 testDockerSweep :: IO ()
-testDockerSweep = do
-  -- dead pid is removed
-  reqsDead <- newIORef ([] :: [ProcessRequest])
-  let handleDead req = case dockerArgv req of
-        Just ("ps" : _) -> pure (okResult "abc123\n")
-        Just ("inspect" : _) -> pure (okResult "99\n")
+testDockerSweep = withForeignProcess $ \_ live -> do
+  self <- currentOwner
+  reqsRef <- newIORef ([] :: [ProcessRequest])
+  let reused = live {ownerStart = succ <$> ownerStart live}
+      unverified = live {ownerStart = Nothing}
+      listing =
+        concat
+          [ sweepRow "c1" "alive" "r1" (Just live),
+            sweepRow "c2" "unverified" "r2" (Just unverified),
+            sweepRow "c3" "gone" "r3" (Just goneOwner),
+            sweepRow "c4" "reused" "r4" (Just reused),
+            sweepRow "c5" "unlabelled" "" Nothing,
+            sweepRow "c6" "own" "r6" (Just self),
+            "c7\tunreadable\n"
+          ]
+      handle req = case dockerArgv req of
+        Just ("ps" : _) -> pure (okResult listing)
         Just ("rm" : _) -> pure (okResult "")
         _ -> pure (failResult ("unexpected sweep: " <> show (prMode req)))
-  sweepStaleMaterializeSessions
-    (scriptedDocker reqsDead handleDead)
-    (\_pid -> pure False)
-  deadReqs <- reverse <$> readIORef reqsDead
-  assertTrue
-    "ps filter product label"
-    ( any
-        ( \r ->
-            case dockerArgv r of
-              Just args ->
-                ["ps", "-aq"] `isInfixOf` args
-                  && any (isInfixOf materializeProductLabel) args
-              Nothing -> False
-        )
-        deadReqs
-    )
-  assertTrue "removed dead pid" (any (isDockerSub "rm") deadReqs)
-  -- live overlay-manager pid is kept
-  reqsLive <- newIORef ([] :: [ProcessRequest])
-  let handleLive req = case dockerArgv req of
-        Just ("ps" : _) -> pure (okResult "livecid\n")
-        Just ("inspect" : _) -> pure (okResult "4242\n")
-        Just ("rm" : _) -> pure (failResult "should not rm live")
-        _ -> pure (failResult ("unexpected live sweep: " <> show (prMode req)))
-  sweepStaleMaterializeSessions
-    (scriptedDocker reqsLive handleLive)
-    ( \pid -> do
-        assertEq "pid from label" "4242" pid
-        pure True
-    )
-  liveReqs <- reverse <$> readIORef reqsLive
-  assertTrue "did not rm live pid" (not (any (isDockerSub "rm") liveReqs))
-  -- sweep error is ignored
-  let boom _ = pure (failResult "docker daemon down")
-  sweepStaleMaterializeSessions boom (\_ -> pure False)
+  swept <- sweepStaleContainers (scriptedDocker reqsRef handle) self
+  assertEq
+    "every item but the sweeping process's own, with its cause"
+    [ SweptItem SweepContainer "alive" (Just "r1") (Just live) OwnerAlive SweepKept,
+      SweptItem SweepContainer "unverified" (Just "r2") (Just unverified) OwnerUnverified SweepKept,
+      SweptItem SweepContainer "gone" (Just "r3") (Just goneOwner) OwnerGone SweepRemoved,
+      SweptItem SweepContainer "reused" (Just "r4") (Just reused) OwnerPidReused SweepRemoved,
+      SweptItem SweepContainer "unlabelled" Nothing Nothing OwnerUnrecorded SweepRemoved
+    ]
+    swept
+  calls <- reverse . mapMaybe dockerArgv <$> readIORef reqsRef
+  assertEq
+    "one listing, then the removals"
+    [ [ "ps",
+        "-a",
+        "--filter",
+        "label=mndz.overlay-manager=1",
+        "--format",
+        "{{.ID}}\t{{.Names}}\t{{.Label \"mndz.overlay-manager.run\"}}\t{{.Label \"mndz.overlay-manager.pid\"}}\t{{.Label \"mndz.overlay-manager.start\"}}"
+      ],
+      ["rm", "-f", "c3"],
+      ["rm", "-f", "c4"],
+      ["rm", "-f", "c5"]
+    ]
+    calls
+
+testDockerSweepFailures :: IO ()
+testDockerSweepFailures = do
+  self <- currentOwner
+  let listing = sweepRow "c1" "first" "r1" (Just goneOwner) <> sweepRow "c2" "second" "r1" (Just goneOwner)
+      results handle = map (\i -> (swName i, swResult i)) <$> sweepStaleContainers handle self
+      refusing refuse req = case dockerArgv req of
+        Just ("ps" : _) -> pure (okResult listing)
+        Just ["rm", "-f", "c1"] -> refuse
+        _ -> pure (okResult "")
+  assertEq "refused removal" [("first", SweepFailed "permission denied"), ("second", SweepRemoved)]
+    =<< results (refusing (pure (failResult "permission denied\n")))
+  thrown <- results (refusing (throwIO (userError "docker is missing")))
+  assertEq "a removal that throws" [("second", SweepRemoved)] (drop 1 thrown)
+  reqsRef <- newIORef ([] :: [ProcessRequest])
+  assertEq "failed listing" [] =<< results (scriptedDocker reqsRef (\_ -> pure (failResult "docker daemon down")))
+  assertEq "nothing after a failed listing" 1 . length =<< readIORef reqsRef
+  assertEq "a listing that throws" [] =<< results (\_ -> throwIO (userError "docker is missing"))
+
+-- | 'removeContainer' over a clock that only its own delays move. Each
+-- listing is given the seconds waited so far.
+testConfirmedRemoval :: IO ()
+testConfirmedRemoval = do
+  let removal rmResult listing = do
+        elapsed <- newIORef (0 :: Int)
+        reqsRef <- newIORef ([] :: [ProcessRequest])
+        let clock =
+              RemovalClock
+                { rcNow = (\s -> 7_000_000_000 + fromIntegral s * 1_000_000_000) <$> readIORef elapsed,
+                  rcDelay = \us -> assertEq "polls every second" 1_000_000 us >> atomicModifyIORef' elapsed (\s -> (s + 1, ()))
+                }
+            handle req = case dockerArgv req of
+              Just ("rm" : _) -> pure rmResult
+              Just ("ps" : _) -> listing <$> readIORef elapsed
+              _ -> pure (failResult "unexpected")
+        result <- removeContainer clock (scriptedDocker reqsRef handle) "mndz-smoke-r1.a"
+        listings <- length . filter (isDockerSub "ps") <$> readIORef reqsRef
+        waited <- readIORef elapsed
+        pure (result, listings, waited)
+      busy = failResult "removal of container mndz-smoke-r1.a is already in progress"
+      busyText = "removal of container mndz-smoke-r1.a is already in progress"
+      listed = okResult "other\nmndz-smoke-r1.a\n"
+  assertEq "success needs no listing" (Right (), 0, 0) =<< removal (okResult "") (const listed)
+  assertEq "gone at the first listing" (Right (), 1, 0) =<< removal busy (const (okResult "other\n"))
+  assertEq "gone after five seconds" (Right (), 6, 5) =<< removal busy (\s -> if s < 5 then listed else okResult "")
+  assertEq "still listed" (Left (busyText <> "; still listed after 60 seconds"), 61, 60) =<< removal busy (const listed)
+  assertEq "listings fail" (Left (busyText <> "; could not list containers: daemon down"), 61, 60) =<< removal busy (const (failResult "daemon down"))
+  assertEq "a failed listing, then an empty one" (Right (), 2, 1) =<< removal busy (\s -> if s < 1 then failResult "daemon down" else okResult "")
+  -- As a pattern, the name matches both of these.
+  assertEq "names are compared whole" (Right (), 1, 0) =<< removal busy (const (okResult "mndz-smoke-r1.a-prefix\nmndz-smoke-r1xa\n"))
 
 ------------------------------------------------------------------------
 -- Production mk*Ops / runners via scripted CommandRunner

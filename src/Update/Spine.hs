@@ -851,7 +851,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                               | null t0FullKeys -> pure Nothing
                               | otherwise -> do
                                   cfg <- resolveMaterializeDockerCfg (usdMakeJobs deps) (rrRunId tempRun) (mTimeDir (pcMetrics pcfg)) (dpoGentooTree (usdDepsPlanOps deps)) (usdPriority deps)
-                                  pure (Just (cfg {mdcTeardown = updateTeardown (usdShutdown deps)}, inner))
+                                  pure (Just (cfg {mdcTeardown = updateTeardown (usdShutdown deps) (usingLoggerT (pcLogger pcfg) . logWarning)}, inner))
                         httpMgr <- newMetricsManager (pcMetrics pcfg)
                         inFlight <- newIORef Map.empty
                         publishControl0 <- newPublishControl target (usdPushOverlay deps) (usdVerifyAsset deps)

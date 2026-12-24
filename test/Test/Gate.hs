@@ -25,6 +25,7 @@ import Data.Time.Clock (getCurrentTime)
 import Metrics.Core (noopMetrics, withSpan)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (parseEbuildVersion)
+import Process.Owner (Owner (..))
 import Process.Priority (defaultEffectivePriority)
 import Smoke.Check (argv, check, exitsWith, prefixUnsupported, smokeDef, step)
 import Smoke.CompileCache (CacheUse (..), HelperCfg (..), PrepareCfg (..), PrepareResult (..), newCacheState, prepareCompileCache)
@@ -114,6 +115,7 @@ tests =
         "both smoke types"
         [ testCase "native failure: no prefix run, gate fails" testGateNativeFails,
           testCase "prefix failure fails the gate" testGatePrefixFails,
+          testCase "container failure has its own reason and no retry" testGateContainerFails,
           testCase "prefix-unsupported skip passes" testGatePrefixUnsupported,
           testCase "two ceilings: four runs, native before prefix" testGateTwoCeilings,
           testCase "prune gate runs both types" testGatePruneBothTypes,
@@ -236,7 +238,7 @@ testStaging =
         cfg =
           SmokeContainerCfg
             { sccRunId = "r1",
-              sccCliPid = "1",
+              sccOwner = Owner 1 (Just 100),
               sccImage = "img",
               sccSnapshot = "tree",
               sccOverlay = SnapshotMount (tmp </> "snap") (Just (StagedFetch staging "https://github.com/o/a/releases/download/" ["codex-0.164.0", "rusty-v8-150.5.0"])),
@@ -511,7 +513,9 @@ testUnready = do
   h <- newGateScheduler (baseCfg [] (const []) (const (pure passed))) {gcReady = pure (Left "sandbox probe failed")}
   r <- ghGate h (req hkKey)
   case r of
-    GateFailed f -> assertTrue "names the prerequisite" ("sandbox probe failed" `T.isInfixOf` gfMessage f)
+    GateFailed f -> do
+      assertTrue "names the prerequisite" ("sandbox probe failed" `T.isInfixOf` gfMessage f)
+      assertEq "not a container failure" HeldGate (gfReason f)
     _ -> assertTrue "unready gate must fail" False
 
 testDependencyAtoms :: IO ()
@@ -752,6 +756,7 @@ testHeldDiagnostic =
               ssName = "fixture",
               ssSetup = const (pure ok),
               ssNetwork = const (pure (Right ())),
+              ssRunning = pure True,
               ssExec = \user request -> pure $ case (user, prMode request) of
                 (AsRoot, ExecCmd "emerge" args) | fetchFailure && "--onlydeps" `elem` args -> bad
                 (AsCheckUser, _) | not fetchFailure -> bad
@@ -763,7 +768,7 @@ testHeldDiagnostic =
           (unitCfg tmp repo "amd64" seen)
             { ugDefinition = const (Just (smokeDef (check "registry" (step (const (argv ["autolith", "registry"])) (exitsWith 0)) []) [])),
               ugRun = \mount progress cache _ run def dir ->
-                let container = SmokeContainerCfg "fixture" "1" "image" "snapshot" mount Nothing 1000 1 [] cache defaultEffectivePriority Native "" plainTeardown
+                let container = SmokeContainerCfg "fixture" (Owner 1 Nothing) "image" "snapshot" mount Nothing 1000 1 [] cache defaultEffectivePriority Native "" plainTeardown
                  in performRun session container cacheState key def run dir (progress "deno")
             }
     result <- runUnitGate config noOps CacheOff (req key) {grIdentity = GatePV "2.9.3"}
@@ -859,9 +864,29 @@ testGateNativeFails = withDenoOverlay $ \tmp repo -> do
   let cfg' = typedCfg tmp repo seen (\case Native -> RunFail FailBuild "boom" "/l/build.log"; Prefix -> RunPass)
   got <- runUnitGate cfg' noOps CacheOff ((req (mkPackageKey "dev-lang" "deno-bin")) {grIdentity = GatePV "2.9.3"})
   case got of
-    GateFailed failure -> assertTrue "names the native run" ("[native]: fail: build" `T.isInfixOf` gfMessage failure)
+    GateFailed failure -> do
+      assertTrue "names the native run" ("[native]: fail: build" `T.isInfixOf` gfMessage failure)
+      assertEq "a package failure" HeldGate (gfReason failure)
     other -> assertFailure ("expected a failure, got " <> show other)
   assertEq "no prefix run" [Native] . map fst =<< readIORef seen
+
+-- | A container that stopped or was never started is not a package failure.
+-- Neither is retried.
+testGateContainerFails :: IO ()
+testGateContainerFails = forM_ [GatePV "2.9.3", GatePrune] $ \identity ->
+  forM_ ["container stopped during build: exit 137", "container not started: the removal of smoke container old could not be confirmed"] $ \why ->
+    withDenoOverlay $ \tmp repo -> do
+      seen <- newIORef []
+      let cfg' = typedCfg tmp repo seen (\case Native -> RunPass; Prefix -> RunFail FailContainer why "/l/build.log")
+      got <- runUnitGate cfg' noOps CacheOff ((req (mkPackageKey "dev-lang" "deno-bin")) {grIdentity = identity})
+      case got of
+        GateFailed failure -> do
+          assertEq "reason" HeldContainer (gfReason failure)
+          assertTrue "names the stage" ("[prefix]: fail: container" `T.isInfixOf` gfMessage failure)
+          assertTrue "carries the run's reason" (why `T.isInfixOf` gfMessage failure)
+          assertEq "outcomes" ["pass", "fail: container"] (map grOutcome (gfRuns failure))
+        other -> assertFailure ("expected a failure, got " <> show other)
+      assertEq "one run per type" [Native, Prefix] . map fst =<< readIORef seen
 
 testGatePrefixFails :: IO ()
 testGatePrefixFails = withDenoOverlay $ \tmp repo -> do
@@ -1002,7 +1027,7 @@ snapshotOps :: IO () -> IO () -> SmokeOps
 snapshotOps creating removed =
   noOps {soWithSnapshot = \setup action -> withSnapshot setup run cfg (const action)}
   where
-    cfg = SnapshotCfg "gate" "1" "smoke" "/tree" plainTeardown
+    cfg = SnapshotCfg "gate" (Owner 1 Nothing) "smoke" "/tree" plainTeardown
     run request = do
       case prMode request of
         ShellCmd _ -> creating
@@ -1123,7 +1148,7 @@ testGateSessionInterruptedPrepare =
           PrepareCfg
             { pcRun = \_ -> void (tryPutMVar started ()) >> readMVar never,
               pcTypes = [Native, Prefix],
-              pcHelper = HelperCfg {hcImage = "smoke:local", hcPrefixUid = 1000, hcRunId = "r1", hcCliPid = "1"},
+              pcHelper = HelperCfg {hcImage = "smoke:local", hcPrefixUid = 1000, hcRunId = "r1", hcOwner = Owner 1 (Just 100)},
               pcLockPath = tmp </> "compile-cache.lock",
               pcNow = pure 0,
               pcMaxSize = CacheBytes 1024,
@@ -1176,7 +1201,7 @@ testGateAdvice = forM_ [False, True] $ \stop ->
     events <- newIORef []
     let note line = modifyIORef' events (<> [line])
         runner _ = note "helper" >> pure (ProcessResult ExitSuccess "removed 1000 50000 123 - dev-util/hk\nfs 64424509440 107374182400\n" "")
-        prep = PrepareCfg runner [Native, Prefix] (HelperCfg "image" 1000 "r" "1") (CC.compileCacheLockPath tmp) (pure 100000) (CacheBytes 0) ["dev-util/hk"] ["dev-util/hk"] [] True
+        prep = PrepareCfg runner [Native, Prefix] (HelperCfg "image" 1000 "r" (Owner 1 Nothing)) (CC.compileCacheLockPath tmp) (pure 100000) (CacheBytes 0) ["dev-util/hk"] ["dev-util/hk"] [] True
         ops =
           noOps
             { soPrepareCache = \setup -> do
@@ -1236,7 +1261,7 @@ testResetWait = withSystemTempDirectory "om-gate-reset" $ \tmp -> do
           pure (ProcessResult ExitSuccess "" "")
         _ -> assertFailure "expected helper"
       key = packageKeyText hkKey
-      cfg = PrepareCfg runner [Prefix] (HelperCfg "image" 1000 "r" "1") (CC.compileCacheLockPath tmp) (pure 100000) CacheAuto [key] [key] [key] True
+      cfg = PrepareCfg runner [Prefix] (HelperCfg "image" 1000 "r" (Owner 1 Nothing)) (CC.compileCacheLockPath tmp) (pure 100000) CacheAuto [key] [key] [key] True
       native = CC.withPackageCache note tmp (CacheOn 1) hkKey (putMVar started () >> takeMVar release)
       reset = do
         result <- prepareCompileCache setup (\line -> when (T.isPrefixOf "waiting" line) (putMVar waiting line)) cfg

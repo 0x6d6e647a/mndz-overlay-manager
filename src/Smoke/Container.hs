@@ -71,6 +71,7 @@ module Smoke.Container
     renderFailStage,
     runLogDir,
     performRun,
+    runNotStarted,
   )
 where
 
@@ -94,6 +95,7 @@ import Metrics.Process (timeWrapArgs)
 import Overlay.Types (Ebuild (..), ebuildAtom)
 import Overlay.Version (renderPV, renderPVNoRev)
 import Portage.MakeOpts (configureMakeOpts)
+import Process.Owner (Owner, labelFlags)
 import Process.Priority (EffectivePriority, defaultEffectivePriority, priorityToolCheck, priorityWrap)
 import Smoke.Check
   ( CheckCtx (..),
@@ -158,9 +160,7 @@ import Update.Process
     Teardown,
   )
 import Update.Process.Docker
-  ( materializePidLabelKey,
-    materializeProductLabel,
-    materializeRunLabelKey,
+  ( inspectRunning,
     measuredContainerExec,
     registerContainerCgroup,
     snapshotContainer,
@@ -172,7 +172,8 @@ import Update.Types (PackageKey, packageKeyText)
 
 data SmokeContainerCfg = SmokeContainerCfg
   { sccRunId :: String,
-    sccCliPid :: String,
+    -- | This command, recorded on the owner labels.
+    sccOwner :: Owner,
     -- | Smoke image tag.
     sccImage :: String,
     -- | Tree snapshot image tag.
@@ -299,18 +300,14 @@ smokeCreateArgs :: SmokeContainerCfg -> SmokeRun -> [String]
 smokeCreateArgs cfg run =
   [ "create",
     "--name",
-    smokeContainerName cfg run,
-    "--label",
-    materializeProductLabel,
-    "--label",
-    materializeRunLabelKey <> "=" <> sccRunId cfg,
-    "--label",
-    materializePidLabelKey <> "=" <> sccCliPid cfg,
-    "--cap-add",
-    "SYS_ADMIN",
-    "--mount",
-    "type=image,source=" <> sccSnapshot cfg <> ",target=/var/db/repos/gentoo"
+    smokeContainerName cfg run
   ]
+    <> labelFlags (sccRunId cfg) (sccOwner cfg)
+    <> [ "--cap-add",
+         "SYS_ADMIN",
+         "--mount",
+         "type=image,source=" <> sccSnapshot cfg <> ",target=/var/db/repos/gentoo"
+       ]
     <> overlayMountArgs (sccOverlay cfg)
     <> [ "--mount",
          case sccType cfg of
@@ -638,19 +635,9 @@ fetchShimSetupLines ty paths sf =
 -- emerges run in ('prefixOwnerArgv').
 sandboxProbeArgs :: SmokeContainerCfg -> [String]
 sandboxProbeArgs cfg =
-  [ "run",
-    "--rm",
-    "--label",
-    materializeProductLabel,
-    "--label",
-    materializeRunLabelKey <> "=" <> sccRunId cfg,
-    "--label",
-    materializePidLabelKey <> "=" <> sccCliPid cfg,
-    "--cap-add",
-    "SYS_ADMIN",
-    "--network",
-    "none"
-  ]
+  ["run", "--rm"]
+    <> labelFlags (sccRunId cfg) (sccOwner cfg)
+    <> ["--cap-add", "SYS_ADMIN", "--network", "none"]
     <> case sccType cfg of
       Native -> [sccImage cfg, "sh", "-c", probe]
       Prefix -> ["--user", T.unpack prefixOwner, sccImage cfg] <> prefixOwnerArgv [] ["sh", "-c", probe]
@@ -739,7 +726,10 @@ data SmokeSession = SmokeSession
     -- script checks for the priority tools).
     ssSetup :: ProcessRequest -> IO ProcessResult,
     -- | Attach ('True') to or detach from the default bridge.
-    ssNetwork :: Bool -> IO (Either Text ())
+    ssNetwork :: Bool -> IO (Either Text ()),
+    -- | Whether the container runs. A container Docker no longer knows does
+    -- not.
+    ssRunning :: IO Bool
   }
 
 -- | @docker exec@ argv for an in-container request at @priority@. With
@@ -802,7 +792,7 @@ withSmokeContainer m roots run cfg smokeRun k = do
                   -- The caller still holds the package lock. Another command
                   -- may have reset this package after our startup preparation.
                   let key = packageKeyText (srKey smokeRun)
-                      helper = HelperCfg (sccImage cfg) (checkUidFor (sccOperatorUid cfg)) (sccRunId cfg) (sccCliPid cfg)
+                      helper = HelperCfg (sccImage cfg) (checkUidFor (sccOperatorUid cfg)) (sccRunId cfg) (sccOwner cfg)
                       repair = applyScript (hcPrefixUid helper) (Apply [] [] [key] [key] False)
                   repaired <- dockerE Timed run (helperArgs helper repair)
                   case repaired of
@@ -811,7 +801,7 @@ withSmokeContainer m roots run cfg smokeRun k = do
             _ -> pure first
           pure (either (Left . ("could not create smoke container: " <>)) (const (Right ())) result)
         start = either (Left . ("could not start smoke container: " <>)) (const (Right ())) <$> dockerE Timed run ["start", name]
-    withPackageContainer m (sccTeardown cfg) ("removing smoke container " <> T.pack name) create start (dockerE Timed run ["rm", "-f", name]) $ do
+    withPackageContainer m (sccTeardown cfg) run "smoke container" name create start $ do
       ready <- waitUntilRunning run name
       case ready of
         Left err -> pure (Left ("could not start smoke container: " <> err))
@@ -826,7 +816,8 @@ withSmokeContainer m roots run cfg smokeRun k = do
                     ssRecording = mEnabled m,
                     ssExec = execIn (sccPriority cfg) name,
                     ssSetup = execIn defaultEffectivePriority name AsRoot,
-                    ssNetwork = network name
+                    ssNetwork = network name,
+                    ssRunning = (== Right True) <$> inspectRunning run name
                   }
           (Right <$> k session)
             `finally` do
@@ -878,15 +869,18 @@ withSmokeContainer m roots run cfg smokeRun k = do
 -- One run
 
 data FailStage
-  = FailDependencies
+  = -- | The container failed or was stopped, whatever step was running.
+    FailContainer
+  | FailDependencies
   | FailBuild
   | -- | Names of the failed checks (or the extra atoms that did not install).
     FailCheck [Text]
   deriving (Eq, Show)
 
--- | @dependencies@, @build@, or @check <names>@.
+-- | @container@, @dependencies@, @build@, or @check <names>@.
 renderFailStage :: FailStage -> Text
 renderFailStage = \case
+  FailContainer -> "container"
   FailDependencies -> "dependencies"
   FailBuild -> "build"
   FailCheck names -> T.unwords ("check" : names)
@@ -923,6 +917,9 @@ runLogDir logsRoot ty run = logsRoot </> (runSlug run <> "-" <> T.unpack (smokeT
 -- changes the run's), a failure in a configure phase that used the
 -- configure cache says so, and the run's cache statistics are collected at
 -- the end.
+--
+-- A run that fails while its container is no longer running fails with stage
+-- 'FailContainer', naming the step that was running.
 performRun ::
   SmokeSession ->
   SmokeContainerCfg ->
@@ -939,13 +936,15 @@ performRun session cfg cacheState key def run logDir progress = do
   (setup, shared) <- withCacheSetup cacheState (sccType cfg) (sccCache cfg) $ \attempt ->
     logged "setup" . ssSetup session $ request (ExecCmd "sh" ["-s"]) Nothing (T.unpack (setupWithSharing attempt cfg def run))
   case setup of
-    Left (why, file) -> pure (RunOutcome (RunFail FailDependencies ("container setup failed: " <> why) file) Nothing)
+    Left (why, file) -> do
+      result <- blameContainer (RunFail FailContainer ("container setup failed: " <> why) file)
+      pure (RunOutcome result Nothing)
     Right out -> do
       recreated <- case sccCache cfg of
         CacheOff -> pure False
         CacheOn _ -> observeStart cacheState out
       trimRef <- newIORef Nothing
-      result <- afterSetup trimRef
+      result <- afterSetup trimRef >>= blameContainer
       report <- case sccCache cfg of
         CacheOff -> pure Nothing
         CacheOn _ -> do
@@ -954,6 +953,19 @@ performRun session cfg cacheState key def run logDir progress = do
           pure (Just (parseReport (T.pack (prStdout res)) trim) {crRecreated = recreated, crShared = shared})
       pure (RunOutcome result report)
   where
+    -- Every step ends in an ordinary failed command when the container is
+    -- gone, so a failed run looks at the container once, at its end.
+    blameContainer = \case
+      RunPass -> pure RunPass
+      RunFail stage why file -> do
+        running <- ssRunning session
+        let step' = case stage of
+              FailContainer -> "setup"
+              _ -> renderFailStage stage
+        pure $
+          if running
+            then RunFail stage why file
+            else RunFail FailContainer ("container stopped during " <> step' <> ": " <> why) file
     runtimeLog = logDir </> "runtime.log"
     probe args = do
       let locale = [("LC_ALL", "C")]
@@ -1150,6 +1162,15 @@ performRun session cfg cacheState key def run logDir progress = do
                 },
           cioNetwork = ssNetwork session
         }
+
+-- | The outcome of a run whose container was not created, not started, or
+-- not ready, with the reason in a log file under @logDir@.
+runNotStarted :: FilePath -> Text -> IO RunOutcome
+runNotStarted logDir why = do
+  createDirectoryIfMissing True logDir
+  let file = logDir </> "container.log"
+  TIO.writeFile file why
+  pure (RunOutcome (RunFail FailContainer why file) Nothing)
 
 head' :: [String] -> String
 head' = \case

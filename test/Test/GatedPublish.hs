@@ -116,6 +116,7 @@ tests =
       testGroup
         "gate"
         [ testCase "GitMv gate failure: no commit, held" testGitMvGateFailureHeld,
+          testCase "GitMv container failure: held as container" testGitMvContainerFailureHeld,
           testCase "full path: nothing published before the gate" testFullPathNothingBeforeGate,
           testCase "stale before assets publish re-gates with the staged distfiles" testStaleBeforePublish,
           testCase "stale after assets re-gates against the published release and signs" testStaleAfterRelease,
@@ -634,6 +635,24 @@ testGitMvGateFailureHeld = withGitMv [deno] $ \overlayRoot entries -> do
       assertTrue "names the log" ("/logs/r1/build.log" `T.isInfixOf` msg)
       assertTrue "names the held entry" ("/held/dev-lang/deno-bin" `T.isInfixOf` msg)
       assertTrue "no half-applied warning" (not half)
+      assertTrue "nothing published" (not published)
+    other -> assertFailure ("expected one hard fail, got " <> show other)
+
+testGitMvContainerFailureHeld :: IO ()
+testGitMvContainerFailureHeld = withGitMv [deno] $ \overlayRoot entries -> do
+  ev <- newIORef []
+  let gate r =
+        failGate r >>= \case
+          GateFailed failure ->
+            pure (GateFailed failure {gfReason = HeldContainer, gfMessage = packageKeyText (grKey r) <> "-1.1: fail: container (container stopped during build: exit 137)"})
+          other -> pure other
+  env <- gatedEnv ev overlayRoot (overlayRoot </> "assets") (manifestWriter overlayRoot) unusedReleaseOps unusedVendorOps gate
+  outs <- concat <$> mapM (applyPackagePhase1 env overlayRoot) entries
+  assertEq "gated once, held, no commit" ["gate dev-lang/deno-bin", "hold dev-lang/deno-bin container"] =<< readIORef ev
+  case outs of
+    [ApplyHardFail _ msg _ published] -> do
+      assertTrue "keeps the gate prefix" ("smoke gate failed: " `T.isPrefixOf` msg)
+      assertTrue "names the interrupted step" ("container stopped during build" `T.isInfixOf` msg)
       assertTrue "nothing published" (not published)
     other -> assertFailure ("expected one hard fail, got " <> show other)
 
@@ -1236,7 +1255,7 @@ testAssetsPushHold breakCapture = withFullPath $ \overlayRoot _ entry mkEnv -> d
           metadata <- decode <$> LBS.readFile (fixtureHeldEntry overlayRoot </> "held.json")
           case metadata of
             Just (Object fields) -> do
-              assertEq "metadata version" (Just (Number 3)) (KM.lookup "version" fields)
+              assertEq "metadata version" (Just (Number 5)) (KM.lookup "version" fields)
               assertEq "on-disk reason" (Just (String "publish")) (KM.lookup "reason" fields)
               assertEq "release stages persisted" (Just (toJSON [release])) (KM.lookup "releases" fields)
             other -> assertFailure ("expected held metadata, got " <> show other)

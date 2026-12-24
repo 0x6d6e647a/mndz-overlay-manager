@@ -79,13 +79,14 @@ import Data.Text qualified as T
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import Metrics.Core (Metrics (..))
-import Update.Process (Teardown (..))
+import Update.Process (Teardown (..), plainTeardown)
 
 -- | Stopping state of one mutate phase.
 data Shutdown = Shutdown
   { -- | Monotonic nanoseconds.
     sdClock :: IO Word64,
-    sdRemovalFailure :: IORef (Maybe Text),
+    -- | The first package container whose removal could not be confirmed.
+    sdUnconfirmed :: IORef (Maybe Text),
     sdCount :: IORef Int,
     sdHungUp :: IORef Bool,
     sdFirst :: IORef (Maybe Word64),
@@ -275,13 +276,22 @@ oldestStep sd = do
       let (name, started) = foldr1 (\a b -> if snd a <= snd b then a else b) running
        in Just (name, now - min now started)
 
--- Both package adapters share this latch, even without a recorder.
-updateTeardown :: Shutdown -> Teardown
-updateTeardown sd = UpdateTeardown (guardTeardown sd) checkAdmission (writeIORef (sdRemovalFailure sd) . Just)
-  where
-    checkAdmission = do
-      hurried <- isHurried sd
-      if hurried then pure (Just "shutdown in progress") else readIORef (sdRemovalFailure sd)
+-- | The teardown of @update@'s containers and images. Its smoke and
+-- materialize containers share one latch: the first removal that could not be
+-- confirmed stops both kinds from starting for the rest of the run. @warn@
+-- logs such a removal.
+updateTeardown :: Shutdown -> (Text -> IO ()) -> Teardown
+updateTeardown sd warn =
+  plainTeardown
+    { runTeardown = guardTeardown sd,
+      warnTeardown = warn . (<> "; no further package container starts in this run"),
+      admissionError = do
+        hurried <- isHurried sd
+        if hurried
+          then pure (Just "shutdown in progress")
+          else fmap (\container -> "the removal of " <> container <> " could not be confirmed") <$> readIORef (sdUnconfirmed sd),
+      blockAdmission = \container -> atomicModifyIORef' (sdUnconfirmed sd) (\known -> (known <|> Just container, ()))
+    }
 
 -- | Cleanup that a second press may skip: container and image removal.
 -- Skipped when @hurry@ is already set; otherwise registered as a step and

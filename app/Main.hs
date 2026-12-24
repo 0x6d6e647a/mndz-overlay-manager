@@ -71,6 +71,7 @@ import Overlay.Discovery (collectEbuilds, discoveryErrorMessage)
 import Overlay.Types (Ebuild (..), ebuildAtom)
 import Overlay.Validation (OverlayError (..), validateOverlay)
 import Overlay.Version (prettyVersion)
+import Process.Owner (currentOwner)
 import Process.Priority (EffectivePriority, PriorityRequest)
 import Process.Priority.Apply (applyCommandPriority, productionThreadOps)
 import Smoke.Ceilings (loadHostCeilings)
@@ -99,6 +100,7 @@ import Smoke.Container
     SmokeContainerCfg (..),
     checkUidFor,
     performRun,
+    runNotStarted,
     runOutcomeSpan,
     runSandboxProbe,
     withSmokeContainer,
@@ -133,7 +135,6 @@ import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..), exitWith)
 import System.FilePath ((</>))
 import System.IO (hFlush, stdout)
-import System.Posix.Process (getProcessID)
 import System.Posix.User (getRealUserID)
 import Update.Apply (OutcomeCounts (..), failureReason, outcomeCounts, productionEbuildRunner)
 import Update.Apply.Rebuild (selectRebuild)
@@ -213,14 +214,14 @@ import Update.Preflight
   ( AssetsPreflight (..),
     preflightUpdateTools,
   )
-import Update.Process (CommandRunner, groupedCommandRunner, plainTeardown, productionCommandRunner)
+import Update.Process (CommandRunner, Teardown (..), groupedCommandRunner, plainTeardown, productionCommandRunner)
 import Update.Process.Docker
   ( ToolsSession,
-    isLiveOverlayManagerPid,
     materializeImageEnvVar,
+    reportSweep,
     resolveToolsContainerCfg,
     secretMaterializeEnvKeys,
-    sweepStaleMaterializeSessions,
+    sweepStaleContainers,
     withToolsSession,
   )
 import Update.Shutdown (Shutdown, newShutdown, pressCount, updateTeardown, withShutdownStep)
@@ -648,7 +649,8 @@ runSpineCommand rt0 refresh pkgArgs excludeArgs noCompileCache phasesFor = do
     shutdown <- liftIO newShutdown
     -- A second stop press skips removing update's smoke containers and its
     -- tree snapshot; the next run's sweep removes them.
-    senv <- liftIO (skippableTeardown shutdown <$> mkSmokeEnv rt cfg run overlayAbs tree ebuilds priority (Just latch) token False)
+    self <- liftIO currentOwner
+    senv <- liftIO (skippableTeardown rt shutdown <$> mkSmokeEnv rt cfg run overlayAbs tree ebuilds priority (Just latch) token False)
     uname <- liftIO hostMachineArch
     let hostArch = maybe "" raKeywords (lookupRecipeArch uname)
     spineResult <-
@@ -706,9 +708,8 @@ runSpineCommand rt0 refresh pkgArgs excludeArgs noCompileCache phasesFor = do
                           usdPruneMaterialize =
                             prunePreviousMaterializeImage ensureCfg,
                           usdSweepMaterialize =
-                            sweepStaleMaterializeSessions
-                              run
-                              isLiveOverlayManagerPid,
+                            sweepStaleContainers run self
+                              >>= reportSweep (rtMetrics rt) (usingLoggerT (rtLogger rt) . logWarning),
                           usdMaterializeDockerRunner =
                             Just run,
                           usdGitHubLatch = latch,
@@ -1005,14 +1006,14 @@ data SmokeEnv = SmokeEnv
   }
 
 -- | Container and snapshot removal that @update@'s second stop press skips.
-skippableTeardown :: Shutdown -> SmokeEnv -> SmokeEnv
-skippableTeardown sd senv =
+skippableTeardown :: CountedRuntime -> Shutdown -> SmokeEnv -> SmokeEnv
+skippableTeardown rt sd senv =
   senv
     { seContainer = (seContainer senv) {sccTeardown = teardown},
       seSnapshot = (seSnapshot senv) {scTeardown = teardown}
     }
   where
-    teardown = updateTeardown sd
+    teardown = updateTeardown sd (usingLoggerT (rtLogger rt) . logWarning)
 
 -- | @latch@ and @token@ are the command's GitHub latch and token (@update@);
 -- @smoke@ passes neither, so its stale-pin check is unauthenticated.
@@ -1036,17 +1037,18 @@ mkSmokeEnv rt cfg run overlay tree ebuilds priority mLatch token resetPrefix = d
   pruneRunLogs logsRoot
   mgr <- newMetricsManager m
   uid <- getRealUserID
-  pid <- getProcessID
+  self <- currentOwner
   uname <- hostMachineArch
   cacheState <- newCacheStateWithWarning (usingLoggerT (rtLogger rt) . logWarning)
   latch <- maybe newGitHubLatch pure mLatch
   let say f = usingLoggerT (rtLogger rt) . f
+      teardown = plainTeardown {warnTeardown = say logWarning}
   pure
     SmokeEnv
       { seContainer =
           SmokeContainerCfg
             { sccRunId = rtRunId rt,
-              sccCliPid = show pid,
+              sccOwner = self,
               sccImage = smokeImageTag,
               sccSnapshot = snapshotTag (rtRunId rt),
               sccOverlay = WorktreeMount overlay,
@@ -1058,7 +1060,7 @@ mkSmokeEnv rt cfg run overlay tree ebuilds priority mLatch token resetPrefix = d
               sccPriority = priority,
               sccType = Native,
               sccPrefixToolchain = "",
-              sccTeardown = plainTeardown
+              sccTeardown = teardown
             },
         seImage =
           SmokeImageConfig
@@ -1078,6 +1080,8 @@ mkSmokeEnv rt cfg run overlay tree ebuilds priority mLatch token resetPrefix = d
         sePrefixImage =
           PrefixImageConfig
             { picRun = run,
+              picRunId = rtRunId rt,
+              picOwner = self,
               picProbe = productionDiskSpaceProbe,
               picCacheDir = cacheDir,
               picUname = uname,
@@ -1096,14 +1100,14 @@ mkSmokeEnv rt cfg run overlay tree ebuilds priority mLatch token resetPrefix = d
         seSnapshot =
           SnapshotCfg
             { scRunId = rtRunId rt,
-              scCliPid = show pid,
+              scOwner = self,
               scImage = smokeImageTag,
               scTree = gentooTreePath tree,
-              scTeardown = plainTeardown
+              scTeardown = teardown
             },
         seLogsDir = logsRoot </> dockerSafe (rtRunId rt),
         seCacheDir = cacheDir,
-        seHelper = HelperCfg {hcImage = smokeImageTag, hcPrefixUid = checkUidFor (fromIntegral uid), hcRunId = rtRunId rt, hcCliPid = show pid},
+        seHelper = HelperCfg {hcImage = smokeImageTag, hcPrefixUid = checkUidFor (fromIntegral uid), hcRunId = rtRunId rt, hcOwner = self},
         seMaxCacheSize = smokeCompileCacheMaxSize cfg,
         seCacheState = cacheState
       }
@@ -1138,8 +1142,8 @@ smokeOpsFor ::
   SmokeOps
 smokeOpsFor rt senv prepareCfg stopped releaseTree mount =
   SmokeOps
-    { soSweepContainers = sweepStaleMaterializeSessions run isLiveOverlayManagerPid,
-      soSweepSnapshots = sweepStaleSnapshots run isLiveOverlayManagerPid,
+    { soSweepContainers = sweepStaleContainers run self >>= reportSweep m (say logWarning),
+      soSweepSnapshots = sweepStaleSnapshots run self >>= reportSweep m (say logWarning),
       soEnsureImage = \case
         Native -> withSpan m "smoke.image" [] (void <$> ensureSmokeImage (seImage senv))
         Prefix -> withSpan m "smoke.prefix-image" [] (void <$> ensurePrefixImage (sePrefixImage senv)),
@@ -1166,6 +1170,7 @@ smokeOpsFor rt senv prepareCfg stopped releaseTree mount =
   where
     m = rtMetrics rt
     run = sicRun (seImage senv)
+    self = sccOwner (seContainer senv)
     say f = usingLoggerT (rtLogger rt) . f
 
 emitSmokeLine :: T.Text -> IO ()
@@ -1209,11 +1214,7 @@ smokeRunIn rt senv mount progress cache ty smokeRun def dir =
       Right res -> do
         for_ (roCache res) (recordCacheReport m (runAtom smokeRun))
         pure res
-      Left err -> do
-        createDirectoryIfMissing True dir
-        let file = dir </> "container.log"
-        TIO.writeFile file err
-        pure (RunOutcome (RunFail FailDependencies err file) Nothing)
+      Left err -> runNotStarted dir err
   where
     m = rtMetrics rt
     run = sicRun (seImage senv)

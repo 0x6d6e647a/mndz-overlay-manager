@@ -21,6 +21,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Metrics.Core (noopMetrics)
+import Process.Owner (Owner (..))
 import Smoke.CompileCache
 import Smoke.Type (SmokeType (..))
 import System.Directory (createDirectoryIfMissing, doesPathExist, findExecutable, listDirectory, removeFile)
@@ -31,6 +32,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
+import Test.Owner (sampleLabelFlags)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase, testCaseInfo)
 import Update.FileLock (LockMode (..), acquireFileLock, releaseFileLock, tryAcquireFileLock, withFileLock)
@@ -403,15 +405,14 @@ testPlanOneType = withSystemTempDirectory "om-prefix-only" $ \tmp -> do
 -- Helper
 
 helperCfg :: HelperCfg
-helperCfg = HelperCfg {hcImage = "mndz-overlay-manager/smoke:local", hcPrefixUid = 1000, hcRunId = "r1", hcCliPid = "4242"}
+helperCfg = HelperCfg {hcImage = "mndz-overlay-manager/smoke:local", hcPrefixUid = 1000, hcRunId = "r1", hcOwner = Owner 4242 (Just 100)}
 
 testHelperArgs :: IO ()
 testHelperArgs = do
   let args = helperArgs helperCfg "true"
   assertEq "run --rm" ["run", "--rm"] (take 2 args)
   assertTrue "no network" (isSub ["--network", "none"] args)
-  assertTrue "product label" (isSub ["--label", "mndz.overlay-manager=1"] args)
-  assertTrue "pid label" (isSub ["--label", "mndz.overlay-manager.pid=4242"] args)
+  assertTrue "owner labels" (isSub (sampleLabelFlags "r1") args)
   assertTrue "whole volume at /cache" (isSub ["--mount", "type=volume,src=mndz-smoke-compile-cache,dst=/cache"] args)
   assertEq "only one volume" 1 (length (filter (== "--mount") args))
   assertTrue "no capability" ("--cap-add" `notElem` args)

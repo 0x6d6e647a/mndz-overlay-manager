@@ -33,7 +33,7 @@ import Metrics.Core (Metrics, Outcome (..), withSpan, withSpanResult)
 import Overlay.Types (Ebuild (..))
 import Smoke.Check (SmokeDef)
 import Smoke.CompileCache (CacheUse)
-import Smoke.Container (OverlayMount (..), RunOutcome, StagedFetch (..), runLogDir)
+import Smoke.Container (FailStage (FailContainer), OverlayMount (..), RunOutcome, StagedFetch (..), renderFailStage, runLogDir)
 import Smoke.Plan
   ( HostCeilings,
     LaneRuntime,
@@ -266,7 +266,7 @@ runUnitGate cfg ops cache req = do
     typed items = [(ty, item) | item <- items, ty <- allSmokeTypes]
     runItems _ _ [] done
       | grIdentity req == GatePrune && not (any ((== "pass") . grOutcome . fst) done) =
-          failed done ("no runnable retained PV for host keyword " <> ugArch cfg)
+          failed HeldGate done ("no runnable retained PV for host keyword " <> ugArch cfg)
       | otherwise = pure (GatePassed (map fst done) [d | (_, Just d) <- done])
     runItems mount def ((ty, item) : rest) done = do
       -- The row names the run's ebuild version; a prune gate moves through
@@ -312,9 +312,10 @@ runUnitGate cfg ops cache req = do
           where
             prefixUnsupported = ty == Prefix && "prefix unsupported: " `T.isPrefixOf` reason
         Skipped reason ->
-          failed (done <> [(record ("skip: " <> reason), logDir)]) (typedAtom ty item <> ": skip: " <> reason)
+          failed HeldGate (done <> [(record ("skip: " <> reason), logDir)]) (typedAtom ty item <> ": skip: " <> reason)
         Failed stage why mFile ->
           failed
+            (if stage == renderFailStage FailContainer then HeldContainer else HeldGate)
             (done <> [(record ("fail: " <> stage), logDir)])
             ( typedAtom ty item
                 <> ": fail: "
@@ -324,11 +325,11 @@ runUnitGate cfg ops cache req = do
                 <> ")"
                 <> maybe "" (\f -> "; log: " <> T.pack f) mFile
             )
-    failed runs msg =
+    failed reason runs msg =
       pure
         ( GateFailed
             GateFailure
-              { gfReason = HeldGate,
+              { gfReason = reason,
                 gfMessage = msg,
                 gfRuns = map fst runs,
                 gfLogDirs = [d | (_, Just d) <- runs]

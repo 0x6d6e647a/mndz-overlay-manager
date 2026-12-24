@@ -40,6 +40,7 @@ import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString qualified as BS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (elemIndex, isInfixOf, sort)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Data.Text qualified as T
@@ -53,10 +54,12 @@ import Network.HTTP.Client (newManager)
 import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (EbuildVersion, parseEbuildVersion, prettyVersion)
+import Process.Owner (Owner (..))
 import Process.Priority (defaultEffectivePriority)
-import Smoke.CompileCache (CacheUse (..))
-import Smoke.Container (OverlayMount (..), SmokeContainerCfg (..), smokeContainerName, withSmokeContainer)
-import Smoke.Plan (SmokeRun (..))
+import Smoke.Check (argv, check, exitsWith, smokeDef, step)
+import Smoke.CompileCache (CacheUse (..), newCacheState)
+import Smoke.Container (OverlayMount (..), SmokeContainerCfg (..), performRun, runNotStarted, smokeContainerName, withSmokeContainer)
+import Smoke.Plan (SmokeRun (..), runAtom)
 import Smoke.Run (SmokeOps (..))
 import Smoke.Type (SmokeType (..))
 import System.Directory
@@ -109,7 +112,7 @@ import Update.CheckCache
 import Update.Deps.Plan (BunProbe, DepsPlanOps (..), UvFetch (..), minimumBunProbe)
 import Update.DiskSpace (DiskSpaceProbe (..), MaterializeClass (FullNpmBun), directoryTreeBytes, estimateNeedBytes, resolveTempRoot)
 import Update.Gate (GateConfig (..), GateFailure (..), GateHandle (..), GateIdentity (..), GateRequest (..), GateResult (..), GateWait (..), md5CacheDependencies, md5CacheEntryPath, newGateScheduler, passThroughGate)
-import Update.Gate.Session (GateSessionCfg (..), withGateSession)
+import Update.Gate.Session (GateSessionCfg (..), UnitGateCfg (..), runUnitGate, withGateSession)
 import Update.Git (GitOps (..), OverlayTarget (..), UpstreamSync (..), overlayRecoveryCommand)
 import Update.GitHub (newGitHubLatch)
 import Update.GpgAgent
@@ -132,13 +135,14 @@ import Update.Process
     ProcessMode (..),
     ProcessRequest (..),
     ProcessResult (..),
+    RemovalClock (..),
     Teardown (..),
     plainTeardown,
     productionCommandRunner,
   )
 import Update.Process.Docker (resolveMaterializeImage)
 import Update.Runtime.Ceilings (RuntimeCeilings (..))
-import Update.Shutdown (ShutdownOutcome (..), StopSignal (..), guardTeardown, newShutdown, notifyPress, registerPress, setHurry, shutdownOutcome)
+import Update.Shutdown (ShutdownOutcome (..), StopSignal (..), guardTeardown, newShutdown, notifyPress, registerPress, setHurry, shutdownOutcome, updateTeardown)
 import Update.Spine
   ( UpdateSpineDeps (..),
     UpdateSpineResult (..),
@@ -152,6 +156,7 @@ import Update.Types
     PackageKey (..),
     SuccessLine (..),
     UpdateSource (..),
+    UpdateTechnique (GitMvAndManifest),
     mkPackageKey,
     packageKeyText,
   )
@@ -215,6 +220,7 @@ integrationTests =
       testCase
         "smoke prerequisites fail before a prune-only deletion"
         testGatePrereqsFailPruneOnly,
+      testCase "container removed from outside: held as container, others go on" testContainerRemovedOutside,
       testCase
         "interrupt cleans both gate containers and holds both units"
         testInterruptHolds,
@@ -1338,7 +1344,7 @@ testInterruptHolds =
         smokeCfg =
           SmokeContainerCfg
             runId
-            "1"
+            (Owner 1 Nothing)
             "ci:smoke"
             "ci:tree"
             (SnapshotMount overlay Nothing)
@@ -1391,6 +1397,122 @@ testInterruptHolds =
       assertTrue "original ebuild restored" =<< doesFileExist original
       assertEq "proposed ebuild removed" False =<< doesFileExist (takeDirectory original </> atom <> ".ebuild")
 
+-- | The incident of 2026-12-22, seen from the @update@ it hit: another
+-- program removes the container of @dev-lang/bun-bin@'s prefix run during its
+-- package step, so the run's own removal finds one in progress. That unit is
+-- held as a container failure; @dev-util/grok-build-bin@, gated once the
+-- removal is over, still starts its containers and is committed.
+testContainerRemovedOutside :: IO ()
+testContainerRemovedOutside =
+  withSystemTempDirectory "om-wave-container-gone" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        assets = tmp </> "assets"
+        dist = tmp </> "dist"
+        held = tmp </> "held"
+        bunKey = mkPackageKey "dev-lang" "bun-bin"
+        grokKey = mkPackageKey "dev-util" "grok-build-bin"
+    bunPath <- seedBunBin overlay "1.1.0"
+    grokPath <- seedGrok overlay "0.2.99"
+    runId <- newRunId
+    let git args = callProcess "git" (["-C", overlay, "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false"] <> args)
+    git ["init", "-q"]
+    git ["add", "."]
+    git ["commit", "-q", "-m", "seed"]
+    initGitDir assets
+    createDirectoryIfMissing True dist
+    ev <- newIORef []
+    calls <- newIORef []
+    victim <- newIORef Nothing
+    listings <- newIORef (0 :: Int)
+    removalOver <- newEmptyMVar
+    clock <- newIORef 0
+    warnings <- newIORef []
+    cacheState <- newCacheState
+    deps0 <- baseSpine overlay assets dist (commitRecorder ev) releaseMissing 2 preflightOk
+    let ebuilds =
+          [ Ebuild "dev-lang" "bun-bin" "1.1.0" bunPath,
+            Ebuild "dev-util" "grok-build-bin" "0.2.99" grokPath
+          ]
+        entries = groupNewest ebuilds
+        teardown =
+          (updateTeardown (usdShutdown deps0) (\w -> modifyIORef' warnings (<> [w])))
+            { removalClock =
+                RemovalClock {rcNow = readIORef clock, rcDelay = \us -> atomicModifyIORef' clock (\t -> (t + fromIntegral us * 1000, ()))}
+            }
+        succeeded out = ProcessResult ExitSuccess out ""
+        refused = ProcessResult (ExitFailure 1) ""
+        docker request = case prMode request of
+          ExecCmd "docker" args -> do
+            atomicModifyIORef' calls (\cs -> (args : cs, ()))
+            gone <- readIORef victim
+            let onVictim = maybe False (`elem` args) gone
+            case args of
+              "exec" : _
+                | not onVictim,
+                  "--usepkg=n" `elem` args,
+                  name : _ <- [a | a <- args, "bun-bin" `isInfixOf` a, "mndz-smoke-" `isInfixOf` a, "prefix" `isInfixOf` a] -> do
+                    writeIORef victim (Just name)
+                    pure (ProcessResult (ExitFailure 137) "" "")
+                | onVictim -> pure (refused "container is not running")
+              "inspect" : _ -> pure (if onVictim then refused "Error: No such object" else succeeded "true\n")
+              ["rm", "-f", name] | onVictim -> pure (refused ("removal of container " <> name <> " is already in progress"))
+              "ps" : _ -> do
+                n <- atomicModifyIORef' listings (\n -> (n + 1, n))
+                if n < 3 then pure (succeeded (maybe "" (<> "\n") gone)) else tryPutMVar removalOver () >> pure (succeeded "")
+              _ -> pure (succeeded "")
+          _ -> pure (succeeded "")
+        smokeCfg =
+          SmokeContainerCfg runId (Owner 1 Nothing) "ci:smoke" "ci:tree" (SnapshotMount overlay Nothing) Nothing 1000 1 [] CacheOff defaultEffectivePriority Native "" teardown
+        definition = smokeDef (check "version" (step (const (argv ["tool", "--version"])) (exitsWith 0)) []) []
+        ops = failingProbeOps {soProbe = \_ -> pure (Right ())}
+        unit =
+          UnitGateCfg
+            { ugRunner = productionCommandRunner,
+              ugOverlay = overlay,
+              ugWorkDir = tmp </> "work",
+              ugArch = "amd64",
+              ugCeilings = \_ _ -> pure (Right Map.empty),
+              ugTechnique = const (Just GitMvAndManifest),
+              ugDefinition = const (Just definition),
+              ugLogsDir = tmp </> "logs",
+              ugMetrics = noopMetrics,
+              ugRun = \mount progress cache ty run def dir -> do
+                when (srKey run == grokKey) $
+                  assertEq "the removal ends" (Just ()) =<< timeout 20000000 (readMVar removalOver)
+                let cfg = smokeCfg {sccOverlay = mount, sccType = ty, sccCache = cache}
+                started <- withSmokeContainer noopMetrics productionCgroupRoots docker cfg run $ \session ->
+                  performRun session cfg cacheState (srKey run) def run dir (progress (runAtom run))
+                either (runNotStarted dir) pure started
+            }
+        session =
+          GateSessionCfg
+            { gscSmokeOps = ops,
+              gscRunUnit = runUnitGate unit ops,
+              gscObservable = \_ _ -> pure ObserveAll,
+              gscDependencies = \_ -> pure (Right []),
+              gscAroundWait = \_ _ act -> act
+            }
+        fetch src = case src of
+          Http {} -> pure (Right (parseEbuildVersion "0.2.101"))
+          _ -> fetchBunLatest src
+        deps = deps0 {usdRunId = runId, usdFetcher = fetch, usdWithGate = withGateSession session, usdHeldRoot = held}
+    result <- runUpdatePhases deps entries ebuilds entries
+    outcomes <- either (assertFailure . ("spine failed: " <>) . T.unpack) (pure . usrOutcomes) result
+    case [m | ApplyHardFail k m _ _ <- outcomes, k == bunKey] of
+      [msg] -> do
+        assertTrue ("a container failure: " <> T.unpack msg) ("smoke gate failed: " `T.isPrefixOf` msg && "[prefix]: fail: container" `T.isInfixOf` msg)
+        assertTrue "names the interrupted step" ("container stopped during build" `T.isInfixOf` msg)
+      _ -> assertFailure ("expected bun-bin to fail once, got " <> show outcomes)
+    meta <- TIO.readFile (held </> runId </> "dev-lang" </> "bun-bin-1.2.0" </> "held.json")
+    assertTrue "held as container" ("\"container\"" `T.isInfixOf` meta && "fail: container" `T.isInfixOf` meta)
+    assertTrue ("grok-build-bin passes: " <> show outcomes) (null [() | ApplyHardFail k _ _ _ <- outcomes, k == grokKey])
+    commits <- readIORef ev
+    assertEq "one commit" 1 (length commits)
+    assertTrue "of grok-build-bin" (all ("grok-build-bin" `T.isInfixOf`) commits)
+    assertEq "the removal was confirmed" [] =<< readIORef warnings
+    created <- (\cs -> length [() | "create" : _ <- cs]) <$> readIORef calls
+    assertEq "two containers per unit, no replacement" 4 created
+
 -- | The @signal-handling@ scenario "Second Ctrl-C during container
 -- cleanup": press 1 while the unit is gated, press 2 while its smoke
 -- container's removal blocks. The removal is abandoned, the unit is still
@@ -1423,7 +1545,7 @@ testSecondPressSkipsCleanup =
         smokeCfg =
           SmokeContainerCfg
             runId
-            "1"
+            (Owner 1 Nothing)
             "ci:smoke"
             "ci:tree"
             (SnapshotMount overlay Nothing)
@@ -1435,7 +1557,7 @@ testSecondPressSkipsCleanup =
             defaultEffectivePriority
             Native
             ""
-            (Teardown (guardTeardown sd))
+            plainTeardown {runTeardown = guardTeardown sd}
         docker request = do
           out <- case prMode request of
             ExecCmd "docker" ["rm", "-f", _] ->
@@ -1518,7 +1640,7 @@ testInterruptRows =
               ExecCmd "docker" ("inspect" : _) -> ProcessResult ExitSuccess "true\n" ""
               _ -> ProcessResult ExitSuccess "" ""
           smokeCfg =
-            SmokeContainerCfg runId "1" "ci:smoke" "ci:tree" (SnapshotMount overlay Nothing) Nothing 1000 1 [] CacheOff defaultEffectivePriority Native "" plainTeardown
+            SmokeContainerCfg runId (Owner 1 Nothing) "ci:smoke" "ci:tree" (SnapshotMount overlay Nothing) Nothing 1000 1 [] CacheOff defaultEffectivePriority Native "" plainTeardown
           blocking =
             passThroughGate
               { ghGate = \request -> do

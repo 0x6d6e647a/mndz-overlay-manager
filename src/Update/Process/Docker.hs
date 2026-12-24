@@ -11,10 +11,6 @@ module Update.Process.Docker
     materializeImageEnvVar,
     materializeBuilderHome,
     secretMaterializeEnvKeys,
-    materializeProductLabelKey,
-    materializeProductLabel,
-    materializeRunLabelKey,
-    materializePidLabelKey,
     MaterializeDockerCfg (..),
     MaterializeUnitRef (..),
     resolveMaterializeImage,
@@ -29,10 +25,20 @@ module Update.Process.Docker
     waitUntilRunning,
     registerContainerCgroup,
     snapshotContainer,
-    sweepStaleMaterializeSessions,
-    isLiveOverlayManagerPid,
+    inspectRunning,
+    tryDocker,
+    removeContainer,
     inspectMaterializeImage,
     missingImageMessage,
+
+    -- * Leftover sweep
+    SweepKind (..),
+    SweepResult (..),
+    SweptItem (..),
+    ownerLabelFields,
+    sweepItem,
+    sweepStaleContainers,
+    reportSweep,
 
     -- * Portage tools container
     toolsGentooTreeDir,
@@ -54,26 +60,26 @@ where
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar)
-import Control.Exception (IOException, SomeException, bracket, finally, mask, onException, throwIO, try)
-import Control.Monad (forM_, when)
+import Control.Exception (SomeException, bracket, displayException, finally, mask, onException, throwIO, try)
+import Control.Monad (void, when)
 import Data.Aeson ((.=))
-import Data.Char (isSpace)
 import Data.IORef (newIORef, readIORef, writeIORef)
-import Data.List (isPrefixOf)
-import Data.Maybe (fromMaybe, isJust)
+import Data.List (intercalate, isPrefixOf)
+import Data.Maybe (catMaybes, fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Word (Word64)
 import Metrics.Container (CgroupRoots, cgroupOfPid, cgroupSnapshot, currentMemory)
-import Metrics.Core (Metrics (..), Outcome (..), withSpan)
+import Metrics.Core (Metrics (..), Outcome (..), trySync, withSpan)
 import Metrics.Process (ingestTimeFile, procEndAttrs, procStartAttrs, timeFileName, timeWrapArgs)
 import Metrics.Startup (gnuTimePath)
 import Portage.MakeOpts (configureMakeOpts)
+import Process.Owner
 import Process.Priority (EffectivePriority, priorityToolCheck, priorityWrap)
-import System.Directory (doesDirectoryExist, getSymbolicLinkTarget, makeAbsolute)
-import System.Environment (getExecutablePath, lookupEnv)
+import System.Directory (makeAbsolute)
+import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
-import System.Posix.Process (getProcessID)
 import System.Posix.User (getRealGroupID, getRealUserID)
 import Text.Read (readMaybe)
 import Update.Process
@@ -82,6 +88,7 @@ import Update.Process
     ProcessMode (..),
     ProcessRequest (..),
     ProcessResult (..),
+    RemovalClock (..),
     Teardown (..),
     plainTeardown,
   )
@@ -109,22 +116,6 @@ secretMaterializeEnvKeys =
     "SSH_AGENT_PID"
   ]
 
--- | Product label key used to find leftover materialize sessions.
-materializeProductLabelKey :: String
-materializeProductLabelKey = "mndz.overlay-manager"
-
--- | @mndz.overlay-manager=1@ filter value for @docker ps@.
-materializeProductLabel :: String
-materializeProductLabel = materializeProductLabelKey <> "=1"
-
--- | Label key recording the run id that owns a session.
-materializeRunLabelKey :: String
-materializeRunLabelKey = "mndz.overlay-manager.run"
-
--- | Label key recording the host CLI pid that owns a session.
-materializePidLabelKey :: String
-materializePidLabelKey = "mndz.overlay-manager.pid"
-
 forcedEnvKeys :: [String]
 forcedEnvKeys =
   [ "HOME",
@@ -147,8 +138,8 @@ data MaterializeDockerCfg = MaterializeDockerCfg
     -- | Run-id segment used in the container name and run label.
     mdcRunId :: String,
     mdcJobs :: Int,
-    -- | Host CLI pid recorded on the pid label (not parsed from run-id).
-    mdcCliPid :: String,
+    -- | This command, recorded on the owner labels (not parsed from run-id).
+    mdcOwner :: Owner,
     -- | Run metrics @time/@ directory, bind-mounted when recording.
     mdcTimeDir :: Maybe FilePath,
     -- | Host path of the managed Gentoo tree, bound read-only at
@@ -177,21 +168,21 @@ resolveMaterializeImage = do
     nonEmpty (Just s) | not (null s) = Just s
     nonEmpty _ = Nothing
 
--- | Resolve image, host uid:gid, and this CLI pid for a run. @timeDir@ is the
+-- | Resolve image, host uid:gid, and this command's identity for a run. @timeDir@ is the
 -- run metrics @time/@ directory when recording; @gentooTree@ the managed tree.
 resolveMaterializeDockerCfg :: Int -> String -> Maybe FilePath -> FilePath -> EffectivePriority -> IO MaterializeDockerCfg
 resolveMaterializeDockerCfg jobs runId timeDir gentooTree priority = do
   image <- resolveMaterializeImage
   uid <- getRealUserID
   gid <- getRealGroupID
-  pid <- getProcessID
+  owner <- currentOwner
   pure
     MaterializeDockerCfg
       { mdcImage = image,
         mdcUser = show uid <> ":" <> show gid,
         mdcRunId = runId,
         mdcJobs = jobs,
-        mdcCliPid = show pid,
+        mdcOwner = owner,
         mdcTimeDir = timeDir,
         mdcGentooTree = gentooTree,
         mdcPriority = priority,
@@ -229,32 +220,28 @@ materializeCreateArgs cfg unit dirs =
     "--user",
     mdcUser cfg,
     "--name",
-    materializeSessionName cfg unit,
-    "--label",
-    materializeProductLabel,
-    "--label",
-    materializeRunLabelKey <> "=" <> mdcRunId cfg,
-    "--label",
-    materializePidLabelKey <> "=" <> mdcCliPid cfg,
-    "--env",
-    "HOME=" <> materializeBuilderHome,
-    "--env",
-    "XDG_CONFIG_HOME=" <> materializeBuilderHome <> "/.config",
-    "--env",
-    "XDG_CACHE_HOME=/tmp/builder-cache",
-    "--env",
-    "npm_config_nodedir=/usr",
-    "--env",
-    "npm_config_python=/usr/bin/python3",
-    "--env",
-    "PYTHON=/usr/bin/python3",
-    "--mount",
-    "type=bind,src=" <> mdcGentooTree cfg <> ",dst=" <> toolsGentooTreeDir <> ",readonly",
-    "--mount",
-    bindMount (udWork dirs),
-    "--mount",
-    bindMount (udOut dirs)
+    materializeSessionName cfg unit
   ]
+    <> labelFlags (mdcRunId cfg) (mdcOwner cfg)
+    <> [ "--env",
+         "HOME=" <> materializeBuilderHome,
+         "--env",
+         "XDG_CONFIG_HOME=" <> materializeBuilderHome <> "/.config",
+         "--env",
+         "XDG_CACHE_HOME=/tmp/builder-cache",
+         "--env",
+         "npm_config_nodedir=/usr",
+         "--env",
+         "npm_config_python=/usr/bin/python3",
+         "--env",
+         "PYTHON=/usr/bin/python3",
+         "--mount",
+         "type=bind,src=" <> mdcGentooTree cfg <> ",dst=" <> toolsGentooTreeDir <> ",readonly",
+         "--mount",
+         bindMount (udWork dirs),
+         "--mount",
+         bindMount (udOut dirs)
+       ]
     <> concat [["--mount", bindMount d] | Just d <- [mdcTimeDir cfg]]
     <> [ mdcImage cfg,
          "sleep",
@@ -346,10 +333,11 @@ withUnitMaterializeSession m roots inner cfg unit dirs k = do
           withPackageContainer
             m
             (mdcTeardown cfg)
-            ("removing materialize container " <> T.pack name)
+            inner
+            "materialize container"
+            name
             (dockerCreate inner cfg unit dirs)
             (dockerStart inner name)
-            (runDocker inner ["rm", "-f", name] "")
             $ do
               ready <- configurePortageSession inner name (mdcJobs cfg) (mdcPriority cfg)
               case ready of
@@ -370,50 +358,49 @@ withUnitMaterializeSession m roots inner cfg unit dirs k = do
                         `finally` snapshotContainer m roots name mCgroup
   session
 
--- A failed or interrupted removal closes update admission before job reuse.
-withPackageContainer :: Metrics -> Teardown -> Text -> IO (Either Text ()) -> IO (Either Text ()) -> IO (Either Text String) -> IO (Either Text a) -> IO (Either Text a)
-withPackageContainer m teardown label create start remove body = mask $ \restore -> do
-  blocked <- case teardown of
-    UpdateTeardown {} -> admissionError teardown
-    Teardown {} -> pure Nothing
+-- | Create and start the package container @name@, run the body, and remove
+-- the container on return or exception. The result is the body's own: a
+-- removal that cannot be confirmed is logged, keeps the container counted as
+-- live, and is passed to 'blockAdmission', so that @update@ never runs more
+-- package containers than it has jobs.
+withPackageContainer ::
+  Metrics ->
+  Teardown ->
+  CommandRunner ->
+  -- | What the container is, for messages.
+  Text ->
+  String ->
+  IO (Either Text ()) ->
+  IO (Either Text ()) ->
+  IO (Either Text a) ->
+  IO (Either Text a)
+withPackageContainer m teardown run what name create start body = mask $ \restore -> do
+  blocked <- admissionError teardown
   case blocked of
-    Just err -> pure (Left err)
+    Just why -> pure (Left ("container not started: " <> why))
     Nothing -> do
       live <- newIORef False
-      failure <- newIORef Nothing
-      let stop err = case teardown of
-            Teardown {} -> pure ()
-            UpdateTeardown {} -> do
-              let message = label <> ": " <> err
-              blockAdmission teardown message
-              writeIORef failure (Just message)
-          cleanup =
-            runTeardown
-              teardown
-              label
-              ( do
-                  removed <- remove
-                  case removed of
-                    Left err -> stop err
-                    Right _ -> do
-                      counted <- readIORef live
-                      when counted (mPackageDelta m (-1))
-              )
-              `onException` stop "removal interrupted"
-          run = do
-            started <- start
-            case started of
+      let container = what <> " " <> T.pack name
+          unconfirmed err = do
+            blockAdmission teardown container
+            void (trySync (warnTeardown teardown ("could not confirm the removal of " <> container <> ": " <> err)))
+          remove =
+            removeContainer (removalClock teardown) run name >>= \case
+              Left err -> unconfirmed err
+              Right () -> do
+                counted <- readIORef live
+                when counted (mPackageDelta m (-1))
+          cleanup = runTeardown teardown ("removing " <> container) remove `onException` unconfirmed "interrupted"
+          started =
+            start >>= \case
               Left err -> pure (Left err)
               Right () -> do
                 writeIORef live True
                 mPackageDelta m 1
                 restore body
-      created <- create
-      case created of
+      create >>= \case
         Left err -> pure (Left err)
-        Right () -> do
-          result <- run `finally` cleanup
-          maybe result Left <$> readIORef failure
+        Right () -> started `finally` cleanup
 
 -- | Wait for the container, configure Portage, and check for the priority
 -- tools (only when a priority change applies) before any workload exec.
@@ -632,96 +619,152 @@ runDockerAs measure run args stdin = do
       then Right (prStdout res)
       else Left (T.strip (T.pack (prStderr res)))
 
--- | Best-effort leftover sweep. Never throws; never removes a container whose
--- labeled pid is a live overlay-manager process.
-sweepStaleMaterializeSessions ::
-  CommandRunner ->
-  -- | @True@ when the labeled pid is a live overlay-manager.
-  (String -> IO Bool) ->
-  IO ()
-sweepStaleMaterializeSessions run isLive = do
+-- | 'runDocker' with a synchronous exception as its 'Left'.
+tryDocker :: CommandRunner -> [String] -> IO (Either Text String)
+tryDocker run args =
+  either (Left . T.pack . displayException) (either (Left . named) Right) <$> trySync (runDocker run args "")
+  where
+    named err = if T.null err then "docker " <> T.pack (unwords (take 1 args)) <> " failed" else err
+
+------------------------------------------------------------------------
+-- Confirmed removal
+
+-- | How long a container may stay listed after its removal reported an error.
+removalWaitNs :: Word64
+removalWaitNs = 60_000_000_000
+
+-- | @docker rm -f@. When it reports an error, the removal still counts once
+-- Docker no longer lists the container: another client may be removing it, or
+-- it may be gone already. A failed listing confirms nothing. Names are
+-- compared whole, because Docker's own name filter is a pattern.
+removeContainer :: RemovalClock -> CommandRunner -> String -> IO (Either Text ())
+removeContainer clock run name = tryDocker run ["rm", "-f", name] >>= either confirm (const (pure (Right ())))
+  where
+    confirm err = do
+      start <- rcNow clock
+      let poll = do
+            listed <- tryDocker run ["ps", "-a", "--filter", "label=" <> materializeProductLabel, "--format", "{{.Names}}"]
+            now <- rcNow clock
+            case listed of
+              Right out | not (present out) -> pure (Right ())
+              _
+                | now - min now start < removalWaitNs -> rcDelay clock 1_000_000 >> poll
+                | otherwise -> pure (Left (err <> either ("; could not list containers: " <>) (const "; still listed after 60 seconds") listed))
+      poll
+    present = elem (T.pack name) . concatMap (map T.strip . T.splitOn ",") . T.lines . T.pack
+
+------------------------------------------------------------------------
+-- Leftover sweep
+
+data SweepKind = SweepContainer | SweepSnapshot
+  deriving (Eq, Show)
+
+data SweepResult
+  = SweepRemoved
+  | SweepKept
+  | -- | The removal failed, and why.
+    SweepFailed Text
+  deriving (Eq, Show)
+
+-- | An item a sweep examined, what became of it, and why.
+data SweptItem = SweptItem
+  { swKind :: SweepKind,
+    swName :: Text,
+    -- | Run id of the owner, when recorded.
+    swRun :: Maybe Text,
+    -- | 'Nothing' when no usable process id is recorded.
+    swOwner :: Maybe Owner,
+    swVerdict :: OwnerVerdict,
+    swResult :: SweepResult
+  }
+  deriving (Eq, Show)
+
+-- | Tab-separated run, pid and start labels of an item in a Docker format
+-- string, given the template that looks up one label.
+ownerLabelFields :: (String -> String) -> String
+ownerLabelFields field = intercalate "\t" (map field [materializeRunLabelKey, materializePidLabelKey, materializeStartLabelKey])
+
+-- | Remove one item with @remove@ unless its owner still runs. @labels@ are
+-- the values of 'ownerLabelFields'. 'Nothing' for an item of the sweeping
+-- process @self@, and for one whose labels could not be read.
+sweepItem :: SweepKind -> Owner -> IO (Either Text ()) -> Text -> [Text] -> IO (Maybe SweptItem)
+sweepItem kind self remove name = \case
+  [runLabel, pidLabel, startLabel]
+    | owner /= Just self -> do
+        verdict <- ownerVerdict owner
+        result <-
+          if ownerAlive verdict
+            then pure SweepKept
+            else either SweepFailed (const SweepRemoved) <$> remove
+        pure . Just $
+          SweptItem
+            { swKind = kind,
+              swName = name,
+              swRun = if T.null runLabel then Nothing else Just runLabel,
+              swOwner = owner,
+              swVerdict = verdict,
+              swResult = result
+            }
+    where
+      owner = ownerFromLabels pidLabel startLabel
+  _ -> pure Nothing
+
+-- | Remove the containers of commands that no longer run: every container
+-- with the product label, whatever it was for. Best effort: a failure
+-- removes nothing more than it has to and never throws. The items of @self@,
+-- the sweeping process, are neither touched nor returned.
+sweepStaleContainers :: CommandRunner -> Owner -> IO [SweptItem]
+sweepStaleContainers run self = do
   listed <-
-    try @SomeException $
+    tryDocker
       run
-        ProcessRequest
-          { prMode =
-              ExecCmd
-                "docker"
-                ["ps", "-aq", "--filter", "label=" <> materializeProductLabel],
-            prCwd = Nothing,
-            prEnv = Nothing,
-            prStdin = "",
-            prMeasure = Timed
-          }
-  case listed of
-    Left _ -> pure ()
-    Right res
-      | prExitCode res /= ExitSuccess -> pure ()
-      | otherwise ->
-          forM_ (filter (not . null) (lines (prStdout res))) $
-            sweepOne run isLive
+      [ "ps",
+        "-a",
+        "--filter",
+        "label=" <> materializeProductLabel,
+        "--format",
+        "{{.ID}}\t{{.Names}}\t" <> ownerLabelFields (\key -> "{{.Label \"" <> key <> "\"}}")
+      ]
+  catMaybes <$> traverse sweepOne (either (const []) (T.lines . T.pack) listed)
+  where
+    sweepOne line = case T.splitOn "\t" line of
+      cid : name : labels -> sweepItem SweepContainer self (void <$> tryDocker run ["rm", "-f", T.unpack cid]) name labels
+      _ -> pure Nothing
 
-sweepOne :: CommandRunner -> (String -> IO Bool) -> String -> IO ()
-sweepOne run isLive cid = do
-  _ <- try @SomeException $ do
-    pidRes <-
-      run
-        ProcessRequest
-          { prMode =
-              ExecCmd
-                "docker"
-                [ "inspect",
-                  "--format",
-                  "{{index .Config.Labels \"" <> materializePidLabelKey <> "\"}}",
-                  cid
-                ],
-            prCwd = Nothing,
-            prEnv = Nothing,
-            prStdin = "",
-            prMeasure = Timed
-          }
-    let pid = trim (prStdout pidRes)
-    keep <-
-      if prExitCode pidRes /= ExitSuccess || null pid
-        then pure False
-        else isLive pid
-    if keep
-      then pure ()
-      else do
-        _ <-
-          run
-            ProcessRequest
-              { prMode = ExecCmd "docker" ["rm", "-f", cid],
-                prCwd = Nothing,
-                prEnv = Nothing,
-                prStdin = "",
-                prMeasure = Timed
-              }
-        pure ()
-  pure ()
-
-procRoot :: FilePath
-procRoot = "/proc"
-
--- | @True@ when @\/proc\/\<pid\>@ exists and its @exe@ is this CLI (or exe is
--- unreadable while the pid is still live — do not sweep a concurrent run).
-isLiveOverlayManagerPid :: String -> IO Bool
-isLiveOverlayManagerPid pidStr =
-  case readMaybe pidStr :: Maybe Int of
-    Just pid | pid > 0 -> do
-      let procDir = procRoot </> pidStr
-      exists <- doesDirectoryExist procDir
-      if not exists
-        then pure False
-        else do
-          self <- getExecutablePath
-          mExe <- try @IOException (getSymbolicLinkTarget (procDir </> "exe"))
-          pure $ case mExe of
-            Left _ -> True
-            Right target ->
-              let cleaned = takeWhile (not . isSpace) target
-               in cleaned == self || target == self
-    _ -> pure False
+-- | One warning per removal and one @sweep@ event per examined item.
+reportSweep :: Metrics -> (Text -> IO ()) -> [SweptItem] -> IO ()
+reportSweep m warn = mapM_ $ \item -> do
+  when (swResult item == SweepRemoved) (warn (removalLine item))
+  mEvent m "sweep" $
+    [ "kind" .= kindText (swKind item),
+      "name" .= swName item
+    ]
+      <> ["owner_run" .= runId | Just runId <- [swRun item]]
+      <> ["owner_pid" .= ownerPid owner | Just owner <- [swOwner item]]
+      <> [ "result" .= case swResult item of
+             SweepRemoved -> "removed" :: Text
+             SweepKept -> "kept"
+             SweepFailed _ -> "failed",
+           "cause" .= verdictText (swVerdict item)
+         ]
+      <> ["reason" .= why | SweepFailed why <- [swResult item]]
+  where
+    kindText = \case
+      SweepContainer -> "container" :: Text
+      SweepSnapshot -> "snapshot"
+    removalLine item =
+      "removed leftover "
+        <> kindText (swKind item)
+        <> " "
+        <> swName item
+        <> maybe "" (" of run " <>) (swRun item)
+        <> ": "
+        <> case swOwner item of
+          Nothing -> "it records no process id"
+          Just owner ->
+            "process "
+              <> T.pack (show (ownerPid owner))
+              <> (if swVerdict item == OwnerPidReused then " is now another program" else " is not running")
 
 inspectMaterializeImage :: CommandRunner -> String -> IO (Either Text ())
 inspectMaterializeImage run image = do
@@ -775,7 +818,8 @@ data ToolsContainerCfg = ToolsContainerCfg
     tccUser :: String,
     tccRunId :: String,
     tccJobs :: Int,
-    tccCliPid :: String,
+    -- | This command, recorded on the owner labels.
+    tccOwner :: Owner,
     -- | Host path of the managed Gentoo tree.
     tccGentooTree :: FilePath,
     -- | Absolute effective overlay path.
@@ -787,13 +831,13 @@ data ToolsContainerCfg = ToolsContainerCfg
   }
   deriving (Eq, Show)
 
--- | Operator uid:gid and this CLI pid, with absolute overlay and distfiles
+-- | Operator uid:gid and this command's identity, with absolute overlay and distfiles
 -- paths.
 resolveToolsContainerCfg :: Int -> String -> FilePath -> FilePath -> Maybe FilePath -> EffectivePriority -> IO ToolsContainerCfg
 resolveToolsContainerCfg jobs runId gentooTree overlay mDistDir priority = do
   uid <- getRealUserID
   gid <- getRealGroupID
-  pid <- getProcessID
+  owner <- currentOwner
   overlayAbs <- makeAbsolute overlay
   distAbs <- traverse makeAbsolute mDistDir
   pure
@@ -801,7 +845,7 @@ resolveToolsContainerCfg jobs runId gentooTree overlay mDistDir priority = do
       { tccUser = show uid <> ":" <> show gid,
         tccRunId = runId,
         tccJobs = jobs,
-        tccCliPid = show pid,
+        tccOwner = owner,
         tccGentooTree = gentooTree,
         tccOverlay = overlayAbs,
         tccDistDir = distAbs,
@@ -838,28 +882,24 @@ toolsCreateArgs cfg image =
     "--user",
     tccUser cfg,
     "--name",
-    toolsContainerName cfg,
-    "--label",
-    materializeProductLabel,
-    "--label",
-    materializeRunLabelKey <> "=" <> tccRunId cfg,
-    "--label",
-    materializePidLabelKey <> "=" <> tccCliPid cfg,
-    "--env",
-    "HOME=" <> toolsScratchDir,
-    "--env",
-    "PORTAGE_TMPDIR=" <> toolsScratchDir,
-    "--env",
-    "PORTAGE_REPOSITORIES=" <> toolsRepositoriesConfiguration cfg,
-    "--tmpfs",
-    toolsScratchDir <> ":rw,exec,mode=1777",
-    "--tmpfs",
-    toolsEgencacheCacheDir <> ":rw,mode=1777",
-    "--mount",
-    "type=bind,src=" <> tccGentooTree cfg <> ",dst=" <> toolsGentooTreeDir <> ",readonly",
-    "--mount",
-    bindSame (tccOverlay cfg)
+    toolsContainerName cfg
   ]
+    <> labelFlags (tccRunId cfg) (tccOwner cfg)
+    <> [ "--env",
+         "HOME=" <> toolsScratchDir,
+         "--env",
+         "PORTAGE_TMPDIR=" <> toolsScratchDir,
+         "--env",
+         "PORTAGE_REPOSITORIES=" <> toolsRepositoriesConfiguration cfg,
+         "--tmpfs",
+         toolsScratchDir <> ":rw,exec,mode=1777",
+         "--tmpfs",
+         toolsEgencacheCacheDir <> ":rw,mode=1777",
+         "--mount",
+         "type=bind,src=" <> tccGentooTree cfg <> ",dst=" <> toolsGentooTreeDir <> ",readonly",
+         "--mount",
+         bindSame (tccOverlay cfg)
+       ]
     <> concat [["--mount", bindSame d] | Just d <- [tccDistDir cfg]]
     <> [image, "sleep", "infinity"]
   where

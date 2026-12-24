@@ -74,7 +74,7 @@ data GateRequest = GateRequest
   }
 
 data GateFailure = GateFailure
-  { -- | 'HeldGate' or 'HeldCycle'.
+  { -- | 'HeldGate', 'HeldContainer' or 'HeldCycle'.
     gfReason :: HeldReason,
     -- | One-line operator message.
     gfMessage :: Text,

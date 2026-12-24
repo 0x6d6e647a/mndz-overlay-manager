@@ -36,6 +36,7 @@ import Test.Metrics qualified as Metrics
 import Test.Overlay qualified as Overlay
 import Test.OverlayTree qualified as OverlayTree
 import Test.OverlayWaves qualified as OverlayWaves
+import Test.Owner qualified as Owner
 import Test.Pdm qualified as Pdm
 import Test.Policy qualified as Policy
 import Test.Preflight qualified as Preflight
@@ -115,6 +116,7 @@ main = do
                 [ Overlay.tests,
                   OverlayTree.tests,
                   OverlayWaves.tests,
+                  Owner.tests,
                   AtomClosure.unitTests,
                   Config.tests,
                   CheckCache.tests,

@@ -186,7 +186,7 @@ For Uv and Pdm, the run SHALL use stable Python in the named slot when available
 
 ### Requirement: Dependencies are installed first
 
-The first installing emerge step of a run SHALL install the dependencies of the package under test and not the package itself. Gentoo packages MAY be installed from the Gentoo binhost or from the smoke binary-package volume. A failure in this step SHALL be reported as stage `dependencies`, and the package step SHALL NOT run.
+The first installing emerge step of a run SHALL install the dependencies of the package under test and not the package itself. Gentoo packages MAY be installed from the Gentoo binhost or from the smoke binary-package volume. A failure in this step SHALL be reported as stage `dependencies`, or as `container` when the container stopped as specified by `smoke-command`, and the package step SHALL NOT run.
 
 #### Scenario: Dependency from the binhost
 
