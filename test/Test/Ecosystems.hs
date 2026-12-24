@@ -4,7 +4,7 @@
 -- builders via injectable Ops — no live registry or GitHub network.
 module Test.Ecosystems (unitTests, integrationTests) where
 
-import CLI.Jobs (PackSlot, newPackSlot)
+import CLI.Jobs (newPackSlot)
 import Control.Concurrent.Async (async, cancel, wait)
 import Control.Concurrent.MVar
   ( newEmptyMVar,
@@ -42,7 +42,6 @@ import System.Directory
   )
 import System.Exit (ExitCode (..))
 import System.FilePath (isAbsolute, takeDirectory, takeFileName, (</>))
-import System.IO.Error (userError)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
@@ -4339,7 +4338,8 @@ testApplyEnvFakeEcoOps =
               goPathsDirty = \_ _ -> pure (Right False),
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
         planOps =
           PlanOps
@@ -4657,7 +4657,6 @@ testFetchUnpackCrateEdges :: IO ()
 testFetchUnpackCrateEdges =
   withSystemTempDirectory "mndz-fetch-unpack-" $ \tmp -> do
     let distDir = tmp </> "distdir"
-        srcDir = tmp </> "src"
         crateName = "biodiff" :: T.Text
         pv = "1.2.0" :: T.Text
         endpoint = cratesIoDownloadEndpoint crateName pv

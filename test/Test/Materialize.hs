@@ -11,7 +11,7 @@ import Control.Monad (forM_, void, when)
 import Data.ByteString qualified as BS
 import Data.Containers.ListUtils (nubOrd)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (isPrefixOf, isSuffixOf)
+import Data.List (isSuffixOf)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust)
 import Data.Set qualified as Set
@@ -19,8 +19,6 @@ import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
 import Metrics.Core (noopMetrics)
-import Network.HTTP.Client (newManager)
-import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Overlay.Version (EbuildVersion, parseEbuildVersion, renderPV)
 import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory)
 import System.Exit (exitFailure)
@@ -343,7 +341,8 @@ cleanGitOps =
       goPathsDirty = \_ _ -> pure (Right False),
       goAddAndCommit = \_ _ _ -> pure (Right ()),
       goPush = \_ -> pure (Right ()),
-      goRevParseHead = \_ -> pure (Right "test-head")
+      goRevParseHead = \_ -> pure (Right "test-head"),
+      goCandidate = Nothing
     }
 
 -- | Ebuild runner that writes a DIST line matching the ebuild basename + kind.

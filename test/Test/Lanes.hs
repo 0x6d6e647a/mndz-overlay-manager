@@ -4,119 +4,35 @@
 module Test.Lanes (unitTests, integrationTests) where
 
 import CLI.Jobs
-  ( mapConcurrentlyN,
-    newWorkBudget,
-    withWorkSlot,
-    workBudgetCapacity,
+  ( newWorkBudget,
   )
-import CLI.Parser (ColorMode (..), resolveVerbosity)
-import CLI.Parser qualified as V
-import CLI.Progress
-  ( ActiveJob (..),
-    DrawPlan (..),
-    JobRow (..),
-    MultiHandle (..),
-    MultiState (..),
-    PanelIO (..),
-    ProgressConfig,
-    defaultPanelIO,
-    mkProgressConfig,
-    multiHandle,
-    noopMultiHandle,
-    pauseActivePanel,
-    planDraw,
-    renderMulti,
-    resumeActivePanel,
-    withMultiProgressIO,
-    withStepProgressIO,
-  )
-import Colog (LogAction (..), Message, Msg (..))
-import Colog qualified as C
-import Config.Loader (ConfigError (..), loadConfig)
-import Config.Types (OverlayConfig (..))
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (mapConcurrently, race)
-import Control.Concurrent.MVar (MVar, newMVar, readMVar)
-import Control.Exception (SomeException, throwIO, try)
-import Control.Monad (forever, unless, void)
-import Data.Aeson (eitherDecodeStrict')
-import Data.Aeson.Types (parseMaybe)
-import Data.ByteString qualified as BS
+import Control.Concurrent.Async (mapConcurrently)
+import Control.Concurrent.MVar (newMVar, readMVar)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (nub, sort, sortBy)
+import Data.List (sortBy)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
 import Data.Text qualified as T
-import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
-import GHC.Stack (callStack)
-import Logging.Bootstrap
-  ( fmtMessageColored,
-    mkLogHold,
-    showSeverityColored,
-    verbosityToSeverity,
-  )
-import Overlay.Discovery
-  ( DiscoveryError (..),
-    collectEbuilds,
-    parseEbuildFileName,
-  )
-import Overlay.Types (Ebuild (..), ebuildAtom)
-import Overlay.Validation (validateOverlay)
 import Overlay.Version
   ( EbuildVersion (..),
     comparePV,
     parseEbuildVersion,
-    prettyVersion,
   )
-import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute)
+import System.Directory (createDirectoryIfMissing)
 import System.Exit (exitFailure)
-import System.FilePath (takeDirectory, (</>))
+import System.FilePath ((</>))
 import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
-import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
+import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.Support (dualArchGoCeilings, fullyReleased, listTagged)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
-import Update.Apply
-  ( ApplyEnv (..),
-    EbuildRunner,
-    applyPackagePhase1Tracked,
-    foldExitHardFail,
-  )
-import Update.Apply.Errors
-  ( ApplyUnitError (..),
-    applyUnitErrorMessage,
-    applyUnitHardFail,
-  )
 import Update.Apply.TestSupport
-  ( applyPackagePhase1,
-    contentFixNeeded,
-    fullPathMaterializeSteps,
-    goPublishAndOverlay,
-    harvestVsLaneCeiling,
-    markSuccessLinesReused,
-    materializePlan,
-    materializeStepTotalUpper,
-    newEbuildFileName,
+  ( harvestVsLaneCeiling,
     renderPVNoRev,
-    reusePathMaterializeSteps,
-    reviseMaterializeStepTotal,
-    signedOverlayCommit,
   )
-import Update.Assets.Hash (FileDigests (..), digestSHA512, hashBytes, sidecarLine)
-import Update.Assets.Layout (cratesTarballName, depsTarballName, vendorTarballName)
-import Update.Assets.Release
-  ( ReleaseAsset (..),
-    ReleaseInfo (..),
-    ReleaseOps (..),
-    findAssetByName,
-    lookupNamedAsset,
-    parseReleaseInfo,
-  )
-import Update.Auth (resolveGitHubTokenWith)
-import Update.Bun.Cache (productionBunCacheOps)
-import Update.Cargo.Crates (productionCargoOps)
 import Update.Cargo.Msrv
   ( CargoTomlFetch (..),
     TagFloorResult (..),
@@ -131,34 +47,10 @@ import Update.Cargo.Msrv
   )
 import Update.Check
   ( InventoryFile (..),
-    PackageEntry (..),
-    groupNewest,
     selectCanonicalSamePV,
     selectHighestNonLive,
   )
-import Update.Deps.Plan (DepsPlanOps (..), productionDepsPlanOps)
-import Update.EbuildEdit
-  ( assetsSrcUriParameterized,
-    ebuildHasDevLangGoBdepend,
-    ebuildNeedsCargoContentFix,
-    ebuildNeedsContentFix,
-    ensureCargoAssetsSrcUri,
-    ensureGoBdepend,
-    ensureNodejsBdepend,
-    ensureRustMinVer,
-    goBdependAtom,
-    goBdependMatches,
-    keywordsMatch,
-    manifestHasVendorDist,
-    nextRevisionVersion,
-    nodejsBdependMatches,
-    parameterizeAssetsSrcUri,
-    parseManifestVendorSHA512,
-    setKeywords,
-    writeVersionForPlannedPV,
-  )
 import Update.Engines (parseEnginesMinimum)
-import Update.Git (GitOps (..))
 import Update.GitHub (stripAndParse)
 import Update.Go.Lanes
   ( GapLine (..),
@@ -168,7 +60,6 @@ import Update.Go.Lanes
     PlannedEbuild (..),
     RuntimeLanePlan (..),
     VersionCandidate (..),
-    assembleKeywords,
     assembleKeywordsFor,
     buildGapLines,
     collapsePlannedEbuilds,
@@ -199,55 +90,7 @@ import Update.Go.Plan
     planGoPackage,
     planGoPackageWithProgress,
   )
-import Update.Go.Vendor
-  ( VendorOps (..),
-    VendorProgress (..),
-    VendorResult (..),
-    buildVendorTarball,
-    noopVendorProgress,
-  )
-import Update.Go.Version
-  ( compareGoVersions,
-    enrichGoModDownloadError,
-    goVersionTooOldMessage,
-    hostMeetsGoRequirement,
-    looksLikeToolchainError,
-    parseGoModGoDirective,
-    parseGoVersionOutput,
-    parseGoVersionToken,
-  )
-import Update.GpgAgent
-  ( GpgAgentOps (..),
-    Keygrip (..),
-    ensureGpgReady,
-    newGpgHandle,
-    parseKeyinfoCached,
-    parseSignCapableKeygrip,
-    pinentryChildEnv,
-    teardownGpgHandle,
-  )
-import Update.Hardcoded (lookupHardcoded, lookupPolicy)
-import Update.Md5Cache
-  ( EgencacheRequest (..),
-    GencacheAction (..),
-    PackageCacheIssue (..),
-    VersionCacheStatus (..),
-    buildRepositoriesConfiguration,
-    cacheFilePath,
-    checkLayoutCacheFormats,
-    classifyVersionCache,
-    decideGencacheAction,
-    ebuildFileMd5,
-    gencachePackages,
-    inspectPackageCache,
-    listNonLiveEbuildVersions,
-    packageCacheGateError,
-    readCacheMd5Field,
-  )
-import Update.Npm.Cache (productionNpmCacheOps)
 import Update.OverlayTree (withNewTreeLock)
-import Update.Preflight (checkToolsOnPath, goAssetsRequiredTools, updateRequiredTools)
-import Update.Resolve (resolveSource)
 import Update.Runtime.Ceilings
   ( ArchCeilings (..),
     RuntimeCeilings (..),
@@ -267,25 +110,8 @@ import Update.Runtime.Ceilings
     parseKeywordsField,
     parseRuntimeEbuildMeta,
   )
-import Update.SshAgent
-  ( SshAgentOps (..),
-    SshSession (..),
-    ensureSshAgent,
-  )
-import Update.Targets (TargetError (..), resolveTargetToken, resolveTargets)
 import Update.Types
-  ( ApplyOutcome (..),
-    EcosystemSpec (..),
-    OutdatedLine (..),
-    PackageKey (..),
-    PackagePolicy (..),
-    SuccessLine (..),
-    UpdateReport (..),
-    UpdateSource (..),
-    UpdateStatus (..),
-    UpdateTechnique (..),
-    mkPackageKey,
-    packageKeyText,
+  ( UpdateSource (..),
   )
 
 -- | Pure / single-concern lane ceilings, filters, and cache helpers.

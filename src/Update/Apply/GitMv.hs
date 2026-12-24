@@ -80,7 +80,7 @@ import Update.CheckCache
   )
 import Update.EbuildEdit (replaceQuotedAssignment, setSlotField)
 import Update.Gate (GateIdentity (..))
-import Update.Git (GitOps (..), relativeOverlayPath)
+import Update.Git (CandidateOps (..), GitOps (..), relativeOverlayPath)
 import Update.Go.Plan (isLivePackageVersion)
 import Update.Http (resolveGrokBotCommit)
 import Update.Md5Cache (inspectPackageCache)
@@ -355,16 +355,16 @@ publishGitMv env key local remote oldPath pkgDir pn overlayRoot ebuildRel src wa
                   case prepareGrokBotBody mCommit body of
                     Left err -> pure (GitMvTreePlainFail err)
                     Right body' -> do
-                      ePlan <- case aeGitOps env of
-                        CandidateGitOps {goCandidateRunner = run} -> committedRenamePlan run overlayRoot key local remote body'
-                        GitOps {} -> guardGitMvRenameAway tree (aeAtomClosure env) overlayRoot key local remote
+                      ePlan <- case goCandidate (aeGitOps env) of
+                        Just CandidateOps {coRunner = run} -> committedRenamePlan run overlayRoot key local remote body'
+                        Nothing -> guardGitMvRenameAway tree (aeAtomClosure env) overlayRoot key local remote
                       case ePlan of
                         Left err -> pure (GitMvTreeAtomFail err)
                         Right plan -> do
-                          eObs <- case aeGitOps env of
-                            CandidateGitOps {goCandidateRunner = run} ->
+                          eObs <- case goCandidate (aeGitOps env) of
+                            Just CandidateOps {coRunner = run} ->
                               observeCommittedAtomClosure run (aeAtomClosure env) overlayRoot key body' waited
-                            GitOps {} ->
+                            Nothing ->
                               observeAtomClosure tree (aeAtomClosure env) overlayRoot key body' waited
                           case eObs of
                             Left err -> pure (GitMvTreeAtomFail err)
@@ -696,16 +696,16 @@ writeChannelUnit env overlayRoot entry line template fromNames waited = do
                 if null fromNames
                   then pure (Right False)
                   else
-                    fmap (== GitMvRenameNewest) <$> case aeGitOps env of
-                      CandidateGitOps {goCandidateRunner = run} -> committedRenamePlan run overlayRoot key from to body
-                      GitOps {} -> guardGitMvRenameAway tree session overlayRoot key from to
+                    fmap (== GitMvRenameNewest) <$> case goCandidate (aeGitOps env) of
+                      Just CandidateOps {coRunner = run} -> committedRenamePlan run overlayRoot key from to body
+                      Nothing -> guardGitMvRenameAway tree session overlayRoot key from to
               case eRetire of
                 Left err -> pure (GitMvTreeAtomFail err)
                 Right retire -> do
-                  eObs <- case aeGitOps env of
-                    CandidateGitOps {goCandidateRunner = run} ->
+                  eObs <- case goCandidate (aeGitOps env) of
+                    Just CandidateOps {coRunner = run} ->
                       observeCommittedAtomClosure run session overlayRoot key body waited
-                    GitOps {} ->
+                    Nothing ->
                       observeAtomClosure tree session overlayRoot key body waited
                   case eObs of
                     Left err -> pure (GitMvTreeAtomFail err)

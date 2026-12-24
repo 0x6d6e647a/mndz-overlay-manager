@@ -38,7 +38,6 @@ import Update.Runtime.Ceilings (KeywordTier (..))
 import Update.Uv.Deps (backendSdistUrl, planBackendSdists)
 import Update.Uv.Lock
   ( UvEdge (..),
-    UvFile (..),
     UvLock (..),
     UvPackage (..),
     UvSource (..),

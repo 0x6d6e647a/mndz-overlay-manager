@@ -65,6 +65,7 @@ import Update.Apply.Errors
   )
 import Update.Apply.GitMv (requirePackageMd5Cache)
 import Update.Apply.OverlayWrite (CodexV8Overlay (..), WriteSource (..), findTemplate, overlayAfterAssets)
+import Update.Apply.Plan (DepsWork (..))
 import Update.Apply.Prune (runPruneUnit)
 import Update.Apply.Publish (AfterGateStop (..), UnitTail (..), publicationStages)
 import Update.Assets.Hash (FileDigests (..), hashFile, writeSidecars)
@@ -330,44 +331,42 @@ applyDepsAndAssets env overlayRoot entry src eco = do
                         env
                         overlayRoot
                         entry
-                        src
-                        eco
-                        plan
-                        localPVs
-                        contentFix
-                        forceFull
-                        (localAssets (caAssetsRevs ca))
-                        Nothing
+                        DepsWork
+                          { pdEco = eco,
+                            pdSource = src,
+                            pdPlan = plan,
+                            pdLocalPVs = localPVs,
+                            pdContentFix = contentFix,
+                            pdForceFull = forceFull,
+                            pdAssets = localAssets (caAssetsRevs ca),
+                            pdRefused = [],
+                            pdHypoProvider = Nothing
+                          }
                         =<< readIORef planDoneRef
 
--- | Mutate using a plan-phase result (skip re-plan / re-content-fix).
+-- | Mutate using a plan-phase result (skip re-plan / re-content-fix). The
+-- caller reports 'pdRefused'; the versions in it are not touched here.
 applyDepsAndAssetsFromPlan ::
   ApplyEnv ->
   FilePath ->
   PackageEntry ->
-  UpdateSource ->
-  EcosystemSpec ->
-  RuntimeLanePlan ->
-  [EbuildVersion] ->
-  [EbuildVersion] ->
-  [EbuildVersion] ->
-  AssetsPlan ->
-  -- | Hypothetical provider + assumed remote PV, when the working plan used hypo ceilings.
-  Maybe (PackageKey, EbuildVersion) ->
+  DepsWork ->
   Int ->
   IO [ApplyOutcome]
 applyDepsAndAssetsFromPlan
   env
   overlayRoot
   entry
-  src
-  eco
-  plan
-  localPVs
-  contentFix
-  forceFull
-  assets
-  mHypo
+  DepsWork
+    { pdEco = eco,
+      pdSource = src,
+      pdPlan = plan,
+      pdLocalPVs = localPVs,
+      pdContentFix = contentFix,
+      pdForceFull = forceFull,
+      pdAssets = assets,
+      pdHypoProvider = mHypo
+    }
   planDone = do
     let key = peKey entry
         pkgDir = takeDirectory (pePath entry)

@@ -7,6 +7,8 @@ module Update.Apply.Plan
   ( -- * Plan results
     PackagePlanResult (..),
     PlannedWork (..),
+    DepsWork (..),
+    ChannelsWork (..),
     planResultKey,
     planResultToOutcome,
     needsWorkDepsAssets,
@@ -171,30 +173,37 @@ data PackagePlanResult
 
 -- | Work that mutate will perform for a needs-work package.
 data PlannedWork
-  = PlannedGitMv
-      { pgRemote :: EbuildVersion
-      }
-  | PlannedDeps
-      { pdEco :: EcosystemSpec,
-        pdSource :: UpdateSource,
-        pdPlan :: RuntimeLanePlan,
-        pdLocalPVs :: [EbuildVersion],
-        pdContentFix :: [EbuildVersion],
-        -- | PVs that must take the full path (no reuse-write floor).
-        pdForceFull :: [EbuildVersion],
-        pdAssets :: AssetsPlan,
-        -- | Versions that @rebuild@ selected but cannot build, each with a
-        -- message. They fail; the package's other versions go on.
-        pdRefused :: [(EbuildVersion, Text)],
-        -- | Working plan used hypothetical provider-at-remote ceilings.
-        pdHypoProvider :: Maybe (PackageKey, EbuildVersion)
-      }
+  = -- | Move the package to this upstream version.
+    PlannedGitMv EbuildVersion
+  | PlannedDeps DepsWork
   | -- | A GitMvAndManifest package with release channels.
-    PlannedChannels
-      { pchTargets :: [ChannelTarget],
-        pchPlan :: ChannelPlan,
-        pchLocalPVs :: [EbuildVersion]
-      }
+    PlannedChannels ChannelsWork
+  deriving (Eq, Show)
+
+-- | Planned work of a DepsAndAssets package.
+data DepsWork = DepsWork
+  { pdEco :: EcosystemSpec,
+    pdSource :: UpdateSource,
+    pdPlan :: RuntimeLanePlan,
+    pdLocalPVs :: [EbuildVersion],
+    pdContentFix :: [EbuildVersion],
+    -- | PVs that must take the full path (no reuse-write floor).
+    pdForceFull :: [EbuildVersion],
+    pdAssets :: AssetsPlan,
+    -- | Versions that @rebuild@ selected but cannot build, each with a
+    -- message. They fail; the package's other versions go on.
+    pdRefused :: [(EbuildVersion, Text)],
+    -- | Working plan used hypothetical provider-at-remote ceilings.
+    pdHypoProvider :: Maybe (PackageKey, EbuildVersion)
+  }
+  deriving (Eq, Show)
+
+-- | Planned work of a package with release channels.
+data ChannelsWork = ChannelsWork
+  { pchTargets :: [ChannelTarget],
+    pchPlan :: ChannelPlan,
+    pchLocalPVs :: [EbuildVersion]
+  }
   deriving (Eq, Show)
 
 planResultKey :: PackagePlanResult -> PackageKey
@@ -217,7 +226,7 @@ needsWorkDepsAssets = \case
 
 needsWorkCargo :: PackagePlanResult -> Bool
 needsWorkCargo = \case
-  PlanNeedsWork _ PlannedDeps {pdEco = eco} -> ecosystemIsCargo eco
+  PlanNeedsWork _ (PlannedDeps DepsWork {pdEco = eco}) -> ecosystemIsCargo eco
   _ -> False
 
 ------------------------------------------------------------------------
@@ -351,13 +360,13 @@ planChannelPackage env entry locals chans = do
       ChannelsCurrent -> PlanSoftSkip key "already at every release channel's version"
       ChannelsKeepFailed err -> PlanHardFail key err
       ChannelsNeedWork ->
-        PlanNeedsWork
-          key
+        PlanNeedsWork key $
           PlannedChannels
-            { pchTargets = chkTargets chk,
-              pchPlan = chkPlan chk,
-              pchLocalPVs = localNonLivePVs locals
-            }
+            ChannelsWork
+              { pchTargets = chkTargets chk,
+                pchPlan = chkPlan chk,
+                pchLocalPVs = localNonLivePVs locals
+              }
 
 planDeps ::
   PlanEnv ->
@@ -456,19 +465,19 @@ planDeps env entry locals src eco = do
                     then pure $ PlanSoftSkip key "already matches runtime-lane plan"
                     else
                       pure $
-                        PlanNeedsWork
-                          key
+                        PlanNeedsWork key $
                           PlannedDeps
-                            { pdEco = eco,
-                              pdSource = src,
-                              pdPlan = plan,
-                              pdLocalPVs = localPVs,
-                              pdContentFix = contentFix,
-                              pdForceFull = forceFull,
-                              pdAssets = localAssets (caAssetsRevs ca),
-                              pdRefused = [],
-                              pdHypoProvider = Nothing
-                            }
+                            DepsWork
+                              { pdEco = eco,
+                                pdSource = src,
+                                pdPlan = plan,
+                                pdLocalPVs = localPVs,
+                                pdContentFix = contentFix,
+                                pdForceFull = forceFull,
+                                pdAssets = localAssets (caAssetsRevs ca),
+                                pdRefused = [],
+                                pdHypoProvider = Nothing
+                              }
 
 -- | Selected overlay provider is needs-work (GitMv local PV < remote latest).
 selectedProviderNeedsWork ::
@@ -548,19 +557,19 @@ planDepsHypo env entry locals src eco localPVs =
                   | not (planNeedsWork localPVs contentFix hypoPlan) ->
                       PlanSoftSkip key "already matches runtime-lane plan"
                   | otherwise ->
-                      PlanNeedsWork
-                        key
+                      PlanNeedsWork key $
                         PlannedDeps
-                          { pdEco = eco,
-                            pdSource = src,
-                            pdPlan = hypoPlan,
-                            pdLocalPVs = localPVs,
-                            pdContentFix = contentFix,
-                            pdForceFull = [],
-                            pdAssets = assets,
-                            pdRefused = [],
-                            pdHypoProvider = Just (provider, remote)
-                          }
+                          DepsWork
+                            { pdEco = eco,
+                              pdSource = src,
+                              pdPlan = hypoPlan,
+                              pdLocalPVs = localPVs,
+                              pdContentFix = contentFix,
+                              pdForceFull = [],
+                              pdAssets = assets,
+                              pdRefused = [],
+                              pdHypoProvider = Just (provider, remote)
+                            }
         _ ->
           -- Provider is selected; fall back to on-disk planning if latest/metas fail.
           -- The provider's own GitMv plan will hard-fail and cascade.
@@ -627,19 +636,19 @@ planDepsOnDiskFallback env entry locals src eco localPVs = do
           | not (planNeedsWork localPVs contentFix plan) ->
               PlanSoftSkip key "already matches runtime-lane plan"
           | otherwise ->
-              PlanNeedsWork
-                key
+              PlanNeedsWork key $
                 PlannedDeps
-                  { pdEco = eco,
-                    pdSource = src,
-                    pdPlan = plan,
-                    pdLocalPVs = localPVs,
-                    pdContentFix = contentFix,
-                    pdForceFull = [],
-                    pdAssets = assets,
-                    pdRefused = [],
-                    pdHypoProvider = Nothing
-                  }
+                  DepsWork
+                    { pdEco = eco,
+                      pdSource = src,
+                      pdPlan = plan,
+                      pdLocalPVs = localPVs,
+                      pdContentFix = contentFix,
+                      pdForceFull = [],
+                      pdAssets = assets,
+                      pdRefused = [],
+                      pdHypoProvider = Nothing
+                    }
 
 -- | When the overlay ceiling provider is not in this selection, refuse on
 -- plan-delta or fail-closed if its GitMv latest cannot be fetched.
@@ -799,7 +808,7 @@ classifyOne releaseOps owner repo overlayRoot distDir = \case
     -- GitMv is not release-classified; pure dist estimate is applied later.
     pure (ClassifyOk key [])
   PlanNeedsWork key (PlannedChannels {}) -> pure (ClassifyOk key [])
-  PlanNeedsWork key work@PlannedDeps {} ->
+  PlanNeedsWork key (PlannedDeps work) ->
     case splitPackageKey key of
       Just (_cat, pn) ->
         classifyPackageUnits
@@ -824,26 +833,30 @@ classifyPackageUnits ::
   FilePath ->
   PackageKey ->
   Text ->
-  PlannedWork ->
+  DepsWork ->
   IO ClassifyPackageResult
-classifyPackageUnits releaseOps owner repo overlayRoot distDir key pn work =
-  case work of
-    PlannedGitMv {} -> pure (ClassifyOk key [])
-    PlannedChannels {} -> pure (ClassifyOk key [])
-    PlannedDeps {pdEco = eco, pdPlan = plan, pdLocalPVs = localPVs, pdContentFix = contentFix, pdForceFull = forceFull, pdAssets = assets} -> do
-      let needPVs = missingTargets localPVs plan <> contentFix
-          pkgDir = case splitPackageKey key of
-            Just (cat, p) -> overlayRoot </> T.unpack cat </> T.unpack p
-            Nothing -> overlayRoot
-      if null needPVs
-        then pure (ClassifyOk key []) -- prune-only: no heavy unit
-        else do
-          mMan <- readManifestMaybe pkgDir
-          let fetchFor = manifestFetchForPv (assetsDownloadPrefix owner repo) overlayRoot distDir key mMan localPVs (aplRebuild assets)
-          classified <- mapM (classifyPv releaseOps owner repo eco key pn mMan forceFull assets fetchFor) needPVs
-          pure $ case sequence classified of
-            Left err -> ClassifyHardFail key err
-            Right units -> ClassifyOk key units
+classifyPackageUnits
+  releaseOps
+  owner
+  repo
+  overlayRoot
+  distDir
+  key
+  pn
+  DepsWork {pdEco = eco, pdPlan = plan, pdLocalPVs = localPVs, pdContentFix = contentFix, pdForceFull = forceFull, pdAssets = assets} = do
+    let needPVs = missingTargets localPVs plan <> contentFix
+        pkgDir = case splitPackageKey key of
+          Just (cat, p) -> overlayRoot </> T.unpack cat </> T.unpack p
+          Nothing -> overlayRoot
+    if null needPVs
+      then pure (ClassifyOk key []) -- prune-only: no heavy unit
+      else do
+        mMan <- readManifestMaybe pkgDir
+        let fetchFor = manifestFetchForPv (assetsDownloadPrefix owner repo) overlayRoot distDir key mMan localPVs (aplRebuild assets)
+        classified <- mapM (classifyPv releaseOps owner repo eco key pn mMan forceFull assets fetchFor) needPVs
+        pure $ case sequence classified of
+          Left err -> ClassifyHardFail key err
+          Right units -> ClassifyOk key units
 
 classifyPv ::
   ReleaseOps ->

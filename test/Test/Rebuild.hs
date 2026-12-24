@@ -28,7 +28,7 @@ import Test.Support (dualArchGoCeilings, fakeCommit, fakeTagArchive, mockEgencac
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Test.Waves (baseSpine, cleanGit, disabledProgress, initGitDir, mkWavePlanOps, preflightOk, recordingGate, releaseMissing)
-import Update.Apply (OutcomeCounts (..), PackagePlanResult (..), PlannedWork (..), outcomeCounts)
+import Update.Apply (DepsWork (..), OutcomeCounts (..), PackagePlanResult (..), PlannedWork (..), outcomeCounts)
 import Update.Apply.Rebuild (planRebuild, selectRebuild)
 import Update.Assets.Hash (FileDigests (..), hashBytes)
 import Update.Assets.Layout (AssetsPlan (..))
@@ -208,7 +208,7 @@ releasedExcept missing =
 -- | The versions with their new revisions, the refused ones, and the lanes'.
 plannedCrush :: PackagePlanResult -> IO ([(T.Text, T.Text)], [T.Text], [T.Text])
 plannedCrush planned = case planned of
-  PlanNeedsWork _ work@PlannedDeps {} -> do
+  PlanNeedsWork _ (PlannedDeps work) -> do
     let assets = pdAssets work
         fixed = map renderPV (pdContentFix work)
     assertTrue "a rebuild" (aplRebuild assets)

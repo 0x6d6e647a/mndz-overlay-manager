@@ -7,7 +7,6 @@ import Control.Concurrent.MVar (newMVar)
 import Control.Monad (when)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
-import Data.ByteString.Lazy qualified as LBS
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List ((\\))
 import Data.Map.Strict qualified as Map
@@ -15,7 +14,7 @@ import Data.Maybe (isJust, isNothing)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
-import Network.HTTP.Client (path, requestHeaders)
+import Network.HTTP.Client (path)
 import Overlay.Version (EbuildVersion, parseEbuildVersion)
 import Process.Owner (Owner (..))
 import Process.Priority (defaultEffectivePriority)
@@ -623,7 +622,8 @@ publish overlayRoot assetsRoot ent probe releaseOps vendorOps dockerArmed manife
                 then pure (Left "gpg failed")
                 else pure (Right ()),
             goPush = \_ -> pure (Right ()),
-            goRevParseHead = \_ -> pure (Right "assets-head")
+            goRevParseHead = \_ -> pure (Right "assets-head"),
+            goCandidate = Nothing
           }
       ebuildRun _pkg name = do
         let sha =

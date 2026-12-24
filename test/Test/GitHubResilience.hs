@@ -598,7 +598,8 @@ testGencacheNoHealthHttp =
               goPathsDirty = \_ _ -> pure (Right False),
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "abc")
+              goRevParseHead = \_ -> pure (Right "abc"),
+              goCandidate = Nothing
             }
     result <-
       gencachePackages

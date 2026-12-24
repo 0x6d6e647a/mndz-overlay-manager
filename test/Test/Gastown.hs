@@ -29,7 +29,6 @@ import Update.Go.Plan (PlanOps (..))
 import Update.Types
   ( ApplyOutcome (..),
     EcosystemSpec (..),
-    PackageKey (..),
     mkPackageKey,
   )
 
@@ -253,5 +252,6 @@ cleanGit =
       goPathsDirty = \_ _ -> pure (Right False),
       goAddAndCommit = \_ _ _ -> pure (Right ()),
       goPush = \_ -> pure (Right ()),
-      goRevParseHead = \_ -> pure (Right "test-head")
+      goRevParseHead = \_ -> pure (Right "test-head"),
+      goCandidate = Nothing
     }

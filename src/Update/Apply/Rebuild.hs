@@ -24,7 +24,8 @@ import Data.Text qualified as T
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (EbuildVersion (..), renderPV, renderPVNoRev, samePV)
 import Update.Apply.Plan
-  ( PackagePlanResult (..),
+  ( DepsWork (..),
+    PackagePlanResult (..),
     PlannedWork (..),
     loadNpmDonor,
     planEach,
@@ -132,19 +133,19 @@ planOne depsOps observe mh RebuildPackage {rpEntry = entry, rpSource = src, rpEc
       pure $ case lanes of
         Just lanePlan
           | not (null buildable) ->
-              PlanNeedsWork
-                key
+              PlanNeedsWork key $
                 PlannedDeps
-                  { pdEco = eco,
-                    pdSource = src,
-                    pdPlan = lanePlan,
-                    pdLocalPVs = localPVs,
-                    pdContentFix = buildable,
-                    pdForceFull = buildable,
-                    pdAssets = AssetsPlan {aplRevisions = [(ver, newRevision ver) | ver <- buildable], aplRebuild = True},
-                    pdRefused = failures,
-                    pdHypoProvider = Nothing
-                  }
+                  DepsWork
+                    { pdEco = eco,
+                      pdSource = src,
+                      pdPlan = lanePlan,
+                      pdLocalPVs = localPVs,
+                      pdContentFix = buildable,
+                      pdForceFull = buildable,
+                      pdAssets = AssetsPlan {aplRevisions = [(ver, newRevision ver) | ver <- buildable], aplRebuild = True},
+                      pdRefused = failures,
+                      pdHypoProvider = Nothing
+                    }
         _ -> PlanHardFail key (T.intercalate "\n" (map snd failures))
 
     -- The highest revision of each version is the one that is replaced.

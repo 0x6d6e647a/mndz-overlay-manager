@@ -8,8 +8,8 @@ import time
 with tempfile.TemporaryDirectory() as work:
     probe = str(pathlib.Path(work) / "probe")
     subprocess.run(["cabal", "exec", "--builddir=dist/release", "--", "ghc",
-                    "-package", "mndz-overlay-manager", "-threaded", "-outputdir",
-                    work, "-o", probe, "scripts/ProgressProbe.hs"], check=True)
+                    "-package", "mndz-overlay-manager", "-Wall", "-Werror",
+                    "-threaded", "-outputdir", work, "-o", probe, "scripts/ProgressProbe.hs"], check=True)
 
     def tm(*args):
         return subprocess.check_output(["tmux", "-S", work + "/socket", "-f",

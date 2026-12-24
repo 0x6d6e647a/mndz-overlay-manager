@@ -464,9 +464,9 @@ mkApplyAtomClosureSession tree overlayRoot byEntry planByKey selectedKeys = do
     workShape = \case
       PlannedGitMv remote -> Right remote
       -- A rebuild adds and removes no version.
-      PlannedDeps {pdAssets = AssetsPlan {aplRebuild = True}, pdLocalPVs = locals} -> Left locals
-      PlannedDeps {pdPlan = plan} -> Left (glpUniquePVs plan)
-      PlannedChannels {pchPlan = plan, pchLocalPVs = locals} -> Left (channelRemaining plan locals)
+      PlannedDeps DepsWork {pdAssets = AssetsPlan {aplRebuild = True}, pdLocalPVs = locals} -> Left locals
+      PlannedDeps DepsWork {pdPlan = plan} -> Left (glpUniquePVs plan)
+      PlannedChannels ChannelsWork {pchPlan = plan, pchLocalPVs = locals} -> Left (channelRemaining plan locals)
 
 data AdmissionWork
   = RunPackage PackageEntry PlannedWork
@@ -957,26 +957,13 @@ applyNeedsWork env overlayRoot entry = \case
         pure [either (\err -> ApplyHardFail key err False False) id result]
       Nothing ->
         pure [ApplySoftSkip key "no hardcoded policy for package"]
-  PlannedChannels {pchTargets = targets, pchPlan = plan} ->
+  PlannedChannels ChannelsWork {pchTargets = targets, pchPlan = plan} ->
     case lookupPolicy key of
       Just policy -> applyChannelPlan env overlayRoot entry (policyChannels policy) targets plan
       Nothing -> pure [ApplySoftSkip key "no hardcoded policy for package"]
-  PlannedDeps eco src plan localPVs contentFix forceFull assets refused mHypo -> do
-    outcomes <-
-      applyDepsAndAssetsFromPlan
-        env
-        overlayRoot
-        entry
-        src
-        eco
-        plan
-        localPVs
-        contentFix
-        forceFull
-        assets
-        mHypo
-        0
-    pure (outcomes <> [ApplyHardFail key why False False | (_, why) <- refused])
+  PlannedDeps work -> do
+    outcomes <- applyDepsAndAssetsFromPlan env overlayRoot entry work 0
+    pure (outcomes <> [ApplyHardFail key why False False | (_, why) <- pdRefused work])
   where
     key = peKey entry
 

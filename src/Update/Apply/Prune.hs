@@ -26,7 +26,7 @@ import Update.Apply.Publish (UnitCtx (..), finishUnit, holdForStop, noPublish)
 import Update.AtomClosure (committedKeepPVs, keepPVsForProvider)
 import Update.Check (PackageEntry (..))
 import Update.Gate (GateIdentity (..))
-import Update.Git (GitOps (..), relativeOverlayPath)
+import Update.Git (CandidateOps (..), GitOps (..), relativeOverlayPath)
 import Update.Go.Plan (isLivePackageVersion)
 import Update.Held (HeldReason (..))
 import Update.Md5Cache (listPackageMd5CacheRelPaths)
@@ -100,9 +100,9 @@ pruneExtras env overlayRoot entry planned registerPrune = do
   eRemoved <-
     withOverlayTreeChecked (aeTreeLock env) $ \tree -> do
       names <- listEbuildNames tree pkgDir
-      keepResult <- case aeGitOps env of
-        CandidateGitOps {goCandidateRunner = run} -> committedKeepPVs run overlayRoot key planned
-        GitOps {} -> keepPVsForProvider (aeAtomClosure env) tree overlayRoot key planned
+      keepResult <- case goCandidate (aeGitOps env) of
+        Just CandidateOps {coRunner = run} -> committedKeepPVs run overlayRoot key planned
+        Nothing -> keepPVsForProvider (aeAtomClosure env) tree overlayRoot key planned
       case keepResult of
         Left err -> pure (Left err)
         Right keep -> do
@@ -119,7 +119,7 @@ pruneExtras env overlayRoot entry planned registerPrune = do
             Nothing -> pure []
             Just (cat, pkg) -> listPackageMd5CacheRelPaths overlayRoot cat pkg
           dirty <- case (aeGitOps env, extras) of
-            (CandidateGitOps {goPathsDirty = check}, _ : _) -> do
+            (GitOps {goCandidate = Just _, goPathsDirty = check}, _ : _) -> do
               paths <- mapM (relativeOverlayPath overlayRoot) ((pkgDir </> "Manifest") : extras)
               check overlayRoot (paths <> cachePaths)
             _ -> pure (Right False)

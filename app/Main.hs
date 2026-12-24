@@ -93,10 +93,8 @@ import Smoke.CompileCache
     withPackageCache,
   )
 import Smoke.Container
-  ( FailStage (..),
-    OverlayMount (..),
+  ( OverlayMount (..),
     RunOutcome (..),
-    RunResult (..),
     SmokeContainerCfg (..),
     checkUidFor,
     performRun,
@@ -130,7 +128,7 @@ import Smoke.Run
   )
 import Smoke.Tree (SnapshotCfg (..), dockerSafe, snapshotTag, sweepStaleSnapshots, withSnapshot)
 import Smoke.Type (SmokeType (..), allSmokeTypes, smokeTypeLabel)
-import System.Directory (createDirectoryIfMissing, findExecutable, makeAbsolute, removeDirectoryRecursive)
+import System.Directory (findExecutable, makeAbsolute, removeDirectoryRecursive)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..), exitWith)
 import System.FilePath ((</>))

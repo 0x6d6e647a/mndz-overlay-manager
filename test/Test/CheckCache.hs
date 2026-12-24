@@ -4,7 +4,6 @@
 -- disable, and atomic replace.
 module Test.CheckCache (tests) where
 
-import CLI.Progress (noopMultiHandle)
 import Config.Types (CheckCacheTtl (..))
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryReadMVar)

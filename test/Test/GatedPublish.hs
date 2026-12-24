@@ -199,7 +199,8 @@ recordingGit ev assetsRoot =
         note ev ((if root == assetsRoot then "assets-commit " else "commit ") <> msg)
         pure (Right ()),
       goPush = \_ -> note ev "assets-push" >> pure (Right ()),
-      goRevParseHead = \_ -> pure (Right "test-head")
+      goRevParseHead = \_ -> pure (Right "test-head"),
+      goCandidate = Nothing
     }
 
 -- | Base env: recording git, gate, hold, and overlay push. @pushFails@
@@ -970,8 +971,7 @@ data FullStale = FullStale
     fsEvents :: [Text],
     fsGates :: [GateRequest],
     fsHolds :: [HoldRequest],
-    fsRoot :: FilePath,
-    fsManifest :: FilePath
+    fsRoot :: FilePath
   }
 
 crushKey :: PackageKey
@@ -993,7 +993,6 @@ runFullStale blockCapture gateAdvance releaseAdvance verdict k = withFullPath $ 
   requests <- newIORef []
   holds <- newIORef []
   let heldRoot = takeDirectory root </> "held"
-      manifest = takeDirectory (pePath entry) </> "Manifest"
   withSigningRepo root (recordingGit ev assets) $ \gitOps -> do
     let release = recordingRelease ev
         advancing =
@@ -1019,7 +1018,7 @@ runFullStale blockCapture gateAdvance releaseAdvance verdict k = withFullPath $ 
                 mkHold productionCommandRunner (aeTreeLock env0) root heldRoot "fixture" req
             }
     outcome <- runFullPath env root entry
-    result <- FullStale outcome <$> readIORef ev <*> readIORef requests <*> readIORef holds <*> pure root <*> pure manifest
+    result <- FullStale outcome <$> readIORef ev <*> readIORef requests <*> readIORef holds <*> pure root
     k result
 
 -- | The first gate call commits a root file.

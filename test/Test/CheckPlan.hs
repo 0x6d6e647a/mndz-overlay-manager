@@ -16,14 +16,12 @@ import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy.Char8 qualified as LBSC
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
-import Data.Maybe (isNothing)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time.Clock (addUTCTime, getCurrentTime)
 import Logging.Bootstrap (mkLogHold)
-import Network.HTTP.Client (newManager, path)
-import Network.HTTP.Client.TLS (tlsManagerSettings)
+import Network.HTTP.Client (path)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (EbuildVersion, parseEbuildVersion)
 import System.Directory (createDirectoryIfMissing)
@@ -36,7 +34,9 @@ import Test.Support (dualArchGoCeilings, fullyReleased, listTagged, peakFetcher,
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
-  ( PackagePlanResult (..),
+  ( ChannelsWork (..),
+    DepsWork (..),
+    PackagePlanResult (..),
     PlanEnv (..),
     PlannedWork (..),
     planPackage,
@@ -320,9 +320,9 @@ testCheckPackageOutdated = do
   cache <- disabledCache
   report <- checkPackage fetch cache e []
   case reportStatus report of
-    Outdated [line] -> do
-      assertEq "from" (parseEbuildVersion "0.1.0") (olFrom line)
-      assertEq "to" (parseEbuildVersion "0.2.0") (olTo line)
+    Outdated [OutdatedLine {olFrom = from, olTo = to}] -> do
+      assertEq "from" (parseEbuildVersion "0.1.0") from
+      assertEq "to" (parseEbuildVersion "0.2.0") to
     other -> assertFailure $ "expected Outdated, got " <> show other
 
 testCheckPackageOk :: IO ()
@@ -367,9 +367,9 @@ testCheckPackageQlotOutdated = do
   cache <- disabledCache
   report <- checkPackage fetch cache e []
   case reportStatus report of
-    Outdated [line] -> do
-      assertEq "from" (parseEbuildVersion "1.8.4") (olFrom line)
-      assertEq "to" (parseEbuildVersion "1.8.5") (olTo line)
+    Outdated [OutdatedLine {olFrom = from, olTo = to}] -> do
+      assertEq "from" (parseEbuildVersion "1.8.4") from
+      assertEq "to" (parseEbuildVersion "1.8.5") to
     other -> assertFailure $ "expected qlot Outdated, got " <> show other
 
 testCheckPackageUnconfigured :: IO ()
@@ -448,10 +448,10 @@ testCheckPackageDepsSbclOutdated = do
       assertTrue "has gaps" (not (null gaps))
       assertTrue
         "sbcl label"
-        (any (maybe False ("dev-lisp/sbcl" `T.isInfixOf`) . olLabel) gaps)
+        (any (maybe False ("dev-lisp/sbcl" `T.isInfixOf`)) [label | OutdatedLine {olLabel = label} <- lines_])
       assertTrue
         "targets 0.18.0"
-        (any (\l -> olTo l == parseEbuildVersion "0.18.0") gaps)
+        (parseEbuildVersion "0.18.0" `elem` [to | OutdatedLine {olTo = to} <- lines_])
     other -> assertFailure $ "expected Outdated, got " <> show other
 
 testCheckPackageDepsPlanFail :: IO ()
@@ -1174,7 +1174,7 @@ assertContentOnlyReusable label status =
       assertTrue (label <> " non-empty gaps") (not (null gaps))
       assertTrue
         (label <> " all content-only reusable")
-        (all olAssetsReusable gaps)
+        (and [reusable | OutdatedLine {olAssetsReusable = reusable} <- lines_])
     other ->
       assertFailure $ label <> ": expected Outdated reusable, got " <> show other
 
@@ -1981,7 +1981,7 @@ testSelectedBunBinHypoWorkingPlan =
             [ralphKey, bunBinPackageKey]
     result <- planPackage env (groupByPackage locals) e
     case result of
-      PlanNeedsWork k (PlannedDeps {pdPlan = plan, pdHypoProvider = hypo}) -> do
+      PlanNeedsWork k (PlannedDeps DepsWork {pdPlan = plan, pdHypoProvider = hypo}) -> do
         assertEq "ralph key" ralphKey k
         assertTrue
           "hypo unique PVs include 1.5.0"
@@ -2039,10 +2039,10 @@ testOutdatedBlockedOn =
         assertTrue "hypothetical gaps" (not (null gaps))
         assertTrue
           "gaps target 1.5.0"
-          (all ((== parseEbuildVersion "1.5.0") . olTo) gaps)
+          (all (== parseEbuildVersion "1.5.0") [to | OutdatedLine {olTo = to} <- lines_])
         assertTrue
           "lane names bun-bin"
-          (all (maybe False ("dev-lang/bun-bin" `T.isInfixOf`) . olLabel) gaps)
+          (all (maybe False ("dev-lang/bun-bin" `T.isInfixOf`)) [label | OutdatedLine {olLabel = label} <- lines_])
         assertTrue
           "no blocked on"
           (not (any ("blocked on" `T.isInfixOf`) text))
@@ -2138,7 +2138,7 @@ testOutdatedBunBinOwnLine =
             let text = formattedReport r
             assertTrue
               "bun-bin unlabeled latest line"
-              (any (isNothing . olLabel) [ol | ol@OutdatedLine {} <- lines_])
+              (Nothing `elem` [label | OutdatedLine {olLabel = label} <- lines_])
             assertTrue
               "gitmv has no removal line"
               (not (any ("-> removed" `T.isInfixOf`) text))
@@ -2364,13 +2364,12 @@ testOutdatedTwoHypoLanes =
         (Set.fromList [bunBinPackageKey, ralphKey])
     case reportStatus report of
       Outdated lines_ -> do
-        let gaps = [ol | ol@OutdatedLine {} <- lines_]
-            text = formattedReport report
-        case gaps of
+        let text = formattedReport report
+        case [to | OutdatedLine {olTo = to} <- lines_] of
           [a, b] ->
-            assertTrue "different target PVs" (olTo a /= olTo b)
+            assertTrue "different target PVs" (a /= b)
           _ ->
-            assertFailure $ "expected two lane lines, got " <> show (length gaps)
+            assertFailure $ "expected two lane lines, got " <> show lines_
         assertTrue
           "no blocked on"
           (not (any ("blocked on" `T.isInfixOf`) text))
@@ -2452,7 +2451,7 @@ testOutdatedSatisfiedHypoSilent =
       Outdated lines_ ->
         assertTrue
           "bun-bin unlabeled latest line"
-          (any (isNothing . olLabel) [ol | ol@OutdatedLine {} <- lines_])
+          (Nothing `elem` [label | OutdatedLine {olLabel = label} <- lines_])
       other ->
         assertFailure $ "expected bun-bin outdated line, got " <> show other
 
@@ -2535,11 +2534,10 @@ testOutdatedProviderNotOutdated =
         (Set.fromList [bunBinPackageKey, ralphKey])
     case reportStatus report of
       Outdated lines_ -> do
-        let gaps = [ol | ol@OutdatedLine {} <- lines_]
-            text = formattedReport report
+        let text = formattedReport report
         assertTrue
           "on-disk gap targets 1.5.0"
-          (any (\ol -> olTo ol == parseEbuildVersion "1.5.0") gaps)
+          (parseEbuildVersion "1.5.0" `elem` [to | OutdatedLine {olTo = to} <- lines_])
         assertTrue
           "no refuse line"
           (not (any ("dev-util/ralph-tui:" `T.isPrefixOf`) text))
@@ -2717,10 +2715,9 @@ testOutdatedKeepFailure =
         Set.empty
     case reportStatus report of
       Outdated lines_ -> do
-        let gaps = [ol | ol@OutdatedLine {} <- lines_]
         assertTrue
           "lane gap still emitted"
-          (any (\ol -> olTo ol == parseEbuildVersion "0.90.0") gaps)
+          (parseEbuildVersion "0.90.0" `elem` [to | OutdatedLine {olTo = to} <- lines_])
         assertTrue
           "no guessed removal"
           (not (any ("-> removed" `T.isInfixOf`) (formattedReport report)))
@@ -3007,7 +3004,7 @@ testChannelPlanCached =
     let noFetch src = fail ("a channel feed was fetched within the TTL: " <> show src)
     second <- planClaudeAt locals noFetch cache2 overlay
     case first of
-      PlanNeedsWork _ PlannedChannels {pchTargets = targets, pchPlan = plan} -> do
+      PlanNeedsWork _ (PlannedChannels ChannelsWork {pchTargets = targets, pchPlan = plan}) -> do
         assertEq
           "targets"
           [ChannelTarget "latest" (parseEbuildVersion "2.1.355"), ChannelTarget "stable" (parseEbuildVersion "2.1.352")]
@@ -3038,7 +3035,7 @@ testChannelPlanRemovalOnly =
     cache <- disabledCache
     result <- planClaude ["2.1.356", "2.1.352"] fetch cache tmp
     case result of
-      PlanNeedsWork _ PlannedChannels {pchPlan = plan} -> do
+      PlanNeedsWork _ (PlannedChannels ChannelsWork {pchPlan = plan}) -> do
         assertEq "no channel line" [] (cpLines plan)
         assertEq "the old stable is extra" [parseEbuildVersion "2.1.352"] (cpExtras plan)
       other -> assertFailure ("expected prune work, got " <> show other)

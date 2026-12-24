@@ -32,6 +32,7 @@ import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
   ( ClassifiedPvUnit (..),
     ClassifyPackageResult (..),
+    DepsWork (..),
     PackagePlanResult (..),
     PlannedWork (..),
   )
@@ -269,19 +270,19 @@ testBunOnlyOmitsSbcl = do
             ]
         ]
       plan =
-        [ PlanNeedsWork
-            key
+        [ PlanNeedsWork key $
             PlannedDeps
-              { pdEco = Bun,
-                pdSource = GitHub "subsy" "ralph-tui" "v",
-                pdPlan = bunPlan "1.2.0",
-                pdLocalPVs = [],
-                pdContentFix = [parseEbuildVersion "1.0.0"],
-                pdForceFull = [],
-                pdAssets = localAssets [],
-                pdRefused = [],
-                pdHypoProvider = Nothing
-              }
+              DepsWork
+                { pdEco = Bun,
+                  pdSource = GitHub "subsy" "ralph-tui" "v",
+                  pdPlan = bunPlan "1.2.0",
+                  pdLocalPVs = [],
+                  pdContentFix = [parseEbuildVersion "1.0.0"],
+                  pdForceFull = [],
+                  pdAssets = localAssets [],
+                  pdRefused = [],
+                  pdHypoProvider = Nothing
+                }
         ]
       needed = neededFloorsFromClassified classify plan (Just "1.2.0") Nothing (Just "13.0.0")
   assertEq "bun floor" (Just "1.2.0") (nfBun needed)
@@ -431,23 +432,23 @@ testFullPathFloorIgnoresReuseSibling = do
             ]
         ]
       plan =
-        [ PlanNeedsWork
-            key
+        [ PlanNeedsWork key $
             PlannedDeps
-              { pdEco = Go Nothing,
-                pdSource = GitHub "dolthub" "dolt" "v",
-                pdPlan =
-                  goPlan
-                    [ (pvFull, "1.24.0"),
-                      (pvReuse, "1.26.5")
-                    ],
-                pdLocalPVs = [pvFull, pvReuse],
-                pdContentFix = [],
-                pdForceFull = [],
-                pdAssets = localAssets [],
-                pdRefused = [],
-                pdHypoProvider = Nothing
-              }
+              DepsWork
+                { pdEco = Go Nothing,
+                  pdSource = GitHub "dolthub" "dolt" "v",
+                  pdPlan =
+                    goPlan
+                      [ (pvFull, "1.24.0"),
+                        (pvReuse, "1.26.5")
+                      ],
+                  pdLocalPVs = [pvFull, pvReuse],
+                  pdContentFix = [],
+                  pdForceFull = [],
+                  pdAssets = localAssets [],
+                  pdRefused = [],
+                  pdHypoProvider = Nothing
+                }
         ]
       needed = neededFloorsFromClassified classify plan Nothing Nothing (Just "13.0.0")
   assertEq "Go floor from full-path PV only" (Just "1.24.0") (nfGo needed)
@@ -475,19 +476,19 @@ testCargoDeclaredTagFloorFeedsEnsure = do
             ]
         ]
       plan =
-        [ PlanNeedsWork
-            key
+        [ PlanNeedsWork key $
             PlannedDeps
-              { pdEco = Cargo Nothing (Just "cli") CargoGitTag,
-                pdSource = GitHub "jdx" "usage" "v",
-                pdPlan = cargoPlan pv (Just "1.91.0") "1.91.0",
-                pdLocalPVs = [],
-                pdContentFix = [pv],
-                pdForceFull = [pv],
-                pdAssets = localAssets [],
-                pdRefused = [],
-                pdHypoProvider = Nothing
-              }
+              DepsWork
+                { pdEco = Cargo Nothing (Just "cli") CargoGitTag,
+                  pdSource = GitHub "jdx" "usage" "v",
+                  pdPlan = cargoPlan pv (Just "1.91.0") "1.91.0",
+                  pdLocalPVs = [],
+                  pdContentFix = [pv],
+                  pdForceFull = [pv],
+                  pdAssets = localAssets [],
+                  pdRefused = [],
+                  pdHypoProvider = Nothing
+                }
         ]
       needed = neededFloorsFromClassified classify plan Nothing Nothing (Just "13.0.0")
   assertEq "declared tag floor" (Just "1.91.0") (nfRust needed)
@@ -512,19 +513,19 @@ testCargoAbsenceNotImageFloor = do
             ]
         ]
       plan =
-        [ PlanNeedsWork
-            key
+        [ PlanNeedsWork key $
             PlannedDeps
-              { pdEco = Cargo Nothing Nothing CargoGitTag,
-                pdSource = GitHub "jdx" "hk" "v",
-                pdPlan = cargoPlan pv Nothing "0.0.0",
-                pdLocalPVs = [],
-                pdContentFix = [pv],
-                pdForceFull = [pv],
-                pdAssets = localAssets [],
-                pdRefused = [],
-                pdHypoProvider = Nothing
-              }
+              DepsWork
+                { pdEco = Cargo Nothing Nothing CargoGitTag,
+                  pdSource = GitHub "jdx" "hk" "v",
+                  pdPlan = cargoPlan pv Nothing "0.0.0",
+                  pdLocalPVs = [],
+                  pdContentFix = [pv],
+                  pdForceFull = [pv],
+                  pdAssets = localAssets [],
+                  pdRefused = [],
+                  pdHypoProvider = Nothing
+                }
         ]
       needed = neededFloorsFromClassified classify plan Nothing Nothing (Just "13.0.0")
   assertTrue "not 0.0.0" (nfRust needed /= Just "0.0.0")
@@ -1070,19 +1071,19 @@ fullUnit key pn pv eco cls =
 
 depsWork :: PackageKey -> EcosystemSpec -> UpdateSource -> T.Text -> T.Text -> Maybe (PackageKey, T.Text) -> PackagePlanResult
 depsWork key eco src pv req hypo =
-  PlanNeedsWork
-    key
+  PlanNeedsWork key $
     PlannedDeps
-      { pdEco = eco,
-        pdSource = src,
-        pdPlan = goPlan [(parseEbuildVersion pv, req)],
-        pdLocalPVs = [],
-        pdContentFix = [],
-        pdForceFull = [],
-        pdAssets = localAssets [],
-        pdRefused = [],
-        pdHypoProvider = fmap parseEbuildVersion <$> hypo
-      }
+      DepsWork
+        { pdEco = eco,
+          pdSource = src,
+          pdPlan = goPlan [(parseEbuildVersion pv, req)],
+          pdLocalPVs = [],
+          pdContentFix = [],
+          pdForceFull = [],
+          pdAssets = localAssets [],
+          pdRefused = [],
+          pdHypoProvider = fmap parseEbuildVersion <$> hypo
+        }
 
 bunKey, opencodeKey, doltKey, qlotKey, autolithKey :: PackageKey
 bunKey = mkPackageKey "dev-lang" "bun-bin"
@@ -2033,36 +2034,36 @@ testUvRecipePythonAndUv = do
             ]
         ]
       plan =
-        [ PlanNeedsWork
-            key
+        [ PlanNeedsWork key $
             PlannedDeps
-              { pdEco = Uv Nothing,
-                pdSource = GitHub "kky42" "codex-as-mcp" "v",
-                pdPlan =
-                  RuntimeLanePlan
-                    { glpLanes =
-                        [ LaneTarget
-                            { ltLane = LaneAmd64Plain,
-                              ltCeiling = Just (parseEbuildVersion "3.14"),
-                              ltPackagePV = Just pv,
-                              ltGoReq = Just "3.14"
-                            }
-                        ],
-                      glpEbuilds = [],
-                      glpUniquePVs = [pv],
-                      glpRuntimeAtom = "dev-lang/python",
-                      glpDirectTagFloors = [],
-                      glpFloorPolicy = Nothing,
-                      glpUvTags = [(pv, "2026.2.2.1")],
-                      glpUpstreamTags = Nothing
-                    },
-                pdLocalPVs = [],
-                pdContentFix = [],
-                pdForceFull = [pv],
-                pdAssets = localAssets [],
-                pdRefused = [],
-                pdHypoProvider = Nothing
-              }
+              DepsWork
+                { pdEco = Uv Nothing,
+                  pdSource = GitHub "kky42" "codex-as-mcp" "v",
+                  pdPlan =
+                    RuntimeLanePlan
+                      { glpLanes =
+                          [ LaneTarget
+                              { ltLane = LaneAmd64Plain,
+                                ltCeiling = Just (parseEbuildVersion "3.14"),
+                                ltPackagePV = Just pv,
+                                ltGoReq = Just "3.14"
+                              }
+                          ],
+                        glpEbuilds = [],
+                        glpUniquePVs = [pv],
+                        glpRuntimeAtom = "dev-lang/python",
+                        glpDirectTagFloors = [],
+                        glpFloorPolicy = Nothing,
+                        glpUvTags = [(pv, "2026.2.2.1")],
+                        glpUpstreamTags = Nothing
+                      },
+                  pdLocalPVs = [],
+                  pdContentFix = [],
+                  pdForceFull = [pv],
+                  pdAssets = localAssets [],
+                  pdRefused = [],
+                  pdHypoProvider = Nothing
+                }
         ]
       needed = neededFloorsFromClassified classify plan Nothing Nothing Nothing
   assertEq "python slot" ["3.14"] (nfPythonSlots needed)
@@ -2134,36 +2135,36 @@ testPdmRecipePythonAndPdm = do
             ]
         ]
       plan =
-        [ PlanNeedsWork
-            key
+        [ PlanNeedsWork key $
             PlannedDeps
-              { pdEco = Pdm Nothing,
-                pdSource = GitHub "regen100" "cmake-language-server" "v",
-                pdPlan =
-                  RuntimeLanePlan
-                    { glpLanes =
-                        [ LaneTarget
-                            { ltLane = LaneAmd64Plain,
-                              ltCeiling = Just (parseEbuildVersion "3.13"),
-                              ltPackagePV = Just pv,
-                              ltGoReq = Just "3.12"
-                            }
-                        ],
-                      glpEbuilds = [],
-                      glpUniquePVs = [pv],
-                      glpRuntimeAtom = "dev-lang/python",
-                      glpDirectTagFloors = [],
-                      glpFloorPolicy = Nothing,
-                      glpUvTags = [(pv, "v0.1.10")],
-                      glpUpstreamTags = Nothing
-                    },
-                pdLocalPVs = [],
-                pdContentFix = [],
-                pdForceFull = [pv],
-                pdAssets = localAssets [],
-                pdRefused = [],
-                pdHypoProvider = Nothing
-              }
+              DepsWork
+                { pdEco = Pdm Nothing,
+                  pdSource = GitHub "regen100" "cmake-language-server" "v",
+                  pdPlan =
+                    RuntimeLanePlan
+                      { glpLanes =
+                          [ LaneTarget
+                              { ltLane = LaneAmd64Plain,
+                                ltCeiling = Just (parseEbuildVersion "3.13"),
+                                ltPackagePV = Just pv,
+                                ltGoReq = Just "3.12"
+                              }
+                          ],
+                        glpEbuilds = [],
+                        glpUniquePVs = [pv],
+                        glpRuntimeAtom = "dev-lang/python",
+                        glpDirectTagFloors = [],
+                        glpFloorPolicy = Nothing,
+                        glpUvTags = [(pv, "v0.1.10")],
+                        glpUpstreamTags = Nothing
+                      },
+                  pdLocalPVs = [],
+                  pdContentFix = [],
+                  pdForceFull = [pv],
+                  pdAssets = localAssets [],
+                  pdRefused = [],
+                  pdHypoProvider = Nothing
+                }
         ]
       needed = neededFloorsFromClassified classify plan Nothing Nothing Nothing
   assertEq "python slot" ["3.12"] (nfPythonSlots needed)

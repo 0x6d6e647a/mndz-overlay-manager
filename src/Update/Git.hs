@@ -23,6 +23,7 @@ module Update.Git
     upstreamSyncError,
     relativeOverlayPath,
     GitOps (..),
+    CandidateOps (..),
     productionGitOps,
   )
 where
@@ -61,37 +62,36 @@ import Update.Process
   )
 
 -- | Injectable git operations for tests.
-data GitOps
-  = GitOps
-      { goIsWorkTree :: FilePath -> IO Bool,
-        goPathsDirty :: FilePath -> [FilePath] -> IO (Either Text Bool),
-        goAddAndCommit :: FilePath -> [FilePath] -> Text -> IO (Either Text ()),
-        goPush :: FilePath -> IO (Either Text ()),
-        -- | @git rev-parse HEAD@ in @dir@ (sidecar commit SHA for target_commitish).
-        goRevParseHead :: FilePath -> IO (Either Text Text)
-      }
-  | CandidateGitOps
-      { goIsWorkTree :: FilePath -> IO Bool,
-        goPathsDirty :: FilePath -> [FilePath] -> IO (Either Text Bool),
-        goAddAndCommit :: FilePath -> [FilePath] -> Text -> IO (Either Text ()),
-        goPush :: FilePath -> IO (Either Text ()),
-        goRevParseHead :: FilePath -> IO (Either Text Text),
-        goCandidateRunner :: CommandRunner,
-        goSignCandidate :: FilePath -> OverlayTarget -> OverlayCandidate -> Text -> IO (Either Text SignedCandidate)
-      }
+data GitOps = GitOps
+  { goIsWorkTree :: FilePath -> IO Bool,
+    goPathsDirty :: FilePath -> [FilePath] -> IO (Either Text Bool),
+    goAddAndCommit :: FilePath -> [FilePath] -> Text -> IO (Either Text ()),
+    goPush :: FilePath -> IO (Either Text ()),
+    -- | @git rev-parse HEAD@ in @dir@ (sidecar commit SHA for target_commitish).
+    goRevParseHead :: FilePath -> IO (Either Text Text),
+    -- | How overlay units are captured, checked and signed as candidates.
+    -- Production always sets it. A stand-in without it commits through
+    -- 'goAddAndCommit' and skips the checks for pre-existing changes.
+    goCandidate :: Maybe CandidateOps
+  }
+
+-- | Operations on the immutable candidate of an overlay unit.
+data CandidateOps = CandidateOps
+  { coRunner :: CommandRunner,
+    coSign :: FilePath -> OverlayTarget -> OverlayCandidate -> Text -> IO (Either Text SignedCandidate)
+  }
 
 -- | Production git ops: GPG readiness before every signed commit, TTY pinentry
 -- environment for @git commit -S@. Each git call is a measured @proc@ span.
 productionGitOps :: Metrics -> GpgHandle -> GitOps
 productionGitOps m gpg =
-  CandidateGitOps
+  GitOps
     { goIsWorkTree = isGitWorkTree run,
       goPathsDirty = pathsDirty run,
       goAddAndCommit = gitAddAndSignedCommit run gpg,
       goPush = gitPush run,
       goRevParseHead = gitRevParseHead run,
-      goCandidateRunner = run,
-      goSignCandidate = signOverlayCandidate run gpg
+      goCandidate = Just CandidateOps {coRunner = run, coSign = signOverlayCandidate run gpg}
     }
   where
     run = timedRunner m productionCommandRunner

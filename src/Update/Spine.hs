@@ -55,6 +55,7 @@ import Update.Apply
 import Update.Apply.Env (PublishControl (..), newPublishControl)
 import Update.Apply.Plan
   ( ClassifyPackageResult (..),
+    DepsWork (..),
     PackagePlanResult (..),
     PlannedWork (..),
     classifyNeedsWorkPackages,
@@ -429,13 +430,15 @@ checkCargoPlan ::
 checkCargoPlan deps result = case result of
   PlanNeedsWork
     key
-    PlannedDeps
-      { pdEco = Cargo lockSub _ CargoGitTag,
-        pdSource = GitHub owner repo prefix,
-        pdPlan = plan,
-        pdLocalPVs = localPVs,
-        pdContentFix = contentFix
-      } -> do
+    ( PlannedDeps
+        DepsWork
+          { pdEco = Cargo lockSub _ CargoGitTag,
+            pdSource = GitHub owner repo prefix,
+            pdPlan = plan,
+            pdLocalPVs = localPVs,
+            pdContentFix = contentFix
+          }
+      ) -> do
       let path = maybe "Cargo.lock" (</> "Cargo.lock") lockSub
           pvs = nubOrd (map renderPVNoRev (missingTargets localPVs plan <> contentFix))
       checks <- traverse (check key owner repo prefix path) pvs

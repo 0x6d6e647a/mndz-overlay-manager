@@ -119,7 +119,8 @@ runChannels su =
               goPathsDirty = \_ _ -> pure (Right False),
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
         writeManifest _ _ = do
           names <- listDirectory pkgDir

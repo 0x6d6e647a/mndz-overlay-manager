@@ -6,12 +6,17 @@
 #
 # Flavors (flags are owned here; callers do not repeat them):
 #   dev               dist/dev               -O0, debug info, stack provenance
-#   release           dist/release           project default (-O1)
+#   release           dist/release           project default (-O1), warnings are errors
 #   coverage-dev      dist/coverage-dev      dev flags + --enable-coverage
 #   coverage-release  dist/coverage-release  --enable-coverage
 #
 # Stack provenance, one --ghc-options value for every component of dev and
 # coverage-dev: -finfo-table-map -fdistinct-constructor-tables.
+# The release flavor fails on any compiler warning. -optc-Werror covers the C
+# that GHC generates for capi imports, and --hsc2hs-options the C that hsc2hs
+# generates for .hsc modules. The .cabal file selects the warnings. GHC skips
+# modules that are already built, so run `just clean release` after changing them,
+# and never build in dist/release without these flags.
 # Every flavor also passes -DMNDZ_FLAVOR_<NAME> (DEV, RELEASE, COVERAGE_DEV,
 # COVERAGE_RELEASE); Build.Info records it as the build flavor.
 # Does not pass --ignore-project, so cabal.project and cabal.project.local apply.
@@ -75,6 +80,12 @@ case "${flavor}" in
       --disable-optimization
       --enable-debug-info=1
       --ghc-options="-finfo-table-map -fdistinct-constructor-tables"
+    )
+    ;;
+  release)
+    cmd+=(
+      --ghc-options="-Werror -optc-Werror"
+      --hsc2hs-options=--cflag=-Werror
     )
     ;;
 esac

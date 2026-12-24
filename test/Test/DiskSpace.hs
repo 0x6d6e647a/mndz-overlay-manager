@@ -25,7 +25,7 @@ import Test.Tasty.HUnit (testCase)
 import Update.Apply
   ( ClassifiedPvUnit (..),
     ClassifyPackageResult (..),
-    PlannedWork (..),
+    DepsWork (..),
     PvDiskEstimate (..),
     buildUnitPlanFromPvEstimates,
     buildUnitPlansFromClassified,
@@ -1254,12 +1254,12 @@ fakeReleaseOps getTag =
       roCreateReleaseWithAssets = \_ _ -> pure (Left (ReleaseCreateFailed "unused"))
     }
 
-mkDepsWork :: EcosystemSpec -> [EbuildVersion] -> PlannedWork
+mkDepsWork :: EcosystemSpec -> [EbuildVersion] -> DepsWork
 mkDepsWork = mkDepsWorkWith (localAssets []) []
 
-mkDepsWorkWith :: AssetsPlan -> [EbuildVersion] -> EcosystemSpec -> [EbuildVersion] -> PlannedWork
+mkDepsWorkWith :: AssetsPlan -> [EbuildVersion] -> EcosystemSpec -> [EbuildVersion] -> DepsWork
 mkDepsWorkWith assets forced eco needPVs =
-  PlannedDeps
+  DepsWork
     { pdEco = eco,
       pdSource = GitHub "o" "r" "v",
       pdPlan =

@@ -28,8 +28,10 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Overlay.Version (EbuildVersion, comparePV, parseEbuildVersion, renderPV, samePV)
 import Update.Apply.Plan
-  ( ClassifiedPvUnit (..),
+  ( ChannelsWork (..),
+    ClassifiedPvUnit (..),
     ClassifyPackageResult (..),
+    DepsWork (..),
     PackagePlanResult (..),
     PlannedWork (..),
     planResultKey,
@@ -258,8 +260,8 @@ plannedNewestVersion key planResults =
   where
     newest = \case
       PlannedGitMv remote -> Just (renderPV remote)
-      PlannedDeps {pdPlan = plan} -> newestOf (glpUniquePVs plan)
-      PlannedChannels {pchPlan = plan} -> newestOf (cpPlanned plan)
+      PlannedDeps DepsWork {pdPlan = plan} -> newestOf (glpUniquePVs plan)
+      PlannedChannels ChannelsWork {pchPlan = plan} -> newestOf (cpPlanned plan)
     newestOf = \case
       [] -> Nothing
       (p : ps) -> Just (renderPV (foldl' newer p ps))
@@ -293,7 +295,7 @@ floorsForFullUnit ::
   NeededFloors
 floorsForFullUnit plansByKey u =
   case lookup (cpuKey u) plansByKey of
-    Just (PlanNeedsWork _ PlannedDeps {pdEco = eco, pdPlan = plan}) ->
+    Just (PlanNeedsWork _ (PlannedDeps DepsWork {pdEco = eco, pdPlan = plan})) ->
       let req = needAtLeast (reqForPv plan (cpuPV u))
        in case eco of
             Go _ -> emptyFloors {nfGo = req}

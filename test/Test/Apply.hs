@@ -1,5 +1,4 @@
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE PatternSynonyms #-}
 
 module Test.Apply (unitTests, integrationTests) where
 
@@ -9,7 +8,6 @@ import CLI.Jobs
     StepPriority (..),
     WaitReason (..),
     cratesSlot,
-    mapConcurrentlyN,
     newPackSlot,
     newReadyPool,
     newWorkBudget,
@@ -19,91 +17,57 @@ import CLI.Jobs
     withPackPool,
     withPackSlot,
     withReadyStep,
-    withWorkSlot,
-    workBudgetCapacity,
   )
-import CLI.Parser (ColorMode (..), resolveVerbosity)
-import CLI.Parser qualified as V
+import CLI.Parser (ColorMode (..))
 import CLI.Progress
   ( ActiveJob (..),
-    DrawPlan (..),
     JobRow (..),
     MultiHandle (..),
     MultiState (..),
-    PanelIO (..),
     ProgressConfig,
     TerminalSize (..),
-    defaultPanelIO,
     mkProgressConfig,
-    multiHandle,
     noopMultiHandle,
-    pauseActivePanel,
-    planDraw,
-    renderMulti,
     renderReadyMulti,
-    resumeActivePanel,
-    withMultiProgressIO,
-    withStepProgressIO,
   )
-import Colog (LogAction (..), Message, Msg (..))
-import Colog qualified as C
-import Config.Loader (ConfigError (..), loadConfig)
-import Config.Types (OverlayConfig (..))
+import Colog (LogAction (..))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (mapConcurrently, race, withAsync)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, readMVar, tryPutMVar)
 import Control.Concurrent.STM (atomically, check)
-import Control.Exception (SomeException, throwIO, try)
-import Control.Monad (forM_, forever, unless, void, when)
-import Data.Aeson (eitherDecodeStrict')
-import Data.Aeson.Types (parseMaybe)
+import Control.Monad (forM_, void, when)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy qualified as LBS
 import Data.Foldable (for_)
-import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (nub, sort, sortBy)
+import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
+import Data.List (nub, sort)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust, isNothing, listToMaybe)
+import Data.Maybe (isJust, listToMaybe)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
-import GHC.Stack (callStack)
 import Logging.Bootstrap
-  ( fmtMessageColored,
-    mkLogHold,
-    showSeverityColored,
-    verbosityToSeverity,
+  ( mkLogHold,
   )
 import Metrics.Core (Metrics (..), SpanId (..), noopMetrics)
 import Network.HTTP.Client (path)
-import Overlay.Discovery
-  ( DiscoveryError (..),
-    collectEbuilds,
-    parseEbuildFileName,
-  )
-import Overlay.Types (Ebuild (..), ebuildAtom)
-import Overlay.Validation (validateOverlay)
 import Overlay.Version
-  ( EbuildVersion (..),
-    comparePV,
-    parseEbuildVersion,
-    prettyVersion,
+  ( parseEbuildVersion,
   )
 import Process.Owner (Owner (..))
 import Process.Priority (defaultEffectivePriority)
-import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute, removeFile)
+import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile)
 import System.Exit (ExitCode (..), exitFailure)
 import System.FilePath (takeDirectory, (</>))
 import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
-import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
+import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse)
 import Test.Support
-  ( dualArchGoCeilings,
-    fullyReleased,
+  ( fullyReleased,
     mkTestApplyEnv,
     unusedReleaseOps,
     unusedVendorOps,
@@ -113,7 +77,6 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.Apply
   ( ApplyEnv (..),
-    EbuildRunner,
     HoldRequest (..),
     MutateEnsure (..),
     OutcomeCounts (..),
@@ -121,15 +84,9 @@ import Update.Apply
     PlannedWork (..),
     applyOverlay,
     applyOverlayFromPlan,
-    applyPackagePhase1Tracked,
     failureReason,
     foldExitHardFail,
     outcomeCounts,
-  )
-import Update.Apply.Errors
-  ( ApplyUnitError (..),
-    applyUnitErrorMessage,
-    applyUnitHardFail,
   )
 import Update.Apply.TestSupport
   ( applyPackagePhase1,
@@ -145,138 +102,39 @@ import Update.Apply.TestSupport
     reviseMaterializeStepTotal,
     signedOverlayCommit,
   )
-import Update.Assets.Hash (FileDigests (..), digestSHA512, hashBytes, sidecarLine)
-import Update.Assets.Layout (cratesTarballName, depsTarballName, vendorTarballName)
+import Update.Assets.Hash (FileDigests (..), digestSHA512, hashBytes)
+import Update.Assets.Layout (vendorTarballName)
 import Update.Assets.Release
   ( ReleaseAsset (..),
     ReleaseFailure (..),
     ReleaseInfo (..),
     ReleaseOps (..),
-    findAssetByName,
-    lookupNamedAsset,
-    parseReleaseInfo,
   )
-import Update.Auth (resolveGitHubTokenWith)
-import Update.Bun.Cache (productionBunCacheOps)
-import Update.Cargo.Crates (productionCargoOps)
-import Update.Cargo.Msrv
-  ( combineMsrv,
-    normalizeRustVersion,
-    parseRustMinVerFromEbuild,
-    parseRustVersionField,
-  )
-import Update.Check (PackageEntry (..), groupNewest)
-import Update.Deps.Plan (DepsPlanOps (..), productionDepsPlanOps)
+import Update.Check (PackageEntry (..))
 import Update.DiskSpace (DiskSpaceProbe (..), MaterializeClass (..), newDiskAdmission, unitPlan)
 import Update.EbuildEdit
-  ( assetsSrcUriParameterized,
-    ebuildHasDevLangGoBdepend,
-    ebuildNeedsCargoContentFix,
+  ( ebuildHasDevLangGoBdepend,
     ebuildNeedsContentFix,
-    ensureCargoAssetsSrcUri,
     ensureGoBdepend,
-    ensureNodejsBdepend,
-    ensureRustMinVer,
-    goBdependAtom,
     goBdependMatches,
-    keywordsMatch,
-    manifestHasVendorDist,
-    nextRevisionVersion,
-    nodejsBdependMatches,
-    parameterizeAssetsSrcUri,
-    parseManifestVendorSHA512,
-    setKeywords,
-    writeVersionForPlannedPV,
   )
-import Update.Engines (parseEnginesMinimum)
 import Update.Gate (GateFailure (..), GateHandle (..), GateRequest (..), GateResult (..))
 import Update.Git (GitOps (..))
-import Update.GitHub (stripAndParse)
 import Update.Go.Lanes
-  ( GapLine (..),
-    LaneId (..),
-    LaneTarget (..),
-    PlanError (..),
-    PlannedEbuild (..),
+  ( PlannedEbuild (..),
     RuntimeLanePlan (..),
-    VersionCandidate (..),
-    assembleKeywords,
-    buildGapLines,
-    collapsePlannedEbuilds,
-    extrasToDelete,
-    filterCandidateVersions,
-    laneLabel,
-    laneLabelWith,
-    ltLane,
-    maxVersionUnder,
-    missingTargets,
-    planErrorMessage,
-    planFromTargets,
-    planNeedsWork,
-    selectAllLaneTargets,
-    zeroPlannedPVsError,
-    pattern LaneAmd64Plain,
-    pattern LaneAmd64Tilde,
-    pattern LaneArm64Plain,
-    pattern LaneArm64Tilde,
   )
-import Update.Go.ModFetch (GoModKey (..), withGoModCache)
 import Update.Go.Plan
   ( PlanOps (..),
-    PlanProgress (..),
-    noopPlanProgress,
-    planGoPackage,
-    planGoPackageWithProgress,
   )
 import Update.Go.Vendor
   ( VendorOps (..),
     VendorProgress (..),
-    VendorResult (..),
     buildVendorTarball,
     noopVendorProgress,
   )
-import Update.Go.Version
-  ( compareGoVersions,
-    enrichGoModDownloadError,
-    goVersionTooOldMessage,
-    hostMeetsGoRequirement,
-    looksLikeToolchainError,
-    parseGoModGoDirective,
-    parseGoVersionOutput,
-    parseGoVersionToken,
-  )
-import Update.GpgAgent
-  ( GpgAgentOps (..),
-    Keygrip (..),
-    ensureGpgReady,
-    newGpgHandle,
-    parseKeyinfoCached,
-    parseSignCapableKeygrip,
-    pinentryChildEnv,
-    teardownGpgHandle,
-  )
-import Update.Hardcoded (lookupHardcoded, lookupPolicy)
 import Update.Held (HeldReason (..))
-import Update.Md5Cache
-  ( EgencacheRequest (..),
-    GencacheAction (..),
-    PackageCacheIssue (..),
-    VersionCacheStatus (..),
-    buildRepositoriesConfiguration,
-    cacheFilePath,
-    checkLayoutCacheFormats,
-    classifyVersionCache,
-    decideGencacheAction,
-    ebuildFileMd5,
-    gencachePackages,
-    inspectPackageCache,
-    listNonLiveEbuildVersions,
-    packageCacheGateError,
-    readCacheMd5Field,
-  )
-import Update.Npm.Cache (productionNpmCacheOps)
 import Update.OverlayWaves (imageProviderPaths, overlayProviderCascadeMessage)
-import Update.Preflight (checkToolsOnPath, goAssetsRequiredTools, updateRequiredTools)
 import Update.Process
   ( ProcessRequest (..),
     ProcessResult (..),
@@ -286,41 +144,12 @@ import Update.Process.Docker
   ( MaterializeDockerCfg (..),
     defaultMaterializeImage,
   )
-import Update.Resolve (resolveSource)
-import Update.Runtime.Ceilings
-  ( ArchCeilings (..),
-    RuntimeCeilings (..),
-    RuntimeEbuildMeta (..),
-    computeCeilings,
-    discoverGoCeilingsWith,
-    emptyCeilings,
-    isLiveRuntimeVersion,
-    keywordsHasBare,
-    keywordsHasTildeOrBare,
-    mergeCeilingsMax,
-    normalizeArchToken,
-    parseKeywordsField,
-    parseRuntimeEbuildMeta,
-  )
-import Update.SshAgent
-  ( SshAgentOps (..),
-    SshSession (..),
-    ensureSshAgent,
-  )
-import Update.Targets (TargetError (..), resolveTargetToken, resolveTargets)
 import Update.Types
   ( ApplyOutcome (..),
-    EcosystemSpec (..),
-    OutdatedLine (..),
     PackageKey (..),
-    PackagePolicy (..),
     SuccessLine (..),
-    UpdateReport (..),
     UpdateSource (..),
-    UpdateStatus (..),
-    UpdateTechnique (..),
     mkPackageKey,
-    packageKeyText,
   )
 
 -- | Single-concern helpers (pure apply math / vendor event order).
@@ -543,7 +372,8 @@ testContentFixManifest =
               goPathsDirty = \_ _ -> pure (Right False),
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()
@@ -639,7 +469,8 @@ testReuseVsFullPublish =
               goPathsDirty = \_ _ -> pure (Right False),
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
     vendorCallRef <- newIORef (0 :: Int)
     createDirectoryIfMissing True pkgDir
@@ -871,7 +702,8 @@ testGitMvCommitsOnSuccess =
                 assertTrue "stages paths" (not (null paths))
                 pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
         ebuildRun _pkg name = do
           -- Simulate ebuild manifest creating Manifest after rename.
@@ -1017,7 +849,8 @@ runGrokBotGitMv label body x64Body armBody =
               goPathsDirty = \_ _ -> pure (Right False),
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
         ebuildRun dir name = do
           atomicModifyIORef' manifests (\n -> (n + 1, ()))
@@ -1172,7 +1005,8 @@ runWardenGitMv label body =
               goPathsDirty = \_ _ -> pure (Right False),
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
         ebuildRun dir name = do
           atomicModifyIORef' manifests (\n -> (n + 1, ()))
@@ -1290,7 +1124,8 @@ runKiroGitMv label body =
               goPathsDirty = \_ _ -> pure (Right False),
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
         ebuildRun dir name = do
           atomicModifyIORef' manifests (\n -> (n + 1, ()))
@@ -1410,7 +1245,8 @@ runKiroIdeGitMv label body =
               goPathsDirty = \_ _ -> pure (Right False),
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
         ebuildRun dir name = do
           atomicModifyIORef' manifests (\n -> (n + 1, ()))
@@ -1557,7 +1393,8 @@ testGoMultiPvSequentialCommits =
                 modifyIORef' dirtyPaths (filter (`notElem` paths))
                 pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
         ebuildRun _pkg name = do
           let tarball =
@@ -1723,7 +1560,8 @@ testGoMultiPvStopOnHardFail =
                 atomicModifyIORef' commitCount (\n -> (n + 1, ()))
                 pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
         ebuildRun _pkg _name = do
           atomicModifyIORef' materializeCount (\n -> (n + 1, ()))
@@ -1947,7 +1785,8 @@ testFullPathApplyProgressSequence =
               goPathsDirty = \_ _ -> pure (Right False),
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
         ebuildRun _pkg _name = do
           TIO.writeFile
@@ -2131,7 +1970,8 @@ testReusePathApplyProgressSequence =
               goPathsDirty = \_ _ -> pure (Right False),
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
         ebuildRun _pkg _name = do
           TIO.writeFile
@@ -2329,7 +2169,8 @@ testOverlayCommitLock = do
               atomicModifyIORef' inCritical (\x -> (x - 1, ()))
               pure (Right ()),
             goPush = \_ -> pure (Right ()),
-            goRevParseHead = \_ -> pure (Right "test-head")
+            goRevParseHead = \_ -> pure (Right "test-head"),
+            goCandidate = Nothing
           }
   assetsLock <- newMVar ()
   overlayLock <- newMVar ()
@@ -2500,7 +2341,8 @@ testApplyOverlayJobs1SoftHardMix =
                     ),
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
         ebuildRun pkgDir name = do
           TIO.writeFile (pkgDir </> "Manifest") ("DIST " <> T.pack name <> " 1\n")
@@ -2597,7 +2439,8 @@ testApplyOverlayJobsConcurrent =
                 atomicModifyIORef' inCritical (\x -> (x - 1, ()))
                 pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
         ebuildRun pkgDir name = do
           TIO.writeFile (pkgDir </> "Manifest") ("DIST " <> T.pack name <> " 1\n")
@@ -2662,7 +2505,8 @@ testGitMvResidualSoftHardDirty =
               goPathsDirty = \_ _ -> pure (Right False),
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()
@@ -3014,7 +2858,8 @@ runImageStall blocker withRelease = withSystemTempDirectory "mndz-image-stall" $
               if any (`elem` gPaths) paths then Right <$> readIORef gDirty else pure (Right False),
             goAddAndCommit = \_ _ _ -> pure (Right ()),
             goPush = const (pure (Right ())),
-            goRevParseHead = const (pure (Right "test-head"))
+            goRevParseHead = const (pure (Right "test-head")),
+            goCandidate = Nothing
           }
       plans = [PlanNeedsWork key (PlannedGitMv (parseEbuildVersion "1.1.0")) | key <- keys]
   prerequisiteFailures <- newIORef []
@@ -3232,7 +3077,8 @@ runProviderSettle sc = withSystemTempDirectory "mndz-provider-settle" $ \overlay
               if any (`elem` providerPaths) paths then Right <$> readIORef dirty else pure (Right False),
             goAddAndCommit = \_ paths _ -> note ("commit " <> T.pack (unwords paths)) >> pure (Right ()),
             goPush = const (pure (Right ())),
-            goRevParseHead = const (pure (Right "test-head"))
+            goRevParseHead = const (pure (Right "test-head")),
+            goCandidate = Nothing
           }
       hold req = do
         modifyIORef' held (<> [hrKey req])
@@ -3399,7 +3245,8 @@ testQueuedWriter = withSystemTempDirectory "mndz-queued-write" $ \overlay -> do
             goPathsDirty = \_ _ -> pure (Right False),
             goAddAndCommit = \_ _ _ -> pure (Right ()),
             goPush = const (pure (Right ())),
-            goRevParseHead = const (pure (Right "test-head"))
+            goRevParseHead = const (pure (Right "test-head")),
+            goCandidate = Nothing
           }
       manifest dir name = do
         n <- atomicModifyIORef' manifests (\count -> (count + 1, count + 1))
@@ -3428,7 +3275,8 @@ testKnownProviderDiskOrder = withSystemTempDirectory "mndz-disk-provider" $ \ove
             goPathsDirty = \_ _ -> pure (Right False),
             goAddAndCommit = \_ _ _ -> pure (Right ()),
             goPush = const (pure (Right ())),
-            goRevParseHead = const (pure (Right "test-head"))
+            goRevParseHead = const (pure (Right "test-head")),
+            goCandidate = Nothing
           }
       manifest dir name = do
         modifyIORef' manifests (name :)
@@ -3473,7 +3321,8 @@ testAtomClosureWaitUsageBeforeHk =
                 atomicModifyIORef' commits (\xs -> (msg : xs, ()))
                 pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
     env <- mkClosureEnv gitOps noopMultiHandle 1 overlayLock
     let entries =
@@ -3535,7 +3384,8 @@ testAtomClosureRefuseNoExpand =
               goPathsDirty = \_ _ -> pure (Right False),
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
     env <- mkClosureEnv gitOps noopMultiHandle 1 overlayLock
     let entries = [entryOf hkKeyA "hk" "1.0.0" hkPath]
@@ -3578,7 +3428,8 @@ testAtomClosureUnversionedNoWait =
               goPathsDirty = \_ _ -> pure (Right False),
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
         mh =
           noopMultiHandle
@@ -3626,7 +3477,8 @@ testAtomClosureProviderFail =
                   Right (any (\p -> "usage" `T.isInfixOf` T.pack p) paths),
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
     env <- mkClosureEnv gitOps noopMultiHandle 1 overlayLock
     let entries =
@@ -3681,7 +3533,8 @@ testAtomClosureWaitCycle =
               goPathsDirty = \_ _ -> pure (Right False),
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
     env <- mkClosureEnv gitOps noopMultiHandle 2 overlayLock
     let entries =
@@ -3732,7 +3585,8 @@ testAtomClosureBunBinAddKeepPin =
               goPathsDirty = \_ _ -> pure (Right False),
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
     env <- mkClosureEnv gitOps noopMultiHandle 1 overlayLock
     let entries = [entryOf bunKeyA "bun-bin" "1.3.14" bunPath]
@@ -3770,7 +3624,8 @@ testAtomClosureRenameAwayPin =
               goPathsDirty = \_ _ -> pure (Right False),
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
     env <- mkClosureEnv gitOps noopMultiHandle 1 overlayLock
     let entries = [entryOf usageKeyA "usage" "6.6.1" usagePath]
@@ -3810,7 +3665,8 @@ testAtomClosureUnreadableConsumer =
               goPathsDirty = \_ _ -> pure (Right False),
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
     env <- mkClosureEnv gitOps noopMultiHandle 1 overlayLock
     let entries = [entryOf usageKeyA "usage" "6.6.1" usagePath]
@@ -3847,7 +3703,8 @@ testAtomClosureRenameAwayGe =
               goPathsDirty = \_ _ -> pure (Right False),
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head")
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goCandidate = Nothing
             }
     env <- mkClosureEnv gitOps noopMultiHandle 1 overlayLock
     let entries = [entryOf bunKeyA "bun-bin" "1.1.0" bunPath]

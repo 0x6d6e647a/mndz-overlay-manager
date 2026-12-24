@@ -1,0 +1,7 @@
+# Passed to hlint with --hint by the hlint step in .config/hk.pkl.
+# hlint's default hints stay on; this file only adds to them.
+
+# No per-file compiler options. Fix a compiler warning instead of turning it
+# off for a file. See "Compiler warnings" in CONTRIBUTING.md.
+- flags:
+    - default: false

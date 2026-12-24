@@ -982,6 +982,7 @@ statsHit lang _ o =
     hits l
       | prefix `T.isPrefixOf` T.strip l = readInt (T.takeWhileEnd (not . isSpace) (T.strip l))
       | otherwise = Nothing
+    readInt :: Text -> Maybe Integer
     readInt = readMaybe . T.unpack
 
 cargoUpdateDef :: SmokeDef

@@ -65,11 +65,18 @@ extra-source-files:
 common warnings
     ghc-options:
         -Wall
+        -Wcompat
+        -Wredundant-constraints
+        -Wunused-packages
+        -Wincomplete-record-selectors
         -fwrite-ide-info
 
 library
     -- Import common warning flags.
     import:           warnings
+
+    -- For the C that hsc2hs generates from the .hsc modules.
+    cc-options:       -Wall -Wextra
 
     -- Public surface for the executable and test-suite (inventory-driven).
     -- Not a third-party API: expand only when app/ or test/ need a new import.
@@ -298,10 +305,8 @@ executable mndz-overlay-manager
         directory ^>=1.3,
         filepath ^>=1.5,
         mndz-overlay-manager,
-        optparse-applicative ^>=0.19,
         text ^>=2.1,
         time ^>=1.12,
-        toml-parser ^>=2.0,
         unix ^>=2.8
 
     -- Directories containing source files.
@@ -391,7 +396,6 @@ test-suite mndz-overlay-manager-test
         -threaded
         -rtsopts
         -with-rtsopts=-N
-        -Wno-unused-imports
 
     -- Directories containing source files.
     hs-source-dirs:   test
@@ -415,7 +419,6 @@ test-suite mndz-overlay-manager-test
         mndz-overlay-manager,
         optparse-applicative ^>=0.19,
         process ^>=1.6,
-        QuickCheck ^>=2.14,
         tasty ^>=1.5.4,
         tasty-hunit ^>=0.10,
         tasty-quickcheck ^>=0.11,

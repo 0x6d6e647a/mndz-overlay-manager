@@ -31,7 +31,8 @@ import Metrics.Core (captureSpanContext, trySync)
 import Update.Apply.Env (ApplyEnv (..), PublishControl (..))
 import Update.AtomClosure (ObservableSet, firstObservableChange, validateCandidateClosure)
 import Update.Git
-  ( GitOps (..),
+  ( CandidateOps (..),
+    GitOps (..),
     OverlayCandidate (..),
     SignedCandidate (..),
     captureOverlayCandidate,
@@ -64,16 +65,16 @@ prepareOverlayCandidate :: ApplyEnv -> FilePath -> [FilePath] -> IO (Either Text
 prepareOverlayCandidate env root paths =
   pcWithRepoLock (aePublish env) (aeOverlayLock env) $
     case aeGitOps env of
-      CandidateGitOps {goCandidateRunner = run, goRevParseHead = headAt} ->
+      GitOps {goCandidate = Just CandidateOps {coRunner = run}, goRevParseHead = headAt} ->
         runExceptT $ do
           parent <- ExceptT (headAt root)
           Just <$> ExceptT (captureOverlayCandidate run root parent paths)
-      GitOps {} -> pure (Right Nothing)
+      GitOps {goCandidate = Nothing} -> pure (Right Nothing)
 
 refreshOverlayCandidate :: ApplyEnv -> FilePath -> Maybe OverlayCandidate -> IO (Either Text (Maybe OverlayCandidate))
 refreshOverlayCandidate env root original =
   case (aeGitOps env, original) of
-    (CandidateGitOps {goCandidateRunner = run, goRevParseHead = headAt}, Just candidate) ->
+    (GitOps {goCandidate = Just CandidateOps {coRunner = run}, goRevParseHead = headAt}, Just candidate) ->
       pcWithRepoLock (aePublish env) (aeOverlayLock env) $
         runExceptT $ do
           parent <- ExceptT (headAt root)
@@ -84,8 +85,8 @@ refreshOverlayCandidate env root original =
 
 rejectOverlayCandidate :: ApplyEnv -> FilePath -> Maybe OverlayCandidate -> Text -> IO (Text, Bool)
 rejectOverlayCandidate env root original err =
-  case (aeGitOps env, original) of
-    (CandidateGitOps {goCandidateRunner = run}, Just candidate) ->
+  case (goCandidate (aeGitOps env), original) of
+    (Just CandidateOps {coRunner = run}, Just candidate) ->
       pcWithRepoLock (aePublish env) (aeOverlayLock env) $
         restoreRejected env run root candidate err
     _ -> pure (err, True)
@@ -146,7 +147,7 @@ data GatedCheck
 checkGatedCandidate :: ApplyEnv -> FilePath -> Maybe SmokedCandidate -> IO GatedCheck
 checkGatedCandidate env root gated =
   case (aeGitOps env, gated) of
-    (CandidateGitOps {goCandidateRunner = run, goRevParseHead = headAt}, Just smoked) ->
+    (GitOps {goCandidate = Just CandidateOps {coRunner = run}, goRevParseHead = headAt}, Just smoked) ->
       pcWithRepoLock (aePublish env) (aeOverlayLock env) $
         headAt root >>= \case
           Left err -> reject run (smCandidate smoked) err
@@ -196,7 +197,7 @@ commitAndPushOverlay env overlayRoot key paths gated msg =
       (Nothing, Nothing) -> pure (CommitFailed "overlay publication target is missing")
       (Nothing, Just target) -> mask $ \restore -> do
         committed <- restore $ case aeGitOps env of
-          CandidateGitOps {goCandidateRunner = run, goSignCandidate = sign, goRevParseHead = headAt} ->
+          GitOps {goCandidate = Just CandidateOps {coRunner = run, coSign = sign}, goRevParseHead = headAt} ->
             headAt overlayRoot >>= \case
               Left err -> pure (Left (CommitFailed err))
               Right parent -> do
@@ -211,7 +212,7 @@ commitAndPushOverlay env overlayRoot key paths gated msg =
                       CandidateStale path -> pure (Left (CommitStale path))
                       CandidateCurrent candidate ->
                         either (Left . CommitFailed) (Right . Just) <$> sign overlayRoot target candidate msg
-          GitOps {goAddAndCommit = addCommit} ->
+          GitOps {goCandidate = Nothing, goAddAndCommit = addCommit} ->
             either (Left . CommitFailed) (Right . const Nothing) <$> addCommit overlayRoot paths msg
         case committed of
           Left outcome -> pure outcome
@@ -257,7 +258,7 @@ egencacheUnitPaths ::
 egencacheUnitPaths env overlayRoot key unitPaths =
   pcWithRepoLock (aePublish env) (aeOverlayLock env) $ do
     clean <- case (aeGitOps env, splitPackageKey key) of
-      (CandidateGitOps {goPathsDirty = dirty}, Just (category, pn)) -> do
+      (GitOps {goCandidate = Just _, goPathsDirty = dirty}, Just (category, pn)) -> do
         cachePaths <- listPackageMd5CacheRelPaths overlayRoot category pn
         if null cachePaths then pure (Right False) else dirty overlayRoot cachePaths
       _ -> pure (Right False)

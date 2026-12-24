@@ -9,7 +9,6 @@ import Control.Exception (ErrorCall (..), throwIO, try)
 import Control.Monad (forM_, join, when)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.List (intercalate, isInfixOf, isPrefixOf, isSuffixOf, nub, stripPrefix)
-import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isNothing, listToMaybe, mapMaybe)
 import Data.Text (Text)
@@ -22,8 +21,7 @@ import Overlay.Version (parseEbuildVersion)
 import Process.Owner
 import Process.Priority (EffectivePriority (..), IoPriority (..), defaultEffectivePriority)
 import Smoke.Check
-  ( Check (..),
-    Command (..),
+  ( Command (..),
     SmokeDef (..),
     argv,
     check,

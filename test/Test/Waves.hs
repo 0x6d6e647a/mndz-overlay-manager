@@ -50,8 +50,6 @@ import Logging.Bootstrap (holdingLogger, mkLogHold)
 import Metrics.Container (productionCgroupRoots)
 import Metrics.Core (Metrics (..), noopMetrics, setCount)
 import Metrics.Failure (RunFailure (..))
-import Network.HTTP.Client (newManager)
-import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (EbuildVersion, parseEbuildVersion, prettyVersion)
 import Process.Owner (Owner (..))
@@ -152,7 +150,6 @@ import Update.SshAgent (SshAgentOps (..))
 import Update.TempWorkspace (newRunId, runRootPath)
 import Update.Types
   ( ApplyOutcome (..),
-    EcosystemSpec (..),
     PackageKey (..),
     SuccessLine (..),
     UpdateSource (..),
@@ -373,7 +370,8 @@ cleanGit =
       goPathsDirty = \_ _ -> pure (Right False),
       goAddAndCommit = \_ _ _ -> pure (Right ()),
       goPush = \_ -> pure (Right ()),
-      goRevParseHead = \_ -> pure (Right "test-head")
+      goRevParseHead = \_ -> pure (Right "test-head"),
+      goCandidate = Nothing
     }
 
 fakeEbuildRun :: FilePath -> FilePath -> IO (Either T.Text ())
@@ -1480,8 +1478,8 @@ testContainerRemovedOutside =
                 when (srKey run == grokKey) $
                   assertEq "the removal ends" (Just ()) =<< timeout 20000000 (readMVar removalOver)
                 let cfg = smokeCfg {sccOverlay = mount, sccType = ty, sccCache = cache}
-                started <- withSmokeContainer noopMetrics productionCgroupRoots docker cfg run $ \session ->
-                  performRun session cfg cacheState (srKey run) def run dir (progress (runAtom run))
+                started <- withSmokeContainer noopMetrics productionCgroupRoots docker cfg run $ \container ->
+                  performRun container cfg cacheState (srKey run) def run dir (progress (runAtom run))
                 either (runNotStarted dir) pure started
             }
         session =

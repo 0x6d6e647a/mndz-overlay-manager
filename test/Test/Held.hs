@@ -9,7 +9,7 @@ import Control.Monad (forM_)
 import Data.Aeson (ToJSON (..), Value (..), decode, object, (.=))
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString.Lazy qualified as BL
-import Data.List (isInfixOf, sort)
+import Data.List (sort)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO

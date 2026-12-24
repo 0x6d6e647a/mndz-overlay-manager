@@ -17,6 +17,7 @@ AI coding agents should also read **[AGENTS.md](AGENTS.md)**.
 8. **Do not** disable pre-commit (`--no-verify`) to land work that fails gates.
 9. **Do not** lower `cabal-version` or drop HIE flags just to silence tools.
 10. Prefer fixing code over broadening `.config/stan.toml` / `.config/weeder.toml` without justification. Do not leave scaffold or unused exports that weeder will flag without updating `.config/weeder.toml` deliberately.
+11. **Fix compiler warnings, do not suppress them.** See [Compiler warnings](#compiler-warnings).
 
 ### Tool pins
 
@@ -40,7 +41,8 @@ Current pins (verified on GHC 9.10.3): ormolu `0.8.1.1`, hlint `3.10`, stan `0.2
 | `scripts/install-dev-tools` | Installs tools; pins must match `cabal.project` |
 | `.config/weeder.toml` | Dead-code roots / root-modules |
 | `.config/stan.toml` | Stan include/exclude baseline |
-| `mndz-overlay-manager.cabal` | Components; `-fwrite-ide-info` in `common warnings` |
+| `.config/hlint.yaml` | Rejects per-file compiler options; hlint's default hints stay on |
+| `mndz-overlay-manager.cabal` | Components; the enabled warnings and `-fwrite-ide-info` in `common warnings` |
 
 ### Multi-core Cabal builds
 
@@ -60,12 +62,27 @@ Each flavor has its own build directory, so switching flavors does not rebuild t
 
 | Flavor | Directory | What it is | Recipes |
 |--------|-----------|------------|---------|
-| dev | `dist/dev` | `-O0`, debug info, stack provenance (`-finfo-table-map`, `-fdistinct-constructor-tables`) | `just build`, `just test`, `just run` |
-| release | `dist/release` | Cabal's default optimization (level 1), no dev debug flags | `just build-release`, `just test-release`, `just run-release` |
+| dev | `dist/dev` | `-O0`, debug info, stack provenance (`-finfo-table-map`, `-fdistinct-constructor-tables`). Prints compiler warnings | `just build`, `just test`, `just run` |
+| release | `dist/release` | Cabal's default optimization (level 1), no dev debug flags. Fails on any compiler warning | `just build-release`, `just test-release`, `just run-release` |
 | coverage-dev | `dist/coverage-dev` | Dev flags plus coverage instrumentation | `just coverage`, and the coverage step of `just check` |
 | coverage-release | `dist/coverage-release` | Release optimization plus coverage instrumentation | `just coverage-release` (not part of the gate) |
 
 Stan and weeder read HIE collected from the release build into `dist/release/hie/{lib,exe,test}/`. Coverage builds do not write that tree. There is no `-O2` flavor and no per-command recipe for work commands (`outdated`, `update`, and the others are arguments to `just run`).
+
+### Compiler warnings
+
+Every build of the **release** flavor fails on any compiler warning, deprecations included. The build step of `just check` and pre-commit is a release build. The dev and coverage flavors print warnings and go on, so a half-finished edit still runs its tests.
+
+| Source | Warnings | Where they are set |
+|--------|----------|--------------------|
+| Library, executable, and tests | `-Wall`, `-Wcompat`, `-Wredundant-constraints`, `-Wunused-packages`, `-Wincomplete-record-selectors` | `common warnings` in the `.cabal` file |
+| C that `hsc2hs` generates for `.hsc` modules | `-Wall -Wextra` | `cc-options` of the library |
+| C that GHC generates for `capi` imports | gcc's defaults, such as a deprecated function or a discarded `const` | built in |
+
+- **Fix the code. Do not suppress the warning**, neither in a source file nor in the `.cabal` file or `scripts/with-flavor`. hlint rejects every `OPTIONS_GHC` pragma, but it cannot see those two files and does not read `.hsc` modules.
+- `just build-release` reproduces a failure of the build step.
+- After changing the enabled warnings, run `just clean release` before you trust the next release build. The compiler reports a warning only while it compiles a module, so modules that are already built are not checked again.
+- Build in `dist/release` only through `scripts/with-flavor` or the release recipes. A build there without the strict flags saves modules with warnings that later builds skip.
 
 ### Cleaning build outputs
 
@@ -157,9 +174,9 @@ Same order as `.config/hk.pkl` / pre-commit:
 |---|------|----------------|
 | 0 | Preflight | `.tools/bin/{ormolu,hlint,stan,weeder}` must be executable |
 | 1 | Format | `.tools/bin/ormolu --mode check` (verification only; `--mode inplace` runs only from `just format`) |
-| 2 | Build (HIE) | `scripts/with-flavor release -- build all` — non-coverage release flavor (`dist/release`). Collects HIE into `dist/release/hie/{lib,exe,test}/` |
+| 2 | Build (HIE) | `scripts/with-flavor release -- build all` — non-coverage release flavor (`dist/release`). Fails on any [compiler warning](#compiler-warnings). Collects HIE into `dist/release/hie/{lib,exe,test}/` |
 | 3 | Coverage tests + reports | `./scripts/coverage` — debug coverage flavor `coverage-dev` (Overall, then Unit, then Integration) and HPC reports |
-| 4 | Lint | `.tools/bin/hlint` on `*.hs` |
+| 4 | Lint | `.tools/bin/hlint --hint=.config/hlint.yaml` on `*.hs`: the default hints, plus no `OPTIONS_GHC` pragmas |
 | 5 | Stan | `.tools/bin/stan --config-file=.config/stan.toml --hiedir=dist/release/hie/lib` |
 | 6 | Weeder | `.tools/bin/weeder --config=.config/weeder.toml --hie-directory=dist/release/hie/lib --hie-directory=dist/release/hie/exe --hie-directory=dist/release/hie/test` |
 
@@ -183,7 +200,8 @@ Every step except the preflight uses hk's step result cache. A step whose inputs
 
 | Steps | Inputs (cache key) |
 |-------|--------------------|
-| ormolu, hlint | every `**/*.hs` file, plus the tool pins `scripts/install-dev-tools` and `cabal.project` |
+| ormolu | every `**/*.hs` file, plus the tool pins `scripts/install-dev-tools` and `cabal.project` |
+| hlint | the same files, plus `.config/hlint.yaml` |
 | build, coverage, stan, weeder | every file under `app/`, `src/`, `test/`, `data/`, `scripts/`, `.config/`, plus `*.cabal` and `cabal.project` |
 
 Edits under `openspec/`, top-level Markdown, and the `justfile` don't invalidate anything. Git-ignored files (`.tools/`, `dist/`, build outputs) are never inputs. When you add a top-level source directory, add it to `workspaceCacheInputs` in `.config/hk.pkl` too, or changes there can reuse a stale pass.
@@ -300,10 +318,11 @@ Generated coverage output is **gitignored** — do not commit HTML, `.tix`, or s
 | ormolu wants a reformat | `just format` or `.tools/bin/ormolu --mode inplace path/to/File.hs` (`just format` does not stage) |
 | pre-commit fails on ormolu | Pre-commit only checks. Run `just format`, `git add` the reformatted files, and commit again |
 | a reused pass looks stale (`(passed before, unchanged)` after a toolchain change) | `hk cache clear && just check` reruns every step and records the result. See [Reused results](#reused-results) |
+| build fails on a compiler warning (`-Werror`) | Fix the code; do not suppress the warning. `just build-release` reproduces it. See [Compiler warnings](#compiler-warnings) |
 | tests / build fail | Fix compile/test errors; `just test` or `just coverage` locally |
 | coverage gate fails | The binary is coverage-dev. Rerun `just coverage <pattern>`. For a stack dump, see the `+RTS -xc` example above. A `Timed out after 60s` failure names the hung test: rerun it with `just coverage <pattern>`, and use `TASTY_TIMEOUT=<value>` to change the 60 s default for that run |
 | coverage report missing / script error | Ensure `hpc` is on PATH (ships with GHC); inspect `scripts/coverage` output; confirm `.tix` under `dist/coverage-dev/.../hpc/vanilla/tix/` |
-| hlint hints | Apply suggestions or adjust code; default hlint must be clean |
+| hlint hints | Apply suggestions or adjust code; default hlint must be clean. For `Avoid restricted flags`, delete the `OPTIONS_GHC` pragma and fix the warning |
 | stan observations | Fix code; update `.config/stan.toml` only with intent (baseline excludes are deliberate) |
 | weeder weeds (exit 228) | Remove dead code or adjust `.config/weeder.toml` `roots` / `root-modules` with justification |
 | weeder GHC/HIE mismatch | Rebuild with project GHC: `just build-release`; reinstall weeder via `./scripts/install-dev-tools` if the tool was built with the wrong GHC |
@@ -359,6 +378,7 @@ coverage/            generated reports (gitignored)
 .config/hk.pkl       hook configuration
 .config/weeder.toml  weeder roots
 .config/stan.toml    Stan baseline checks
+.config/hlint.yaml   hlint additions to the default hints
 cabal.project        package + tool pins
 openspec/            product specs and change proposals
 README.md            build, run, configuration
@@ -379,7 +399,8 @@ AGENTS.md            guidance for AI coding agents
 
 After `just build-release`, run `scripts/test-progress-terminal` with Python 3,
 tmux (tested on 3.8) and the project's GHC and Cabal on PATH. It compiles
-`scripts/ProgressProbe.hs` in a temporary directory, runs with 120 ms draws
+`scripts/ProgressProbe.hs` in a temporary directory, stops there if the
+compiler reports a warning, runs with 120 ms draws
 and uses a private tmux socket. It checks physical and joined captures
 including history across a split, zoom, layout changes, pause and teardown.
 It needs no overlay or Docker. To reproduce manually, run

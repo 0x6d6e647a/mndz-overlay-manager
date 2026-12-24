@@ -166,7 +166,7 @@ import Smoke.Container
   )
 import Smoke.Plan (RunLanguages (..), SmokeRun (..))
 import Smoke.Type (SmokeType (..))
-import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory, removeFile)
+import System.Directory (createDirectoryIfMissing, listDirectory, removeFile)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO (IOMode (WriteMode), hClose, openBinaryFile)
@@ -1327,9 +1327,9 @@ testDisabledStepSpans = do
   hold <- mkLogHold
   cfg <- mkProgressConfig False Cmd.ColorOff hold (LogAction (\_ -> pure ()))
   (results, evs) <- withRecorded $ \m ->
-    withStepProgress cfg {pcMetrics = m} 2 $ \step -> do
-      first <- runProgressStep step "initial check" (pure (Right (42 :: Int) :: Either String Int))
-      second <- runProgressStep step "second check" (pure (Left "failed" :: Either String ()))
+    withStepProgress cfg {pcMetrics = m} 2 $ \progress -> do
+      first <- runProgressStep progress "initial check" (pure (Right (42 :: Int) :: Either String Int))
+      second <- runProgressStep progress "second check" (pure (Left "failed" :: Either String ()))
       pure (first, second)
   assertEq "work results" (Right 42, Left "failed") results
   case spanStarts evs of

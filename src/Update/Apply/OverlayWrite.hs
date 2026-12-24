@@ -78,7 +78,7 @@ import Update.EbuildSelection
   )
 import Update.Gastown.Gates (isGastownKey, prepareGastownEbuild)
 import Update.Gate (GateIdentity (..))
-import Update.Git (GitOps (..), relativeOverlayPath)
+import Update.Git (CandidateOps (..), GitOps (..), relativeOverlayPath)
 import Update.Manifest.Dist (exactDistSHA512, removeDistRecords)
 import Update.Md5Cache (listPackageMd5CacheRelPaths)
 import Update.OverlayTree
@@ -514,10 +514,10 @@ publishOverlayBody
     newRelBefore <- relativeOverlayPath overlayRoot newPath
     eWrote <-
       withOverlayTreeChecked (aeTreeLock env) $ \tree -> do
-        eObs <- case aeGitOps env of
-          CandidateGitOps {goCandidateRunner = run} ->
+        eObs <- case goCandidate (aeGitOps env) of
+          Just CandidateOps {coRunner = run} ->
             observeCommittedAtomClosure run (aeAtomClosure env) overlayRoot key fixed waited
-          GitOps {} ->
+          Nothing ->
             observeAtomClosure tree (aeAtomClosure env) overlayRoot key fixed waited
         case eObs of
           Left err -> pure (Left err)
@@ -525,8 +525,8 @@ publishOverlayBody
           Right (AtomClosureWait provider) -> pure (Right (Left provider))
           Right AtomClosureSatisfied -> do
             dirty <- case aeGitOps env of
-              CandidateGitOps {goPathsDirty = check} -> check overlayRoot [newRelBefore]
-              GitOps {} -> pure (Right False)
+              GitOps {goCandidate = Just _, goPathsDirty = check} -> check overlayRoot [newRelBefore]
+              GitOps {goCandidate = Nothing} -> pure (Right False)
             case dirty of
               Left err -> pure (Left err)
               Right True -> pure (Left ("target ebuild contains pre-existing changes: " <> T.pack newRelBefore))

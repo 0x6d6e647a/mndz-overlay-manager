@@ -18,6 +18,7 @@ local toolPins = List("scripts/install-dev-tools", "cabal.project")
 // ormolu/hlint: every Haskell source, so check and pre-commit share results
 // regardless of which files each selected.
 local hsCacheInputs = List("**/*.hs") + toolPins
+local hlintConfig = ".config/hlint.yaml"
 // Workspace steps (build, coverage, stan, weeder) share one list so stan and
 // weeder rerun whenever the build does. Keep the top-level directories in step
 // with the .cabal file's hs-source-dirs and data/ usage; a source directory
@@ -75,10 +76,11 @@ local linters = new Mapping<String, Step> {
   }
   ["hlint"] {
     cache = true
-    cache_inputs = hsCacheInputs
+    cache_inputs = hsCacheInputs + List(hlintConfig)
     glob = hsGlob
     batch = true
-    check = "\(hlint) {{files}}"
+    // --hint adds to the default hints; it does not replace them.
+    check = "\(hlint) --hint=\(hlintConfig) {{files}}"
   }
   ["stan"] {
     cache = true
