@@ -16,6 +16,7 @@ module Test.Support
     peakFetcher,
     unusedVendorOps,
     unusedReleaseOps,
+    installScript,
     installStub,
     procStat,
     waitGone,
@@ -91,7 +92,7 @@ import System.Exit (exitFailure)
 import System.FilePath (takeDirectory, (</>))
 import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
-import System.Process (callProcess)
+import System.Process (readProcess)
 import Text.Printf (printf)
 import Update.Apply
   ( ApplyEnv (..),
@@ -514,14 +515,18 @@ peakFetcher ref _ = do
   atomicModifyIORef' ref (\(cur, peak) -> ((cur - 1, peak), ()))
   pure (Right (parseEbuildVersion "0.1.0"))
 
--- | Install @dir/name@ as an executable @sh@ script with @body@. Copied into
--- place by @install@, so no fd of this process is open for writing on the
--- executable while concurrent tests fork (exec would fail with ETXTBSY).
+-- | Write @script@ to @path@ as an executable, replacing what is there. Use
+-- this for every program a test runs: the @install@ child is the only process
+-- that opens it for writing. If this process did, a child forked by a
+-- concurrent test could keep it open, and running it would fail with ETXTBSY.
+installScript :: FilePath -> String -> IO ()
+installScript path script =
+  void (readProcess "install" ["-m", "755", "/dev/stdin", path] script)
+
+-- | Install @dir/name@ as an executable @sh@ script with @body@.
 installStub :: FilePath -> FilePath -> [String] -> IO ()
-installStub dir name body = do
-  let src = dir </> (name <> ".src")
-  writeFile src (unlines ("#!/bin/sh" : body))
-  callProcess "install" ["-m", "755", src, dir </> name]
+installStub dir name body =
+  installScript (dir </> name) (unlines ("#!/bin/sh" : body))
 
 -- | Fields of @/proc/<pid>/stat@ after the command name: state, ppid, pgrp,
 -- session, and so on. 'Nothing' once the process is gone.

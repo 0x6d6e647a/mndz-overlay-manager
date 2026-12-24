@@ -421,7 +421,7 @@ test-suite mndz-overlay-manager-test
         optparse-applicative ^>=0.19,
         process ^>=1.6,
         QuickCheck ^>=2.14,
-        tasty ^>=1.5,
+        tasty ^>=1.5.4,
         tasty-hunit ^>=0.10,
         tasty-quickcheck ^>=0.11,
         stm ^>=2.5,

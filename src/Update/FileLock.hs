@@ -17,7 +17,7 @@ module Update.FileLock
   )
 where
 
-import Control.Exception (bracket, onException)
+import Control.Exception (bracket, finally, onException)
 import Foreign.C.Error (eINTR, eWOULDBLOCK, getErrno, throwErrno, throwErrnoIfMinus1Retry_)
 import Foreign.C.Types (CInt (..))
 import System.Directory (createDirectoryIfMissing)
@@ -41,10 +41,11 @@ data LockMode = SharedLock | ExclusiveLock
 -- | A held lock on its own descriptor. Release with 'releaseFileLock'.
 newtype FileLock = FileLock Fd
 
-lockSh, lockEx, lockNb :: CInt
+lockSh, lockEx, lockNb, lockUn :: CInt
 lockSh = 1
 lockEx = 2
 lockNb = 4
+lockUn = 8
 
 modeFlag :: LockMode -> CInt
 modeFlag SharedLock = lockSh
@@ -59,11 +60,17 @@ flockWait :: Fd -> LockMode -> IO ()
 flockWait (Fd fd) mode =
   throwErrnoIfMinus1Retry_ "flock" (c_flock fd (modeFlag mode))
 
+-- | Unlock, then close. A child forked while the descriptor is open shares
+-- the lock until it execs, so closing alone can leave it held for a moment.
+closeLockFd :: Fd -> IO ()
+closeLockFd fd@(Fd raw) =
+  throwErrnoIfMinus1Retry_ "flock" (c_flock raw lockUn) `finally` closeFd fd
+
 -- | Take @mode@ on @lockPath@, creating it (mode 0600) when missing. Waits.
 acquireFileLock :: LockMode -> FilePath -> IO FileLock
 acquireFileLock mode lockPath = do
   fd <- openLockFd lockPath
-  flockWait fd mode `onException` closeFd fd
+  flockWait fd mode `onException` closeLockFd fd
   pure (FileLock fd)
 
 -- | Like 'acquireFileLock' without waiting: 'Nothing' when another holder
@@ -81,10 +88,10 @@ tryAcquireFileLock mode lockPath = do
               | errno == eWOULDBLOCK -> pure False
               | errno == eINTR -> attempt
               | otherwise -> throwErrno "flock"
-  ok <- attempt `onException` closeFd fd
+  ok <- attempt `onException` closeLockFd fd
   if ok
     then pure (Just (FileLock fd))
-    else Nothing <$ closeFd fd
+    else Nothing <$ closeLockFd fd
 
 -- | Convert a held exclusive lock to shared on the same descriptor.
 downgradeFileLock :: FileLock -> IO ()
@@ -92,7 +99,7 @@ downgradeFileLock (FileLock fd) = flockWait fd SharedLock
 
 -- | Drop the lock and close its descriptor.
 releaseFileLock :: FileLock -> IO ()
-releaseFileLock (FileLock fd) = closeFd fd
+releaseFileLock (FileLock fd) = closeLockFd fd
 
 -- | Run @action@ while holding @mode@ on @lockPath@.
 withFileLock :: LockMode -> FilePath -> IO a -> IO a

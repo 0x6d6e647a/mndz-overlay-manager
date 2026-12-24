@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module Test.CLI (tests) where
+module Test.CLI (environmentTests, tests) where
 
 import CLI.Jobs
   ( GrantState (..),
@@ -335,7 +335,6 @@ tests =
       testCase "Pack head cancellation" (testPackOrder True),
       testCase "Jobs One Serial" testJobsOneSerial,
       testCase "Work Budget Bound" testWorkBudgetBound,
-      testCase "Resolve Color Mode" testResolveColorMode,
       testCase "Resolve Jobs" testResolveJobs,
       testCase "Resolve config counts" testResolveConfigCounts,
       testCase "Count applicability" testCountApplicability,
@@ -353,6 +352,12 @@ tests =
       testCase "Show Top Level Help Exit 1" testShowTopLevelHelpExit1,
       testCase "Logger Hold And Filter" testLoggerHoldAndFilter
     ]
+
+-- | Tests that change the environment of the test process. test/Main.hs runs
+-- them one at a time, before any other test.
+environmentTests :: [TestTree]
+environmentTests =
+  [testCase "Resolve Color Mode" testResolveColorMode]
 
 ------------------------------------------------------------------------
 -- Verbosity / logging / concurrency
@@ -711,6 +716,7 @@ testResolveColorMode = do
     assertEq "NO_COLOR unset keeps color" ColorOn onUnset
 
 -- | Temporarily set or clear @NO_COLOR@, restoring the prior value afterward.
+-- Only for 'environmentTests'.
 withNoColorEnv :: Maybe String -> IO a -> IO a
 withNoColorEnv mVal action = do
   prev <- lookupEnv "NO_COLOR"

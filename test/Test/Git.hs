@@ -11,7 +11,7 @@ import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Text qualified as T
 import Metrics.Core (noopMetrics)
 import Metrics.Process (timedRunner)
-import System.Directory (createDirectoryIfMissing, executable, getPermissions, setPermissions)
+import System.Directory (createDirectoryIfMissing)
 import System.Environment (getEnvironment, getExecutablePath, lookupEnv, unsetEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (isAbsolute, takeDirectory, (</>))
@@ -26,6 +26,7 @@ import System.Process
   )
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.Metrics (spanStarts, withRecorded)
+import Test.Support (installScript)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.Git
@@ -308,13 +309,11 @@ testSignOverlayCandidate =
     candidate <- assertRight "candidate" =<< Git.captureOverlayCandidate run root parent ["unit"]
     git ["config", "gpg.format", "openpgp"]
     git ["config", "gpg.program", signer]
-    writeFile signer "#!/bin/sh\nexit 1\n"
-    perms <- getPermissions signer
-    setPermissions signer perms {executable = True}
+    installScript signer "#!/bin/sh\nexit 1\n"
     handle <- newGpgHandle fakeGpgOps
     void $ assertLeft "signing fails" =<< Git.signOverlayCandidate run handle root target candidate "candidate"
     assertEq "failed signer leaves HEAD" parent =<< readGit ["rev-parse", "HEAD"]
-    writeFile signer fakeSignProgram
+    installScript signer fakeSignProgram
     signed <- assertRight "signed" =<< Git.signOverlayCandidate run handle root target candidate "candidate"
     assertEq "no reconciliation error" Nothing (Git.scIndexError signed)
     assertEq "signed commit advanced HEAD" (Git.scCommit signed) =<< readGit ["rev-parse", "HEAD"]
@@ -341,9 +340,7 @@ withSigningRepo root base action = do
   git ["config", "commit.gpgsign", "false"]
   git ["config", "gpg.format", "openpgp"]
   git ["config", "gpg.program", signer]
-  writeFile signer fakeSignProgram
-  perms <- getPermissions signer
-  setPermissions signer perms {executable = True}
+  installScript signer fakeSignProgram
   git ["add", "."]
   git ["commit", "-qm", "seed overlay"]
   bracket (newGpgHandle fakeGpgOps) teardownGpgHandle $ \handle ->

@@ -58,8 +58,9 @@ import System.FilePath ((</>))
 import System.IO (BufferMode (..), hClose, hFlush, hGetLine, hSetBuffering, stdout)
 import System.IO.Temp (emptySystemTempFile, withSystemTempDirectory)
 import System.Posix.Process (getProcessID)
-import System.Process (CreateProcess (..), Pid, StdStream (..), callProcess, createProcess, getPid, proc, readCreateProcessWithExitCode, terminateProcess, waitForProcess)
+import System.Process (CreateProcess (..), Pid, StdStream (..), createProcess, getPid, proc, readCreateProcessWithExitCode, terminateProcess, waitForProcess)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
+import Test.Support (installStub)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Text.Read (readMaybe)
@@ -555,38 +556,31 @@ testToolsNeeded = do
   assertEq "none" [] (priorityToolsNeeded (EffectivePriority 0 IoNone))
   assertEq "no check" Nothing (priorityToolCheck (EffectivePriority 0 IoNone))
   withSystemTempDirectory "mndz-prio-check" $ \dir -> do
-    stub dir "nice" "exit 0"
+    installStub dir "nice" ["exit 0"]
     Just check <- pure (priorityToolCheck (EffectivePriority 5 IoIdle))
     -- Only the stub directory on PATH: the host's own ionice is hidden.
     (code, _, err) <- readCreateProcessWithExitCode (proc "/bin/sh" ["-c", T.unpack check]) {env = Just [("PATH", dir)]} ""
     assertEq "fails" (ExitFailure 1) code
     assertEq "names ionice" "ionice not found (needed for process priority)\n" err
 
--- | A stub tool in @dir@ with a shell body. Copied into place by
--- @install@, so no fd of this process is open for writing on the
--- executable while concurrent tests fork (exec would fail with ETXTBSY).
-stub :: FilePath -> FilePath -> String -> IO ()
-stub dir name body = do
-  let src = dir </> (name <> ".src")
-  writeFile src ("#!/bin/sh\n" <> body <> "\n")
-  callProcess "install" ["-m", "755", src, dir </> name]
-
 -- | Stub @nice@ and @ionice@ logging their changes to @dir/log@. @NICE@ is
 -- the current nice value and @IONICE@ the @ionice -p@ output.
 priorityStubs :: FilePath -> IO ()
 priorityStubs dir = do
-  stub dir "nice" $
-    unlines
-      [ "if [ $# -eq 0 ]; then echo \"$NICE\"; exit 0; fi",
-        "echo \"nice $1 $2\" >> " <> dir </> "log",
-        "shift 2",
-        "exec \"$@\""
-      ]
-  stub dir "ionice" $
-    unlines
-      [ "if [ \"$1\" = -p ]; then printf '%s\\n' \"$IONICE\"; exit 0; fi",
-        "echo \"ionice $*\" >> " <> dir </> "log"
-      ]
+  installStub
+    dir
+    "nice"
+    [ "if [ $# -eq 0 ]; then echo \"$NICE\"; exit 0; fi",
+      "echo \"nice $1 $2\" >> " <> dir </> "log",
+      "shift 2",
+      "exec \"$@\""
+    ]
+  installStub
+    dir
+    "ionice"
+    [ "if [ \"$1\" = -p ]; then printf '%s\\n' \"$IONICE\"; exit 0; fi",
+      "echo \"ionice $*\" >> " <> dir </> "log"
+    ]
 
 -- | Run @sh -c script mndz-priority argv@ with only @dir@ and the system
 -- directories on PATH.

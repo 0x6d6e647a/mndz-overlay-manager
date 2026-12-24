@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module Test.Assets (tests) where
+module Test.Assets (environmentTests, tests) where
 
 import CLI.Jobs
   ( mapConcurrentlyN,
@@ -333,7 +333,6 @@ tests =
   testGroup
     "Assets"
     [ testCase "Token Resolver" testTokenResolver,
-      testCase "Token Resolver IO" testTokenResolverIO,
       testCase "mndz1 envelope round-trip" testEnvelopeRoundTrip,
       testCase "GitHub origin parse" testParseGitHubOrigin,
       testCase "github-token probe fakes" testGitHubTokenProbe,
@@ -353,6 +352,12 @@ tests =
       testCase "Release HTTP Create Upload Delete" testReleaseHttpCreateUploadDelete,
       testCase "Release Multi-asset Upload Partial Delete" testReleaseMultiAssetPartialDelete
     ]
+
+-- | Tests that change the environment of the test process. test/Main.hs runs
+-- them one at a time, before any other test.
+environmentTests :: [TestTree]
+environmentTests =
+  [testCase "Token Resolver IO" testTokenResolverIO]
 
 testTokenResolver :: IO ()
 testTokenResolver = do
@@ -455,6 +460,8 @@ withAuthEnv mGithub mGh action =
   withEnvVar "GITHUB_TOKEN" mGithub $
     withEnvVar "GH_TOKEN" mGh action
 
+-- | Temporarily set or clear an environment variable, restoring afterward.
+-- Only for 'environmentTests'.
 withEnvVar :: String -> Maybe String -> IO a -> IO a
 withEnvVar key mVal action = do
   prev <- lookupEnv key

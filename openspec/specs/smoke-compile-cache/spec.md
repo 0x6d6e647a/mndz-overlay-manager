@@ -499,6 +499,11 @@ A run that uses the compile cache SHALL hold that package's cache for the whole 
 - **WHEN** one command smokes `dev-util/hk` while another smokes `dev-util/usage`
 - **THEN** neither run waits for the other's cache
 
+#### Scenario: Next run after a release
+
+- **WHEN** a command's native run of `dev-util/hk` ends while the command is starting programs for other packages, and no other run or reset holds the `dev-util/hk` compile cache
+- **THEN** the command's prefix run of `dev-util/hk` starts without logging that it is waiting for that cache
+
 ### Requirement: Go and Rust results are shared between smoke types
 
 A package's Go build results and Rust compile results SHALL be kept once per package and used by its runs of both smoke types, so a result stored by a run of one type is reused by a later run of the other type when its inputs match. ccache, configure and Zig results SHALL stay private to each type.

@@ -55,7 +55,7 @@ import Test.SmokePrefix qualified as SmokePrefix
 import Test.SmokeRun qualified as SmokeRun
 import Test.Ssh qualified as Ssh
 import Test.Targets qualified as Targets
-import Test.Tasty (Timeout (..), adjustOption, defaultMain, mkTimeout, testGroup)
+import Test.Tasty (DependencyType (AllFinish), TestTree, Timeout (..), adjustOption, after, defaultMain, inOrderTestGroup, mkTimeout, testGroup)
 import Test.TempWorkspace qualified as TempWorkspace
 import Test.ToolsContainer qualified as ToolsContainer
 import Test.UpstreamTag qualified as UpstreamTag
@@ -91,6 +91,20 @@ withDefaultTimeout :: Timeout -> Timeout
 withDefaultTimeout NoTimeout = mkTimeout (defaultTestTimeoutSeconds * 1000000)
 withDefaultTimeout explicit = explicit
 
+-- Tests that set or unset environment variables. They change the whole
+-- process, so they run one at a time and before every other test. A program
+-- started while a variable is being unset can fail with "Bad address",
+-- because the kernel reads the list of variables while it shrinks.
+environmentGroup :: TestTree
+environmentGroup =
+  inOrderTestGroup "Environment" $
+    Config.environmentTests <> Assets.environmentTests <> CLI.environmentTests
+
+-- Wait for 'environmentGroup', whether its tests pass or fail. A @-p@ pattern
+-- that leaves that group out removes the wait too.
+afterEnvironment :: TestTree -> TestTree
+afterEnvironment = after AllFinish "$2 == \"Unit\" && $3 == \"Environment\""
+
 main :: IO ()
 main = do
   tookGpg <- takeGpgSessionSupervisor
@@ -111,8 +125,7 @@ main = do
         adjustOption withDefaultTimeout $
           testGroup
             "mndz-overlay-manager"
-            [ testGroup
-                "Unit"
+            [ testGroup "Unit" . (environmentGroup :) . map afterEnvironment $
                 [ Overlay.tests,
                   OverlayTree.tests,
                   OverlayWaves.tests,
@@ -164,8 +177,7 @@ main = do
                   SmokePrefix.tests,
                   Properties.tests
                 ],
-              testGroup
-                "Integration"
+              afterEnvironment . testGroup "Integration" $
                 [ Lanes.integrationTests,
                   Progress.integrationTests,
                   Apply.integrationTests,

@@ -649,10 +649,14 @@ newAlertProbe = do
   starts <- newIORef 0
   stops <- newIORef 0
   running <- newEmptyMVar
-  let loop _ _ = do
-        atomicModifyIORef' starts (\n -> (n + 1, ()))
-        void (tryPutMVar running ())
-        forever (threadDelay 1_000_000)
+  -- The stop must be counted from the moment @running@ is set: the unlock
+  -- can end, and cancel this loop, right after that.
+  let loop _ _ =
+        ( do
+            atomicModifyIORef' starts (\n -> (n + 1, ()))
+            void (tryPutMVar running ())
+            forever (threadDelay 1_000_000)
+        )
           `finally` atomicModifyIORef' stops (\n -> (n + 1, ()))
   pure (AlertProbe starts stops running loop)
 

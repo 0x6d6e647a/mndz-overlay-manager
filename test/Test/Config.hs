@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module Test.Config (tests) where
+module Test.Config (environmentTests, tests) where
 
 import CLI.Jobs
   ( mapConcurrentlyN,
@@ -284,7 +284,6 @@ tests =
       testCase "Config Load Missing Key" testConfigLoadMissingKey,
       testCase "Config Legacy Keys Rejected" testConfigLegacyKeysRejected,
       testCase "Config Error Messages" testConfigErrorMessages,
-      testCase "Config Default Path Via XDG" testConfigDefaultPathViaXdg,
       testCase "Config Load Invalid Toml" testConfigLoadInvalidToml,
       testCase "Parse Check Cache TTL" testParseCheckCacheTtl,
       testCase "Config Check Cache TTL Zero" testConfigCheckCacheTtlZero,
@@ -299,9 +298,16 @@ tests =
       testCase "Config mode 0644 hard-fails" testConfigModeWrong,
       testCase "Config mode 0600 loads" testConfigModeOk,
       testCase "Config unreadable mode hard-fails" testConfigModeUnreadable,
-      testCase "Plaintext github-token hard-fails load" testPlaintextGitHubTokenLoad,
       testCase "Config ssh-identity raw path" testSshIdentityRawPath
     ]
+
+-- | Tests that change the environment of the test process. test/Main.hs runs
+-- them one at a time, before any other test.
+environmentTests :: [TestTree]
+environmentTests =
+  [ testCase "Config Default Path Via XDG" testConfigDefaultPathViaXdg,
+    testCase "Plaintext github-token hard-fails load" testPlaintextGitHubTokenLoad
+  ]
 
 -- | Git does not persist @0600@ on tracked fixtures; temp files follow umask.
 chmodConfig600 :: FilePath -> IO ()
@@ -443,6 +449,7 @@ testConfigLoadInvalidToml =
         exitFailure
 
 -- | Temporarily set or clear an environment variable, restoring afterward.
+-- Only for 'environmentTests'.
 withEnvVar :: String -> Maybe String -> IO a -> IO a
 withEnvVar key mVal action = do
   prev <- lookupEnv key

@@ -668,25 +668,12 @@ killSessionAgentDirect = killSessionAgentWith "gpgconf"
 
 -- | @\<gpgconf\> --homedir \<home\> --kill gpg-agent@, ignoring failures.
 killSessionAgentWith :: FilePath -> FilePath -> IO ()
-killSessionAgentWith gpgconf home = go (3 :: Int)
-  where
-    go n = do
-      result <-
-        try @IOException $
-          readProcessWithExitCode
-            gpgconf
-            ["--homedir", home, "--kill", "gpg-agent"]
-            ""
-      case result of
-        -- A just-written helper can be ETXTBSY for a moment on Linux.
-        Left e
-          | n > 1 && isTextBusy e -> do
-              threadDelay 20_000
-              go (n - 1)
-        _ -> pure ()
-    isTextBusy e =
-      let msg = T.pack (show e)
-       in "Text file busy" `T.isInfixOf` msg || "resource busy" `T.isInfixOf` msg
+killSessionAgentWith gpgconf home =
+  void . try @IOException $
+    readProcessWithExitCode
+      gpgconf
+      ["--homedir", home, "--kill", "gpg-agent"]
+      ""
 
 ------------------------------------------------------------------------
 -- Unlock

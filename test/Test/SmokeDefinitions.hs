@@ -44,6 +44,7 @@ import System.Posix.Files (setFileMode)
 import System.Posix.Types (FileMode)
 import System.Process (CreateProcess (..), callProcess, proc, readCreateProcessWithExitCode)
 import Test.Assert (assertEq, assertTrue)
+import Test.Support (installScript)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.Hardcoded (hardcodedPolicies)
@@ -536,7 +537,7 @@ testDenoBinUpgradeGuardReal = do
       guardWith mode = withScratch $ \root -> do
         forM_ mode $ \m -> do
           createDirectoryIfMissing True (root </> "usr/bin")
-          writeExecutable (root </> "usr/bin/deno") "#!/bin/sh\n"
+          installScript (root </> "usr/bin/deno") "#!/bin/sh\n"
           setFileMode (root </> "usr/bin/deno") m
         (,) <$> realFailure root (ctxFor k "2.9.8") k "upgrade-guard" <*> realFailure root (prefixCtxFor k "2.9.8") k "upgrade-guard"
   (native555, prefix555) <- guardWith (Just 0o555)
@@ -685,7 +686,7 @@ testKiroCliV3AcpReal :: IO ()
 testKiroCliV3AcpReal = withScratch $ \root -> do
   let k = "dev-util/kiro-cli-bin"
   createDirectoryIfMissing True (root </> "bin")
-  writeExecutable
+  installScript
     (root </> "bin/kiro-cli")
     ( unlines
         [ "#!/bin/sh",
@@ -716,11 +717,6 @@ withScratch act =
   withSystemTempDirectory "smoke-definitions" $ \root ->
     act root `finally` callProcess "chmod" ["-R", "u+w", root]
 
-writeExecutable :: FilePath -> String -> IO ()
-writeExecutable path content = do
-  writeFile path content
-  setFileMode path 0o755
-
 -- | @usr/lib/kiro-cli@ at @parentMode@ under the root, holding the named
 -- runtime directories at @dirMode@, each with a stub @node@.
 kiroRuntimeTree :: FilePath -> FileMode -> FileMode -> [FilePath] -> IO ()
@@ -729,7 +725,7 @@ kiroRuntimeTree root parentMode dirMode dirs = do
   createDirectoryIfMissing True lib
   forM_ dirs $ \d -> do
     createDirectory (lib </> d)
-    writeExecutable (lib </> d </> "node") "#!/bin/sh\n"
+    installScript (lib </> d </> "node") "#!/bin/sh\n"
     setFileMode (lib </> d) dirMode
   setFileMode lib parentMode
 
@@ -950,8 +946,8 @@ testRalphTuiScreenReal :: IO ()
 testRalphTuiScreenReal = do
   let run lines' = withScratch $ \root -> do
         createDirectory (root </> "bin")
-        writeExecutable (root </> "bin/script") "#!/bin/sh\nsh -c \"$2\" > \"$3\" 2>&1\n"
-        writeExecutable (root </> "bin/ralph-tui") (unlines (["#!/bin/sh", "echo \"$*\" > \"$HOME/args\""] <> lines' <> ["exit 1"]))
+        installScript (root </> "bin/script") "#!/bin/sh\nsh -c \"$2\" > \"$3\" 2>&1\n"
+        installScript (root </> "bin/ralph-tui") (unlines (["#!/bin/sh", "echo \"$*\" > \"$HOME/args\""] <> lines' <> ["exit 1"]))
         r <- realCheck root (ctxFor ralphKey "0.12.0") ralphKey "tui"
         args <- readFile (root </> "ralph-smoke/args")
         remotes <- readFile (root </> "ralph-smoke/.config/ralph-tui/remotes.toml")
@@ -1430,8 +1426,8 @@ testClaudeKeyCurrentReal = withScratch $ \root -> do
   createDirectoryIfMissing True (root </> "bin")
   createDirectoryIfMissing True pkgDir
   writeFile (root </> "key.asc") key
-  writeExecutable (root </> "bin/wget") (unlines ["#!/bin/sh", "while [ \"$1\" != -O ]; do shift; done", "cp \"$HOME/key.asc\" \"$2\""])
-  writeExecutable
+  installScript (root </> "bin/wget") (unlines ["#!/bin/sh", "while [ \"$1\" != -O ]; do shift; done", "cp \"$HOME/key.asc\" \"$2\""])
+  installScript
     (root </> "bin/portageq")
     ( unlines
         [ "#!/bin/sh",
@@ -1456,7 +1452,7 @@ testClaudeUpdateGuardReal :: IO ()
 testClaudeUpdateGuardReal = withScratch $ \root -> do
   let k = "dev-util/claude-code-bin"
   createDirectoryIfMissing True (root </> "bin")
-  writeExecutable (root </> "bin/claude") (unlines ["#!/bin/sh", "echo 'Updates are disabled by your administrator'"])
+  installScript (root </> "bin/claude") (unlines ["#!/bin/sh", "echo 'Updates are disabled by your administrator'"])
   clean <- realFailure root (ctxFor k "2.1.355") k "update-guard"
   assertEq "guarded update passes" Nothing clean
   createDirectoryIfMissing True (root </> ".local/share/claude")
@@ -1471,8 +1467,8 @@ testClaudeLoadsReal = withScratch $ \root -> do
   createDirectoryIfMissing True (root </> "usr/libexec/claude-code-bin")
   -- A script stands in for the ELF, so the trace is of the host's sh,
   -- whose libraries are all outside the prefix.
-  writeExecutable (root </> "usr/libexec/claude-code-bin/claude") "#!/bin/sh\n"
-  writeExecutable (root </> "usr/bin/claude") "#!/bin/sh\nexec \"$EPREFIX/usr/libexec/claude-code-bin/claude\" \"$@\"\n"
+  installScript (root </> "usr/libexec/claude-code-bin/claude") "#!/bin/sh\n"
+  installScript (root </> "usr/bin/claude") "#!/bin/sh\nexec \"$EPREFIX/usr/libexec/claude-code-bin/claude\" \"$@\"\n"
   host <- realFailure root ctx k "loads"
   assertTrue ("a wrapper passes the ELF test, and host libraries fail the trace: " <> show host) (maybe False ("outside the prefix" `T.isInfixOf`) host)
   writeFile (root </> "usr/bin/claude") "\DELELF\STX\SOH\SOH"
@@ -1486,13 +1482,13 @@ testClaudeAcpReal = withScratch $ \root -> do
   createDirectoryIfMissing True (root </> "bin")
   createDirectoryIfMissing True (root </> "opt")
   createDirectoryIfMissing True (root </> "usr/bin")
-  writeExecutable (root </> "usr/bin/claude") "#!/bin/sh\n"
-  writeExecutable (root </> "bin/strace") fakeStrace
-  writeExecutable (root </> "bin/claude-agent-acp") fakeAcpAdapter
+  installScript (root </> "usr/bin/claude") "#!/bin/sh\n"
+  installScript (root </> "bin/strace") fakeStrace
+  installScript (root </> "bin/claude-agent-acp") fakeAcpAdapter
   -- The namespace and the mounts are the kernel's; the fakes keep the
   -- script's own steps.
-  writeExecutable (root </> "bin/unshare") (unlines ["#!/bin/sh", "echo \"unshare: $*\" >&2", "while [ \"$1\" != sh ]; do shift; done", "exec \"$@\""])
-  writeExecutable (root </> "bin/mount") (unlines ["#!/bin/sh", "echo \"mount: $*\" >&2"])
+  installScript (root </> "bin/unshare") (unlines ["#!/bin/sh", "echo \"unshare: $*\" >&2", "while [ \"$1\" != sh ]; do shift; done", "exec \"$@\""])
+  installScript (root </> "bin/mount") (unlines ["#!/bin/sh", "echo \"mount: $*\" >&2"])
   writeFile (root </> "exec") (root </> "usr/bin/claude")
   session <- realCheck root ctx k "acp-session"
   assertEq "session passes" Nothing (crFailure session)

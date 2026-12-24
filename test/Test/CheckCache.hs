@@ -8,6 +8,8 @@ import CLI.Progress (noopMultiHandle)
 import Config.Types (CheckCacheTtl (..))
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryReadMVar)
+import Control.Exception (IOException, bracket, try)
+import Control.Monad (forM)
 import Data.ByteString qualified as BS
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (isJust, isNothing)
@@ -17,12 +19,17 @@ import Data.Time (UTCTime, addUTCTime, getCurrentTime)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (parseEbuildVersion)
 import System.Directory
-  ( createDirectoryIfMissing,
+  ( canonicalizePath,
+    createDirectoryIfMissing,
     doesDirectoryExist,
+    getSymbolicLinkTarget,
+    listDirectory,
     makeAbsolute,
   )
 import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
+import System.Posix.IO (closeFd, dup)
+import System.Posix.Types (Fd)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertTrue)
 import Test.Tasty (TestTree, testGroup)
@@ -92,6 +99,7 @@ tests =
       testCase "Disabled never writes" testDisabledNoWrite,
       testCase "Atomic replace" testAtomicReplace,
       testCase "Shared lock holder blocks exclusive taker" testSharedBlocksExclusive,
+      testCase "Released lock is free while a copy of its descriptor is open" testReleaseWithOpenCopy,
       testCase "Corrupt is empty" testCorruptEmpty,
       testCase "Bun-bin tree change misses ralph deps" testOverlayProviderMiss,
       testCase "GitMv latest ignores overlay provider field" testLatestNoProviderField,
@@ -131,6 +139,33 @@ testSharedBlocksExclusive =
     releaseFileLock held
     got <- timeout 5000000 (takeMVar done)
     assertEq "exclusive taken after release" (Just ()) got
+
+-- | A child forked while the lock is held has a copy of its descriptor until
+-- it execs. A duplicate shares the lock the same way, without the timing.
+testReleaseWithOpenCopy :: IO ()
+testReleaseWithOpenCopy =
+  withSystemTempDirectory "om-flock" $ \tmp -> do
+    let lockPath = tmp </> "x.lock"
+    held <- acquireFileLock ExclusiveLock lockPath
+    fds <- descriptorsOf lockPath
+    fd <- case fds of
+      [fd] -> pure fd
+      _ -> fail ("expected one descriptor of the lock file, got " <> show fds)
+    bracket (dup fd) closeFd $ \_ -> do
+      releaseFileLock held
+      again <- tryAcquireFileLock ExclusiveLock lockPath
+      assertTrue "lock is free once released" (isJust again)
+      mapM_ releaseFileLock again
+
+-- | This process's open descriptors of @path@.
+descriptorsOf :: FilePath -> IO [Fd]
+descriptorsOf path = do
+  real <- canonicalizePath path
+  names <- listDirectory "/proc/self/fd"
+  fmap concat . forM names $ \name -> do
+    -- Other tests close descriptors while this lists them.
+    target <- try @IOException (getSymbolicLinkTarget ("/proc/self/fd" </> name))
+    pure [read name | target == Right real]
 
 testXdgDir :: IO ()
 testXdgDir = do

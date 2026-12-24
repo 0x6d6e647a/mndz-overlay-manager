@@ -170,6 +170,7 @@ import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO (IOMode (WriteMode), hClose, openBinaryFile)
 import System.IO.Temp (withSystemTempDirectory)
+import System.Posix.Process (getProcessID)
 import System.Process (readProcessWithExitCode)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertTrue)
@@ -1503,12 +1504,20 @@ testTimedInteractiveMissingTool = do
     (Left a, Left b) -> assertEq "same failure" (show a) (show b)
     _ -> assertFailure "expected IOException from both runners"
 
+-- | A time for @sleep@ that only this test process uses. The tests below look
+-- for leftovers with @pgrep -f@, which searches every process on the host, so
+-- a fixed time would also match the @sleep@ of another run.
+ownSleepTime :: Int -> IO String
+ownSleepTime seconds = do
+  pid <- getProcessID
+  pure (show seconds <> "." <> show pid)
+
 -- | A real GNU time wrapper around a real long-running child, interrupted the
 -- way Ctrl-C reaches the program (@UserInterrupt@ in the running thread).
 testTimedInterrupted :: IO ()
 testTimedInterrupted = do
-  let marker = "7313"
-      req = (execReq "sleep" [marker]) {prMeasure = TimedInteractive}
+  marker <- ownSleepTime 7313
+  let req = (execReq "sleep" [marker]) {prMeasure = TimedInteractive}
   (r, evs) <- withRecorded $ \m -> do
     done <- newEmptyMVar
     tid <- forkIO (try @SomeException (timedRunner m productionCommandRunner req) >>= putMVar done)
@@ -1522,7 +1531,7 @@ testTimedInterrupted = do
   assertEq "interactive" (Just (Bool True)) (KM.lookup "interactive" attrs)
   assertEq "span ends fail" (Just "fail") (spanEndOutcome evs sid)
   assertTrue "error recorded" (KM.member "error" (spanEndAttrs evs sid))
-  (code, _, _) <- readProcessWithExitCode "pgrep" ["-f", "sleep " <> marker] ""
+  (code, _, _) <- readProcessWithExitCode "pgrep" ["-f", "sleep " <> marker <> "$"] ""
   assertEq "no child left running" (ExitFailure 1) code
 
 testTimedMarker :: IO ()
@@ -1547,11 +1556,13 @@ testTimedMarker = do
 -- legitimately leave a background process behind.
 testTimedNoReapOnSuccess :: IO ()
 testTimedNoReapOnSuccess = do
-  let req = execReq "sh" ["-c", "sleep 7314 >/dev/null 2>&1 & exit 0"]
+  marker <- ownSleepTime 7314
+  let req = execReq "sh" ["-c", "sleep " <> marker <> " >/dev/null 2>&1 & exit 0"]
+      leftover = "sleep " <> marker <> "$"
   (_, _) <- withRecorded $ \m -> timedRunner m productionCommandRunner req
   threadDelay 200000
-  (code, _, _) <- readProcessWithExitCode "pgrep" ["-f", "sleep 7314"] ""
-  void (readProcessWithExitCode "pkill" ["-f", "sleep 7314"] "")
+  (code, _, _) <- readProcessWithExitCode "pgrep" ["-f", leftover] ""
+  void (readProcessWithExitCode "pkill" ["-f", leftover] "")
   assertEq "background process still running" ExitSuccess code
 
 testTimedRedaction :: IO ()
@@ -1601,15 +1612,16 @@ testObservedProcess = do
   assertEq "exact stderr bytes" (Just (Number 524295)) (KM.lookup "stderr_bytes" end)
   assertTrue "observed argv is redacted" (not ("github_pat_SECRET" `T.isInfixOf` T.pack (show attrs)))
   assertTrue "time retained" (KM.member "time" end)
+  marker <- ownSleepTime 7381
   let interrupted m = do
         ready <- newEmptyMVar
         let observe bytes = unless (BS.null bytes) (void (tryPutMVar ready ()))
-            child = execReq "sh" ["-c", "sleep 7381 & echo ready >&2; wait"]
+            child = execReq "sh" ["-c", "sleep " <> marker <> " & echo ready >&2; wait"]
         ended <- timeout 5000000 $ withAsync (observeStderr observe (timedRunner m productionCommandRunner) child) $ \worker -> do
           takeMVar ready
           cancel worker
         assertEq "observer saw live stderr and child was cancelled" (Just ()) ended
-        (code, _, _) <- readProcessWithExitCode "pgrep" ["-f", "^sleep 7381$"] ""
+        (code, _, _) <- readProcessWithExitCode "pgrep" ["-f", "^sleep " <> marker <> "$"] ""
         assertEq "no observed child left" (ExitFailure 1) code
   interrupted noopMetrics
   void (withRecorded interrupted)

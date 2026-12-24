@@ -938,16 +938,19 @@ testResize run = do
   cfg <- mkEnabledProgressConfig
   let size n = Just (TerminalSize n 6)
   dims <- newIORef (size 4)
+  frames <- newIORef (0, 0)
   drawn <- newEmptyMVar
   advance <- newEmptyMVar
   let io =
         defaultPanelIO
           { pioTerminalSize = readIORef dims,
             pioDrawFrame = \_ previous frame -> do
-              putMVar drawn (previous, length (lines frame))
+              writeIORef frames (previous, length (lines frame))
               pure (length (lines frame)),
             pioClearLines = \_ _ -> pure (),
-            pioDelay = \_ -> takeMVar advance
+            -- The panel reads the size again after it draws. Report the frame
+            -- only here, so that the test cannot change the size before that.
+            pioDelay = \_ -> (readIORef frames >>= putMVar drawn) >> takeMVar advance
           }
       next dimensions = writeIORef dims dimensions >> putMVar advance () >> takeMVar drawn
   void $ assertFinishesWithin "resize" $ run io cfg $ do
@@ -1174,10 +1177,13 @@ testStopNoticeStalledPanel = do
     writeIORef stall True
     -- Let the panel's next draw take the lock and stall in it.
     threadDelay 50_000
-    timed <- timeout 300_000 (writeStopNotice cfg "NOTICE")
+    -- The notice waits 200 ms for the lock. The limit only has to tell that
+    -- from waiting for the stalled draw, so it leaves room for a busy host.
+    -- It stays below 'hostNoHangBoundMicros', which would hide this message.
+    timed <- timeout 1_000_000 (writeStopNotice cfg "NOTICE")
     putMVar release ()
     writeIORef stall False
-    assertEq "the notice is written within 300 ms" (Just ()) timed
+    assertEq "the notice is written within 1 s" (Just ()) timed
   assertTrue "the notice is written directly" ("NOTICE" `elem` written)
 
 mkEnabledProgressConfig :: IO ProgressConfig
