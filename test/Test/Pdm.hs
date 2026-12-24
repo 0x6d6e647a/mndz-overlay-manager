@@ -67,6 +67,7 @@ tests =
       testCase "plain and tilde disagreement keeps both pvs" testDisagreement,
       testCase "3.12 keywords and tilde label" testSlot312Keywords,
       testCase "archive tag and slot rewrite" testRewrite,
+      testCase "slot rewrite keeps BROOT and EPREFIX" testRewritePrefixed,
       testCase "dry-run is the closure authority" testDryRunArgs,
       testCase "twelve wheels plus coverage sdist" testPackPlan,
       testCase "hash mismatch fails" testHashMismatch
@@ -233,6 +234,17 @@ testRewrite = do
   assertTrue "compat" ("python3_13" `T.isInfixOf` rewritten)
   assertTrue "interpreter" ("/usr/bin/python3.13" `T.isInfixOf` rewritten)
   assertTrue "old interpreter gone" (not ("/usr/bin/python3.12" `T.isInfixOf` rewritten))
+
+-- | A prefix-aware ebuild names its interpreters under two roots.
+testRewritePrefixed :: IO ()
+testRewritePrefixed =
+  assertEq "both interpreters move to the new slot" (body "3.14") (ensurePythonSlot "3.14" (body "3.13"))
+  where
+    body slot =
+      T.unlines
+        [ "\t\"${BROOT}/usr/bin/python" <> slot <> "\" -c '",
+          "\t\"${EPREFIX}/usr/bin/python" <> slot <> "\" -m venv \"${venv}\" || die"
+        ]
 
 testDryRunArgs :: IO ()
 testDryRunArgs = do

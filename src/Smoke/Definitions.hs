@@ -13,19 +13,20 @@ module Smoke.Definitions
 where
 
 import Control.Monad (unless)
-import Data.Aeson (Value (..), decodeStrict)
+import Data.Aeson (Value (..), decodeStrict, encode, object, (.=))
 import Data.Aeson.KeyMap qualified as KM
+import Data.ByteString.Lazy qualified as BL
 import Data.Char (isDigit, isSpace)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.Encoding (encodeUtf8)
+import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import Overlay.Version (comparePV, parseEbuildVersion)
 import Smoke.Check
   ( Check (..),
     CheckCtx (..),
-    Command,
+    Command (..),
     Expect,
     Outcome (..),
     SmokeDef (..),
@@ -995,6 +996,9 @@ jsonTotalRequests n _ o =
       other -> Left ("total_requests is " <> T.pack (show other) <> ", expected " <> T.pack (show n))
     _ -> Left "output is not a JSON object"
 
+-- | Version, the formatter alone, a server session that uses both @cmake@
+-- and @cmake-format@, and a search for bytecode that the build's pdm would
+-- leave in the live Python tree.
 cmakeLanguageServerDef :: SmokeDef
 cmakeLanguageServerDef =
   ( smokeDef
@@ -1006,7 +1010,19 @@ cmakeLanguageServerDef =
           )
           []
       )
-      []
+      [ check
+          "format"
+          (step (const ((argv ["cmake-format", "-"]) {cmdStdin = "PROJECT( x )\n"})) (allOf [exitsWith 0, firstLineIs "project(x)"]))
+          [],
+        check
+          "session"
+          ( step
+              (const ((argv ["cmake-language-server"]) {cmdStdin = cmakeSession}))
+              (allOf [exitsWith 0, outputContains "add_executable", outputContains "project(x)"])
+          )
+          [],
+        check "no-stray-bytecode" (step (const (shell strayBytecodeWorkload)) (exitsWith 0)) []
+      ]
   )
     { -- pdm and these of its dependencies are testing-only in Gentoo.
       sdAcceptKeywords =
@@ -1018,6 +1034,74 @@ cmakeLanguageServerDef =
           "dev-python/unearth"
         ]
     }
+
+-- | A whole language-server session, sent at once: initialize, complete
+-- @add_exec@, format @PROJECT( x )@, shut down and exit. Each text has its
+-- own document, because @cmake-format@ rejects the incomplete command. The
+-- server gets both texts from the messages, so neither file exists, but it
+-- runs @cmake-format@ in the document's directory, which must.
+cmakeSession :: Text
+cmakeSession =
+  T.concat . map (lspFrame . object . (("jsonrpc" .= ("2.0" :: Text)) :)) $
+    [ request 1 "initialize" ["processId" .= Null, "rootUri" .= Null, "capabilities" .= object []],
+      didOpen formatted "PROJECT( x )\n",
+      didOpen completed "add_exec\n",
+      request 2 "textDocument/completion" [document completed, "position" .= object ["line" .= int 0, "character" .= int 8]],
+      request 3 "textDocument/formatting" [document formatted, "options" .= object ["tabSize" .= int 2, "insertSpaces" .= True]],
+      ["id" .= int 4, method "shutdown"],
+      [method "exit"]
+    ]
+  where
+    formatted = "file:///tmp/CMakeLists.txt"
+    completed = "file:///tmp/incomplete.cmake"
+    int = id :: Int -> Int
+    method name = "method" .= (name :: Text)
+    request i name params = ["id" .= int i, method name, "params" .= object params]
+    document uri = "textDocument" .= object ["uri" .= (uri :: Text)]
+    didOpen uri text =
+      [ method "textDocument/didOpen",
+        "params" .= object ["textDocument" .= object (opened uri text)]
+      ]
+    opened uri text =
+      [ "uri" .= (uri :: Text),
+        "languageId" .= ("cmake" :: Text),
+        "version" .= int 1,
+        "text" .= (text :: Text)
+      ]
+
+-- | One message in the language server protocol's base framing. The length
+-- counts bytes, not characters.
+lspFrame :: Value -> Text
+lspFrame message = "Content-Length: " <> T.pack (show (BL.length body)) <> "\r\n\r\n" <> decodeUtf8 (BL.toStrict body)
+  where
+    body = encode message
+
+-- | Name every @.pyc@ under @${EPREFIX}/usr/lib/python3.*@ that belongs to a
+-- Python version other than its directory's. A free-threaded build may tag
+-- its files with or without the @t@ of its directory, so both are accepted.
+-- No Python directory at all fails too: there was nothing to search.
+strayBytecodeWorkload :: Text
+strayBytecodeWorkload =
+  T.unlines
+    [ "found=0",
+      "rc=0",
+      "for d in \"${EPREFIX}\"/usr/lib/python3.*; do",
+      "  [ -d \"$d\" ] || continue",
+      "  found=1",
+      "  tag=3${d##*/python3.}",
+      "  tag=${tag%t}",
+      "  stray=$(find \"$d\" -name '*.cpython-*.pyc' ! -name \"*.cpython-${tag}[.t]*\") || rc=1",
+      "  if [ -n \"$stray\" ]; then",
+      "    printf '%s\\n' \"$stray\"",
+      "    rc=1",
+      "  fi",
+      "done",
+      "if [ \"$found\" -eq 0 ]; then",
+      "  echo 'no Python directory to search' >&2",
+      "  exit 1",
+      "fi",
+      "exit \"$rc\""
+    ]
 
 -- | @--version@ alone does not prove the relocated helper works; a session
 -- start (stopped after five seconds by its own @timeout@) must not report a

@@ -2,19 +2,19 @@
 
 ## Purpose
 
-Product truth for `dev-util/cmake-language-server`: a private PDM venv, the `format` USE flag, and the `0.1.10` seed that makes the `0.1.11` bump observable.
+Product truth for `dev-util/cmake-language-server`: a private PDM venv under the installed prefix, the `format` USE flag, and a build that leaves the live Python tree alone.
 
 ## Requirements
 
-### Requirement: Package identity and seed version
+### Requirement: Package identity
 
-The seeded package SHALL be `dev-util/cmake-language-server` at Portage version `0.1.10`, from GitHub `regen100/cmake-language-server` tag `v0.1.10`. The ebuild filename SHALL be `cmake-language-server-0.1.10.ebuild` without a `-r0` suffix. Package `SLOT` SHALL be `0`.
+The package SHALL be `dev-util/cmake-language-server`, built from GitHub `regen100/cmake-language-server`. The upstream tag for a package version SHALL be `v` followed by that version. Package `SLOT` SHALL be `0`.
 
 #### Scenario: Seed filename and tag
 
-- **WHEN** the seed package is added to the overlay
-- **THEN** the ebuild path is `dev-util/cmake-language-server/cmake-language-server-0.1.10.ebuild`
-- **AND** the upstream tag for that ebuild is `v0.1.10`
+- **WHEN** version `0.1.11` is in the overlay
+- **THEN** the ebuild path is `dev-util/cmake-language-server/cmake-language-server-0.1.11.ebuild`, with an `-rN` suffix when the ebuild was revised
+- **AND** the upstream tag for that ebuild is `v0.1.11`
 
 ### Requirement: Metadata description and license
 
@@ -29,62 +29,62 @@ The ebuild SHALL set `DESCRIPTION` to `CMake LSP Implementation`, `HOMEPAGE` to 
 
 ### Requirement: Source archive uses the prefixed tag
 
-The seed ebuild's primary `SRC_URI` SHALL fetch `https://github.com/regen100/cmake-language-server/archive/refs/tags/v0.1.10.tar.gz` and SHALL rename that distfile onto `${P}.tar.gz`.
+The ebuild's primary `SRC_URI` SHALL fetch `https://github.com/regen100/cmake-language-server/archive/refs/tags/<tag>.tar.gz`, where `<tag>` is the version's `v`-prefixed tag, and SHALL rename that distfile onto `${P}.tar.gz`.
 
 #### Scenario: Archive URL spelling
 
-- **WHEN** the seed ebuild is written
-- **THEN** `SRC_URI` contains `refs/tags/v0.1.10.tar.gz`
+- **WHEN** the ebuild for version `0.1.11` is inspected
+- **THEN** `SRC_URI` contains `refs/tags/v0.1.11.tar.gz`
 
-### Requirement: Deps asset for the seed
+### Requirement: Deps asset
 
-A deps tarball named `cmake-language-server-0.1.10-deps.tar.xz` SHALL be published to `mndz-overlay-assets` as release tag `cmake-language-server-0.1.10`, with `b3`, `sha256`, and `sha512` checksum sidecars. The ebuild SHALL reference that release with an assets `SRC_URI` parameterized by `${PV}`.
+A deps tarball named `cmake-language-server-<version>-deps.tar.xz` SHALL be published to `mndz-overlay-assets` as release tag `cmake-language-server-<version>`, with `b3`, `sha256`, and `sha512` checksum sidecars. The ebuild SHALL reference that release with an assets `SRC_URI` parameterized by `${PV}`.
 
 #### Scenario: Assets URL form
 
-- **WHEN** the seed ebuild is written
+- **WHEN** the ebuild is inspected
 - **THEN** it contains `https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/cmake-language-server-${PV}/cmake-language-server-${PV}-deps.tar.xz`
 
-### Requirement: Seed closure is the dev sync set
+### Requirement: Deps closure is the dev sync set
 
-The `0.1.10` deps tarball SHALL contain one pure wheel for each locked distribution that `pdm sync -G dev` installs at slot `3.12`, except `coverage`. It SHALL contain the `coverage` `7.4.4` sdist and no `coverage` wheel. It SHALL contain a `setuptools` artifact and a `pdm-backend` wheel. It SHALL NOT contain a lint-only distribution.
+The deps tarball SHALL contain one pure wheel for each locked distribution that `pdm sync -G dev` installs at the chosen Python slot, except `coverage`. It SHALL contain the locked `coverage` sdist and no `coverage` wheel. It SHALL contain a `setuptools` artifact and a `pdm-backend` wheel. It SHALL NOT contain a lint-only distribution.
 
 #### Scenario: Coverage is an sdist
 
-- **WHEN** the `0.1.10` deps tarball is listed
+- **WHEN** the `0.1.11` deps tarball is listed
 - **THEN** it contains the `coverage` `7.4.4` sdist
 - **AND** it contains no `coverage` wheel
 - **AND** it contains pure wheels for `pygls` `1.3.1`, `lsprotocol` `2023.0.1`, `cattrs` `23.2.3`, `attrs` `23.2.0`, `pytest` `8.1.1`, `pytest-datadir` `1.5.0`, `pytest-cov` `5.0.0`, `cmakelang` `0.6.13`, `six` `1.16.0`, `iniconfig` `2.0.0`, `packaging` `24.0`, and `pluggy` `1.4.0`
 
 #### Scenario: Lint tools are absent
 
-- **WHEN** the `0.1.10` deps tarball is listed
+- **WHEN** the deps tarball is listed
 - **THEN** it contains no `mypy`, `black`, `flake8`, or `isort` distribution
 
-### Requirement: Seed uses Python 3.12
+### Requirement: One chosen Python slot
 
-The seed ebuild SHALL depend on `dev-lang/python:3.12` and SHALL set `PYTHON_COMPAT` to `python3_12` only. It SHALL NOT depend on `dev-python/pygls` or `dev-python/lsprotocol` from another repository.
+The ebuild SHALL depend on `dev-lang/python:<slot>` and SHALL set `PYTHON_COMPAT` to that slot only, where `<slot>` is the Python slot chosen for the package version. It SHALL NOT depend on `dev-python/pygls` or `dev-python/lsprotocol` from another repository.
 
 #### Scenario: Slot atom
 
-- **WHEN** the seed ebuild is inspected
-- **THEN** it depends on `dev-lang/python:3.12`
-- **AND** `PYTHON_COMPAT` names `python3_12` only
+- **WHEN** an ebuild whose chosen slot is `3.13` is inspected
+- **THEN** it depends on `dev-lang/python:3.13`
+- **AND** `PYTHON_COMPAT` names `python3_13` only
 - **AND** it does not depend on `dev-python/pygls`
 
 ### Requirement: Private venv at a fixed path
 
-The install SHALL create the virtualenv at `/usr/lib/cmake-language-server` and SHALL NOT move it afterward. It SHALL point `pdm` at `/usr/bin/python3.12` without asking `pdm` to download CPython. The ebuild SHALL symlink `/usr/bin/cmake-language-server` to the virtualenv console script. `BDEPEND` SHALL include `dev-python/pdm`.
+The installed virtualenv SHALL be at `${EPREFIX}/usr/lib/cmake-language-server`, where `EPREFIX` is the prefix the package was built for (empty on a native install), and SHALL NOT be moved after install. Its interpreter SHALL be `${EPREFIX}/usr/bin/python<slot>` for the chosen slot, and `pdm` SHALL NOT download CPython. `/usr/bin/cmake-language-server` SHALL be a symlink to the virtualenv console script. `BDEPEND` SHALL include `dev-python/pdm`.
 
 #### Scenario: Version command
 
-- **WHEN** the seed is emerged and `cmake-language-server --version` is run
-- **THEN** the output contains `cmake-language-server 0.1.10`
+- **WHEN** the package is emerged and `cmake-language-server --version` is run
+- **THEN** the output contains `cmake-language-server` followed by the package version without its revision
 
 #### Scenario: Venv path is stable
 
-- **WHEN** the seed is emerged
-- **THEN** the console script shebang uses `/usr/lib/cmake-language-server`
+- **WHEN** the package is emerged
+- **THEN** the console script starts the interpreter under `${EPREFIX}/usr/lib/cmake-language-server`, either from its shebang or from a `/bin/sh` launcher when the build path is too long for one
 - **AND** no virtualenv is installed under a path that was later moved
 
 ### Requirement: Prod sync installs the project offline
@@ -93,19 +93,9 @@ The install SHALL replace the source named `pypi` with a `find_links` directory 
 
 #### Scenario: Prod sync stays local
 
-- **WHEN** the seed is emerged
+- **WHEN** the package is emerged
 - **THEN** `pdm sync --prod` installs the project and the locked runtime distributions from the deps directory
 - **AND** the install does not contact a package index
-
-### Requirement: Host pdm bytecode writes are predicted
-
-`src_install` and `src_test` SHALL call `addpredict` on the site-packages directory that owns the host `pdm` package before they invoke `pdm`. The sandbox SHALL still deny those writes.
-
-#### Scenario: Venv interpreter bytecode does not fail the merge
-
-- **WHEN** `pdm sync` runs under the Portage sandbox
-- **THEN** the ebuild predicts writes under the host `pdm` site-packages
-- **AND** a denied `.pyc` write there does not fail the merge
 
 ### Requirement: Prod sync targets the image virtualenv
 
@@ -113,7 +103,7 @@ The install SHALL replace the source named `pypi` with a `find_links` directory 
 
 #### Scenario: Console script is in the image virtualenv
 
-- **WHEN** the seed is emerged
+- **WHEN** the package is emerged
 - **THEN** `/usr/lib/cmake-language-server/bin/cmake-language-server` exists
 - **AND** the installed package does not import from the Portage work directory
 
@@ -132,12 +122,12 @@ The install SHALL replace the source named `pypi` with a `find_links` directory 
 
 #### Scenario: Format default installs the script
 
-- **WHEN** the seed is emerged with default USE
+- **WHEN** the package is emerged with default USE
 - **THEN** `/usr/bin/cmake-format` exists and runs from the runtime virtualenv
 
 #### Scenario: Format off omits the script
 
-- **WHEN** the seed is emerged with `USE=-format`
+- **WHEN** the package is emerged with `USE=-format`
 - **THEN** `/usr/bin/cmake-format` is not installed
 - **AND** the runtime virtualenv does not contain `cmakelang`
 
@@ -147,7 +137,7 @@ The ebuild SHALL `RDEPEND` and `BDEPEND` on `dev-build/cmake`. The language serv
 
 #### Scenario: CMake atom
 
-- **WHEN** the seed ebuild is inspected
+- **WHEN** the ebuild is inspected
 - **THEN** `RDEPEND` and `BDEPEND` include `dev-build/cmake`
 
 ### Requirement: Tests use the dev group
@@ -176,26 +166,51 @@ Pytest SHALL deselect `test_parse_variables`, `test_parse_modules`, and the `tes
 - **AND** pytest does not run the `find_package(` / `Boost` trigger-character case
 - **AND** pytest does run the `GoogleTest` and `PROJECT_VERSION` trigger-character cases
 
-### Requirement: KEYWORDS follow the Python 3.12 arch set
+### Requirement: KEYWORDS follow the chosen Python slot
 
-Planned and seed `KEYWORDS` SHALL be the tilde form of each arch that Python slot `3.12` keywords. They SHALL NOT include a bare arch token or `-*`.
+`KEYWORDS` SHALL be the tilde form of each arch that the chosen Python slot keywords. They SHALL NOT include a bare arch token or `-*`.
 
 #### Scenario: Tilde keywords
 
-- **WHEN** the seed ebuild is inspected
+- **WHEN** the ebuild is inspected
 - **THEN** `KEYWORDS` includes `~amd64` and `~arm64`
 - **AND** `KEYWORDS` does not include bare `amd64` or `-*`
 
-### Requirement: Seed makes the next release observable
+### Requirement: Install follows the installed prefix
 
-With only the `0.1.10` ebuild present, comparable upstream tags SHALL include `v0.1.11` as PV `0.1.11`. `outdated` for this package SHALL report `0.1.11` as newer work. Target selection SHALL accept `dev-util/cmake-language-server` and the bare name `cmake-language-server`, and SHALL reject a version pin.
+In a Gentoo Prefix, every path the installed launchers, the virtualenv configuration and the interpreter link name SHALL be under `EPREFIX`, except the `/bin/sh` of a launcher. No installed text file or link SHALL name the Portage image directory. The commands SHALL NOT depend on `EPREFIX` being set at run time.
 
-#### Scenario: Outdated sees 0.1.11
+#### Scenario: Gentoo Prefix install
 
-- **WHEN** the overlay has only `cmake-language-server-0.1.10.ebuild` and the upstream tags include `v0.1.11`
-- **THEN** `outdated` reports PV `0.1.11` for `dev-util/cmake-language-server`
+- **WHEN** the package is installed in a prefix at `/home/prefix/gentoo` and both commands run with `EPREFIX` unset
+- **THEN** `cmake-language-server` and `cmake-format` run the interpreter under `/home/prefix/gentoo/usr/lib/cmake-language-server`
+- **AND** that interpreter links to the chosen slot's Python under `/home/prefix/gentoo/usr/bin`
 
-#### Scenario: Version pin is not a target
+#### Scenario: Native install
 
-- **WHEN** the operator passes `cmake-language-server-0.1.11` as a package target
-- **THEN** the command rejects that token and does not select a PV from it
+- **WHEN** the package is installed with an empty `EPREFIX`
+- **THEN** the launchers, links and virtualenv configuration name plain `/usr` paths
+
+### Requirement: Build leaves the live Python tree alone
+
+`src_install` and `src_test` SHALL run `pdm` from a private copy of `pdm`, `packaging` and `dep_logic` in the build directory, so that bytecode is written there. Neither phase SHALL write to the live system's Python directories, with or without the Portage sandbox. Default USE flags of `dev-python/pdm` SHALL be enough.
+
+#### Scenario: Prefix build without the sandbox
+
+- **WHEN** the package is built in a prefix where `pdm` is installed only for a Python slot other than the virtualenv's
+- **THEN** no file is added under that prefix's `/usr/lib/python<version>` directories
+
+#### Scenario: Native build under the sandbox
+
+- **WHEN** the package is built with the Portage sandbox on
+- **THEN** the merge succeeds without a predicted or denied write under the live Python directories
+
+### Requirement: Build stops when pdm bypasses the private copy
+
+Before the first `pdm` command of a phase, the build SHALL check that `pdm`, `packaging` and `dep_logic` resolve to the private copy. When one does not, the build SHALL stop with a message that names the module and the path it resolved to.
+
+#### Scenario: Lookup changes in a later pdm
+
+- **WHEN** `packaging` resolves to the live Python tree
+- **THEN** the build stops before `pdm` runs
+- **AND** the message names `packaging` and that path

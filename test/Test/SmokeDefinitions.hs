@@ -7,6 +7,10 @@ module Test.SmokeDefinitions (tests) where
 
 import Control.Exception (finally)
 import Control.Monad (forM_)
+import Data.Aeson (Value, eitherDecodeStrict, withObject, (.:))
+import Data.Aeson.Types (parseMaybe)
+import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BC
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
@@ -15,6 +19,7 @@ import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.Encoding (encodeUtf8)
 import Overlay.Version (parseEbuildVersion)
 import Smoke.Check
   ( Check (..),
@@ -33,7 +38,7 @@ import Smoke.Definitions (craftApps, definitionErrors, smokeDefinitions)
 import System.Directory (createDirectory, createDirectoryIfMissing)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
-import System.FilePath ((</>))
+import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (setFileMode)
 import System.Posix.Types (FileMode)
@@ -86,7 +91,11 @@ tests =
       testCase "autolith: automatic recovery only before 0.72.0" testAutolithEarlier,
       testCase "bun-bin: runs the slotted binary" testBunBin,
       testCase "cmake-language-server: accepts testing pdm" $
-        assertTrue "keywords" ("dev-python/pdm" `elem` sdAcceptKeywords (def "dev-util/cmake-language-server")),
+        assertTrue "keywords" ("dev-python/pdm" `elem` sdAcceptKeywords (def cmakeServerKey)),
+      testCase "cmake-language-server: four offline checks, natively and in a prefix" testCmakeServer,
+      testCase "cmake-language-server: each check fails on its own" testCmakeServerFailures,
+      testCase "cmake-language-server: session messages are framed by their length" testCmakeServerFrames,
+      testCase "cmake-language-server: no-stray-bytecode searches the Python directories" testCmakeServerBytecodeReal,
       testCase "USE lines and check groups where Gentoo defaults fall short" testUseAndGroups,
       testCase "kiro-ide: first line is the PV" testKiroIde,
       testCase "kiro-ide: policy and fonts checks" testKiroIdeChecks,
@@ -749,6 +758,120 @@ realCheck root ctx k name = do
 
 realFailure :: FilePath -> CheckCtx -> Text -> Text -> IO (Maybe Text)
 realFailure root ctx k name = crFailure <$> realCheck root ctx k name
+
+cmakeServerKey :: Text
+cmakeServerKey = "dev-util/cmake-language-server"
+
+-- | Outcomes of the fake package, one per check after @version@.
+data CmakeFake = CmakeFake
+  { cfFormat :: Outcome,
+    cfSession :: Outcome,
+    cfBytecode :: Outcome
+  }
+
+cmakePasses :: CmakeFake
+cmakePasses =
+  CmakeFake
+    { cfFormat = ok "project(x)\n",
+      cfSession = ok (cmakeReplies "add_executable" "project(x)\\n"),
+      cfBytecode = ok ""
+    }
+
+-- | The server's replies to the completion and the formatting request.
+cmakeReplies :: Text -> Text -> Text
+cmakeReplies label formatted =
+  T.concat
+    [ "{\"id\": 2, \"jsonrpc\": \"2.0\", \"result\": {\"items\": [{\"label\": \"" <> label <> "\"}]}}",
+      "{\"id\": 3, \"jsonrpc\": \"2.0\", \"result\": [{\"newText\": \"" <> formatted <> "\"}]}"
+    ]
+
+cmakeRespond :: CmakeFake -> Command -> Outcome
+cmakeRespond fake cmd = case cmdArgv cmd of
+  ["cmake-language-server", "--version"] -> ok "cmake-language-server 0.1.11\n"
+  ["cmake-language-server"] -> cfSession fake
+  ["cmake-format", "-"] | cmdStdin cmd == "PROJECT( x )\n" -> cfFormat fake
+  ["sh", "-c", _] -> cfBytecode fake
+  _ -> Outcome 127 "" "unexpected command"
+
+cmakeContexts :: [CheckCtx]
+cmakeContexts = [ctxFor cmakeServerKey "0.1.11", prefixCtxFor cmakeServerKey "0.1.11"]
+
+testCmakeServer :: IO ()
+testCmakeServer = forM_ cmakeContexts $ \ctx -> do
+  (rs, cmds, net) <- runDefIn ctx (cmakeRespond cmakePasses)
+  assertEq "passes" [] (failedCheckNames rs)
+  assertEq "checks" ["version", "format", "session", "no-stray-bytecode"] (map crName rs)
+  assertEq "one command per check" 4 (length cmds)
+  assertTrue "offline" ("attach" `notElem` net)
+
+testCmakeServerFailures :: IO ()
+testCmakeServerFailures = forM_ cmakeContexts $ \ctx -> do
+  let failed respond = failedCheckNames . fst3 <$> runDefIn ctx respond
+      with fake = failed (cmakeRespond fake)
+      noInterpreter = Outcome 127 "" "sh: python3.13: not found\n"
+      session = cmakePasses {cfSession = ok (cmakeReplies "add_executable" "project(x)\\n")}
+  assertEq "wrong version" ["version"] =<< failed (\cmd -> if cmdArgv cmd == ["cmake-language-server", "--version"] then ok "cmake-language-server 0.1.10\n" else cmakeRespond cmakePasses cmd)
+  assertEq "formatter cannot start" ["format"] =<< with cmakePasses {cfFormat = noInterpreter}
+  assertEq "formatter changes nothing" ["format"] =<< with cmakePasses {cfFormat = ok "PROJECT( x )\n"}
+  assertEq "no completion" ["session"] =<< with session {cfSession = ok (cmakeReplies "" "project(x)\\n")}
+  assertEq "no formatting" ["session"] =<< with session {cfSession = ok (cmakeReplies "add_executable" "")}
+  assertEq "server exits 1" ["session"] =<< with session {cfSession = (cfSession session) {oExit = 1}}
+  assertEq "stray bytecode" ["no-stray-bytecode"] =<< with cmakePasses {cfBytecode = Outcome 1 "x.cpython-313.pyc\n" ""}
+
+-- | Every body is exactly as long as its header says, and the methods come
+-- in the order a client sends them.
+testCmakeServerFrames :: IO ()
+testCmakeServerFrames = do
+  let input = mconcat [cmdStdin (stCommand s (ctxFor cmakeServerKey "0.1.11")) | s <- NE.toList (ckSteps (checkNamed cmakeServerKey "session"))]
+  messages <- either fail pure (frames (encodeUtf8 input))
+  assertEq
+    "methods"
+    [ Just "initialize",
+      Just "textDocument/didOpen",
+      Just "textDocument/didOpen",
+      Just "textDocument/completion",
+      Just "textDocument/formatting",
+      Just "shutdown",
+      Just "exit"
+    ]
+    (map methodOf messages)
+  where
+    frames bytes
+      | BS.null bytes = Right []
+      | otherwise = do
+          afterName <- maybe (Left "no Content-Length header") Right (BS.stripPrefix "Content-Length: " bytes)
+          (len, afterLen) <- maybe (Left "no length") Right (BC.readInt afterName)
+          rest <- maybe (Left "no blank line after the header") Right (BS.stripPrefix "\r\n\r\n" afterLen)
+          let (body, more) = BS.splitAt len rest
+          message <- eitherDecodeStrict body
+          (message :) <$> frames more
+    methodOf :: Value -> Maybe Text
+    methodOf = parseMaybe (withObject "message" (.: "method"))
+
+testCmakeServerBytecodeReal :: IO ()
+testCmakeServerBytecodeReal = do
+  let failureOf files = withScratch $ \root -> do
+        forM_ files $ \file -> do
+          createDirectoryIfMissing True (takeDirectory (root </> file))
+          writeFile (root </> file) ""
+        checked root
+      checked root = mapM (\ctx -> realCheck root ctx cmakeServerKey "no-stray-bytecode") cmakeContexts
+      matching =
+        [ "usr/lib/python3.13/__pycache__/abc.cpython-313.pyc",
+          "usr/lib/python3.14/__pycache__/abc.cpython-314.opt-1.pyc",
+          "usr/lib/python3.14/site-packages/packaging/__pycache__/version.cpython-314.pyc",
+          "usr/lib/python3.14t/__pycache__/abc.cpython-314t.pyc"
+        ]
+      stray = "usr/lib/python3.14/site-packages/packaging/__pycache__/version.cpython-313.pyc"
+  clean <- failureOf matching
+  assertEq "matching bytecode passes" [Nothing, Nothing] (map crFailure clean)
+  dirty <- failureOf (stray : matching)
+  forM_ dirty $ \r -> do
+    assertTrue "bytecode for 3.13 under 3.14 fails" (isJust (crFailure r))
+    assertTrue "the file is named" (T.pack stray `T.isInfixOf` crLog r)
+    assertTrue "matching files are not named" (not (any ((`T.isInfixOf` crLog r) . T.pack) matching))
+  none <- failureOf ["usr/lib/python-exec/python3.14/pdm"]
+  assertTrue "no Python directory fails" (all (isJust . crFailure) none)
 
 testBunBin :: IO ()
 testBunBin = do
