@@ -327,6 +327,7 @@ test-suite mndz-overlay-manager-test
 
     -- Domain test modules + shared helpers (thin Main only).
     other-modules:
+        CoverageGate
         Test.Apply
         Test.Assert
         Test.AtomClosure
@@ -338,6 +339,7 @@ test-suite mndz-overlay-manager-test
         Test.CheckPlan
         Test.CLI
         Test.Config
+        Test.CoverageGate
         Test.DiskSpace
         Test.Distfiles
         Test.EbuildEdit
@@ -403,15 +405,17 @@ test-suite mndz-overlay-manager-test
         -rtsopts
         -with-rtsopts=-N
 
-    -- Directories containing source files.
-    hs-source-dirs:   test
+    -- Directories containing source files. scripts/CoverageGate.hs is the
+    -- coverage checker of the quality gate, compiled here to test it.
+    hs-source-dirs:   test, scripts
 
     -- The entrypoint to the test suite.
     main-is:          Main.hs
 
-    -- Test dependencies.
+    -- Test dependencies. Cabal-syntax and hpc ship with GHC.
     build-depends:
         base ^>=4.20.2.0,
+        Cabal-syntax ^>=3.12,
         aeson ^>=2.2,
         async ^>=2.2,
         bytestring ^>=0.12,
@@ -419,6 +423,7 @@ test-suite mndz-overlay-manager-test
         containers ^>=0.7,
         directory ^>=1.3,
         filepath ^>=1.5,
+        hpc ^>=0.7,
         http-client ^>=0.7,
         http-types ^>=0.12,
         mndz-overlay-manager,

@@ -19,7 +19,7 @@ Prefer **[CONTRIBUTING.md](CONTRIBUTING.md)** for how to run tools and pass qual
 ```bash
 just check                    # full gate — required before “done” / shipping (runs hk check)
 just format                   # preflight + ormolu inplace only (does not git add)
-just coverage                 # coverage-dev tests + HPC reports (gate test step)
+just coverage                 # coverage-dev tests + HPC reports + floors (gate test step)
 ./scripts/install-dev-tools   # if .tools/bin tools are missing
 ```
 
@@ -37,6 +37,7 @@ A coverage failure from `just check` is the `coverage-dev` binary (`dist/coverag
 4. **Keep project docs in sync.** If the change alters operator CLI/config, quality bootstrap/pipeline, or agent process, update the matching markdown file(s) in the **same** change per `project-docs`. Do not leave README/CONTRIBUTING/AGENTS for a follow-up. Do not re-host full command catalogs or pipeline tables in this file.
 5. **Do not weaken static analysis casually.** Prefer fixing code over broadening `.config/stan.toml` excludes or `.config/weeder.toml` roots. Do not leave scaffold / unused exports that weeder will flag without deliberately updating `.config/weeder.toml` with justification—and only with an explicit user decision when weakening baselines. **Do not reintroduce a blanket weeder `root-modules` list** covering essentially the entire library; roots must stay entrypoint-oriented (`Main.main`, justified public roots only). **Do not casually expand `exposed-modules`** without a real need from the executable or test-suite (prefer `other-modules` for internals).
 6. **Fix compiler warnings in the code.** The gate fails on any of them. Do not turn a warning off, with a pragma or with a build option, unless the user explicitly decides to. Policy: [CONTRIBUTING.md](CONTRIBUTING.md#compiler-warnings).
-7. **HIE must match sources.** Do not run stan/weeder without a recent successful release build (`just build-release`, or the release step inside `just check`). Stan and weeder read `dist/release/hie/{lib,exe,test}/` (library, executable, and test files stay in separate directories). Coverage builds do not write that tree. After deleting modules, clear a stale release tree if needed (`rm -rf dist/release && just build-release`).
-8. **Keep tool pins in sync** if you change versions: both `cabal.project` and `scripts/install-dev-tools`. Do not commit `.tools/`, `.hie/`, `coverage/`, `dist/`, or `dist-newstyle/`.
-9. **No parallel hook stacks** (mise/pre-commit/lefthook, etc.) without an explicit design change. Do not lower `cabal-version` or drop HIE flags just to silence tools.
+7. **Meet the coverage floors with tests.** The gate fails when coverage breaks a rule. Do not lower a floor, add an exception, an excluded module or an unscored module, or relax a coverage check, unless the user explicitly decides to. Raise a floor or remove an entry when the gate asks for it, in the same change. Policy: [CONTRIBUTING.md](CONTRIBUTING.md#coverage-floors).
+8. **HIE must match sources.** Do not run stan/weeder without a recent successful release build (`just build-release`, or the release step inside `just check`). Stan and weeder read `dist/release/hie/{lib,exe,test}/` (library, executable, and test files stay in separate directories). Coverage builds do not write that tree. After deleting modules, clear a stale release tree if needed (`rm -rf dist/release && just build-release`).
+9. **Keep tool pins in sync** if you change versions: both `cabal.project` and `scripts/install-dev-tools`. Do not commit `.tools/`, `.hie/`, `coverage/`, `dist/`, or `dist-newstyle/`.
+10. **No parallel hook stacks** (mise/pre-commit/lefthook, etc.) without an explicit design change. Do not lower `cabal-version` or drop HIE flags just to silence tools.

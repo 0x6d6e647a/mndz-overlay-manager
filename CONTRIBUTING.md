@@ -18,6 +18,7 @@ AI coding agents should also read **[AGENTS.md](AGENTS.md)**.
 9. **Do not** lower `cabal-version` or drop HIE flags just to silence tools.
 10. Prefer fixing code over broadening `.config/stan.toml` / `.config/weeder.toml` without justification. Do not leave scaffold or unused exports that weeder will flag without updating `.config/weeder.toml` deliberately.
 11. **Fix compiler warnings, do not suppress them.** See [Compiler warnings](#compiler-warnings).
+12. **Meet the coverage floors with tests.** Do not loosen them without an explicit decision. See [Coverage floors](#coverage-floors).
 
 ### Tool pins
 
@@ -42,6 +43,8 @@ Current pins (verified on GHC 9.10.3): ormolu `0.8.1.1`, hlint `3.10`, stan `0.2
 | `.config/weeder.toml` | Dead-code roots / root-modules |
 | `.config/stan.toml` | Stan include/exclude baseline |
 | `.config/hlint.yaml` | Rejects per-file compiler options; hlint's default hints stay on |
+| `.config/coverage.floors` | [Coverage floors](#coverage-floors), and the modules they do not apply to |
+| `scripts/coverage`, `scripts/CoverageGate.hs` | Coverage runs and reports, and the checks on them |
 | `mndz-overlay-manager.cabal` | Components; the enabled warnings and `-fwrite-ide-info` in `common warnings` |
 
 ### Multi-core Cabal builds
@@ -175,7 +178,7 @@ Same order as `.config/hk.pkl` / pre-commit:
 | 0 | Preflight | `.tools/bin/{ormolu,hlint,stan,weeder}` must be executable |
 | 1 | Format | `.tools/bin/ormolu --mode check` (verification only; `--mode inplace` runs only from `just format`) |
 | 2 | Build (HIE) | `scripts/with-flavor release -- build all` — non-coverage release flavor (`dist/release`). Fails on any [compiler warning](#compiler-warnings). Collects HIE into `dist/release/hie/{lib,exe,test}/` |
-| 3 | Coverage tests + reports | `./scripts/coverage` — debug coverage flavor `coverage-dev` (Overall, then Unit, then Integration) and HPC reports |
+| 3 | Coverage tests + reports + floors | `./scripts/coverage` — every test in the debug coverage flavor `coverage-dev` (the Unit group, then all others), HPC reports, and the [coverage floors](#coverage-floors) |
 | 4 | Lint | `.tools/bin/hlint --hint=.config/hlint.yaml` on `*.hs`: the default hints, plus no `OPTIONS_GHC` pragmas |
 | 5 | Stan | `.tools/bin/stan --config-file=.config/stan.toml --hiedir=dist/release/hie/lib` |
 | 6 | Weeder | `.tools/bin/weeder --config=.config/weeder.toml --hie-directory=dist/release/hie/lib --hie-directory=dist/release/hie/exe --hie-directory=dist/release/hie/test` |
@@ -188,11 +191,9 @@ A failure of that gate is the `coverage-dev` binary. Rerun one test on the same 
 ./scripts/with-flavor coverage-dev -- test all --test-options='-p Overlay +RTS -xc'
 ```
 
-Every test is bounded by a **60 s per-test timeout** by default, so a test that never finishes fails the gate instead of stalling it. The failure reads `Timed out after 60s`, names the test, and prints a `-p` pattern to rerun it. The bound comes from the test binary, so it applies to all three coverage runs and to `just test`. To change it for one run, set `TASTY_TIMEOUT=<value>` (for example `TASTY_TIMEOUT=5m`) or pass `--test-options='--timeout=<value>'`; an explicit value replaces the default.
+Every test is bounded by a **60 s per-test timeout** by default, so a test that never finishes fails the gate instead of stalling it. The failure reads `Timed out after 60s`, names the test, and prints a `-p` pattern to rerun it. The bound comes from the test binary, so it applies to both coverage runs and to `just test`. To change it for one run, set `TASTY_TIMEOUT=<value>` (for example `TASTY_TIMEOUT=5m`) or pass `--test-options='--timeout=<value>'`; an explicit value replaces the default.
 
-`+RTS -xc` is not a default runtime flag. It needs the debug info and stack-provenance options coverage-dev already sets. Gate HPC percentages are from this unoptimized build; numeric floors are not enforced, and `just coverage-release` regenerates an optimized report when you want one.
-
-**Phase 1:** the coverage step fails only if instrumented tests fail or required reports cannot be produced. **Numeric coverage floors / ratchet baselines are not enforced yet** (measure first; floors are a follow-up once summary numbers exist).
+`+RTS -xc` is not a default runtime flag. It needs the debug info and stack-provenance options coverage-dev already sets. The gate's coverage percentages come from this unoptimized build, and the floors apply to it alone. `just coverage-release` writes an optimized report when you want one.
 
 #### Reused results
 
@@ -245,9 +246,9 @@ just check                 # full gate (release build + coverage-dev + analyzers
 just format                # preflight + ormolu inplace; does not stage files
 just test                  # uninstrumented dev-flavor suite
 just test Unit             # tasty pattern on the dev flavor
-just coverage              # coverage-dev reports (the gate's coverage step)
+just coverage              # coverage-dev reports and floors (the gate's coverage step)
 just coverage Overlay      # one pattern on the coverage-dev binary
-just coverage-release      # optimized coverage reports; not the gate
+just coverage-release      # optimized coverage reports; not the gate, no floors
 hk run pre-commit          # exercise the pre-commit hook without committing
 hk cache clear && just check  # forced full run (see Reused results)
 
@@ -264,15 +265,15 @@ Top-level tasty groups are **`Unit`** and **`Integration`** (isolation levels fo
 | Level | Meaning |
 |-------|---------|
 | **Unit** | Single library concern; no multi-step apply/plan/commit spine; I/O limited to small committed fixtures or pure in-memory behavior. Property tests (QuickCheck) count as Unit technique. |
-| **Integration** | Multi-module workflow; temporary overlay mutation; `ApplyEnv` / `PlanOps` / runners / multi-phase behavior. |
-| **Overall** | Full suite (union used for the primary human markup and Overall summary row). |
+| **Integration** | Multi-module workflow; temporary overlay mutation; `ApplyEnv` / `PlanOps` / runners / multi-phase behavior. In coverage reports, every test outside the Unit group. |
+| **Overall** | The union of the two: an expression counts once either run reached it. The HTML report and the floors use this row. |
 
 ```bash
 just test                  # full suite (uninstrumented dev flavor)
 just test Unit             # unit isolation group only
 just test Integration      # integration isolation group only
 just test Overlay          # tasty pattern filter (domain subset)
-just coverage              # gate coverage: coverage-dev tests + Overall/Unit/Integration reports
+just coverage              # gate coverage: coverage-dev tests + Overall/Unit/Integration reports + floors
 just coverage-release      # optimized coverage reports; does not replace coverage-dev products
 ```
 
@@ -293,13 +294,45 @@ Rerun a timed-out test like any failing gate test: `just coverage <pattern>`.
 
 | Artifact | Path |
 |----------|------|
-| Machine summary (Overall / Unit / Integration) | `coverage/summary.json` |
-| Human HPC markup (Overall) | `coverage/html/` |
-| Saved tix / XML | `coverage/tix/`, `coverage/xml/` |
+| Machine summary (Overall / Unit / Integration, floors, flavor) | `coverage/summary.json` |
+| Human HPC markup (Overall) | `coverage/html/hpc_index.html` |
+| Saved tix / XML (by module for Overall) | `coverage/tix/`, `coverage/xml/` |
+| Counts of the last run that passed every check | `coverage/last-pass` |
 
-Metrics are HPC-native: **expressions**, **alternatives**, and **booleans**. Scored modules are product library code under `src/` (and executable modules when present in the map). **`Update.Apply.TestSupport`** is excluded from the product denominator (scaffolding); the exclude list lives in `scripts/coverage` and should stay in sync with this note.
+Metrics are HPC-native: **expressions**, **alternatives**, and **booleans**. Percentages are cut off after two decimals, never rounded up. Scored modules are the library modules under `src/`, without the ones that `.config/coverage.floors` lists as `excluded`. Code that runs only in child processes of the test suite does not count.
 
-Generated coverage output is **gitignored** — do not commit HTML, `.tix`, or summary files. There is no committed floor/baseline file in phase 1.
+Generated coverage output is **gitignored** — do not commit HTML, `.tix`, or summary files. Each run replaces the reports and keeps `coverage/last-pass`, which `just clean all` removes.
+
+### Coverage floors
+
+`just coverage` and the coverage step of `just check` and pre-commit fail when coverage breaks a rule. A pattern run (`just coverage <pattern>`) and `just coverage-release` do not check the floors.
+
+`.config/coverage.floors` holds the floors and every special case, in the field syntax of `.cabal` files:
+
+| Entry | Meaning |
+|-------|---------|
+| `expressions`, `alternatives` | Overall floors, in percent. The Unit and Integration rows and booleans have no floor |
+| `module-expressions` | Floor for the expressions of each scored module, whatever its size |
+| `exception <module>` | The module may stay below the per-module floor |
+| `excluded <module>` | Not product code, so it does not count at all |
+| `unscored <module>` | Has no coverage data, for example because it runs only while compiling |
+
+Every module entry needs a `reason`. A mistake in the file fails before any test runs, with the line.
+
+| Failure | What it asks for |
+|---------|------------------|
+| Overall is below a floor | Add tests. The message says how many more expressions or alternatives have to be covered |
+| Overall is more than 1.0 point above a floor | Raise the floor to the value in the message, in the same change |
+| A module is below the per-module floor | Add tests for that module |
+| An exception is 5 points or more above the per-module floor | Remove the exception |
+| A module is not scored | Add a test that uses it. If there is nothing to score, it needs an `unscored` entry |
+| A module is listed as `unscored` but has coverage data | Remove the entry |
+
+One run reports every failure. It also lists the modules whose coverage changed most since the last local pass, and `coverage/html/hpc_index.html` shows the expressions that no test reached.
+
+- **Raise floors by hand.** Nothing edits the file for you. Raising a floor or removing an entry needs no special decision.
+- **Loosening needs an explicit decision**: lowering a floor, adding an entry, or relaxing a rule in `scripts/CoverageGate.hs`, such as the 1.0 point limit.
+- **Merge conflict on a floor**: keep the higher value and rerun `just coverage`.
 
 ### Edit → verify loop
 
@@ -320,8 +353,10 @@ Generated coverage output is **gitignored** — do not commit HTML, `.tix`, or s
 | a reused pass looks stale (`(passed before, unchanged)` after a toolchain change) | `hk cache clear && just check` reruns every step and records the result. See [Reused results](#reused-results) |
 | build fails on a compiler warning (`-Werror`) | Fix the code; do not suppress the warning. `just build-release` reproduces it. See [Compiler warnings](#compiler-warnings) |
 | tests / build fail | Fix compile/test errors; `just test` or `just coverage` locally |
-| coverage gate fails | The binary is coverage-dev. Rerun `just coverage <pattern>`. For a stack dump, see the `+RTS -xc` example above. A `Timed out after 60s` failure names the hung test: rerun it with `just coverage <pattern>`, and use `TASTY_TIMEOUT=<value>` to change the 60 s default for that run |
-| coverage report missing / script error | Ensure `hpc` is on PATH (ships with GHC); inspect `scripts/coverage` output; confirm `.tix` under `dist/coverage-dev/.../hpc/vanilla/tix/` |
+| a test fails in the coverage gate | The binary is coverage-dev. Rerun `just coverage <pattern>`. For a stack dump, see the `+RTS -xc` example above. A `Timed out after 60s` failure names the hung test: rerun it with `just coverage <pattern>`, and use `TASTY_TIMEOUT=<value>` to change the 60 s default for that run |
+| `coverage check failed` or `coverage checks failed` | Add tests for the code the message names, or raise the floor if coverage outgrew it. `just coverage` reproduces the failure, and `coverage/html/hpc_index.html` shows what no test reached. See [Coverage floors](#coverage-floors) |
+| `the coverage data does not fit the build` | `just clean coverage-dev && just coverage` |
+| coverage report missing / script error | Ensure `hpc` and `runghc` are on PATH (both ship with GHC); inspect `scripts/coverage` output; confirm `.tix` under `dist/coverage-dev/.../hpc/vanilla/tix/` |
 | hlint hints | Apply suggestions or adjust code; default hlint must be clean. For `Avoid restricted flags`, delete the `OPTIONS_GHC` pragma and fix the warning |
 | stan observations | Fix code; update `.config/stan.toml` only with intent (baseline excludes are deliberate) |
 | weeder weeds (exit 228) | Remove dead code or adjust `.config/weeder.toml` `roots` / `root-modules` with justification |
@@ -372,6 +407,7 @@ justfile             contributor recipes (just 1.55+)
 scripts/with-flavor  Cabal flavor flags and build directories
 scripts/install-dev-tools
 scripts/coverage     HPC coverage entrypoint (coverage-dev by default)
+scripts/CoverageGate.hs  coverage checks and summary; also compiled into the test suite
 scripts/bump-prefix-bootstrap  prefix bootstrap pin bump harness
 data/prefix/         prefix bootstrap pin, patches, mirrors (embedded at compile time)
 coverage/            generated reports (gitignored)
@@ -379,6 +415,7 @@ coverage/            generated reports (gitignored)
 .config/weeder.toml  weeder roots
 .config/stan.toml    Stan baseline checks
 .config/hlint.yaml   hlint additions to the default hints
+.config/coverage.floors  coverage floors and exceptions
 cabal.project        package + tool pins
 openspec/            product specs and change proposals
 README.md            build, run, configuration

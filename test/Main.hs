@@ -13,6 +13,7 @@ import Test.Channels qualified as Channels
 import Test.CheckCache qualified as CheckCache
 import Test.CheckPlan qualified as CheckPlan
 import Test.Config qualified as Config
+import Test.CoverageGate qualified as CoverageGate
 import Test.DiskSpace qualified as DiskSpace
 import Test.Distfiles qualified as Distfiles
 import Test.EbuildEdit qualified as EbuildEdit
@@ -77,9 +78,8 @@ import Update.SshAgent (takeSshSessionSupervisor)
 -- Integration: multi-module workflow; temporary overlay mutation;
 -- ApplyEnv / PlanOps / runners / multi-phase apply-plan behavior.
 --
--- Top-level tasty groups are named Unit and Integration so coverage
--- attribution can run: cabal test all --test-options='-p Unit'
--- (and likewise for Integration / full suite for Overall).
+-- scripts/coverage runs the top-level group Unit, and then every test outside
+-- it, so a test in neither group still runs and counts as Integration.
 
 -- Hang backstop: every test is bounded by this many seconds unless the run
 -- sets its own timeout. It is about 20 times the slowest legitimate test, so a
@@ -94,14 +94,14 @@ withDefaultTimeout :: Timeout -> Timeout
 withDefaultTimeout NoTimeout = mkTimeout (defaultTestTimeoutSeconds * 1000000)
 withDefaultTimeout explicit = explicit
 
--- Tests that set or unset environment variables. They change the whole
--- process, so they run one at a time and before every other test. A program
--- started while a variable is being unset can fail with "Bad address",
--- because the kernel reads the list of variables while it shrinks.
+-- Tests that change the whole process: its environment variables, or its
+-- arguments and standard error. They run one at a time and before every other
+-- test. A program started while a variable is being unset can fail with "Bad
+-- address", because the kernel reads the list of variables while it shrinks.
 environmentGroup :: TestTree
 environmentGroup =
   inOrderTestGroup "Environment" $
-    Config.environmentTests <> Assets.environmentTests <> CLI.environmentTests
+    Config.environmentTests <> Assets.environmentTests <> CLI.environmentTests <> CoverageGate.environmentTests
 
 -- Wait for 'environmentGroup', whether its tests pass or fail. A @-p@ pattern
 -- that leaves that group out removes the wait too.
@@ -181,6 +181,7 @@ main = do
                   SmokeContainer.tests,
                   SmokeDefinitions.tests,
                   SmokePrefix.tests,
+                  CoverageGate.tests,
                   Properties.tests
                 ],
               afterEnvironment . testGroup "Integration" $

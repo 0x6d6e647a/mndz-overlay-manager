@@ -70,8 +70,8 @@ local linters = new Mapping<String, Step> {
     cache_inputs = workspaceCacheInputs
     exclusive = true
     workspace_indicator = "mndz-overlay-manager.cabal"
-    // Debug coverage flavor (coverage-dev) + Overall/Unit/Integration reports.
-    // Blocking test gate; floors are not enforced in phase 1.
+    // Blocking test gate: every test in the debug coverage flavor
+    // (coverage-dev), the reports, and the floors in .config/coverage.floors.
     check = "./scripts/coverage"
   }
   ["hlint"] {

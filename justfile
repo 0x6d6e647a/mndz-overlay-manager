@@ -67,7 +67,7 @@ test-release *pattern:
         exec ./scripts/with-flavor release -- test all --test-option=-p --test-option="${pattern}"
     fi
 
-# Debug coverage flavor. No pattern writes the gate reports; a pattern reruns one test.
+# Debug coverage flavor. No pattern writes the gate reports and checks the floors; a pattern reruns one test.
 [positional-arguments]
 coverage *pattern:
     #!/usr/bin/env bash
@@ -79,7 +79,7 @@ coverage *pattern:
         exec ./scripts/with-flavor coverage-dev -- test all --test-show-details=direct --test-option=-p --test-option="${pattern}"
     fi
 
-# Optimized coverage reports. Not part of the quality gate.
+# Optimized coverage reports. Not part of the quality gate, and checks no floors.
 coverage-release:
     COVERAGE_FLAVOR=coverage-release ./scripts/coverage
 

@@ -40,7 +40,7 @@ The configured git pre-commit hook and the project quality check entrypoint SHAL
 
 1. ormolu (format verification)
 2. non-coverage release-flavor build that emits HIE for static analysis
-3. coverage-enabled tests and coverage report generation on the debug coverage flavor (Cabal `--enable-coverage` via the documented coverage entrypoint), which is the blocking test gate
+3. coverage-enabled tests, coverage reports, and coverage checks on the debug coverage flavor (via the documented coverage entrypoint), which is the blocking test gate
 4. hlint
 5. stan
 6. weeder
@@ -49,7 +49,7 @@ All six steps are blocking. The pipeline SHALL NOT rely on a separate uninstrume
 
 #### Scenario: Successful clean tree
 
-- **WHEN** `.tools/bin` contains all required tools, the tree is ormolu-clean, the non-coverage release build succeeds, debug-coverage tests pass, required coverage reports are produced, and hlint, stan, and weeder report no failures
+- **WHEN** `.tools/bin` contains all required tools, the tree is ormolu-clean, the non-coverage release build succeeds, debug-coverage tests pass, required coverage reports are produced, every coverage check passes, and hlint, stan, and weeder report no failures
 - **THEN** the quality check entrypoint exits successfully
 
 #### Scenario: Test failure blocks the pipeline
@@ -60,6 +60,11 @@ All six steps are blocking. The pipeline SHALL NOT rely on a separate uninstrume
 #### Scenario: Coverage report failure blocks the pipeline
 
 - **WHEN** debug-coverage tests pass but the coverage entrypoint fails to produce required reports
+- **THEN** the overall hook or check fails
+
+#### Scenario: Failed coverage check blocks the pipeline
+
+- **WHEN** debug-coverage tests pass and reports are produced, but coverage is below a committed floor or another coverage check fails
 - **THEN** the overall hook or check fails
 
 #### Scenario: Formatter issues are enforced
