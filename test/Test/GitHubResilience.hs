@@ -702,7 +702,8 @@ lanePlan pvs =
       glpDirectTagFloors = [],
       glpFloorPolicy = Nothing,
       glpUvTags = [],
-      glpUpstreamTags = Just (UpstreamTags [] [] Nothing)
+      glpUpstreamTags = Just (UpstreamTags [] [] Nothing),
+      glpUnreadable = Just []
     }
 
 openLiveCache :: FilePath -> FilePath -> Bool -> IO CheckCacheHandle

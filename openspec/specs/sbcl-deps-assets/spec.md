@@ -17,7 +17,7 @@ The library SHALL support an update technique `DepsAndAssets` with ecosystem `Sb
 
 ### Requirement: sbcl.version floor probe
 
-For each candidate package version under `DepsAndAssets Sbcl`, the library SHALL read the raw file `sbcl.version` at the corresponding upstream tag (repository root). The trimmed content SHALL be parsed as a dotted numeric version floor. Unparseable or missing files SHALL make that candidate ineligible for lane selection (not a package-wide hard-fail by themselves when other candidates remain). Any other fetch failure SHALL fail the plan as specified by `runtime-lanes`.
+For each candidate package version under `DepsAndAssets Sbcl`, the library SHALL read the raw file `sbcl.version` at the corresponding upstream tag (repository root). The trimmed content SHALL be parsed as a dotted numeric version floor. An unparseable or missing file SHALL make that candidate unreadable as specified by `runtime-lanes`: it is skipped when it is not in the overlay, and it fails the plan when it is. Any other fetch failure SHALL fail the plan as specified by `runtime-lanes`.
 
 #### Scenario: Floor from tag
 
@@ -28,6 +28,11 @@ For each candidate package version under `DepsAndAssets Sbcl`, the library SHALL
 
 - **WHEN** fetching `sbcl.version` for the newest `dev-util/autolith` tag fails with HTTP 503
 - **THEN** the plan fails with that error and no older version is selected in its place
+
+#### Scenario: A newer tag has no floor
+
+- **WHEN** the newest `dev-util/autolith` tag is not in the overlay and has no `sbcl.version` (HTTP 404)
+- **THEN** that version is skipped and an older version may be selected
 
 ### Requirement: Distfile and release naming
 

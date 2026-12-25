@@ -4,7 +4,11 @@ module Update.Go.Plan
   ( PlanOps (..),
     PlanProgress (..),
     noopPlanProgress,
-    withUpstreamTags,
+    PassedOver,
+    passUnreleased,
+    passUnreadable,
+    finishPlan,
+    newestFirst,
     planGoPackage,
     planGoPackageWithProgress,
     planGoPackageWithLocalsProgress,
@@ -21,7 +25,7 @@ import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Overlay.Types (Ebuild (..))
-import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion, renderPVNoRev)
+import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion, renderPVNoRev, samePV)
 import Update.Go.Lanes
   ( LaneTarget (..),
     PlanError (..),
@@ -37,6 +41,7 @@ import Update.Go.ModFetch
     fetchGoReq,
   )
 import Update.Go.Vendor (versionTag)
+import Update.Requirement (Requirement (..), UnreadableVersion (..))
 import Update.Runtime.Ceilings
   ( RuntimeCeilings (..),
     discoverGoCeilingsWith,
@@ -58,6 +63,8 @@ data PlanOps = PlanOps
     poReleases :: ReleaseLookup,
     poFetchGoMod :: GoModFetcher,
     poWorkBudget :: WorkBudget,
+    -- | See 'Update.Deps.Plan.dpoUnreadableLocalFails'.
+    poUnreadableLocalFails :: Bool,
     -- | Process-wide successful ceiling cache for one command run.
     -- 'Nothing' = uncached; failures are not stored as success.
     poCeilingsCache :: MVar (Maybe RuntimeCeilings)
@@ -77,6 +84,9 @@ data PlanProgress = PlanProgress
     -- | Called once for a GitHub source after its tags were listed, also when
     -- planning then fails and there is no plan to carry them.
     ppOnUpstreamTags :: UpstreamTags -> IO (),
+    -- | Called once with the versions passed over because their requirement
+    -- cannot be read, newest first, also when planning then fails.
+    ppOnUnreadable :: [UnreadableVersion] -> IO (),
     -- | Called for each probed version with what it needs, such as
     -- @dev-lang\/go 1.26.5@, or 'Nothing' when that could not be read.
     ppOnRequirement :: EbuildVersion -> Maybe Text -> IO ()
@@ -92,30 +102,64 @@ noopPlanProgress =
       ppOnProbeStart = pure (),
       ppOnProbeDone = pure (),
       ppOnUpstreamTags = \_ -> pure (),
+      ppOnUnreadable = \_ -> pure (),
       ppOnRequirement = \_ _ -> pure ()
     }
 
--- | Finish planning a source whose versions were listed: report what was
--- learned about its tags, and store it in the plan. Sources other than
--- GitHub have no tags.
-withUpstreamTags ::
+-- | Versions a walk did not plan, newest first.
+data PassedOver = PassedOver
+  { psUnreleased :: [SkippedVersion],
+    psUnreadable :: [UnreadableVersion]
+  }
+
+instance Semigroup PassedOver where
+  PassedOver a b <> PassedOver c d = PassedOver (a <> c) (b <> d)
+
+instance Monoid PassedOver where
+  mempty = PassedOver [] []
+
+passUnreleased :: SkippedVersion -> PassedOver
+passUnreleased skip = mempty {psUnreleased = [skip]}
+
+-- | What a walk does with a version whose requirement cannot be read, and why
+-- it cannot: pass over a new version, but fail on one in the overlay, since
+-- planning without it would remove its ebuild.
+passUnreadable ::
+  -- | Whether an unreadable local version fails the plan.
+  Bool ->
+  -- | Local non-live versions.
+  [EbuildVersion] ->
+  EbuildVersion ->
+  Text ->
+  Either PlanError PassedOver
+passUnreadable localFails locals pv reason
+  | localFails, any (\local -> local == pv || samePV local pv) locals = Left (PlanProbeFailed ("cannot read what " <> renderPVNoRev pv <> " in the overlay needs: " <> reason))
+  | otherwise = Right mempty {psUnreadable = [UnreadableVersion {urVersion = pv, urReason = reason}]}
+
+-- | Finish planning a source whose versions were listed: report the versions
+-- that were passed over and what was learned about its tags, and store both in
+-- the plan. Sources other than GitHub have no tags.
+finishPlan ::
   ReleaseLookup ->
   PlanProgress ->
   UpdateSource ->
   -- | Local non-live versions.
   [EbuildVersion] ->
   [UpstreamVersion] ->
-  ([SkippedVersion], Either PlanError RuntimeLanePlan) ->
+  (PassedOver, Either PlanError RuntimeLanePlan) ->
   IO (Either PlanError RuntimeLanePlan)
-withUpstreamTags releases progress src locals listed (skipped, result) =
-  case src of
+finishPlan releases progress src locals listed (passed, result) = do
+  mTags <- case src of
     GitHub {} -> do
+      let skipped = psUnreleased passed
+          planned = either (const []) glpUniquePVs result
       localDate <- if null skipped then pure Nothing else newestLocalDate releases src locals listed
-      let planned = either (const []) glpUniquePVs result
-          tags = collectUpstreamTags (locals <> planned) listed skipped localDate
+      let tags = collectUpstreamTags (locals <> planned) listed skipped localDate
       ppOnUpstreamTags progress tags
-      pure (fmap (\plan -> plan {glpUpstreamTags = Just tags}) result)
-    _ -> pure result
+      pure (Just tags)
+    _ -> pure Nothing
+  ppOnUnreadable progress (psUnreadable passed)
+  pure (fmap (\plan -> plan {glpUpstreamTags = mTags, glpUnreadable = Just (psUnreadable passed)}) result)
 
 isLivePackageVersion :: EbuildVersion -> Bool
 isLivePackageVersion (Numeric [9999] _) = True
@@ -208,19 +252,20 @@ planGoPackageWithLocalsProgress ops progress src mSub mLocals =
                 Left err -> pure (Left err)
                 Right candidatePVs -> do
                   -- Newest-first for early-exit probing.
-                  let ordered = sortNewestFirst candidatePVs
-                  (skipped, candidates) <-
+                  let ordered = sortBy newestFirst candidatePVs
+                  (passed, candidates) <-
                     buildVersionCandidatesWithProgress
                       ops
                       progress
                       ceilings
                       (gateVersion (poReleases ops) src locals listed)
+                      locals
                       owner
                       repo
                       prefix
                       mSub
                       ordered
-                  withUpstreamTags (poReleases ops) progress src locals listed . (skipped,) $ do
+                  finishPlan (poReleases ops) progress src locals listed . (passed,) $ do
                     targets <- selectAllLaneTargets ceilings <$> candidates
                     let plan = planFromTargetsWithAtom (rcAtom ceilings) targets
                     if null (glpUniquePVs plan)
@@ -234,16 +279,14 @@ planGoPackageWithLocalsProgress ops progress src mSub mLocals =
             )
         )
 
-sortNewestFirst :: [EbuildVersion] -> [EbuildVersion]
-sortNewestFirst =
-  sortBy
-    ( \a b ->
-        case comparePV a b of
-          Just LT -> GT
-          Just GT -> LT
-          Just EQ -> EQ
-          Nothing -> compare (show b) (show a)
-    )
+-- | Order versions from newest to oldest.
+newestFirst :: EbuildVersion -> EbuildVersion -> Ordering
+newestFirst a b =
+  case comparePV a b of
+    Just LT -> GT
+    Just GT -> LT
+    Just EQ -> EQ
+    Nothing -> compare (show b) (show a)
 
 -- | True when every lane that has a runtime ceiling already has a package target.
 allCeilingedLanesFilled :: RuntimeCeilings -> [VersionCandidate] -> Bool
@@ -256,38 +299,45 @@ allCeilingedLanesFilled ceilings candidates =
 
 -- | Newest-first sequential go.mod probes with early exit when all ceilinged
 -- lanes have targets. Each probe is gated by the work budget. The versions
--- the release gate skipped are returned with the result.
+-- passed over are returned with the result.
 buildVersionCandidatesWithProgress ::
   PlanOps ->
   PlanProgress ->
   RuntimeCeilings ->
   (EbuildVersion -> IO (Either Text VersionGate)) ->
+  -- | Local non-live versions.
+  [EbuildVersion] ->
   Text ->
   Text ->
   Text ->
   Maybe FilePath ->
   [EbuildVersion] ->
-  IO ([SkippedVersion], Either PlanError [VersionCandidate])
-buildVersionCandidatesWithProgress ops progress ceilings gate owner repo prefix mSub versions = do
+  IO (PassedOver, Either PlanError [VersionCandidate])
+buildVersionCandidatesWithProgress ops progress ceilings gate locals owner repo prefix mSub versions = do
   ppOnProbeStart progress
-  (skipped, result) <- walk [] [] versions
-  (skipped,) <$> traverse (\candidates -> candidates <$ ppOnProbeDone progress) result
+  (passed, result) <- walk mempty [] versions
+  (passed,) <$> traverse (\candidates -> candidates <$ ppOnProbeDone progress) result
   where
-    walk skipped acc [] = pure (reverse skipped, Right (reverse acc))
-    walk skipped acc (pv : rest)
-      | allCeilingedLanesFilled ceilings acc = pure (reverse skipped, Right (reverse acc))
+    walk passed acc [] = pure (passed, Right (reverse acc))
+    walk passed acc (pv : rest)
+      | allCeilingedLanesFilled ceilings acc = pure (passed, Right (reverse acc))
       | otherwise = do
           gated <- gate pv
           case gated of
-            Left err -> pure (reverse skipped, Left (PlanProbeFailed err))
-            Right (SkipVersion skip) -> walk (skip : skipped) acc rest
+            Left err -> pure (passed, Left (PlanProbeFailed err))
+            Right (SkipVersion skip) -> walk (passed <> passUnreleased skip) acc rest
             Right TryVersion -> do
               fetched <- withWorkSlot (poWorkBudget ops) (one pv)
               case fetched of
-                Left err -> pure (reverse skipped, Left (PlanProbeFailed err))
-                Right vc -> do
-                  ppOnRequirement progress pv (((rcAtom ceilings <> " ") <>) <$> vcGoReq vc)
-                  walk skipped (vc : acc) rest
+                Left err -> pure (passed, Left (PlanProbeFailed err))
+                Right (Readable req) -> do
+                  ppOnRequirement progress pv (Just (rcAtom ceilings <> " " <> req))
+                  walk passed (VersionCandidate (stripRev pv) (Just req) : acc) rest
+                Right (Unreadable reason) -> do
+                  ppOnRequirement progress pv Nothing
+                  case passUnreadable (poUnreadableLocalFails ops) locals pv reason of
+                    Left err -> pure (passed, Left err)
+                    Right more -> walk (passed <> more) (VersionCandidate (stripRev pv) Nothing : acc) rest
     one pv = do
       let tag = versionTag prefix (renderPVNoRev pv)
           key =
@@ -297,7 +347,7 @@ buildVersionCandidatesWithProgress ops progress ceilings gate owner repo prefix 
                 gmkTag = tag,
                 gmkSubdir = mSub
               }
-      fmap (VersionCandidate (stripRev pv)) <$> fetchGoReq (poFetchGoMod ops) key
+      fetchGoReq (poFetchGoMod ops) key
     stripRev (Numeric comps _) = Numeric comps Nothing
     stripRev r = r
 

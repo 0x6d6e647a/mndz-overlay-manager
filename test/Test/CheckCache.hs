@@ -10,6 +10,7 @@ import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryReadMVar)
 import Control.Exception (IOException, bracket, try)
 import Control.Monad (forM)
 import Data.ByteString qualified as BS
+import Data.Foldable (for_)
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (isJust, isNothing)
 import Data.Text qualified as T
@@ -73,6 +74,7 @@ import Update.Go.Lanes
     RuntimeLanePlan (..),
   )
 import Update.OverlayTree (withNewTreeLock)
+import Update.Requirement (UnreadableVersion (..))
 import Update.TagGuard (tagFindings)
 import Update.Types
   ( CargoSource (..),
@@ -108,10 +110,12 @@ tests =
       testCase "Old Cargo plan without snapshots is unusable" testOldCargoPlanUnusable,
       testCase "Upstream tags survive the file" testUpstreamTagsRoundTrip,
       testCase "GitHub plan without upstream tags is unusable" testPlanWithoutTagsUnusable,
+      testCase "Unreadable versions survive the file" testUnreadableRoundTrip,
+      testCase "Plan without unreadable versions is unusable" testPlanWithoutUnreadableUnusable,
       testCase "A cached skip becomes a warning after 24 hours" testCachedSkipAges,
       testCase "Non-Cargo plan remains usable without snapshots" testNonCargoPlanUsableWithoutSnapshots,
       testCase "Cargo v2 snapshot round-trip and usability" testCargoV2SnapshotRoundTrip,
-      testCase "Cargo v1 policy version misses" testCargoV1PolicyMisses,
+      testCase "Cargo plans of older policy versions miss" testCargoOldPolicyMisses,
       testCase "Cargo prefix/subdir/policy-version invalidation" testCargoPolicyKeyInvalidation,
       testCase "Channel entry is reused within the TTL" testChannelsReusedWithinTtl,
       testCase "Changed channel URL is a miss" testChannelsUrlChangeMisses,
@@ -355,7 +359,8 @@ emptyDepsPlan =
       glpDirectTagFloors = [],
       glpFloorPolicy = Nothing,
       glpUvTags = [],
-      glpUpstreamTags = Just (UpstreamTags [] [] Nothing)
+      glpUpstreamTags = Just (UpstreamTags [] [] Nothing),
+      glpUnreadable = Just []
     }
 
 setupBunBin :: FilePath -> IO FilePath
@@ -562,20 +567,14 @@ testCargoV2SnapshotRoundTrip =
       False
       (cachedDepsPlanUsable eco src noCov)
 
-testCargoV1PolicyMisses :: IO ()
-testCargoV1PolicyMisses =
-  let v1 =
-        cargoV2Plan
-          { glpFloorPolicy = Just "1|prefix=v|pkg=cli|lock="
-          }
-   in assertEq
-        "v1 policy version misses"
-        False
-        ( cachedDepsPlanUsable
-            (Cargo Nothing (Just "cli") CargoGitTag)
-            (GitHub "jdx" "usage" "v")
-            v1
-        )
+testCargoOldPolicyMisses :: IO ()
+testCargoOldPolicyMisses = do
+  let usable version =
+        cachedDepsPlanUsable
+          (Cargo Nothing (Just "cli") CargoGitTag)
+          (GitHub "jdx" "usage" "v")
+          cargoV2Plan {glpFloorPolicy = Just (version <> "|prefix=v|pkg=cli|lock=")}
+  assertEq "policy versions 1, 3 and 4" [False, False, True] (map usable ["1", "3", "4"])
 
 testCargoPolicyKeyInvalidation :: IO ()
 testCargoPolicyKeyInvalidation = do
@@ -710,9 +709,12 @@ testChannelsFetchFailureStoresNothing =
     fp <- withNewTreeLock $ \tree -> computeChannelsFingerprint tree chans locals
     assertEq "nothing stored" Nothing =<< lookupChannelTargets h2 (PackageKey "dev-util/claude-code-bin") fp
 
--- | Store a plan with these tags, then read it back through the file.
 reloadTags :: UTCTime -> Maybe UpstreamTags -> IO (Maybe RuntimeLanePlan)
-reloadTags now tags =
+reloadTags now tags = reloadPlan now emptyDepsPlan {glpUpstreamTags = tags}
+
+-- | Store a plan, then read it back through the file.
+reloadPlan :: UTCTime -> RuntimeLanePlan -> IO (Maybe RuntimeLanePlan)
+reloadPlan now plan =
   withSystemTempDirectory "om-cc-tags" $ \tmp -> do
     let overlay = tmp </> "ov"
         cacheDir = tmp </> "check-cache"
@@ -720,7 +722,7 @@ reloadTags now tags =
     pkgDir <- setupPkg overlay
     (h, _) <- openAt (pure now) cacheDir (CacheTtl (5 * 60)) False overlay
     fp <- withNewTreeLock $ \tree -> computeFingerprintFromDir tree (GitHub "o" "r" "v") pkgDir "foo"
-    storeDeps h key fp Nothing emptyDepsPlan {glpUpstreamTags = tags}
+    storeDeps h key fp Nothing plan
     flushCheckCache h
     (reopened, _) <- openAt (pure now) cacheDir (CacheTtl (5 * 60)) False overlay
     lookupDeps reopened key fp Nothing
@@ -744,6 +746,35 @@ testPlanWithoutTagsUnusable = do
   assertEq "read without the field" (Just Nothing) (glpUpstreamTags <$> got)
   assertTrue "a GitHub source is planned again" (not (usable (GitHub "o" "r" "v")))
   assertTrue "npm has no tags to miss" (usable (Npm "foo"))
+
+testUnreadableRoundTrip :: IO ()
+testUnreadableRoundTrip = do
+  now <- getCurrentTime
+  let two =
+        [ UnreadableVersion (parseEbuildVersion "2.1.0") "tag v2.1.0 has no go.mod",
+          UnreadableVersion (parseEbuildVersion "2.0.0") "go.mod has no readable go version"
+        ]
+  for_ [[], two] $ \versions -> do
+    got <- reloadPlan now emptyDepsPlan {glpUnreadable = Just versions}
+    assertEq "same versions" (Just (Just versions)) (glpUnreadable <$> got)
+    assertEq "usable" (Just True) (cachedDepsPlanUsable (Go Nothing) (GitHub "o" "r" "v") <$> got)
+
+-- | An entry of an older build is planned again in every ecosystem.
+testPlanWithoutUnreadableUnusable :: IO ()
+testPlanWithoutUnreadableUnusable = do
+  now <- getCurrentTime
+  for_
+    [ ("Go", Go Nothing, GitHub "o" "r" "v", emptyDepsPlan),
+      ("Npm", NpmEco, Npm "foo", emptyDepsPlan {glpUpstreamTags = Nothing}),
+      ("Cargo", Cargo Nothing (Just "cli") CargoGitTag, GitHub "jdx" "usage" "v", cargoV2Plan)
+    ]
+    $ \(name, eco, src, plan) -> do
+      let usable = fmap (cachedDepsPlanUsable eco src)
+      new <- reloadPlan now plan
+      old <- reloadPlan now plan {glpUnreadable = Nothing}
+      assertEq (name <> " with the field") (Just True) (usable new)
+      assertEq (name <> " without it") (Just Nothing) (glpUnreadable <$> old)
+      assertEq (name <> " is planned again") (Just False) (usable old)
 
 testCachedSkipAges :: IO ()
 testCachedSkipAges = do

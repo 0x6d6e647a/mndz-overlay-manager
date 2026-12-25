@@ -9,6 +9,7 @@ import Config.Types (CheckCacheTtl (..))
 import Control.Monad (void, when)
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy.Char8 qualified as L8
+import Data.Foldable (for_)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (sort)
 import Data.Map.Strict qualified as Map
@@ -62,11 +63,13 @@ import Update.Hardcoded (isAccountPackage, lookupHardcoded, lookupLaneArches, lo
 import Update.Http (HttpLbs, fetchHttpJsonWithHttp, fetchHttpWithHttp)
 import Update.Npm (fetchNpmWithHttp)
 import Update.Npm.Cache
-  ( fetchNpmEnginesNodeHttpLbs,
+  ( NpmEngines (..),
+    fetchNpmEnginesNodeHttpLbs,
     listNpmVersionsHttpLbs,
     resolveNpmNodeRequirement,
   )
 import Update.OverlayTree (withNewTreeLock)
+import Update.Requirement (Requirement (..))
 import Update.Resolve (resolveSource)
 import Update.Targets (TargetError (..), resolveTargets)
 import Update.Types
@@ -1411,26 +1414,17 @@ testFetchNpmEnginesWithFake = do
   eng <-
     assertRight "engines ok"
       =<< fetchNpmEnginesNodeHttpLbs httpOk "pkg" "1.0.0"
-  assertEq "min node" "20.19.0" eng
+  assertEq "min node" (EnginesMinimum "20.19.0") eng
 
-  let httpMissing _ = pure (Right (fakeResponse 200 "{\"name\":\"pkg\"}"))
-  errMiss <-
-    assertLeft "missing engines"
-      =<< fetchNpmEnginesNodeHttpLbs httpMissing "pkg" "1.0.0"
-  assertTrue "missing msg" ("missing engines.node" `T.isInfixOf` errMiss)
+  let probe body = fetchNpmEnginesNodeHttpLbs (\_ -> pure (Right (fakeResponse 200 body))) "pkg" "1.0.0"
+  for_ ["{\"name\":\"pkg\"}", "{\"engines\":{\"npm\":\"10\"}}", "{\"engines\":[]}", "{\"engines\":null}"] $ \body ->
+    assertEq ("omitted: " <> show body) (Right EnginesOmitted) =<< probe body
+  assertEq "a value without a minimum" (Right (EnginesUnreadable "cannot read engines.node \"*\"")) =<< probe "{\"engines\":{\"node\":\"*\"}}"
+  assertEq "a value that is no text" (Right (EnginesUnreadable "cannot read engines.node \"[18]\"")) =<< probe "{\"engines\":{\"node\":[18]}}"
 
-  let httpBadEng _ =
-        pure
-          ( Right
-              ( fakeResponse
-                  200
-                  "{\"engines\":{\"node\":\"*\"}}"
-              )
-          )
-  errUnp <-
-    assertLeft "unparseable"
-      =<< fetchNpmEnginesNodeHttpLbs httpBadEng "pkg" "1.0.0"
-  assertTrue "unparseable msg" ("unparseable engines.node" `T.isInfixOf` errUnp)
+  let http503 _ = pure (Right (fakeResponse 503 ""))
+  err503 <- assertLeft "503" =<< fetchNpmEnginesNodeHttpLbs http503 "pkg" "9.9.9"
+  assertTrue "http 503" ("HTTP 503" `T.isInfixOf` err503)
 
   let http404 _ = pure (Right (fakeResponse 404 "{}"))
   err404 <-
@@ -1462,14 +1456,11 @@ donorNode22 =
 
 testNpmEnginesDonorFallback :: IO ()
 testNpmEnginesDonorFallback = do
-  let omitted = Left "missing engines.node for pkg@1.13.1"
-      star = Left "unparseable engines.node for pkg@1.13.1: *"
-      present = Right "20.19.0"
-  ver <-
-    assertRight
-      "omitted uses donor"
-      (resolveNpmNodeRequirement omitted (Just donorNode22))
-  assertEq "donor version" "22" ver
+  let ver = "22"
+  assertEq
+    "omitted uses donor"
+    (Right (Readable ver))
+    (resolveNpmNodeRequirement EnginesOmitted (Just donorNode22))
   let cand =
         VersionCandidate
           { vcPV = parseEbuildVersion "1.13.1",
@@ -1482,23 +1473,21 @@ testNpmEnginesDonorFallback = do
   errNoDonor <-
     assertLeft
       "no donor ebuild"
-      (resolveNpmNodeRequirement omitted Nothing)
+      (resolveNpmNodeRequirement EnginesOmitted Nothing)
   assertTrue "names nodejs atom" ("net-libs/nodejs" `T.isInfixOf` errNoDonor)
   errNoAtom <-
     assertLeft
       "donor without atom"
-      (resolveNpmNodeRequirement omitted (Just "DESCRIPTION=\"x\"\n"))
+      (resolveNpmNodeRequirement EnginesOmitted (Just "DESCRIPTION=\"x\"\n"))
   assertTrue "names missing atom" ("net-libs/nodejs" `T.isInfixOf` errNoAtom)
-  errStar <-
-    assertLeft
-      "star ignores donor"
-      (resolveNpmNodeRequirement star (Just donorNode22))
-  assertTrue "unparseable kept" ("unparseable engines.node" `T.isInfixOf` errStar)
-  presentVer <-
-    assertRight
-      "present engines win"
-      (resolveNpmNodeRequirement present (Just donorNode22))
-  assertEq "probed minimum" "20.19.0" presentVer
+  assertEq
+    "unreadable ignores donor"
+    (Right (Unreadable "cannot read it"))
+    (resolveNpmNodeRequirement (EnginesUnreadable "cannot read it") (Just donorNode22))
+  assertEq
+    "present engines win"
+    (Right (Readable "20.19.0"))
+    (resolveNpmNodeRequirement (EnginesMinimum "20.19.0") (Just donorNode22))
   fixed <-
     assertRight
       "bdepend rewrite"

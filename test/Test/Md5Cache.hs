@@ -278,6 +278,7 @@ testMd5CacheGateBlocksGitMv =
               poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = budget,
+              poUnreadableLocalFails = True,
               poCeilingsCache = ceilingsCache
             }
     env0 <-

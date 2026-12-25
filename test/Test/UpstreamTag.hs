@@ -1,20 +1,25 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TupleSections #-}
 
--- | Upstream tag commits, the full-release gate and tag findings.
+-- | Upstream tag commits, the full-release gate, tag findings, and versions
+-- whose requirement cannot be read.
 module Test.UpstreamTag (unitTests, integrationTests) where
 
 import CLI.Jobs (newWorkBudget)
 import CLI.Parser (ColorMode (..))
 import CLI.Progress (ProgressConfig (..), mkProgressConfig, noopMultiHandle)
-import Colog (LogAction (..), Msg (..), Severity (..))
+import CLI.Results (reportOutdated)
+import Colog (LogAction (..), Msg (..), Severity (..), usingLoggerT)
 import Config.Types (CheckCacheTtl (..))
 import Control.Concurrent.MVar (newMVar)
+import Control.Monad (void)
 import Data.Aeson (Value (..))
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy.Char8 qualified as L8
+import Data.Containers.ListUtils (nubOrd)
+import Data.Foldable (for_)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust, isNothing)
@@ -28,17 +33,18 @@ import Metrics.Core (Metrics)
 import Network.HTTP.Client (path, queryString)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (EbuildVersion, parseEbuildVersion)
-import System.Directory (createDirectoryIfMissing)
-import System.FilePath ((</>))
+import System.Directory (createDirectoryIfMissing, listDirectory)
+import System.FilePath (takeExtension, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse, fakeResponseHeaders)
 import Test.Metrics (Event, evKind, field, footerOf, withRecorded)
-import Test.Support (dualArchGoCeilings, fakeCommit, fakeTagArchive, taggedVersions)
+import Test.Support (dualArchGoCeilings, fakeCommit, fakeTagArchive, fullyReleased, taggedVersions)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
-import Update.Check (checkOverlayWithDepsPlan)
-import Update.CheckCache (flushCheckCache, openCheckCacheAt)
+import Update.Apply (PlanEnv (..), planPackage)
+import Update.Check (PackageEntry (..), checkOverlayWithDepsPlan, groupByPackage, groupNewest)
+import Update.CheckCache (CheckCacheHandle, flushCheckCache, openCheckCacheAt)
 import Update.Deps.Plan
   ( DepsPlanOps (..),
     listUpstreamVersions,
@@ -57,15 +63,18 @@ import Update.Go.Lanes
   ( PlanError (..),
     RuntimeLanePlan (..),
   )
+import Update.Go.ModFetch (GoModKey (..))
 import Update.Go.Plan
   ( PlanProgress (..),
     noopPlanProgress,
     planGoPackageWithLocalsProgress,
   )
+import Update.OverlayTree (withNewTreeLock)
+import Update.PlanReport (newPlanNotes, noteFindings, noteUnreadable, noteUpstreamTags, observePlans, reportPlans)
+import Update.Requirement (UnreadableVersion (..))
 import Update.SourceArchive (parseArchiveCommit, readArchiveCommit)
 import Update.TagGuard (tagFindingMessage, tagFindings)
-import Update.TagReport (newTagNotes, noteFindings, noteUpstreamTags, observeTags, reportTagFindings)
-import Update.Types (EcosystemSpec (..), PackageKey (..), UpdateReport (..), UpdateSource (..))
+import Update.Types (EcosystemSpec (..), PackageKey (..), UpdateReport (..), UpdateSource (..), UpdateStatus (..))
 import Update.UpstreamFile (UpstreamFile (..))
 import Update.UpstreamTag
   ( FindingLevel (..),
@@ -91,26 +100,37 @@ unitTests =
       testCase "findings by age, tag and commit line" testFindings,
       testCase "one finding per version, a listing over the cache" testNoteFindings,
       testCase "findings are logged and recorded once" testFindingsRecorded,
-      testCase "nothing found counts zero" testNothingFound
+      testCase "nothing found counts zero" testNothingFound,
+      testCase "one unreadable version" testOneUnreadable,
+      testCase "27 unreadable versions give one warning" testManyUnreadable,
+      testCase "each unreadable version once, a live plan over a cached one" testUnreadableMerged
     ]
 
 integrationTests :: TestTree
 integrationTests =
   testGroup
     "UpstreamTag"
-    $ testCase "outdated reports live and cached findings alike" testOutdatedFindings
-      : [ testGroup
-            (T.unpack name)
-            [ testCase "unreleased newest is skipped for the next" (testSkipUnreleased walk),
-              testCase "local version is never looked up" (testLocalNotLookedUp walk),
-              testCase "nothing newer needs no lookup" (testNothingNewer walk),
-              testCase "skips read the newest local date once" (testLocalDateOnce walk),
-              testCase "newest fills every lane with one lookup" (testOneLookup walk),
-              testCase "lookup error fails the package" (testLookupError walk),
-              testCase "deleted local tag is still reported" (testDeletedLocalTag walk)
-            ]
-        | (name, walk) <- walks
-        ]
+    $ [ testCase "outdated reports live and cached findings alike" testOutdatedFindings,
+        testCase "outdated and update report cached unreadable versions" testUnreadableCached,
+        testCase "a plan that fails after a skip" testSkipThenFail,
+        testCase "a skip does not change output or exit status" testSkipOutput
+      ]
+      <> [ testGroup
+             (T.unpack name)
+             [ testCase "unreleased newest is skipped for the next" (testSkipUnreleased walk),
+               testCase "local version is never looked up" (testLocalNotLookedUp walk),
+               testCase "nothing newer needs no lookup" (testNothingNewer walk),
+               testCase "skips read the newest local date once" (testLocalDateOnce walk),
+               testCase "newest fills every lane with one lookup" (testOneLookup walk),
+               testCase "lookup error fails the package" (testLookupError walk),
+               testCase "deleted local tag is still reported" (testDeletedLocalTag walk),
+               testCase "unreadable versions are passed over" (testPassedOver reason walk),
+               testCase "every newer version is unreadable" (testNoneReadable reason walk),
+               testCase "an unreadable local version fails the package" (testUnreadableLocal reason walk),
+               testCase "a local version that is not needed is not read" (testUnneededLocal walk)
+             ]
+         | (name, reason, walk) <- walks
+         ]
 
 ver :: T.Text -> EbuildVersion
 ver = parseEbuildVersion
@@ -213,6 +233,13 @@ testCommitDate = do
 -- Planning walks
 ------------------------------------------------------------------------
 
+goModOf :: Need -> UpstreamFile
+goModOf = \case
+  Any -> FileBody "module x\ngo 1.26.0\n"
+  Testing -> FileBody "module x\ngo 1.26.5\n"
+  Future -> FileBody "module x\ngo 1.99.0\n"
+  Unread -> FileMissing
+
 -- | How a planner is run: fake release answers, listed tags, local versions.
 type Walk =
   DepsPlanOps ->
@@ -223,13 +250,28 @@ type Walk =
 source :: UpdateSource
 source = GitHub "o" "r" "v"
 
-walks :: [(T.Text, Walk)]
+-- | Each walk, with the reason it gives for an 'Unread' version.
+walks :: [(T.Text, T.Text -> T.Text, Walk)]
 walks =
-  [ ("shared walk", \ops progress locals -> planDepsPackageWithProgressDonor ops progress (Go Nothing) source locals [] Nothing),
-    ("Go walk", \ops progress -> planGoPackageWithLocalsProgress (toGoPlanOps ops) progress source Nothing . Just),
-    ("Uv walk", \ops progress locals -> planDepsPackageWithProgressDonor ops progress (Uv Nothing) source locals [] Nothing),
-    ("Pdm walk", \ops progress locals -> planDepsPackageWithProgressDonor ops progress (Pdm Nothing) source locals [] Nothing)
+  [ ("shared walk", noGoMod, \ops progress locals -> planDepsPackageWithProgressDonor ops progress (Go Nothing) source locals [] Nothing),
+    ("Go walk", noGoMod, \ops progress -> planGoPackageWithLocalsProgress (toGoPlanOps ops) progress source Nothing . Just),
+    ("Uv walk", const "no requires-python in uv.lock or pyproject.toml", \ops progress locals -> planDepsPackageWithProgressDonor ops progress (Uv Nothing) source locals [] Nothing),
+    ("Pdm walk", const "no requires-python in pdm.lock or pyproject.toml", \ops progress locals -> planDepsPackageWithProgressDonor ops progress (Pdm Nothing) source locals [] Nothing)
   ]
+
+noGoMod :: T.Text -> T.Text
+noGoMod pv = "tag v" <> pv <> " has no go.mod"
+
+-- | What the sources of a tag say about the runtime.
+data Need
+  = -- | It fits every lane.
+    Any
+  | -- | It fits the testing lanes only.
+    Testing
+  | -- | It fits no lane.
+    Future
+  | -- | They do not say.
+    Unread
 
 data WalkRun = WalkRun
   { wrResult :: Either PlanError RuntimeLanePlan,
@@ -237,8 +279,11 @@ data WalkRun = WalkRun
     wrLookups :: [T.Text],
     -- | Commits whose date was read, in order.
     wrDates :: [T.Text],
-    -- | What the progress hook reported.
-    wrTags :: Maybe UpstreamTags
+    -- | Tags whose requirement was read, in order.
+    wrRead :: [T.Text],
+    -- | What the progress hooks reported.
+    wrTags :: Maybe UpstreamTags,
+    wrUnreadable :: [[UnreadableVersion]]
   }
 
 -- | Date of every commit except that of the local version 2.5.1.
@@ -249,19 +294,29 @@ localDate = utc "2026-12-10T08:00:00Z"
 -- | Plan against @listed@ tags. Every tag's sources fit every lane, and only
 -- a listed tag has sources.
 runWalk :: Walk -> [T.Text] -> [T.Text] -> (T.Text -> Either T.Text Bool) -> IO WalkRun
-runWalk walk listed locals released =
+runWalk walk listed = runWalkNeeds walk [(pv, Any) | pv <- listed]
+
+-- | 'runWalk' with released versions that need these runtimes.
+runNeeds :: Walk -> [(T.Text, Need)] -> [T.Text] -> IO WalkRun
+runNeeds walk listed locals = runWalkNeeds walk listed locals (const (Right True))
+
+runWalkNeeds :: Walk -> [(T.Text, Need)] -> [T.Text] -> (T.Text -> Either T.Text Bool) -> IO WalkRun
+runWalkNeeds walk listed locals released =
   withSystemTempDirectory "tag-walk" $ \tree -> do
     let pyDir = tree </> "dev-lang" </> "python"
-        upstream = taggedVersions source (map ver listed)
-        tagged tag = tag `elem` map ("v" <>) listed
+        upstream = taggedVersions source (map (ver . fst) listed)
+        needOf tag = lookup tag [("v" <> pv, need) | (pv, need) <- listed]
     createDirectoryIfMissing True pyDir
     TIO.writeFile (pyDir </> "python-3.13.1.ebuild") "SLOT=\"3.13\"\nKEYWORDS=\"amd64 ~arm64\"\n"
+    TIO.writeFile (pyDir </> "python-3.14.0.ebuild") "SLOT=\"3.14\"\nKEYWORDS=\"~amd64 ~arm64\"\n"
     base <- productionDepsPlanOps tree Nothing 2 Nothing
     budget <- newWorkBudget 2
     goCache <- newMVar (Just (dualArchGoCeilings (Just "1.26.3") (Just "1.26.5")))
     lookups <- newIORef []
     dates <- newIORef []
+    readTags <- newIORef []
     reported <- newIORef Nothing
+    unreadable <- newIORef []
     let ops =
           base
             { dpoListVersions = \_ -> pure (Right upstream),
@@ -274,22 +329,37 @@ runWalk walk listed locals released =
                       atomicModifyIORef' dates (\cs -> (commit : cs, ()))
                       pure (Just (if commit == fakeCommit (ver "2.5.1") then localDate else commitDate))
                   },
-              dpoFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.0\n"),
-              dpoFetchUvFile = \_ _ tag file ->
-                pure $
-                  if tagged tag
-                    then case file of
-                      "uv.lock" -> FileBody "version = 1\nrequires-python = \">=3.13\"\n"
-                      "pdm.lock" -> FileBody "[metadata]\nrequires_python = \">=3.13\"\n"
-                      _ -> FileMissing
-                    else FileMissing,
-              dpoProbeUvSync = \_ _ _ _ slots -> pure (Right (Set.fromList (take 1 slots))),
+              dpoFetchGoMod = \key -> do
+                modifyIORef' readTags (<> [gmkTag key])
+                pure (goModOf (fromMaybe Any (needOf (gmkTag key)))),
+              dpoFetchUvFile = \_ _ tag file -> do
+                modifyIORef' readTags (<> [tag])
+                pure $ case (file, needOf tag) of
+                  ("uv.lock", Just need) -> FileBody ("version = 1\n" <> foldMap (T.append "requires-python = ") (python need))
+                  ("pdm.lock", Just need) -> FileBody ("[metadata]\n" <> foldMap (T.append "requires_python = ") (python need))
+                  _ -> FileMissing,
+              dpoProbeUvSync = \_ _ _ _ slots -> pure (Right (Set.fromList slots)),
               dpoWorkBudget = budget,
               dpoGoCeilingsCache = goCache
             }
-        progress = noopPlanProgress {ppOnUpstreamTags = writeIORef reported . Just}
+        progress =
+          noopPlanProgress
+            { ppOnUpstreamTags = writeIORef reported . Just,
+              ppOnUnreadable = \versions -> modifyIORef' unreadable (<> [versions])
+            }
     result <- walk ops progress (map ver locals)
-    WalkRun result . reverse <$> readIORef lookups <*> (reverse <$> readIORef dates) <*> readIORef reported
+    WalkRun result . reverse
+      <$> readIORef lookups
+      <*> (reverse <$> readIORef dates)
+      <*> (nubOrd <$> readIORef readTags)
+      <*> readIORef reported
+      <*> readIORef unreadable
+  where
+    python = \case
+      Any -> Just "\">=3.13\"\n"
+      Testing -> Just "\">=3.14\"\n"
+      Future -> Just "\">=3.99\"\n"
+      Unread -> Nothing
 
 testSkipUnreleased :: Walk -> IO ()
 testSkipUnreleased walk = do
@@ -348,6 +418,50 @@ testDeletedLocalTag walk = do
   run <- runWalk walk ["2.5.1"] ["2.6.7"] (const (Right True))
   tags <- maybe (fail "nothing reported") pure (wrTags run)
   assertTrue "no such tag" (isNothing (lookupTagCommit tags "v2.6.7"))
+
+-- | These versions, as a walk reports them.
+unreadVersions :: (T.Text -> T.Text) -> [T.Text] -> [UnreadableVersion]
+unreadVersions reason pvs = [UnreadableVersion (ver pv) (reason pv) | pv <- pvs]
+
+testPassedOver :: (T.Text -> T.Text) -> Walk -> IO ()
+testPassedOver reason walk = for_ examples $ \(label, listed, planned, skipped) -> do
+  run <- runNeeds walk listed ["2.5.1"]
+  plan <- assertRight label (wrResult run)
+  assertEq (label <> ": planned") (map ver planned) (glpUniquePVs plan)
+  assertEq (label <> ": in the plan") (Just (unreadVersions reason skipped)) (glpUnreadable plan)
+  assertEq (label <> ": hook, once") [unreadVersions reason skipped] (wrUnreadable run)
+  where
+    examples =
+      [ ("the newest", [("2.7.0", Unread), ("2.6.6", Any), ("2.5.1", Any)], ["2.6.6"], ["2.7.0"]),
+        ("several", [("2.8.0", Unread), ("2.7.0", Unread), ("2.6.6", Any), ("2.5.1", Any)], ["2.6.6"], ["2.8.0", "2.7.0"]),
+        ("between two lanes", [("2.8.0", Testing), ("2.7.0", Unread), ("2.6.6", Any), ("2.5.1", Any)], ["2.6.6", "2.8.0"], ["2.7.0"]),
+        ("none", [("2.6.6", Any), ("2.5.1", Any)], ["2.6.6"], [])
+      ]
+
+-- | Planning fails after the walk, and still reports what it passed over.
+testNoneReadable :: (T.Text -> T.Text) -> Walk -> IO ()
+testNoneReadable reason walk = do
+  run <- runNeeds walk [("2.8.0", Unread), ("2.7.0", Unread), ("2.5.1", Future)] ["2.5.1"]
+  assertEq "nothing to plan" (Left PlanZeroPlannedPVs) (void (wrResult run))
+  assertEq "hook" [unreadVersions reason ["2.8.0", "2.7.0"]] (wrUnreadable run)
+
+testUnreadableLocal :: (T.Text -> T.Text) -> Walk -> IO ()
+testUnreadableLocal reason walk = do
+  run <- runNeeds walk [("2.8.0", Unread), ("2.7.0", Unread), ("2.5.1", Any)] ["2.7.0-r1", "2.5.1"]
+  assertEq
+    "names the version and the reason"
+    (Left (PlanProbeFailed ("cannot read what 2.7.0 in the overlay needs: " <> reason "2.7.0")))
+    (void (wrResult run))
+  assertEq "no older version is read" ["v2.8.0", "v2.7.0"] (wrRead run)
+  assertEq "only the newer one was passed over" [unreadVersions reason ["2.8.0"]] (wrUnreadable run)
+
+testUnneededLocal :: Walk -> IO ()
+testUnneededLocal walk = do
+  run <- runNeeds walk [("2.8.0", Any), ("2.7.0", Unread)] ["2.7.0"]
+  plan <- assertRight "plan" (wrResult run)
+  assertEq "newest" [ver "2.8.0"] (glpUniquePVs plan)
+  assertEq "only the newest is read" ["v2.8.0"] (wrRead run)
+  assertEq "nothing passed over" [[]] (wrUnreadable run)
 
 ------------------------------------------------------------------------
 -- Tag archives
@@ -419,7 +533,7 @@ testFindings = do
 testNoteFindings :: IO ()
 testNoteFindings = do
   now <- getCurrentTime
-  notes <- newTagNotes
+  notes <- newPlanNotes
   let key = PackageKey "dev-util/crush"
       skip pv = SkippedVersion (ver pv) ("v" <> pv) (Just now)
   noteUpstreamTags notes key True (UpstreamTags [skip "2.0.0", skip "1.9.0"] [] Nothing)
@@ -460,10 +574,10 @@ testFindingsRecorded = withSystemTempDirectory "om-findings-" $ \tmp -> do
   TIO.writeFile file (taggedBody (Just recorded))
   (logged, evs) <- withRecorded $ \m -> do
     (pcfg, readLog) <- loggingProgress m
-    notes <- newTagNotes
+    notes <- newPlanNotes
     noteUpstreamTags notes key False tags
     noteUpstreamTags notes key False tags
-    reportTagFindings pcfg tagFindingMessage notes local
+    reportPlans pcfg tagFindingMessage notes local
     readLog
   assertEq
     "log lines"
@@ -496,13 +610,193 @@ testNothingFound :: IO ()
 testNothingFound = do
   (logged, evs) <- withRecorded $ \m -> do
     (pcfg, readLog) <- loggingProgress m
-    notes <- newTagNotes
+    notes <- newPlanNotes
     noteUpstreamTags notes (PackageKey "dev-util/crush") False (UpstreamTags [] [] Nothing)
-    reportTagFindings pcfg tagFindingMessage notes Map.empty
+    reportPlans pcfg tagFindingMessage notes Map.empty
     readLog
   assertEq "no log line" [] logged
   assertEq "no event" [] (filter (== "upstream_tag") (map evKind evs))
   assertEq "both zero" (Just (Number 0), Just (Number 0)) =<< tagCounters evs
+
+-- | Report these notes: the log lines, the @unreadable_version@ events and
+-- their counter.
+reportUnread :: [(Bool, [UnreadableVersion])] -> IO ([(Severity, T.Text)], [Event], Maybe Value)
+reportUnread seen = do
+  (logged, evs) <- withRecorded $ \m -> do
+    (pcfg, readLog) <- loggingProgress m
+    notes <- newPlanNotes
+    for_ seen (uncurry (noteUnreadable notes (PackageKey "dev-util/beads")))
+    reportPlans pcfg tagFindingMessage notes Map.empty
+    readLog
+  (logged,unreadEvents evs,) <$> unreadCounter evs
+
+unreadEvents :: [Event] -> [Event]
+unreadEvents = filter ((== "unreadable_version") . evKind)
+
+unreadCounter :: [Event] -> IO (Maybe Value)
+unreadCounter evs = do
+  footer <- footerOf evs
+  case field "counters" footer of
+    Just (Object cs) -> pure (KM.lookup "unreadable_versions" cs)
+    other -> fail ("counters: " <> show other)
+
+testOneUnreadable :: IO ()
+testOneUnreadable = do
+  (logged, evs, count) <- reportUnread [(False, unreadVersions noGoMod ["2.4.0"])]
+  assertEq "one warning" [(Warning, "dev-util/beads: skipped 2.4.0: tag v2.4.0 has no go.mod")] logged
+  assertEq
+    "the event"
+    [[Just (String "dev-util/beads"), Just (String "2.4.0"), Just (String "tag v2.4.0 has no go.mod"), Just (Bool False)]]
+    [map (`field` e) ["package", "version", "reason", "from_cache"] | e <- evs]
+  assertEq "counter" (Just (Number 1)) count
+  (noLines, noEvents, zero) <- reportUnread [(False, [])]
+  assertEq "nothing skipped" ([], 0, Just (Number 0)) (noLines, length noEvents, zero)
+
+testManyUnreadable :: IO ()
+testManyUnreadable = do
+  let pvs = ["0." <> T.pack (show n) <> ".0" | n <- [180, 179 .. 154 :: Int]]
+  (logged, evs, count) <- reportUnread [(False, unreadVersions noGoMod pvs)]
+  assertEq "a warning for the newest" [(Warning, "dev-util/beads: skipped 0.180.0 and 26 more: tag v0.180.0 has no go.mod")] (take 1 logged)
+  assertEq "the others at info level" [(Info, "dev-util/beads: skipped " <> pv <> ": " <> noGoMod pv) | pv <- drop 1 pvs] (drop 1 logged)
+  assertEq "an event for each" [(Just (String pv), Just (String (noGoMod pv))) | pv <- pvs] [(field "version" e, field "reason" e) | e <- evs]
+  assertEq "counter" (Just (Number 27)) count
+
+testUnreadableMerged :: IO ()
+testUnreadableMerged = do
+  (logged, evs, count) <-
+    reportUnread
+      [ (True, unreadVersions (const "old reason") ["2.4.0", "2.2.0"]),
+        (False, unreadVersions noGoMod ["2.4.0", "2.3.0"]),
+        (False, unreadVersions noGoMod ["2.4.0"])
+      ]
+  assertEq
+    "log lines, newest first"
+    [ (Warning, "dev-util/beads: skipped 2.4.0 and 2 more: tag v2.4.0 has no go.mod"),
+      (Info, "dev-util/beads: skipped 2.3.0: tag v2.3.0 has no go.mod"),
+      (Info, "dev-util/beads: skipped 2.2.0: old reason")
+    ]
+    logged
+  assertEq "from the cache" (map (Just . Bool) [False, False, True]) (map (field "from_cache") evs)
+  assertEq "counter" (Just (Number 3)) count
+
+-- | What a command that plans crush did.
+data CrushRun a = CrushRun
+  { crResult :: a,
+    -- | Tags whose @go.mod@ was requested.
+    crRead :: [T.Text],
+    crLog :: [(Severity, T.Text)],
+    crFromCache :: [Maybe Value],
+    crCounter :: Maybe Value
+  }
+
+-- | Plan crush, which is in the overlay at 1.0.0, and report as the commands
+-- do. The check cache in @tmp@ is kept.
+runCrush :: FilePath -> [(T.Text, Need)] -> (ProgressConfig -> DepsPlanOps -> CheckCacheHandle -> [Ebuild] -> IO a) -> IO (CrushRun a)
+runCrush tmp listed act = do
+  let overlay = tmp </> "ov"
+      pkgDir = overlay </> "dev-util" </> "crush"
+      ebuilds = [Ebuild "dev-util" "crush" "1.0.0" (pkgDir </> "crush-1.0.0.ebuild")]
+  createDirectoryIfMissing True pkgDir
+  for_ ebuilds $ \e -> TIO.writeFile (ebuildPath e) (taggedBody Nothing)
+  base <- productionDepsPlanOps (tmp </> "tree") Nothing 2 (Just overlay)
+  goCache <- newMVar (Just (dualArchGoCeilings (Just "1.26.3") (Just "1.26.5")))
+  (cache, _) <- openCheckCacheAt getCurrentTime (Just (tmp </> "cache")) (CacheTtl 300) False overlay
+  readTags <- newIORef []
+  let ops =
+        base
+          { dpoListVersions = \src -> pure (Right (taggedVersions src (map (ver . fst) listed))),
+            dpoReleases = fullyReleased,
+            dpoFetchGoMod = \key -> do
+              modifyIORef' readTags (<> [gmkTag key])
+              pure (maybe FileMissing goModOf (lookup (T.drop 1 (gmkTag key)) listed)),
+            dpoGoCeilingsCache = goCache
+          }
+  ((result, logged), evs) <- withRecorded $ \m -> do
+    (pcfg, readLog) <- loggingProgress m
+    notes <- newPlanNotes
+    result <- act pcfg (observePlans notes ops) cache ebuilds
+    flushCheckCache cache
+    reportPlans pcfg tagFindingMessage notes (groupByPackage ebuilds)
+    (result,) <$> readLog
+  CrushRun result
+    <$> readIORef readTags
+    <*> pure logged
+    <*> pure (map (field "from_cache") (unreadEvents evs))
+    <*> unreadCounter evs
+
+-- | The check of @outdated@: what it prints, and why it fails.
+outdatedCrush :: ProgressConfig -> DepsPlanOps -> CheckCacheHandle -> [Ebuild] -> IO ([UpdateReport], [T.Text], Maybe T.Text)
+outdatedCrush pcfg ops cache ebuilds = do
+  reports <- checkOverlayWithDepsPlan 1 noopMultiHandle (\_ -> pure (Left "not a GitMv package")) ops cache ebuilds
+  printed <- newIORef []
+  latch <- newGitHubLatch
+  failure <- usingLoggerT (pcLogger pcfg) (reportOutdated (\line -> modifyIORef' printed (<> [line])) (\_ -> pure []) latch reports)
+  (reports,,failure) <$> readIORef printed
+
+-- | The planning of @update@.
+updateCrush :: ProgressConfig -> DepsPlanOps -> CheckCacheHandle -> [Ebuild] -> IO ()
+updateCrush _ ops cache ebuilds =
+  for_ (groupNewest ebuilds) $
+    planPackage
+      PlanEnv
+        { peFetcher = \_ -> pure (Left "not a GitMv package"),
+          peDepsPlanOps = ops,
+          peCheckCache = cache,
+          peNetJobs = 1,
+          peMulti = noopMultiHandle,
+          peSelectedKeys = map peKey (groupNewest ebuilds),
+          peObserveTree = withNewTreeLock
+        }
+      (groupByPackage ebuilds)
+
+-- | A cached plan reports its unreadable versions again without reading them.
+-- An entry of an older build does not have them, and is planned once more.
+testUnreadableCached :: IO ()
+testUnreadableCached = do
+  check "outdated" (\pcfg ops cache -> void . outdatedCrush pcfg ops cache)
+  check "update" updateCrush
+  where
+    check name plan = withSystemTempDirectory "om-unreadable-" $ \tmp -> do
+      let run = runCrush tmp [("2.0.0", Unread), ("1.0.0", Any)] plan
+          expect label requested cached = do
+            got <- run
+            let about what = name <> ", " <> label <> ": " <> what
+            assertEq (about "requests") requested (crRead got)
+            assertEq (about "log") [(Warning, "dev-util/crush: skipped 2.0.0: tag v2.0.0 has no go.mod")] (crLog got)
+            assertEq (about "from the cache") [Just (Bool cached)] (crFromCache got)
+            assertEq (about "counter") (Just (Number 1)) (crCounter got)
+          both = ["v2.0.0", "v1.0.0"]
+      expect "live" both False
+      expect "cached" [] True
+      files <- map ((tmp </> "cache") </>) . filter ((== ".json") . takeExtension) <$> listDirectory (tmp </> "cache")
+      assertEq (name <> ": one cache file") 1 (length files)
+      for_ files $ \file -> do
+        entry <- TIO.readFile file
+        assertTrue (name <> ": the field is stored") ("\"unreadable_versions\"" `T.isInfixOf` entry)
+        TIO.writeFile file (T.replace "\"unreadable_versions\"" "\"not_a_field\"" entry)
+      expect "older entry" both False
+      expect "rewritten entry" [] True
+
+testSkipThenFail :: IO ()
+testSkipThenFail = withSystemTempDirectory "om-skip-fail-" $ \tmp -> do
+  run <- runCrush tmp [("2.0.0", Unread), ("1.0.0", Future)] outdatedCrush
+  let (reports, printed, _) = crResult run
+  assertEq "the package fails" [True] [case reportStatus r of FetchError _ -> True; _ -> False | r <- reports]
+  assertEq "nothing is offered" [] printed
+  assertEq "the skip is logged" [(Warning, "dev-util/crush: skipped 2.0.0: tag v2.0.0 has no go.mod")] (filter (("skipped" `T.isInfixOf`) . snd) (crLog run))
+
+testSkipOutput :: IO ()
+testSkipOutput = do
+  let outdated listed = withSystemTempDirectory "om-skip-output-" $ \tmp -> runCrush tmp listed outdatedCrush
+      output run = let (_, printed, failure) = crResult run in (printed, failure)
+      readable = [("2.0.0", Any), ("1.0.0", Any)]
+  with <- outdated (("3.0.0", Unread) : readable)
+  without <- outdated readable
+  assertEq "a warning" [Warning] (map fst (crLog with))
+  assertEq "no warning" [] (crLog without)
+  assertEq "same standard output and exit status" (output without) (output with)
+  assertTrue "2.0.0 is offered" (any ("2.0.0" `T.isInfixOf`) (fst (output with)))
+  assertEq "exit status 0" Nothing (snd (output with))
 
 -- | The check that @outdated@ runs, twice over one check cache.
 testOutdatedFindings :: IO ()
@@ -529,10 +823,10 @@ testOutdatedFindings = withSystemTempDirectory "om-outdated-tags-" $ \tmp -> do
                 }
         ((reports, logged), evs) <- withRecorded $ \m -> do
           (pcfg, readLog) <- loggingProgress m
-          notes <- newTagNotes
-          reports <- checkOverlayWithDepsPlan 1 noopMultiHandle (\_ -> pure (Left "not a GitMv package")) (observeTags notes ops) cache ebuilds
+          notes <- newPlanNotes
+          reports <- checkOverlayWithDepsPlan 1 noopMultiHandle (\_ -> pure (Left "not a GitMv package")) (observePlans notes ops) cache ebuilds
           flushCheckCache cache
-          reportTagFindings pcfg tagFindingMessage notes (Map.singleton (PackageKey "dev-util/crush") ebuilds)
+          reportPlans pcfg tagFindingMessage notes (Map.singleton (PackageKey "dev-util/crush") ebuilds)
           (reports,) <$> readLog
         n <- readIORef lists
         pure (n, map reportStatus reports, logged, [field "from_cache" e | e <- evs, evKind e == "upstream_tag"])

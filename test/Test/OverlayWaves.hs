@@ -274,7 +274,8 @@ emptyPlan pvs =
       glpDirectTagFloors = [],
       glpFloorPolicy = Nothing,
       glpUvTags = [],
-      glpUpstreamTags = Nothing
+      glpUpstreamTags = Nothing,
+      glpUnreadable = Just []
     }
 
 testDirtyPreflightMessage :: IO ()

@@ -6,7 +6,8 @@
 -- 'Update.Apply' only. Unit tests may import this module for per-package
 -- apply steps, materialize budgets, and related re-exports.
 module Update.Apply.TestSupport
-  ( applyPackagePhase1,
+  ( applyDepsAndAssetsFromPlan,
+    applyPackagePhase1,
     newEbuildFileName,
     renderPVNoRev,
     contentFixNeeded,
@@ -60,7 +61,8 @@ import Update.Apply (applyPackagePhase1)
 import Update.Apply.Commit (signedOverlayCommit)
 import Update.Apply.GitMv (newEbuildFileName)
 import Update.Apply.Materialize
-  ( contentFixNeeded,
+  ( applyDepsAndAssetsFromPlan,
+    contentFixNeeded,
     fullPathMaterializeSteps,
     goPublishAndOverlay,
     harvestVsLaneCeiling,

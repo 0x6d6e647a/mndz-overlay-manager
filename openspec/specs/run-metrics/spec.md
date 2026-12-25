@@ -113,7 +113,7 @@ The program SHALL NOT delete or prune run metrics directories.
 
 ### Requirement: Event file is JSON Lines with a schema version
 
-`run.jsonl` SHALL contain one JSON object per line. Every object SHALL have an `ev` field naming the event kind (`run_start`, `span_start`, `span_end`, `sample`, `container`, `priority`, `counts`, `interrupt`, `sweep`, `log`, `upstream_tag`, `run_end`). Every object except `run_start` SHALL have `t_ns`, the monotonic nanoseconds since the run started. The `run_start` line SHALL be first and SHALL carry `schema`, an integer format version, which is 3.
+`run.jsonl` SHALL contain one JSON object per line. Every object SHALL have an `ev` field naming the event kind (`run_start`, `span_start`, `span_end`, `sample`, `container`, `priority`, `counts`, `interrupt`, `sweep`, `log`, `upstream_tag`, `unreadable_version`, `run_end`). Every object except `run_start` SHALL have `t_ns`, the monotonic nanoseconds since the run started. The `run_start` line SHALL be first and SHALL carry `schema`, an integer format version, which is 3.
 
 #### Scenario: First line is the header
 
@@ -151,6 +151,11 @@ The program SHALL NOT delete or prune run metrics directories.
 #### Scenario: Upstream tag event is additive
 
 - **WHEN** a recorded run includes an `upstream_tag` event
+- **THEN** `schema` is the same as for runs without one
+
+#### Scenario: Unreadable version event is additive
+
+- **WHEN** a recorded run includes an `unreadable_version` event
 - **THEN** `schema` is the same as for runs without one
 
 #### Scenario: Sweep event is additive
@@ -910,3 +915,18 @@ For each container or tree snapshot a sweep examines, except those of the comman
 
 - **WHEN** `update` sweeps while its own Portage tools container is running
 - **THEN** no `sweep` event is recorded for that container
+
+### Requirement: Unreadable versions are recorded
+
+Each version that a recorded `outdated` or `update` run reports as skipped because its runtime requirement could not be read SHALL be written once as an `unreadable_version` event with `package`, `version`, `reason` and `from_cache` (whether it came from the check cache). The event SHALL be written whatever the log level. The `run_end` counters of `outdated`, `update` and `rebuild` SHALL include the number of these versions.
+
+#### Scenario: Several versions in one package
+
+- **WHEN** `outdated` skips 27 unreadable versions of one package at the default log level
+- **THEN** `run.jsonl` has 27 `unreadable_version` events, each with its own version and reason
+- **AND** the counter is `27`
+
+#### Scenario: Nothing skipped
+
+- **WHEN** `update` skips no unreadable version
+- **THEN** the counter is `0`

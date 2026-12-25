@@ -73,8 +73,10 @@ import Update.Go.Lanes
 import Update.Go.ModFetch (GoModKey (..))
 import Update.Go.Plan (noopPlanProgress)
 import Update.Http (fetchHttpWithHttp)
+import Update.Npm.Cache (NpmEngines (..))
 import Update.OverlayTree (withNewTreeLock)
 import Update.OverlayWaves (bunBinPackageKey, overlayRefuseMessage)
+import Update.Requirement (Requirement (..))
 import Update.Runtime.Ceilings (RuntimeCeilings (..))
 import Update.Targets (resolveTargets)
 import Update.Types
@@ -241,8 +243,8 @@ sbclCeilings = dualArchCeilings "dev-lisp/sbcl" (Just "2.6.2") (Just "2.6.6")
 mkDepsPlanOps ::
   (UpdateSource -> IO (Either T.Text [EbuildVersion])) ->
   (GoModKey -> IO UpstreamFile) ->
-  (T.Text -> T.Text -> IO (Either T.Text T.Text)) ->
-  (T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text BunProbe)) ->
+  (T.Text -> T.Text -> IO (Either T.Text NpmEngines)) ->
+  (T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text (Requirement BunProbe))) ->
   (T.Text -> T.Text -> T.Text -> T.Text -> Maybe FilePath -> IO UpstreamFile) ->
   Maybe FilePath ->
   IO DepsPlanOps
@@ -259,6 +261,8 @@ mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
         dpoListVersions = listTagged listVers,
         dpoReleases = fullyReleased,
         dpoOnUpstreamTags = \_ _ _ -> pure (),
+        dpoOnUnreadable = \_ _ _ -> pure (),
+        dpoUnreadableLocalFails = True,
         dpoFetchGoMod = fetchGo,
         dpoFetchNpmEngines = fetchNpm,
         dpoFetchBunEngines = fetchBun,
@@ -279,10 +283,10 @@ mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
 unusedGoMod :: GoModKey -> IO UpstreamFile
 unusedGoMod _ = pure (FileFailed "go.mod unused")
 
-unusedNpm :: T.Text -> T.Text -> IO (Either T.Text T.Text)
+unusedNpm :: T.Text -> T.Text -> IO (Either T.Text NpmEngines)
 unusedNpm _ _ = pure (Left "npm engines unused")
 
-unusedBun :: T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text BunProbe)
+unusedBun :: T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text (Requirement BunProbe))
 unusedBun _ _ _ _ = pure (Left "bun engines unused")
 
 unusedCargo ::
@@ -519,10 +523,11 @@ testPlanNpmSuccess = do
       ( \_pkg pv ->
           pure $
             Right $
-              case pv of
-                "1.0.0" -> "20.0.0"
-                "2.0.0" -> "22.0.0"
-                _ -> "18.0.0"
+              EnginesMinimum $
+                case pv of
+                  "1.0.0" -> "20.0.0"
+                  "2.0.0" -> "22.0.0"
+                  _ -> "18.0.0"
       )
       unusedBun
       unusedCargo
@@ -548,11 +553,12 @@ testPlanBunSuccess = do
       ( \_o _r _p pv ->
           pure $
             Right $
-              minimumBunProbe $
-                case pv of
-                  "1.0.0" -> "1.1.0"
-                  "1.5.0" -> "1.2.0"
-                  _ -> "1.0.0"
+              Readable $
+                minimumBunProbe $
+                  case pv of
+                    "1.0.0" -> "1.1.0"
+                    "1.5.0" -> "1.2.0"
+                    _ -> "1.0.0"
       )
       unusedCargo
       (Just "/tmp/fake-overlay") -- required; ceilings pre-cached so not scanned
@@ -627,6 +633,7 @@ testPlanCargoNamespacedFeatures = do
                       "[features]",
                       "vendored-lua = [\"mlua/vendored\"]"
                     ]
+              ("0.40.0", Nothing) -> FileBody "[package]\nname = \"mise\"\nrust-version = \"1.85\"\n"
               _ -> FileMissing
       )
       Nothing
@@ -924,7 +931,7 @@ testPlanNpmAbsentEnginesUsesDonor = do
     mkDepsPlanOps
       (listFixed ["2.0.0", "1.0.0"])
       unusedGoMod
-      (\_ _ -> pure (Left "missing engines.node for pkg@2.0.0"))
+      (\_ _ -> pure (Right EnginesOmitted))
       unusedBun
       unusedCargo
       Nothing
@@ -1092,10 +1099,11 @@ testCheckOverlayWithDepsPlanMulti = do
       ( \_pkg pv ->
           pure $
             Right $
-              case pv of
-                "0.1.0" -> "20.0.0"
-                "0.2.0" -> "22.0.0"
-                _ -> "20.0.0"
+              EnginesMinimum $
+                case pv of
+                  "0.1.0" -> "20.0.0"
+                  "0.2.0" -> "22.0.0"
+                  _ -> "20.0.0"
       )
       unusedBun
       unusedCargo
@@ -1256,7 +1264,7 @@ testContentFixNpmReusable =
       mkDepsPlanOps
         (listFixed ["2.0.0"])
         unusedGoMod
-        (\_pkg _pv -> pure (Right "22.0.0"))
+        (\_pkg _pv -> pure (Right (EnginesMinimum "22.0.0")))
         unusedBun
         unusedCargo
         Nothing
@@ -1308,7 +1316,7 @@ testContentFixBunReusable =
         (listFixed ["1.5.0"])
         unusedGoMod
         unusedNpm
-        (\_o _r _p _pv -> pure (Right (minimumBunProbe "1.2.0")))
+        (\_o _r _p _pv -> pure (Right (Readable (minimumBunProbe "1.2.0"))))
         unusedCargo
         (Just tmp)
     let e =
@@ -1717,7 +1725,7 @@ seedRalph overlay ver = do
 liveBunOps ::
   FilePath ->
   (UpdateSource -> IO (Either T.Text [EbuildVersion])) ->
-  (T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text BunProbe)) ->
+  (T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text (Requirement BunProbe))) ->
   IO DepsPlanOps
 liveBunOps overlay listVers fetchBun = do
   ops <-
@@ -1759,15 +1767,16 @@ recordingListStatuses events =
     }
 
 bunEnginesForDelta ::
-  T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text BunProbe)
+  T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text (Requirement BunProbe))
 bunEnginesForDelta _o _r _p pv =
   pure $
     Right $
-      minimumBunProbe $
-        case pv of
-          "1.0.0" -> "1.1.0"
-          "1.5.0" -> "1.2.0"
-          _ -> "1.0.0"
+      Readable $
+        minimumBunProbe $
+          case pv of
+            "1.0.0" -> "1.1.0"
+            "1.5.0" -> "1.2.0"
+            _ -> "1.0.0"
 
 ralphEbuild :: FilePath -> T.Text -> Ebuild
 ralphEbuild path ver =
@@ -2330,11 +2339,12 @@ testOutdatedTwoHypoLanes =
         ( \_o _r _p pv ->
             pure $
               Right $
-                minimumBunProbe $
-                  case pv of
-                    "1.0.0" -> "1.1.0"
-                    "2.0.0" -> "1.4.0"
-                    _ -> "9.9.9"
+                Readable $
+                  minimumBunProbe $
+                    case pv of
+                      "1.0.0" -> "1.1.0"
+                      "2.0.0" -> "1.4.0"
+                      _ -> "9.9.9"
         )
     cache <- disabledCache
     let fetch src = case src of
@@ -2411,15 +2421,16 @@ seedSplitBunRalph overlay = do
       ralphEbuild p20 "2.0.0"
     ]
 
-splitBunEngines :: T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text BunProbe)
+splitBunEngines :: T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text (Requirement BunProbe))
 splitBunEngines _o _r _p pv =
   pure $
     Right $
-      minimumBunProbe $
-        case pv of
-          "1.0.0" -> "1.1.0"
-          "2.0.0" -> "1.4.0"
-          _ -> "9.9.9"
+      Readable $
+        minimumBunProbe $
+          case pv of
+            "1.0.0" -> "1.1.0"
+            "2.0.0" -> "1.4.0"
+            _ -> "9.9.9"
 
 fetchBun14 :: UpdateSource -> IO (Either T.Text EbuildVersion)
 fetchBun14 src = case src of
@@ -2796,20 +2807,26 @@ testBunEnginesSuccessCache :: IO ()
 testBunEnginesSuccessCache = do
   fetchCount <- newIORef (0 :: Int)
   let probe = minimumBunProbe "1.2.0"
-      base _o _r _p _pv = do
+      unreadable = Unreadable "no minimum"
+      base _o _r _p pv = do
         n <- atomicModifyIORef' fetchCount (\c -> (c + 1, c + 1))
         if n == 1
           then pure (Left "transient")
-          else pure (Right probe)
+          else pure (Right (if pv == "0.9.0" then unreadable else Readable probe))
   cached <- withBunEnginesSuccessCache base
   r1 <- cached "o" "r" "v" "1.0.0"
   r2 <- cached "o" "r" "v" "1.0.0"
   r3 <- cached "o" "r" "v" "1.0.0"
   fetches <- readIORef fetchCount
   assertEq "Left is not stored" (Left "transient") r1
-  assertEq "retry succeeds" (Right probe) r2
-  assertEq "success is reused" (Right probe) r3
+  assertEq "retry succeeds" (Right (Readable probe)) r2
+  assertEq "success is reused" (Right (Readable probe)) r3
   assertEq "one retry after Left then cache hit" 2 fetches
+  r4 <- cached "o" "r" "v" "0.9.0"
+  r5 <- cached "o" "r" "v" "0.9.0"
+  assertEq "unreadable result" (Right unreadable) r4
+  assertEq "unreadable result is reused" (Right unreadable) r5
+  assertEq "an unreadable result is not requested twice" 3 =<< readIORef fetchCount
 
 ------------------------------------------------------------------------
 -- Release channels (dev-util/claude-code-bin)

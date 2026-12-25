@@ -175,7 +175,9 @@ library
       , Update.Pack.XzTar
       , Update.Preflight
       , Update.Process
+      , Update.PlanReport
       , Update.Process.Docker
+      , Update.Requirement
       , Update.Resolve
       , Update.Runtime.Ceilings
       , Update.Shutdown
@@ -191,7 +193,6 @@ library
       , Update.SshAgent
       , Update.Spine
       , Update.TagGuard
-      , Update.TagReport
       , Update.Targets
       , Update.TempWorkspace
       , Update.TextUtil

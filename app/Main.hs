@@ -204,6 +204,7 @@ import Update.Md5Cache
     productionEgencacheRunner,
   )
 import Update.OverlayTree (newTreeLock, readEbuildEither, withNewTreeLock)
+import Update.PlanReport (newPlanNotes, observePlans, reportPlans)
 import Update.Preflight
   ( AssetsPreflight (..),
     preflightUpdateTools,
@@ -228,7 +229,6 @@ import Update.Spine
   )
 import Update.SshAgent (productionSshAgentOps, takeSshSessionSupervisor)
 import Update.TagGuard (tagFindingMessage)
-import Update.TagReport (newTagNotes, observeTags, reportTagFindings)
 import Update.Targets
   ( PackageSelection (..),
     emptySelectionError,
@@ -472,7 +472,7 @@ runOutdated rt0 refresh pkgArgs excludeArgs = do
         )
     enterPhase rt "check"
     liftIO (mWorkStarted (rtMetrics rt))
-    tagNotes <- liftIO newTagNotes
+    planNotes <- liftIO newPlanNotes
     reports <-
       liftIO $
         withMultiProgress (rtProgress rt) "Checking packages" total $ \mh ->
@@ -480,7 +480,7 @@ runOutdated rt0 refresh pkgArgs excludeArgs = do
             (rtNetJobs rt)
             mh
             fetch
-            (observeTags tagNotes depsOps)
+            (observePlans planNotes depsOps)
             cache
             filteredEbuilds
     liftIO (flushCheckCache cache)
@@ -492,7 +492,7 @@ runOutdated rt0 refresh pkgArgs excludeArgs = do
     mSummary <- liftIO (cacheSummaryLine cache)
     mapM_ logInfo mSummary
     enterPhase rt "report"
-    liftIO (reportTagFindings (rtProgress rt) tagFindingMessage tagNotes byPkg)
+    liftIO (reportPlans (rtProgress rt) tagFindingMessage planNotes byPkg)
     reportOutdated T.putStrLn (hostWarnings (rtHttpClient rt)) latch reports >>= mapM_ failRun
 
 runUpdate ::

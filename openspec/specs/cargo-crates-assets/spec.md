@@ -108,7 +108,7 @@ The **tag floor** `T(pv)` SHALL be the numeric maximum effective `rust-version` 
 2. Effective rust-version for a package is a direct `[package].rust-version` if present, else a resolved `rust-version.workspace = true` against that package’s workspace document. The workspace document is the relative path in `package.workspace` when present, otherwise the lock-root then repository-root `Cargo.toml` `[workspace.package]` table. Direct `[package].rust-version` in the same file SHALL win over `[workspace.package].rust-version`.
 3. The active set is the policy package plus local path dependencies enabled by the default emerge compile: listed `features` on the dependency line unioned with the dependency’s `default` features, honoring `default-features = false`, following `dep:` optional path deps those features enable. A feature token `name/feature` SHALL enable feature `feature` on path dependency `name` and SHALL enable optional `name` when that token is active. A weak token `name?/feature` SHALL NOT enable optional `name` by itself; if `name` is already enabled, it SHALL request `feature` on that dependency. The walk SHALL include `[dependencies]`, `[build-dependencies]`, and `[target]` tables that are not windows-only or wasm-only. The walk SHALL exclude `[dev-dependencies]`. `foo = { workspace = true }` SHALL resolve path and features from `[workspace.dependencies]`.
 4. Target tables that match Linux, including `cfg(unix)`, Linux triples, and `cfg(not(windows))`, SHALL be active. Target tables that can match only windows or wasm SHALL be ignored. Target tables that match only macOS or BSD SHALL be **watched**: they are walked for comparison and SHALL NOT contribute to `T(pv)` or source harvest. If the max watched rust-version is strictly greater than the active max (absent active floor is less than a present watched floor), planning SHALL hard-fail and name the watched path, its floor, and the active floor.
-5. A path that normalizes outside the tagged repository tree SHALL hard-fail the plan and name the path. An in-tree path dependency whose `Cargo.toml` is missing SHALL make the candidate **incomplete**. Unreadable feature, `dep:`, or `cfg` syntax SHALL make the candidate incomplete. `name/feature` and weak `name?/feature` SHALL NOT be treated as unreadable. Weak `dep:name?` SHALL be unreadable. An unknown workspace document for a needed inheritance marker SHALL make the candidate incomplete. Malformed TOML, a malformed present rust-version, transport/auth/server failure, and other fetch errors SHALL fail the plan. Cycles SHALL be visited once. `[patch]` path entries inside the tree SHALL be followed; a patch path that escapes the tree SHALL hard-fail.
+5. A path that normalizes outside the tagged repository tree SHALL hard-fail the plan and name the path. An in-tree path dependency whose `Cargo.toml` is missing SHALL make the candidate **incomplete**. Unreadable feature or `dep:` syntax SHALL make the candidate incomplete. A target table whose condition cannot be evaluated SHALL do so only as the requirement on undecidable target tables specifies. `name/feature` and weak `name?/feature` SHALL NOT be treated as unreadable. Weak `dep:name?` SHALL be unreadable. An unknown workspace document for a needed inheritance marker SHALL make the candidate incomplete. Malformed TOML, a malformed present rust-version, transport/auth/server failure, and other fetch errors SHALL fail the plan. Cycles SHALL be visited once. `[patch]` path entries inside the tree SHALL be followed; a patch path that escapes the tree SHALL hard-fail.
 6. `workspace.members` globs and `default-members` SHALL NOT define `T(pv)`. A glob SHALL NOT be treated as an empty member list.
 
 Complete discovery with no declared rust-version anywhere in the active set is explicit tag-floor **absence**, except that a dotted `rust-toolchain.toml` channel MAY supply `T(pv)` as specified by the rust-toolchain.toml dotted channel as tag floor requirement. Candidate selection MAY substitute `"0.0.0"` only for that complete absence. Incomplete coverage SHALL NOT be treated as absence or as `"0.0.0"`: the candidate is not a parseable runtime requirement. The selected normalized tag floor, or explicit complete absence, plus completeness, reasons, and resolved-path provenance SHALL be retained in the runtime-lane plan and reused by adequacy and apply without another tagged Cargo.toml fetch.
@@ -303,7 +303,7 @@ The Cargo tag-floor walk and the source-tree harvest SHALL evaluate `cfg` atoms 
 
 ### Requirement: Cargo CPU target_arch classification
 
-The Cargo tag-floor walk and the source-tree harvest SHALL evaluate `cfg` atoms named `target_arch`. `wasm32` and `wasm64` SHALL hold for the wasm family only. The values `x86_64`, `x86`, `aarch64`, `arm`, `loongarch64`, `mips`, `mips64`, `powerpc`, `powerpc64`, `riscv32`, `riscv64`, `s390x`, `sparc`, and `sparc64` SHALL hold for every non-wasm family and SHALL NOT hold for wasm. Any other `target_arch` value SHALL make the candidate incomplete.
+The Cargo tag-floor walk and the source-tree harvest SHALL evaluate `cfg` atoms named `target_arch`. `wasm32` and `wasm64` SHALL hold for the wasm family only. The values `x86_64`, `x86`, `aarch64`, `arm`, `loongarch64`, `mips`, `mips64`, `powerpc`, `powerpc64`, `riscv32`, `riscv64`, `s390x`, `sparc`, and `sparc64` SHALL hold for every non-wasm family and SHALL NOT hold for wasm. The program SHALL treat a condition with any other `target_arch` value as one it cannot evaluate.
 
 #### Scenario: Codex musl allocator table is ignored
 
@@ -322,12 +322,12 @@ The Cargo tag-floor walk and the source-tree harvest SHALL evaluate `cfg` atoms 
 
 #### Scenario: Unlisted target_arch stays incomplete
 
-- **WHEN** a target table uses `cfg(target_arch = "nvptx64")`
+- **WHEN** a path crate is reachable only through `cfg(target_arch = "nvptx64")`
 - **THEN** the candidate is incomplete and is not selected as requirement `0.0.0`
 
 ### Requirement: Cargo win7 target_vendor classification
 
-The Cargo tag-floor walk and the source-tree harvest SHALL evaluate `cfg` atoms named `target_vendor` whose value is `win7` or `apple`. Neither value SHALL hold for Linux, macOS, BSD, Windows, or wasm. A target table that matches no modeled family because of that atom SHALL be ignored and SHALL NOT make the candidate incomplete. Any other `target_vendor` value, including `unknown`, SHALL make the candidate incomplete.
+The Cargo tag-floor walk and the source-tree harvest SHALL evaluate `cfg` atoms named `target_vendor` whose value is `win7` or `apple`. Neither value SHALL hold for Linux, macOS, BSD, Windows, or wasm. A target table that matches no modeled family because of that atom SHALL be ignored and SHALL NOT make the candidate incomplete. The program SHALL treat a condition with any other `target_vendor` value, including `unknown`, as one it cannot evaluate.
 
 #### Scenario: Windows table that excludes win7 is ignored
 
@@ -353,7 +353,7 @@ The Cargo tag-floor walk and the source-tree harvest SHALL evaluate `cfg` atoms 
 
 #### Scenario: Other target_vendor values stay incomplete
 
-- **WHEN** a target table uses `cfg(target_vendor = "unknown")`
+- **WHEN** a path crate is reachable only through `cfg(target_vendor = "unknown")`
 - **THEN** the candidate is incomplete and is not selected as requirement `0.0.0`
 
 ### Requirement: rust-toolchain.toml dotted channel as tag floor
@@ -1151,3 +1151,33 @@ For each planned `CargoGitTag` PV that needs update work, the manager SHALL insp
 
 - **WHEN** the selected lock cannot be fetched or parsed
 - **THEN** the unit fails before container admission with a lock error identifying the source ref and path
+
+### Requirement: Undecidable target tables count only for local crates
+
+A `[target]` table whose condition or target name the program cannot evaluate SHALL make the candidate incomplete only when an enabled dependency in it is a crate at a path in the same repository, directly or through `[workspace.dependencies]`. Every other dependency in such a table SHALL be ignored. The incomplete reason SHALL name the condition or target name and the manifest that has it. This applies to the tag-floor walk and to the source-tree harvest.
+
+#### Scenario: Registry crate behind an unknown condition
+
+- **WHEN** the policy package declares `rust-version = "1.97"` and its table `cfg(all(target_env = "musl", target_pointer_width = "64"))` holds only `mimalloc` from crates.io
+- **THEN** the candidate is complete and the planned tag floor is `1.97.0`
+
+#### Scenario: Local crate behind an unknown condition
+
+- **WHEN** a path crate is reachable only through `cfg(target_pointer_width = "64")`
+- **THEN** the candidate is incomplete
+- **AND** the reason names that condition and the manifest that has the table
+
+#### Scenario: Workspace dependency behind an unknown condition
+
+- **WHEN** a table with an unknown condition has `helper = { workspace = true }`, and `[workspace.dependencies]` gives `helper` a path
+- **THEN** the candidate is incomplete
+
+#### Scenario: Workspace dependency from the registry
+
+- **WHEN** a table with an unknown condition has `libc = { workspace = true }`, and `[workspace.dependencies]` gives `libc` only a version
+- **THEN** that table does not make the candidate incomplete
+
+#### Scenario: Optional local crate that is not enabled
+
+- **WHEN** a table with an unknown condition holds only an optional path crate that no enabled feature turns on
+- **THEN** that table does not make the candidate incomplete

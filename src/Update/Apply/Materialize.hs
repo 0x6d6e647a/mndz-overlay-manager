@@ -20,8 +20,8 @@ where
 
 import CLI.Progress (MultiHandle (..), mhStatus)
 import Control.Applicative ((<|>))
-import Control.Monad (when)
-import Data.Bifunctor (bimap, first)
+import Control.Monad (mfilter, when)
+import Data.Bifunctor (bimap)
 import Data.Containers.ListUtils (nubOrd)
 import Data.Either (fromRight)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
@@ -187,8 +187,8 @@ import Update.Hardcoded (isStorytoldCraftApp, lookupLaneArches)
 import Update.Held (ReleaseRecord (..))
 import Update.Npm.Cache
   ( NpmCacheProgress (..),
+    NpmEngines (..),
     buildNpmDepsTarball,
-    isNpmEnginesOmitted,
     mkNpmCacheOps,
   )
 import Update.OverlayTree
@@ -212,12 +212,13 @@ import Update.Process.Docker
   ( MaterializeUnitRef (..),
     withUnitMaterializeSession,
   )
+import Update.Requirement (Requirement (..))
 import Update.Runtime.Ceilings (discoverBunBinMetas)
 import Update.Sbcl.Deps
   ( SbclDepsProgress (..),
     buildSbclDepsTarball,
     mkSbclDepsOps,
-    parseSbclVersionFloor,
+    sbclRequirement,
   )
 import Update.TagGuard (TagChange, ebuildTagChange, tagChangeRefusal)
 import Update.TempWorkspace
@@ -238,7 +239,6 @@ import Update.Types
     packageKeyText,
     splitPackageKey,
   )
-import Update.UpstreamFile (UpstreamFile (..))
 import Update.UpstreamTag (UpstreamTags)
 import Update.Uv.Deps
   ( UvDepsProgress (..),
@@ -271,16 +271,16 @@ applyDepsAndAssets env overlayRoot entry src eco = do
     Left err -> pure [ApplyHardFail key err False False]
     Right (fp, mProvFp) -> do
       mCached <-
-        case (overlayCeilingProvider (DepsAndAssets eco), mProvFp) of
-          (Just _, Nothing) -> pure Nothing
-          (Just _, Just pfp) -> lookupDeps cache key fp (Just pfp)
-          (Nothing, _) -> lookupDeps cache key fp Nothing
+        mfilter (cachedDepsPlanUsable eco src)
+          <$> case (overlayCeilingProvider (DepsAndAssets eco), mProvFp) of
+            (Just _, Nothing) -> pure Nothing
+            (Just _, Just pfp) -> lookupDeps cache key fp (Just pfp)
+            (Nothing, _) -> lookupDeps cache key fp Nothing
       planResult <- case mCached of
-        Just plan
-          | cachedDepsPlanUsable eco src plan -> do
-              recordHit cache
-              pure (Right plan)
-        _ -> do
+        Just plan -> do
+          recordHit cache
+          pure (Right plan)
+        Nothing -> do
           recordFetch cache
           eDonor <- npmPlanDonor env eco key pn pkgDir
           case eDonor of
@@ -538,6 +538,7 @@ depsApplyPlanProgress mh key eco doneRef =
             mhComplete mh key probeLabel,
           -- Reported once, from the plan phase.
           ppOnUpstreamTags = \_ -> pure (),
+          ppOnUnreadable = \_ -> pure (),
           ppOnRequirement = \_ _ -> pure ()
         }
 
@@ -606,6 +607,13 @@ contentFixNeededEnv ::
 contentFixNeededEnv env eco _src pkgDir pn key =
   contentFixFromAssessment env eco key pn pkgDir
 
+-- | A version that is being built or written fails when its requirement
+-- cannot be read.
+mustRead :: Text -> Requirement a -> Either Text a
+mustRead pvNoRev = \case
+  Readable req -> Right req
+  Unreadable reason -> Left ("cannot read what " <> pvNoRev <> " needs: " <> reason)
+
 -- | Required BDEPEND atom for a planned PV: 'Nothing' when the ecosystem or
 -- its requirement file states none, an error when that could not be read.
 fetchRequiredBdependAtom ::
@@ -619,15 +627,14 @@ fetchRequiredBdependAtom env eco src key pvNoRev =
   case (eco, src) of
     (NpmEco, Npm npmPkg) -> do
       eres <- dpoFetchNpmEngines (aeDepsPlanOps env) npmPkg pvNoRev
-      pure $ case eres of
-        Right ver -> Right (Just (nodejsBdependAtom ver))
-        Left err
-          | isNpmEnginesOmitted err -> Right Nothing
-          | otherwise -> Left err
+      pure $
+        eres >>= \case
+          EnginesOmitted -> Right Nothing
+          engines -> Just . nodejsBdependAtom <$> npmMinimum npmPkg pvNoRev engines
     (Bun, GitHub owner repo prefix) -> do
       eres <-
         dpoFetchBunEngines (aeDepsPlanOps env) owner repo prefix pvNoRev
-      pure $ case eres of
+      pure $ case eres >>= mustRead pvNoRev of
         Right probe ->
           let mVer =
                 if isBunCompilePinPackage key
@@ -636,6 +643,13 @@ fetchRequiredBdependAtom env eco src key pvNoRev =
            in Right (bunBdependAtomFor key <$> mVer)
         Left err -> Left err
     _ -> pure (Right Nothing)
+
+-- | @engines.node@ of a version that is being built or written.
+npmMinimum :: Text -> Text -> NpmEngines -> Either Text Text
+npmMinimum npmPkg pvNoRev = \case
+  EnginesMinimum ver -> Right ver
+  EnginesUnreadable reason -> mustRead pvNoRev (Unreadable reason)
+  EnginesOmitted -> Left ("missing engines.node for " <> npmPkg <> "@" <> pvNoRev)
 
 -- | Version token from a nodejs or bun-bin BDEPEND atom.
 nodeOrBunAtomVersion :: Maybe Text -> Maybe Text
@@ -1499,7 +1513,7 @@ materializePrimaryDistfile env eco src entry key plan pvNoRev workDir outDir tar
       -- Lane selection already resolved engines.node or the donor atom.
       eng <- case plannedRuntimeReq plan (parseEbuildVersion pvNoRev) of
         Just req -> pure (Right req)
-        Nothing -> dpoFetchNpmEngines (aeDepsPlanOps env) npmPkg pvNoRev
+        Nothing -> (>>= npmMinimum npmPkg pvNoRev) <$> dpoFetchNpmEngines (aeDepsPlanOps env) npmPkg pvNoRev
       case eng of
         Left err -> pure (Left err)
         Right nodeReq -> do
@@ -1520,7 +1534,7 @@ materializePrimaryDistfile env eco src entry key plan pvNoRev workDir outDir tar
     (Bun, GitHub owner repo prefix) -> do
       eng <-
         dpoFetchBunEngines (aeDepsPlanOps env) owner repo prefix pvNoRev
-      case eng of
+      case eng >>= mustRead pvNoRev of
         Left err -> pure (Left err)
         Right probe -> do
           let progress = bunCacheProgress stepsDoneRef mh key
@@ -1613,39 +1627,25 @@ materializePrimaryDistfile env eco src entry key plan pvNoRev workDir outDir tar
                     tags <- craftLanguageTags env locales
                     pure ((\langs -> (p, Just msrv, Just (body, langs))) <$> tags)
     (Sbcl, GitHub owner repo prefix) -> do
-      fetched <-
-        dpoFetchSbclVersion (aeDepsPlanOps env) owner repo prefix pvNoRev
-      case fetched of
-        FileMissing ->
-          pure (Left ("sbcl.version is missing at tag " <> versionTag prefix pvNoRev))
-        FileFailed err -> pure (Left err)
-        FileBody body ->
-          case parseSbclVersionFloor body of
-            Nothing ->
-              pure
-                ( Left
-                    ( "unparseable sbcl.version for "
-                        <> pePN entry
-                        <> "-"
-                        <> pvNoRev
-                    )
-                )
-            Just floorVer -> do
-              let progress = sbclDepsProgress stepsDoneRef mh key
-              built <-
-                buildSbclDepsTarball
-                  (aeSbclDepsOps env)
-                  progress
-                  owner
-                  repo
-                  prefix
-                  pvNoRev
-                  workDir
-                  outDir
-                  tarballName
-              pure $ case built of
-                Left err -> Left err
-                Right p -> Right (p, Just floorVer, Nothing)
+      eFloor <- fetchSbclFloor env owner repo prefix pvNoRev
+      case eFloor of
+        Left err -> pure (Left err)
+        Right floorVer -> do
+          let progress = sbclDepsProgress stepsDoneRef mh key
+          built <-
+            buildSbclDepsTarball
+              (aeSbclDepsOps env)
+              progress
+              owner
+              repo
+              prefix
+              pvNoRev
+              workDir
+              outDir
+              tarballName
+          pure $ case built of
+            Left err -> Left err
+            Right p -> Right (p, Just floorVer, Nothing)
     (Go _, _) -> pure (Left "DepsAndAssets Go requires a GitHub update source")
     (NpmEco, _) -> pure (Left "DepsAndAssets Npm requires an Npm update source")
     (Bun, _) -> pure (Left "DepsAndAssets Bun requires a GitHub update source")
@@ -2018,7 +2018,7 @@ reuseDepsReleaseAsset
                   Go mSub ->
                     case src of
                       GitHub owner repo prefix ->
-                        first lookupFailed <$> fetchGoModVersion env owner repo prefix pvNoRev mSub
+                        bimap lookupFailed Just <$> fetchGoModVersion env owner repo prefix pvNoRev mSub
                       _ -> pure (Right Nothing)
                   Cargo {} -> do
                     eDonor <- case craftLayout of
@@ -2050,18 +2050,8 @@ reuseDepsReleaseAsset
                         pure (Right (cargoReuseWriteFloor mTag mTemplate))
                   Sbcl ->
                     case src of
-                      GitHub owner repo prefix -> do
-                        fetched <-
-                          dpoFetchSbclVersion
-                            (aeDepsPlanOps env)
-                            owner
-                            repo
-                            prefix
-                            pvNoRev
-                        pure $ case fetched of
-                          FileMissing -> Right Nothing
-                          FileFailed err -> Left (lookupFailed err)
-                          FileBody body -> Right (parseSbclVersionFloor body)
+                      GitHub owner repo prefix ->
+                        bimap lookupFailed Just <$> fetchSbclFloor env owner repo prefix pvNoRev
                       _ -> pure (Right Nothing)
                   Uv _ ->
                     pure (Right (plannedRuntimeReq plan (parseEbuildVersion pvNoRev)))
@@ -2258,7 +2248,7 @@ fetchGoModVersion ::
   Text ->
   Text ->
   Maybe FilePath ->
-  IO (Either Text (Maybe Text))
+  IO (Either Text Text)
 fetchGoModVersion env owner repo prefix pvNoRev mSub = do
   let tag = versionTag prefix pvNoRev
       key =
@@ -2268,7 +2258,13 @@ fetchGoModVersion env owner repo prefix pvNoRev mSub = do
             gmkTag = tag,
             gmkSubdir = mSub
           }
-  fetchGoReq (dpoFetchGoMod (aeDepsPlanOps env)) key
+  (>>= mustRead pvNoRev) <$> fetchGoReq (dpoFetchGoMod (aeDepsPlanOps env)) key
+
+-- | The SBCL floor of a version that is being built or written.
+fetchSbclFloor :: ApplyEnv -> Text -> Text -> Text -> Text -> IO (Either Text Text)
+fetchSbclFloor env owner repo prefix pvNoRev = do
+  fetched <- dpoFetchSbclVersion (aeDepsPlanOps env) owner repo prefix pvNoRev
+  pure (sbclRequirement (versionTag prefix pvNoRev) fetched >>= mustRead pvNoRev)
 
 ------------------------------------------------------------------------
 -- Pin-keyed rusty-v8 harvest / publish (Codex only)

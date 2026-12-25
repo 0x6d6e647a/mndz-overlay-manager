@@ -61,6 +61,7 @@ integrationTests =
       testCase "a missing tag fails" testMissingTag,
       testCase "a version that fails does not hold back another" testPartialFailure,
       testCase "replaces a moved version and publishes new assets" testRebuildMoved,
+      testCase "an unreadable version fails alone" testRebuildUnreadable,
       testCase "a taken release name fails before any change" testReleaseTaken,
       testCase "a failed gate publishes nothing" testGateFails
     ]
@@ -301,17 +302,23 @@ assetsBytes = BS.pack [253, 55, 122, 88, 90, 0]
 record :: T.Text -> BS.ByteString -> T.Text
 record name bytes = T.unwords ["DIST", name, T.pack (show (BS.length bytes)), "SHA512", digestSHA512 (hashBytes bytes)]
 
--- | Rebuild crush 1.0.0 and 1.1.0, of which only the tag of 1.1.0 moved. The
--- manager's distfiles still hold the archive of its old commit.
+-- | Rebuild crush 1.0.0 and 1.1.0, of which only the tag of 1.1.0 moved.
 runMovedCrush :: ReleaseOps -> [PackageKey] -> (Run -> IO a) -> IO a
-runMovedCrush releases gateFails k =
+runMovedCrush = runCrush ["1.1.0"] [("1.0.0", "1.26.3"), ("1.1.0", "1.26.5"), ("1.2.0", "1.26.3")]
+
+-- | Rebuild crush 1.0.0 and 1.1.0, of which the tags of @moved@ moved, against
+-- upstream versions and their Go requirements. The manager's distfiles still
+-- hold the archives of the old commits.
+runCrush :: [T.Text] -> [(T.Text, T.Text)] -> ReleaseOps -> [PackageKey] -> (Run -> IO a) -> IO a
+runCrush moved upstream releases gateFails k =
   withSystemTempDirectory "om-rebuild-spine" $ \tmp -> do
     let overlay = tmp </> "ov"
         assets = tmp </> "assets"
         dist = tmp </> "dist"
         pkgDir = overlay </> "dev-util" </> "crush"
-        source pv = fakeTagArchive . Just $ if pv == "1.1.0" then oldCommit else liveCommit pv
-    ebuilds <- seedCrush overlay [("1.0.0", liveCommit "1.0.0"), ("1.1.0", oldCommit)]
+        commit pv = if pv `elem` moved then oldCommit else liveCommit pv
+        source = fakeTagArchive . Just . commit
+    ebuilds <- seedCrush overlay [(pv, commit pv) | pv <- ["1.0.0", "1.1.0"]]
     initGitDir assets
     createDirectoryIfMissing True dist
     TIO.writeFile (pkgDir </> "Manifest") . T.unlines $
@@ -342,7 +349,7 @@ runMovedCrush releases gateFails k =
             }
     deps <- baseSpine overlay assets dist git recorded 2 preflightOk
     (cache, _) <- openCheckCacheAt getCurrentTime (Just (tmp </> "cache")) (CacheTtl 300) True overlay
-    ops <- crushPlanOps overlay [("1.0.0", "1.26.3"), ("1.1.0", "1.26.5"), ("1.2.0", "1.26.3")]
+    ops <- crushPlanOps overlay upstream
     let entries = groupNewest ebuilds
         settings =
           deps
@@ -448,6 +455,18 @@ testRebuildMoved = runMovedCrush releaseMissing [] $ \run -> do
     (filter ("moved" `T.isInfixOf`) (runWarnings run))
   -- Its plan leaves out newer upstream versions, which outdated must see.
   assertTrue "the plan is not cached" (not ("dev-util/crush" `T.isInfixOf` runCache run))
+
+-- | The @go@ line of 1.1.0 is empty.
+testRebuildUnreadable :: IO ()
+testRebuildUnreadable = runCrush ["1.0.0", "1.1.0"] [("1.0.0", "1.26.3"), ("1.1.0", "")] releaseMissing [] $ \run -> do
+  assertEq
+    "that version fails"
+    ["1.1.0: no runtime lane takes it (its runtime requirement could not be read)"]
+    [why | ApplyHardFail _ why _ _ <- runOutcomes run]
+  assertEq "the other one is rebuilt" 1 (length [() | ApplySuccess key _ _ <- runOutcomes run, key == crush])
+  names <- sort <$> listDirectory (runPkgDir run)
+  assertEq "the unreadable version stays" ["Manifest", "crush-1.0.0-r1.ebuild", "crush-1.1.0.ebuild"] names
+  assertEq "no skip warning" [] (filter ("skipped" `T.isInfixOf`) (runWarnings run))
 
 -- | The package directory and distfiles are as before the run.
 assertUntouched :: Run -> IO ()

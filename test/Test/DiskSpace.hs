@@ -1278,7 +1278,8 @@ mkDepsWorkWith assets forced eco needPVs =
             glpDirectTagFloors = [],
             glpFloorPolicy = Nothing,
             glpUvTags = [],
-            glpUpstreamTags = Nothing
+            glpUpstreamTags = Nothing,
+            glpUnreadable = Just []
           },
       pdLocalPVs = [],
       pdContentFix = [],

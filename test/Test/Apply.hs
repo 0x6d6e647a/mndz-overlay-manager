@@ -357,7 +357,8 @@ testContentFixManifest =
               glpDirectTagFloors = [],
               glpFloorPolicy = Nothing,
               glpUvTags = [],
-              glpUpstreamTags = Nothing
+              glpUpstreamTags = Nothing,
+              glpUnreadable = Just []
             }
         planOps =
           PlanOps
@@ -366,6 +367,7 @@ testContentFixManifest =
               poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused budget",
+              poUnreadableLocalFails = True,
               poCeilingsCache = error "unused ceilings"
             }
         gitOps =
@@ -512,6 +514,7 @@ testReuseVsFullPublish =
               poFetchGoMod = \_ ->
                 pure (FileBody "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused budget",
+              poUnreadableLocalFails = True,
               poCeilingsCache = error "unused ceilings"
             }
     budget <- newWorkBudget 2
@@ -746,6 +749,7 @@ testGitMvCommitsOnSuccess =
               poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
+              poUnreadableLocalFails = True,
               poCeilingsCache = error "unused"
             }
     assetsLock <- newMVar ()
@@ -894,6 +898,7 @@ runGrokBotGitMv label body x64Body armBody =
               poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
+              poUnreadableLocalFails = True,
               poCeilingsCache = error "unused"
             }
         http req =
@@ -1051,6 +1056,7 @@ runWardenGitMv label body =
               poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
+              poUnreadableLocalFails = True,
               poCeilingsCache = error "unused"
             }
     assetsLock <- newMVar ()
@@ -1171,6 +1177,7 @@ runKiroGitMv label body =
               poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
+              poUnreadableLocalFails = True,
               poCeilingsCache = error "unused"
             }
     assetsLock <- newMVar ()
@@ -1293,6 +1300,7 @@ runKiroIdeGitMv label body =
               poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
+              poUnreadableLocalFails = True,
               poCeilingsCache = error "unused"
             }
     assetsLock <- newMVar ()
@@ -1403,7 +1411,8 @@ testGoMultiPvSequentialCommits =
               glpDirectTagFloors = [],
               glpFloorPolicy = Nothing,
               glpUvTags = [],
-              glpUpstreamTags = Nothing
+              glpUpstreamTags = Nothing,
+              glpUnreadable = Just []
             }
         assetBytes = encodeUtf8 "vendor-bytes-multi-pv"
         digests0 = hashBytes assetBytes
@@ -1456,6 +1465,7 @@ testGoMultiPvSequentialCommits =
               poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused",
+              poUnreadableLocalFails = True,
               poCeilingsCache = error "unused"
             }
         releaseOps =
@@ -1575,7 +1585,8 @@ testGoMultiPvStopOnHardFail =
               glpDirectTagFloors = [],
               glpFloorPolicy = Nothing,
               glpUvTags = [],
-              glpUpstreamTags = Nothing
+              glpUpstreamTags = Nothing,
+              glpUnreadable = Just []
             }
         assetBytes = encodeUtf8 "vendor-bytes-fail-test"
         digests0 = hashBytes assetBytes
@@ -1619,6 +1630,7 @@ testGoMultiPvStopOnHardFail =
               poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused",
+              poUnreadableLocalFails = True,
               poCeilingsCache = error "unused"
             }
         releaseOps =
@@ -1842,6 +1854,7 @@ testFullPathApplyProgressSequence =
               poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused",
+              poUnreadableLocalFails = True,
               poCeilingsCache = error "unused"
             }
         releaseOps =
@@ -2028,6 +2041,7 @@ testReusePathApplyProgressSequence =
               poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused",
+              poUnreadableLocalFails = True,
               poCeilingsCache = error "unused"
             }
         releaseOps =
@@ -2222,6 +2236,7 @@ testOverlayCommitLock = do
             poReleases = fullyReleased,
             poFetchGoMod = \_ -> pure (FileFailed "unused"),
             poWorkBudget = budget,
+            poUnreadableLocalFails = True,
             poCeilingsCache = ceilingsCache
           }
   env <-
@@ -2394,6 +2409,7 @@ testApplyOverlayJobs1SoftHardMix =
               poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
+              poUnreadableLocalFails = True,
               poCeilingsCache = error "unused"
             }
     assetsLock <- newMVar ()
@@ -2493,6 +2509,7 @@ testApplyOverlayJobsConcurrent =
               poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
+              poUnreadableLocalFails = True,
               poCeilingsCache = error "unused"
             }
     assetsLock <- newMVar ()
@@ -2538,6 +2555,7 @@ testGitMvResidualSoftHardDirty =
               poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
+              poUnreadableLocalFails = True,
               poCeilingsCache = error "unused"
             }
         cleanGit =
@@ -2744,6 +2762,7 @@ planOpsUnused =
       poReleases = fullyReleased,
       poFetchGoMod = \_ -> pure (FileFailed "unused"),
       poWorkBudget = error "unused",
+      poUnreadableLocalFails = True,
       poCeilingsCache = error "unused"
     }
 

@@ -190,6 +190,7 @@ unitTests =
         [ testCase "crateTarballPrefix" testCrateTarballPrefix,
           testCase "harvestCloneFloor skips unrelated members" testHarvestCloneFloor,
           testCase "harvestCloneFloor rust-toolchain.toml channel" testHarvestCloneFloorToolchain,
+          testCase "harvestCloneFloor with an undecidable target table" testHarvestCloneFloorUndecidable,
           testCase "harvestRegistryPackageRoots skips nested examples" testHarvestRegistryRoots,
           testCase "parseRegistryPackages fixtures" testParseRegistryPackages,
           testCase "parseV8RegistryPin and pack excludes git" testV8PinAndGitExcluded,
@@ -602,6 +603,24 @@ testHarvestCloneFloorToolchain =
       assertRight "stable channel"
         =<< harvestCloneFloor stableRoot Nothing Nothing
     assertEq "stable does not invent a floor" Nothing stable
+
+-- | mise's @mimalloc@ table: the condition is unknown, the crate is not local.
+testHarvestCloneFloorUndecidable :: IO ()
+testHarvestCloneFloorUndecidable =
+  withSystemTempDirectory "mndz-cargo-undecidable-" $ \root -> do
+    let manifest dep =
+          T.unlines
+            [ "[package]",
+              "name = \"mise\"",
+              "rust-version = \"1.97\"",
+              "[target.'cfg(all(target_env = \"musl\", target_pointer_width = \"64\"))'.dependencies]",
+              dep
+            ]
+    TIO.writeFile (root </> "Cargo.toml") (manifest "mimalloc = { version = \"0.1\", default-features = false }")
+    assertEq "floor of the clone" (Right (Just "1.97.0")) =<< harvestCloneFloor root Nothing Nothing
+    TIO.writeFile (root </> "Cargo.toml") (manifest "alloc = { path = \"alloc\" }")
+    err <- assertLeft "local crate" =<< harvestCloneFloor root Nothing Nothing
+    assertTrue "names the condition" ("cannot evaluate cfg(all(target_env" `T.isInfixOf` err)
 
 testV8PinAndGitExcluded :: IO ()
 testV8PinAndGitExcluded = do
@@ -4350,6 +4369,7 @@ testApplyEnvFakeEcoOps =
               poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
+              poUnreadableLocalFails = True,
               poCeilingsCache = error "unused"
             }
     env0 <-

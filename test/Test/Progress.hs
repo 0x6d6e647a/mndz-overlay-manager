@@ -572,6 +572,7 @@ testApplyProgressSoftSkipHandle = do
               poReleases = fullyReleased,
               poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
+              poUnreadableLocalFails = True,
               poCeilingsCache = error "unused"
             }
         releaseOps =

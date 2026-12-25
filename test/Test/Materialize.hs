@@ -42,6 +42,7 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
   ( ApplyEnv (..),
+    DepsWork (..),
     HoldRequest (..),
     PublishControl (..),
     applyPackagePhase1,
@@ -53,6 +54,7 @@ import Update.Apply.Errors
 import Update.Apply.TestSupport
   ( ObservableSet (..),
     WriteSource (..),
+    applyDepsAndAssetsFromPlan,
     fullPathMaterializeSteps,
     orderNeedPlannedUnits,
     overlayAfterAssets,
@@ -82,13 +84,14 @@ import Update.Check (PackageEntry (..))
 import Update.Deps.Plan (BunProbe (..), DepsPlanOps (..), minimumBunProbe)
 import Update.Gate (GateFailure (..), GateHandle (..), GateIdentity (..), GateRequest (..), GateResult (..), passThroughGate)
 import Update.Git (GitOps (..), OverlayCandidate (..))
-import Update.Go.Lanes (PlannedEbuild (..))
+import Update.Go.Lanes (PlannedEbuild (..), RuntimeLanePlan (..), planFromTargets)
 import Update.Go.ModFetch (GoModKey (..))
 import Update.Go.Plan (PlanOps (..))
 import Update.Go.Vendor (VendorOps (..))
 import Update.Held (GateRunRecord (..), HeldReason (..), ReleaseRecord (..))
-import Update.Npm.Cache (NpmCacheOps (..))
+import Update.Npm.Cache (NpmCacheOps (..), NpmEngines (..))
 import Update.Process (productionCommandRunner)
+import Update.Requirement (Requirement (..))
 import Update.Runtime.Ceilings (RuntimeCeilings (..))
 import Update.Types
   ( ApplyOutcome (..),
@@ -122,6 +125,7 @@ integrationTests =
       testCase "bun full-path applyDepsAndAssets success" testBunFullPathSuccess,
       testCase "bun reuse-path apply success" testBunReusePathSuccess,
       testCase "Bun Reuse Names A Failed Lookup" testBunReuseLookupFails,
+      testCase "A Version Whose Requirement Cannot Be Read Is Not Built" testUnreadableNotBuilt,
       testCase "opencode deps-only full path" testOpencodeDepsOnlyFullPath,
       testCase "opencode deps-only reuse path" testOpencodeDepsOnlyReusePath,
       testCase "opencode extra models.json does not block reuse" testOpencodeExtraModelsReuse,
@@ -196,8 +200,8 @@ sbclCeilings = dualArchCeilings "dev-lisp/sbcl" (Just "2.6.2") (Just "2.6.6")
 mkDepsPlanOps ::
   (UpdateSource -> IO (Either T.Text [EbuildVersion])) ->
   (GoModKey -> IO UpstreamFile) ->
-  (T.Text -> T.Text -> IO (Either T.Text T.Text)) ->
-  (T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text BunProbe)) ->
+  (T.Text -> T.Text -> IO (Either T.Text NpmEngines)) ->
+  (T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text (Requirement BunProbe))) ->
   (T.Text -> T.Text -> T.Text -> T.Text -> Maybe FilePath -> IO UpstreamFile) ->
   Maybe FilePath ->
   IO DepsPlanOps
@@ -214,6 +218,8 @@ mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
         dpoListVersions = listTagged listVers,
         dpoReleases = fullyReleased,
         dpoOnUpstreamTags = \_ _ _ -> pure (),
+        dpoOnUnreadable = \_ _ _ -> pure (),
+        dpoUnreadableLocalFails = True,
         dpoFetchGoMod = fetchGo,
         dpoFetchNpmEngines = fetchNpm,
         dpoFetchBunEngines = fetchBun,
@@ -237,10 +243,10 @@ listFixed vers _ = pure (Right (map parseEbuildVersion vers))
 unusedGoMod :: GoModKey -> IO UpstreamFile
 unusedGoMod _ = pure (FileFailed "go.mod unused")
 
-unusedNpm :: T.Text -> T.Text -> IO (Either T.Text T.Text)
+unusedNpm :: T.Text -> T.Text -> IO (Either T.Text NpmEngines)
 unusedNpm _ _ = pure (Left "npm engines unused")
 
-unusedBun :: T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text BunProbe)
+unusedBun :: T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text (Requirement BunProbe))
 unusedBun _ _ _ _ = pure (Left "bun engines unused")
 
 unusedCargo ::
@@ -460,6 +466,7 @@ mkMatEnv gitOps assetsRoot _overlayRoot ebuildRun releaseOps depsOps npmOps bunO
             poReleases = dpoReleases depsOps,
             poFetchGoMod = dpoFetchGoMod depsOps,
             poWorkBudget = budget,
+            poUnreadableLocalFails = True,
             poCeilingsCache = ceilingsCache
           }
   env0 <-
@@ -725,14 +732,15 @@ seedNpmLocalOk overlayRoot pkgDir pn = do
     ("DIST " <> T.pack (depsTarballName pn "1.0.0") <> " 1 SHA512 deadbeef\n")
   writeMatchingCachesForPackage overlayRoot "dev-util" pn pkgDir
 
-npmEngines :: T.Text -> T.Text -> IO (Either T.Text T.Text)
+npmEngines :: T.Text -> T.Text -> IO (Either T.Text NpmEngines)
 npmEngines _pkg pv =
   pure $
     Right $
-      case pv of
-        "1.0.0" -> "20.0.0"
-        "2.0.0" -> "22.0.0"
-        _ -> "18.0.0"
+      EnginesMinimum $
+        case pv of
+          "1.0.0" -> "20.0.0"
+          "2.0.0" -> "22.0.0"
+          _ -> "18.0.0"
 
 testNpmFullPathSuccess :: IO ()
 testNpmFullPathSuccess =
@@ -859,7 +867,7 @@ testNpmSoftSkip =
       mkDepsPlanOps
         (listFixed ["2.0.0"])
         unusedGoMod
-        (\_pkg _pv -> pure (Right "22.0.0"))
+        (\_pkg _pv -> pure (Right (EnginesMinimum "22.0.0")))
         unusedBun
         unusedCargo
         (Just overlayRoot)
@@ -1022,15 +1030,16 @@ seedBunLocalOk overlayRoot pkgDir pn = do
     ("DIST " <> T.pack (depsTarballName pn "1.0.0") <> " 1 SHA512 deadbeef\n")
   writeMatchingCachesForPackage overlayRoot "dev-util" pn pkgDir
 
-bunEngines :: T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text BunProbe)
+bunEngines :: T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text (Requirement BunProbe))
 bunEngines _o _r _p pv =
   pure $
     Right $
-      minimumBunProbe $
-        case pv of
-          "1.0.0" -> "1.1.0"
-          "1.5.0" -> "1.2.0"
-          _ -> "1.0.0"
+      Readable $
+        minimumBunProbe $
+          case pv of
+            "1.0.0" -> "1.1.0"
+            "1.5.0" -> "1.2.0"
+            _ -> "1.0.0"
 
 testBunFullPathSuccess :: IO ()
 testBunFullPathSuccess =
@@ -1176,6 +1185,67 @@ testBunReuseLookupFails =
         hPutStrLn stderr ("bun reuse: expected a failed lookup, got " <> show other)
         exitFailure
 
+-- | A planned version whose requirement cannot be read is neither built nor
+-- written with published assets.
+testUnreadableNotBuilt :: IO ()
+testUnreadableNotBuilt =
+  forM_
+    [ ("openspec", NpmEco, Npm "@fission-ai/openspec", npmAssetBytes, seedNpmLocalOk, "cannot read engines.node \"*\""),
+      ("ralph-tui", Bun, GitHub "subsy" "ralph-tui" "v", bunAssetBytes, seedBunLocalOk, "no minimum")
+    ]
+    $ \(pn, eco, src, assetBytes, seed, reason) ->
+      forM_ [("build", releaseMissing), ("reuse", releaseFound depsKind assetBytes)] $ \(label, releases) ->
+        withSystemTempDirectory "mndz-mat-unreadable-" $ \tmp -> do
+          let overlayRoot = tmp </> "overlay"
+              assetsRoot = tmp </> "assets"
+              pkgDir = overlayRoot </> "dev-util" </> T.unpack pn
+              local = parseEbuildVersion "1.0.0"
+              next = parseEbuildVersion "2.0.0"
+              entry =
+                PackageEntry
+                  { peKey = mkPackageKey "dev-util" pn,
+                    pePN = pn,
+                    peLocal = local,
+                    pePath = pkgDir </> (T.unpack pn <> "-1.0.0.ebuild")
+                  }
+              work =
+                DepsWork
+                  { pdEco = eco,
+                    pdSource = src,
+                    pdPlan = (planFromTargets []) {glpEbuilds = [planned next], glpUniquePVs = [next]},
+                    pdLocalPVs = [local],
+                    pdContentFix = [],
+                    pdForceFull = [],
+                    pdAssets = localAssets [],
+                    pdRefused = [],
+                    pdHypoProvider = Nothing
+                  }
+          createDirectoryIfMissing True assetsRoot
+          seed overlayRoot pkgDir pn
+          depsOps <-
+            mkDepsPlanOps
+              (listFixed [])
+              unusedGoMod
+              (\_ _ -> pure (Right (EnginesUnreadable reason)))
+              (\_ _ _ _ -> pure (Right (Unreadable reason)))
+              unusedCargo
+              (Just overlayRoot)
+          env <-
+            mkMatEnv
+              cleanGitOps
+              assetsRoot
+              overlayRoot
+              (manifestRunner pkgDir depsKind assetBytes)
+              releases
+              depsOps
+              fakeNpmSuccessOps
+              fakeBunSuccessOps
+              fakeCargoSuccessOps
+              unusedVendorOps
+              Nothing
+          outcomes <- applyDepsAndAssetsFromPlan env overlayRoot entry work 0
+          expectHardFail (T.unpack pn <> " " <> label) ("cannot read what 2.0.0 needs: " <> reason) outcomes
+
 testBunSoftSkip :: IO ()
 testBunSoftSkip =
   withSystemTempDirectory "mndz-mat-bun-skip-" $ \tmp -> do
@@ -1205,7 +1275,7 @@ testBunSoftSkip =
         (listFixed ["1.5.0"])
         unusedGoMod
         unusedNpm
-        (\_o _r _p _pv -> pure (Right (minimumBunProbe "1.2.0")))
+        (\_o _r _p _pv -> pure (Right (Readable (minimumBunProbe "1.2.0"))))
         unusedCargo
         (Just overlayRoot)
     env <-
@@ -1241,13 +1311,14 @@ seedOpencodeLocal overlayRoot pkgDir pn body = do
     ("DIST " <> T.pack (depsTarballName pn "1.0.0") <> " 1 SHA512 deadbeef\n")
   writeMatchingCachesForPackage overlayRoot "dev-util" pn pkgDir
 
-opencodeEngines :: T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text BunProbe)
+opencodeEngines :: T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text (Requirement BunProbe))
 opencodeEngines _o _r _p pv =
   pure $
     Right $
-      if pv == "2.0.0"
-        then BunProbe {bunProbeMinimum = "1.2.0", bunProbeExactPin = Just "1.4.2"}
-        else minimumBunProbe "1.1.0"
+      Readable $
+        if pv == "2.0.0"
+          then BunProbe {bunProbeMinimum = "1.2.0", bunProbeExactPin = Just "1.4.2"}
+          else minimumBunProbe "1.1.0"
 
 releaseDepsOnlyOpencode :: ReleaseOps
 releaseDepsOnlyOpencode =

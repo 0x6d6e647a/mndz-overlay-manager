@@ -199,12 +199,17 @@ planOne depsOps observe mh RebuildPackage {rpEntry = entry, rpSource = src, rpEc
             (planProgress mh depsOps key eco)
               { ppOnRequirement = \ver req -> atomicModifyIORef' requirements (\reqs -> ((ver, req) : reqs, ())),
                 -- Reported above, with the versions whose tag is gone.
-                ppOnUpstreamTags = \_ -> pure ()
+                ppOnUpstreamTags = \_ -> pure (),
+                -- 'noLane' explains each of them.
+                ppOnUnreadable = \_ -> pure ()
               }
       result <-
         lift $
           planDepsPackageWithProgressDonor
-            depsOps {dpoListVersions = \_ -> pure (Right known)}
+            depsOps
+              { dpoListVersions = \_ -> pure (Right known),
+                dpoUnreadableLocalFails = False
+              }
             progress
             eco
             src

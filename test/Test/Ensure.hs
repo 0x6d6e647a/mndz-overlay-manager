@@ -1022,7 +1022,8 @@ bunPlan req =
       glpDirectTagFloors = [],
       glpFloorPolicy = Nothing,
       glpUvTags = [],
-      glpUpstreamTags = Nothing
+      glpUpstreamTags = Nothing,
+      glpUnreadable = Just []
     }
 
 cargoPlan :: EbuildVersion -> Maybe T.Text -> T.Text -> RuntimeLanePlan
@@ -1050,7 +1051,8 @@ cargoPlan pv mFloor laneReq =
         ],
       glpFloorPolicy = Just "2|prefix=v|pkg=|lock=",
       glpUvTags = [],
-      glpUpstreamTags = Nothing
+      glpUpstreamTags = Nothing,
+      glpUnreadable = Just []
     }
 
 fullUnit :: PackageKey -> T.Text -> T.Text -> EcosystemSpec -> MaterializeClass -> ClassifyPackageResult
@@ -1187,7 +1189,8 @@ goPlan rows =
       glpDirectTagFloors = [],
       glpFloorPolicy = Nothing,
       glpUvTags = [],
-      glpUpstreamTags = Nothing
+      glpUpstreamTags = Nothing,
+      glpUnreadable = Just []
     }
 
 testDefaultSidecarPath :: IO ()
@@ -2055,7 +2058,8 @@ testUvRecipePythonAndUv = do
                         glpDirectTagFloors = [],
                         glpFloorPolicy = Nothing,
                         glpUvTags = [(pv, "2026.2.2.1")],
-                        glpUpstreamTags = Nothing
+                        glpUpstreamTags = Nothing,
+                        glpUnreadable = Just []
                       },
                   pdLocalPVs = [],
                   pdContentFix = [],
@@ -2156,7 +2160,8 @@ testPdmRecipePythonAndPdm = do
                         glpDirectTagFloors = [],
                         glpFloorPolicy = Nothing,
                         glpUvTags = [(pv, "v0.1.10")],
-                        glpUpstreamTags = Nothing
+                        glpUpstreamTags = Nothing,
+                        glpUnreadable = Just []
                       },
                   pdLocalPVs = [],
                   pdContentFix = [],

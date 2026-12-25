@@ -65,7 +65,7 @@ import Update.UpstreamFile (UpstreamFile (..))
 
 -- | Floor-policy/parser version stored with Cargo deps-plan snapshots.
 cargoFloorPolicyVersion :: Text
-cargoFloorPolicyVersion = "3"
+cargoFloorPolicyVersion = "4"
 
 -- | Cache-validity key for the tag probe that produced Cargo floor snapshots.
 cargoFloorPolicyKey :: Text -> Maybe FilePath -> Maybe FilePath -> Text
@@ -582,8 +582,7 @@ followOne env from parentReach enabled st (klass, spec)
   | otherwise =
       case klass of
         TIgnore -> pure st
-        TIncomplete reason ->
-          pure (addIncomplete st (reason <> " at " <> renderRel from))
+        TIncomplete reason -> pure (undecidedDep st from reason spec)
         TActive ->
           followPath env from st spec (combineReach parentReach ReachActive) enabled
         TWatched ->
@@ -605,11 +604,13 @@ followWorkspace env from parentReach enabled pkgTab st (klass, spec)
       case klass of
         TIgnore -> pure st
         TIncomplete reason ->
-          pure (addIncomplete st (reason <> " at " <> renderRel from))
+          resolved $ \_ merged -> pure (undecidedDep st from reason merged)
         TActive -> go (combineReach parentReach ReachActive)
         TWatched -> go (combineReach parentReach ReachWatched)
   where
-    go reach = do
+    go reach =
+      resolved $ \wsPath merged -> followPath env wsPath st merged reach enabled
+    resolved follow = do
       ws <- findWorkspaceDoc env from pkgTab
       case ws of
         Left (Hard err) -> pure (st {wsFailed = Just err})
@@ -620,8 +621,14 @@ followWorkspace env from parentReach enabled pkgTab st (klass, spec)
             Left reason ->
               pure (addIncomplete st (reason <> " at " <> renderRel from))
             Right Nothing -> pure st -- registry / non-path
-            Right (Just merged) ->
-              followPath env wsPath st merged reach enabled
+            Right (Just merged) -> follow wsPath merged
+
+-- | A dependency behind a condition that cannot be evaluated. It matters only
+-- when it is a crate of this repository, because the walk reads no others.
+undecidedDep :: WalkState -> Maybe FilePath -> Text -> DepSpec -> WalkState
+undecidedDep st from reason spec
+  | isJust (dsPath spec) = addIncomplete st (reason <> " in " <> renderRel from)
+  | otherwise = st
 
 followPath ::
   WalkEnv ->
@@ -1127,7 +1134,7 @@ classifyTargetKey raw =
   let k = T.strip raw
    in if "cfg(" `T.isPrefixOf` k
         then case parseCfgKey k of
-          Nothing -> TIncomplete ("unparsed cfg " <> k)
+          Nothing -> TIncomplete ("cannot evaluate " <> k)
           Just ast -> evalCfgClass ast k
         else classifyTriple k
 
@@ -1136,7 +1143,7 @@ classifyTriple k
   | isWindows || isWasm = TIgnore
   | isApple || isBsd = TWatched
   | "linux" `T.isInfixOf` t = TActive
-  | otherwise = TIncomplete ("unparsed target " <> k)
+  | otherwise = TIncomplete ("cannot evaluate target " <> k)
   where
     t = T.toLower k
     hasAny = any (`T.isInfixOf` t)
@@ -1228,7 +1235,7 @@ skipSp = T.dropWhile (\c -> c == ' ' || c == '\t')
 evalCfgClass :: CfgAst -> Text -> TargetClass
 evalCfgClass ast raw =
   case traverse (cfgHolds ast) [minBound .. maxBound] of
-    Nothing -> TIncomplete ("unparsed cfg " <> raw)
+    Nothing -> TIncomplete ("cannot evaluate " <> raw)
     Just holds ->
       let matched = [f | (f, True) <- zip [minBound .. maxBound] holds]
        in if FamLinux `elem` matched

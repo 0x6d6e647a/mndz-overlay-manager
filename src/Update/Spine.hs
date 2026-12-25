@@ -136,6 +136,7 @@ import Update.OverlayWaves
     qlotPackageKey,
   )
 import Update.Pdm.Deps (mkPdmDepsOps)
+import Update.PlanReport (newPlanNotes, observePlans, reportPlans)
 import Update.Preflight
   ( AssetsPreflight (..),
     assetsPreflightFromPlan,
@@ -156,7 +157,6 @@ import Update.SshAgent
     teardownSshSession,
   )
 import Update.TagGuard (tagFindingMessage)
-import Update.TagReport (newTagNotes, observeTags, reportTagFindings)
 import Update.TempWorkspace (RunRoot (..), openRunRootWith, runRootPath)
 import Update.Types
   ( ApplyOutcome (..),
@@ -387,14 +387,14 @@ runPhases deps entries allEbuilds selected findingMessage plan = do
       byPkg = groupByPackage allEbuilds
   -- PLAN
   mEnterPhase (pcMetrics pcfg) "plan"
-  tagNotes <- newTagNotes
-  planResults <- plan (observeTags tagNotes (usdDepsPlanOps deps))
+  planNotes <- newPlanNotes
+  planResults <- plan (observePlans planNotes (usdDepsPlanOps deps))
   setCount
     (pcMetrics pcfg)
     "packages.needs_work"
     (length [() | PlanNeedsWork {} <- planResults])
   -- Before any write: the findings compare the ebuilds as they are now.
-  reportTagFindings pcfg findingMessage tagNotes byPkg
+  reportPlans pcfg findingMessage planNotes byPkg
   mPlanAbort <- peekGitHubLatch (usdGitHubLatch deps)
   result <- case mPlanAbort of
     Just err -> pure (Left (gitHubAbortLog err))

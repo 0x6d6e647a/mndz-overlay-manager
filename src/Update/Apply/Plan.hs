@@ -45,6 +45,7 @@ import CLI.Progress
     mhStatus,
     withMultiProgress,
   )
+import Control.Monad (mfilter)
 import Data.Containers.ListUtils (nubOrd)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, mapMaybe)
@@ -412,14 +413,14 @@ planDeps env entry locals src eco = do
       mCached <-
         case (requireProv, mProvFp) of
           (Just _, Nothing) -> pure Nothing
-          _ -> lookupDeps cache key fp lookupProv
+          _ -> mfilter (cachedDepsPlanUsable eco src) <$> lookupDeps cache key fp lookupProv
       planResult <- case mCached of
-        Just plan
-          | cachedDepsPlanUsable eco src plan -> do
-              recordHit cache
-              mapM_ (dpoOnUpstreamTags depsOps key True) (glpUpstreamTags plan)
-              pure (Right plan)
-        _ -> do
+        Just plan -> do
+          recordHit cache
+          mapM_ (dpoOnUpstreamTags depsOps key True) (glpUpstreamTags plan)
+          mapM_ (dpoOnUnreadable depsOps key True) (glpUnreadable plan)
+          pure (Right plan)
+        Nothing -> do
           recordFetch cache
           eDonor <- loadNpmDonor (peObserveTree env) eco locals
           case eDonor of
@@ -752,7 +753,8 @@ planProgress mh depsOps key eco =
           ppOnProbeStart = mhStatus mh key probeLabel,
           ppOnProbeDone = mhComplete mh key probeLabel,
           ppOnRequirement = \_ _ -> pure (),
-          ppOnUpstreamTags = dpoOnUpstreamTags depsOps key False
+          ppOnUpstreamTags = dpoOnUpstreamTags depsOps key False,
+          ppOnUnreadable = dpoOnUnreadable depsOps key False
         }
 
 ------------------------------------------------------------------------

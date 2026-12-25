@@ -439,6 +439,7 @@ checkPackageDeps mh fetch depsOps cache entry locals src eco checkSet = do
       | cachedDepsPlanUsable eco src plan -> do
           recordHit cache
           mapM_ (dpoOnUpstreamTags depsOps key True) (glpUpstreamTags plan)
+          mapM_ (dpoOnUnreadable depsOps key True) (glpUnreadable plan)
           reportFromDepsPlan mh fetch depsOps cache eco src entry locals localPVs plan checkSet
     _ -> do
       recordFetch cache
@@ -841,6 +842,7 @@ depsPlanProgress depsOps mh key eco =
           ppOnProbeStart = mhStatus mh key probeLabel,
           ppOnProbeDone = mhComplete mh key probeLabel,
           ppOnUpstreamTags = dpoOnUpstreamTags depsOps key False,
+          ppOnUnreadable = dpoOnUnreadable depsOps key False,
           ppOnRequirement = \_ _ -> pure ()
         }
 

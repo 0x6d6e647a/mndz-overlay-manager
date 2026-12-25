@@ -14,9 +14,11 @@ import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
+import Data.Text qualified as T
 import System.FilePath (normalise)
 import Update.Go.Version (parseGoModGoDirective)
 import Update.Http (HttpLbs)
+import Update.Requirement (Requirement (..))
 import Update.UpstreamFile (UpstreamFile (..), fetchFileAtTag)
 
 -- | Cache key for go.mod at a repository ref.
@@ -35,15 +37,24 @@ type GoModFetcher = GoModKey -> IO UpstreamFile
 parseGoReqFromMod :: Text -> Maybe Text
 parseGoReqFromMod = parseGoModGoDirective
 
--- | The @go@ directive of a go.mod. 'Nothing' means the tag has no go.mod or
--- its directive cannot be read. A failed fetch is an error.
-fetchGoReq :: GoModFetcher -> GoModKey -> IO (Either Text (Maybe Text))
+-- | The @go@ directive of a go.mod. A failed fetch is an error.
+fetchGoReq :: GoModFetcher -> GoModKey -> IO (Either Text (Requirement Text))
 fetchGoReq fetch key = do
   fetched <- fetch key
   pure $ case fetched of
-    FileMissing -> Right Nothing
+    FileMissing -> Right (Unreadable ("tag " <> gmkTag key <> " has no " <> path))
     FileFailed err -> Left err
-    FileBody body -> Right (parseGoReqFromMod body)
+    FileBody body ->
+      Right (maybe (Unreadable (path <> " has no readable go version")) Readable (parseGoReqFromMod body))
+  where
+    path = T.pack (goModPath key)
+
+-- | Path of the go.mod in the repository.
+goModPath :: GoModKey -> FilePath
+goModPath key =
+  case dropWhile (== '/') . normalise <$> gmkSubdir key of
+    Just sub | not (null sub) -> sub <> "/go.mod"
+    _ -> "go.mod"
 
 -- | Process-local cache wrapper around a base fetcher.
 --
@@ -73,7 +84,4 @@ cachedFetch cacheVar base key = do
 -- | Fetch go.mod at tag via raw.githubusercontent.com (token optional).
 fetchGoModAtTag :: HttpLbs -> Maybe Text -> GoModFetcher
 fetchGoModAtTag http mToken key =
-  fetchFileAtTag http mToken (gmkOwner key) (gmkRepo key) (gmkTag key) $
-    case dropWhile (== '/') . normalise <$> gmkSubdir key of
-      Just sub | not (null sub) -> sub <> "/go.mod"
-      _ -> "go.mod"
+  fetchFileAtTag http mToken (gmkOwner key) (gmkRepo key) (gmkTag key) (goModPath key)

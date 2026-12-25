@@ -114,6 +114,7 @@ import Update.Go.Lanes
   )
 import Update.Go.Plan (isLivePackageVersion)
 import Update.OverlayTree (InTree, listEbuildNames, readEbuildBytes)
+import Update.Requirement (UnreadableVersion (..))
 import Update.Runtime.Ceilings (KeywordTier (..))
 import Update.Types
   ( EcosystemSpec (..),
@@ -483,6 +484,18 @@ planToJSON plan =
       <> cargoPlanFields plan
       <> uvPlanFields plan
       <> ["upstream_tags" .= upstreamTagsToJSON tags | Just tags <- [glpUpstreamTags plan]]
+      <> ["unreadable_versions" .= map unreadableToJSON versions | Just versions <- [glpUnreadable plan]]
+
+unreadableToJSON :: UnreadableVersion -> Value
+unreadableToJSON version =
+  object
+    [ "pv" .= renderPV (urVersion version),
+      "reason" .= urReason version
+    ]
+
+unreadableFromJSON :: Value -> Parser UnreadableVersion
+unreadableFromJSON = withObject "unreadable_version" $ \o ->
+  UnreadableVersion . parseEbuildVersion <$> o .: "pv" <*> o .: "reason"
 
 upstreamTagsToJSON :: UpstreamTags -> Value
 upstreamTagsToJSON tags =
@@ -590,6 +603,7 @@ planFromJSON = withObject "RuntimeLanePlan" $ \o -> do
   tagVals <- o .:? "uv_tags" .!= []
   uvTags <- mapM uvTagFromJSON tagVals
   upstreamTags <- o .:? "upstream_tags" >>= traverse upstreamTagsFromJSON
+  unreadable <- o .:? "unreadable_versions" >>= traverse (mapM unreadableFromJSON)
   pure
     RuntimeLanePlan
       { glpLanes = lanes,
@@ -599,7 +613,8 @@ planFromJSON = withObject "RuntimeLanePlan" $ \o -> do
         glpDirectTagFloors = floors,
         glpFloorPolicy = mPolicy,
         glpUvTags = uvTags,
-        glpUpstreamTags = upstreamTags
+        glpUpstreamTags = upstreamTags,
+        glpUnreadable = unreadable
       }
 
 tagFloorFromJSON :: Value -> Parser CargoTagFloorSnapshot
@@ -894,10 +909,11 @@ lookupChannelTargets h key fp = do
 
 -- | Whether a cached deps plan is usable for this ecosystem and source.
 -- Pre-change Cargo entries without snapshots, plans produced under a different
--- probe policy, and GitHub entries without upstream tags are misses.
+-- probe policy, GitHub entries without upstream tags, and entries that do not
+-- say which versions were unreadable are misses.
 cachedDepsPlanUsable :: EcosystemSpec -> UpdateSource -> RuntimeLanePlan -> Bool
 cachedDepsPlanUsable eco src plan =
-  hasUpstreamTags && case (eco, src) of
+  hasUpstreamTags && isJust (glpUnreadable plan) && case (eco, src) of
     (Cargo mLock mPkg _, GitHub _ _ prefix) ->
       glpFloorPolicy plan == Just (cargoFloorPolicyKey prefix mPkg mLock)
         && snapshotsCover (glpUniquePVs plan) (glpDirectTagFloors plan)

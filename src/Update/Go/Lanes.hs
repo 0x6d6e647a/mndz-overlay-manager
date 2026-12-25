@@ -55,6 +55,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion, samePV)
 import Update.Go.Version (compareGoVersions)
+import Update.Requirement (UnreadableVersion)
 import Update.Runtime.Ceilings
   ( Arch,
     CeilingLane (..),
@@ -185,7 +186,11 @@ data RuntimeLanePlan = RuntimeLanePlan
     glpUvTags :: [(EbuildVersion, Text)],
     -- | Skipped versions and tag commits of a GitHub source. 'Nothing' for
     -- other sources and for cache entries written before these were stored.
-    glpUpstreamTags :: Maybe UpstreamTags
+    glpUpstreamTags :: Maybe UpstreamTags,
+    -- | Versions passed over because their runtime requirement cannot be read,
+    -- newest first. 'Nothing' for cache entries written before these were
+    -- stored.
+    glpUnreadable :: Maybe [UnreadableVersion]
   }
   deriving (Eq, Show)
 
@@ -317,7 +322,8 @@ planFromTargetsWithAtomFor allowlist atom targets =
           glpDirectTagFloors = [],
           glpFloorPolicy = Nothing,
           glpUvTags = [],
-          glpUpstreamTags = Nothing
+          glpUpstreamTags = Nothing,
+          glpUnreadable = Nothing
         }
 
 -- | Coverage recorded with a selected Cargo tag-floor snapshot.

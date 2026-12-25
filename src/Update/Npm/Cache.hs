@@ -6,8 +6,8 @@ module Update.Npm.Cache
     productionNpmCacheOps,
     mkNpmCacheOps,
     buildNpmDepsTarball,
+    NpmEngines (..),
     fetchNpmEnginesNodeHttpLbs,
-    isNpmEnginesOmitted,
     resolveNpmNodeRequirement,
     listNpmVersionsHttpLbs,
     hostNodeVersion,
@@ -20,14 +20,17 @@ where
 
 import CLI.Jobs (PackSlot)
 import Control.Monad (when)
-import Data.Aeson (Value (..), eitherDecode, withObject, (.:), (.:?))
+import Data.Aeson (Value (..), eitherDecode, encode, withObject, (.:))
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Aeson.Types (Parser, parseMaybe)
+import Data.Bifunctor (bimap)
+import Data.ByteString.Lazy qualified as LBS
 import Data.Char (isDigit)
 import Data.List (isPrefixOf, sortBy)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.Encoding (decodeUtf8Lenient)
 import Network.HTTP.Client
   ( method,
     parseRequest,
@@ -60,6 +63,7 @@ import Update.Process
     ProcessResult (..),
     productionCommandRunner,
   )
+import Update.Requirement (Requirement (..))
 
 -- | Injectable process steps for npm cache construction.
 data NpmCacheOps = NpmCacheOps
@@ -281,19 +285,29 @@ tarXzNpmCache threads slot run workDir entry outPath = do
   prepareNpmCacheForPack (workDir </> entry)
   packTarXz run slot threads "tar xz npm-cache failed" (Just workDir) Nothing [entry] outPath
 
-parseEnginesNode :: Value -> Parser Text
-parseEnginesNode =
-  withObject "package.json" $ \o -> do
-    mengines <- o .:? "engines"
-    case mengines of
-      Nothing -> fail "no engines"
-      Just eng ->
-        withObject "engines" (.: "node") eng
+-- | What registry metadata says in @engines.node@.
+data NpmEngines
+  = EnginesMinimum Text
+  | -- | The metadata has no @engines.node@.
+    EnginesOmitted
+  | -- | It has a value with no minimum that can be read, and why.
+    EnginesUnreadable Text
+  deriving (Eq, Show)
 
--- | Probe omitted @engines.node@ (the field is absent). Unparseable values
--- and transport errors use a different message and must not match.
-isNpmEnginesOmitted :: Text -> Bool
-isNpmEnginesOmitted = T.isPrefixOf "missing engines.node"
+parseNpmEngines :: Value -> NpmEngines
+parseNpmEngines meta =
+  case field "engines" meta >>= field "node" of
+    Nothing -> EnginesOmitted
+    Just (String raw) -> maybe (unreadable raw) EnginesMinimum (parseEnginesMinimum raw)
+    Just other -> unreadable (decodeUtf8Lenient (LBS.toStrict (encode other)))
+  where
+    field name = \case
+      Object o -> case KeyMap.lookup name o of
+        Just Null -> Nothing
+        found -> found
+      _ -> Nothing
+    unreadable raw = EnginesUnreadable ("cannot read engines.node " <> quoted raw)
+    quoted raw = "\"" <> raw <> "\""
 
 -- | Node requirement for one PV.
 --
@@ -301,15 +315,16 @@ isNpmEnginesOmitted = T.isPrefixOf "missing engines.node"
 -- @engines.node@, use the donor ebuild's
 -- @>=net-libs/nodejs-<version>[npm]@ atom. A present unparseable value
 -- does not fall back to the donor.
-resolveNpmNodeRequirement :: Either Text Text -> Maybe Text -> Either Text Text
-resolveNpmNodeRequirement (Right ver) _ = Right ver
-resolveNpmNodeRequirement (Left err) mDonor
-  | isNpmEnginesOmitted err =
+resolveNpmNodeRequirement :: NpmEngines -> Maybe Text -> Either Text (Requirement Text)
+resolveNpmNodeRequirement engines mDonor =
+  case engines of
+    EnginesMinimum ver -> Right (Readable ver)
+    EnginesUnreadable reason -> Right (Unreadable reason)
+    EnginesOmitted ->
       case mDonor >>= parseDonorNodejsVersion of
-        Just ver -> Right ver
+        Just ver -> Right (Readable ver)
         Nothing ->
           Left "missing donor atom >=net-libs/nodejs-<version>[npm]"
-  | otherwise = Left err
 
 -- | Version token from the first @>=net-libs/nodejs-<version>[npm]@ atom.
 parseDonorNodejsVersion :: Text -> Maybe Text
@@ -329,7 +344,7 @@ parseDonorNodejsVersion = go
                     else go (T.drop 1 rest)
 
 -- | Fetch engines.node for a package version from the npm registry.
-fetchNpmEnginesNodeHttpLbs :: HttpLbs -> Text -> Text -> IO (Either Text Text)
+fetchNpmEnginesNodeHttpLbs :: HttpLbs -> Text -> Text -> IO (Either Text NpmEngines)
 fetchNpmEnginesNodeHttpLbs http npmPkg pv = do
   let url =
         "https://registry.npmjs.org/"
@@ -351,29 +366,7 @@ fetchNpmEnginesNodeHttpLbs http npmPkg pv = do
     Right resp ->
       let code = statusCode (responseStatus resp)
        in if code >= 200 && code < 300
-            then case eitherDecode (responseBody resp) of
-              Left e -> Left (T.pack e)
-              Right val ->
-                case parseMaybe parseEnginesNode val of
-                  Nothing ->
-                    Left
-                      ( "missing engines.node for "
-                          <> npmPkg
-                          <> "@"
-                          <> pv
-                      )
-                  Just raw ->
-                    case parseEnginesMinimum raw of
-                      Just v -> Right v
-                      Nothing ->
-                        Left
-                          ( "unparseable engines.node for "
-                              <> npmPkg
-                              <> "@"
-                              <> pv
-                              <> ": "
-                              <> raw
-                          )
+            then bimap T.pack parseNpmEngines (eitherDecode (responseBody resp))
             else Left (httpErrorText req resp)
 
 -- | List published versions from the npm registry (newest-first).

@@ -239,6 +239,7 @@ gatedEnv ev overlayRoot assetsRoot ebuildRun releaseOps vendorOps gateFn = do
             poReleases = fullyReleased,
             poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
             poWorkBudget = budget,
+            poUnreadableLocalFails = True,
             poCeilingsCache = ceilings
           }
   env0 <-
@@ -803,7 +804,8 @@ runSourceFix srcUri mRecorded mPlanned mCached served = withFullPath $ \overlayR
         (planFromTargets [])
           { glpEbuilds = [PlannedEbuild {pePV = ver, peKeywords = ["~amd64"], peLanes = []}],
             glpUniquePVs = [ver],
-            glpUpstreamTags = Just (UpstreamTags [] [UpstreamVersion ver (Just "v0.84.0") (Just c) | c <- maybe [] pure mPlanned] Nothing)
+            glpUpstreamTags = Just (UpstreamTags [] [UpstreamVersion ver (Just "v0.84.0") (Just c) | c <- maybe [] pure mPlanned] Nothing),
+            glpUnreadable = Just []
           }
   body <- TIO.readFile (pePath entry)
   TIO.writeFile (pePath entry) $

@@ -8,6 +8,7 @@ module Update.Sbcl.Deps
     mkSbclDepsOps,
     buildSbclDepsTarball,
     parseSbclVersionFloor,
+    sbclRequirement,
     materializeHome,
     sanitizeQlotConfs,
     stripUnusedFffTrees,
@@ -46,6 +47,8 @@ import Update.Process
     ProcessResult (..),
     productionCommandRunner,
   )
+import Update.Requirement (Requirement (..))
+import Update.UpstreamFile (UpstreamFile (..))
 
 -- | Injectable host ops for SBCL deps materialize.
 data SbclDepsOps = SbclDepsOps
@@ -99,6 +102,15 @@ parseSbclVersionFloor body =
       let parts = T.splitOn "." v
        in not (null parts)
             && all (\p -> not (T.null p) && T.all isDigit p) parts
+
+-- | The floor in the @sbcl.version@ fetched at this tag. A failed fetch is an
+-- error.
+sbclRequirement :: Text -> UpstreamFile -> Either Text (Requirement Text)
+sbclRequirement tag = \case
+  FileMissing -> Right (Unreadable ("tag " <> tag <> " has no sbcl.version"))
+  FileFailed err -> Left err
+  FileBody body ->
+    Right (maybe (Unreadable "sbcl.version has no readable version") Readable (parseSbclVersionFloor body))
 
 -- | Clone tag → qlot install → fff vendor → pack @{pn}-{pv}-deps.tar.xz@.
 -- Clone and stage live under unit @workDir@; tarball under @outDir@.

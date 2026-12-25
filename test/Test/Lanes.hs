@@ -129,6 +129,7 @@ unitTests =
       testCase "Cargo Toml Probe Order" testCargoTomlProbeOrder,
       testCase "Cargo Policy Tag Floor Walker" testPolicyTagFloorWalker,
       testCase "cargoTargetCfg" testCargoTargetCfg,
+      testCase "Cargo undecidable target tables" testCargoUndecidableTargets,
       testCase "Canonical Ebuild Revision" testCanonicalEbuildRevision,
       testCase "Go Lane Selection" testGoLaneSelection,
       testCase "Go Lane Collapse" testGoLaneCollapse,
@@ -870,7 +871,7 @@ testPolicyTagFloorWalker = do
       ]
   case unparsed of
     TagFloorIncomplete reasons _ ->
-      assertTrue "unparsed cfg" (any ("cfg" `T.isInfixOf`) reasons)
+      assertEq "unparsed cfg" ["cannot evaluate cfg(weirdness) in Cargo.toml"] reasons
     other -> assertFailure ("unparsed: " <> show other)
   androidNot <-
     runFloor
@@ -1137,7 +1138,7 @@ testCargoTargetCfg = do
       assertFailure
         ("target_vendor unknown selected as " <> show mFloor)
     TagFloorIncomplete reasons _ ->
-      assertTrue "unknown vendor unparsed" (any ("target_vendor" `T.isInfixOf`) reasons)
+      assertEq "unknown vendor unparsed" ["cannot evaluate cfg(target_vendor = \"unknown\") in Cargo.toml"] reasons
     other -> assertFailure ("target_vendor unknown: " <> show other)
   codex <-
     runFloor
@@ -1218,6 +1219,70 @@ testCargoTargetCfg = do
     TagFloorIncomplete reasons _ ->
       assertTrue "nvptx64 unparsed cfg" (any ("nvptx64" `T.isInfixOf`) reasons)
     other -> assertFailure ("nvptx64: " <> show other)
+
+-- | A target table that cannot be evaluated matters only for local crates.
+testCargoUndecidableTargets :: IO ()
+testCargoUndecidableTargets = do
+  let muslPointer = "cfg(all(target_env = \"musl\", target_pointer_width = \"64\"))"
+      pointer = "cfg(target_pointer_width = \"64\")"
+      -- A package at @cli/@ with one target table.
+      cli target deps rest =
+        ( Just "cli",
+          T.unlines
+            ( ["[package]", "name = \"cli\"", "rust-version = \"1.97\"", "[target.'" <> target <> "'.dependencies]"]
+                <> deps
+                <> rest
+            )
+        )
+      workspace deps = (Nothing, T.unlines (["[workspace]", "members = [\"cli\"]", "[workspace.dependencies]"] <> deps))
+      helper = (Just "helper", pkgToml "helper" "1.99")
+      floorOf = runFloor (Just "cli") Nothing
+      complete label expected files =
+        floorOf files >>= \case
+          TagFloorComplete got _ -> assertEq label (Just expected) got
+          other -> assertFailure (label <> ": " <> show other)
+      incomplete label expected files =
+        floorOf files >>= \case
+          TagFloorIncomplete reasons _ -> assertEq label [expected] reasons
+          other -> assertFailure (label <> ": " <> show other)
+  complete
+    "mise's mimalloc table"
+    "1.97.0"
+    [cli muslPointer ["mimalloc = { version = \"0.1\", default-features = false }"] []]
+  complete "git crate" "1.97.0" [cli pointer ["g = { git = \"https://example.org/g\" }"] []]
+  incomplete
+    "local crate"
+    "cannot evaluate cfg(target_pointer_width = \"64\") in cli/Cargo.toml"
+    [cli pointer ["helper = { path = \"../helper\" }"] [], helper]
+  incomplete
+    "local crate behind a target name"
+    "cannot evaluate target x86_64-unknown-illumos in cli/Cargo.toml"
+    [cli "x86_64-unknown-illumos" ["helper = { path = \"../helper\" }"] [], helper]
+  complete "registry crate behind a target name" "1.97.0" [cli "x86_64-unknown-illumos" ["libc = \"0.2\""] []]
+  incomplete
+    "workspace dependency with a path"
+    "cannot evaluate cfg(target_pointer_width = \"64\") in cli/Cargo.toml"
+    [cli pointer ["helper = { workspace = true }"] [], workspace ["helper = { path = \"helper\" }"], helper]
+  complete
+    "workspace dependency from the registry"
+    "1.97.0"
+    [cli pointer ["libc = { workspace = true }"] [], workspace ["libc = \"0.2\""]]
+  floorOf [cli pointer ["libc = { workspace = true }"] []] >>= \case
+    TagFloorIncomplete [reason] _ ->
+      assertTrue "workspace document missing" ("unknown workspace document" `T.isPrefixOf` reason)
+    other -> assertFailure ("workspace document missing: " <> show other)
+  complete
+    "optional local crate that is not enabled"
+    "1.97.0"
+    [cli pointer ["helper = { path = \"../helper\", optional = true }"] [], helper]
+  incomplete
+    "optional local crate that is enabled"
+    "cannot evaluate cfg(target_pointer_width = \"64\") in cli/Cargo.toml"
+    [cli pointer ["helper = { path = \"../helper\", optional = true }"] ["[features]", "default = [\"dep:helper\"]"], helper]
+  complete
+    "registry crate patched to a local path is still walked"
+    "1.99.0"
+    [cli pointer ["helper = \"1\""] ["[patch.crates-io]", "helper = { path = \"../helper\" }"], helper]
 
 testCanonicalEbuildRevision :: IO ()
 testCanonicalEbuildRevision = do
@@ -1566,6 +1631,7 @@ testCeilingsIgnoreHostTree =
                     "v0.84.0" -> "module x\ngo 1.26.5\n"
                     _ -> "module x\n",
               poWorkBudget = budget,
+              poUnreadableLocalFails = True,
               poCeilingsCache = ceilingsCache
             }
     plan <-
@@ -1625,6 +1691,7 @@ testGoPlanIntegrationMocked = do
                       "v0.84.0" -> "module x\ngo 1.26.5\n"
                       _ -> "module x\n",
               poWorkBudget = budget,
+              poUnreadableLocalFails = True,
               poCeilingsCache = ceilingsCache
             }
     plan <-
@@ -1677,6 +1744,7 @@ mkEarlyExitPlanOps versions fetchBody = do
               atomicModifyIORef' fetchTags (\ts -> (gmkTag key : ts, ()))
               pure (fetchBody (gmkTag key)),
             poWorkBudget = budget,
+            poUnreadableLocalFails = True,
             poCeilingsCache = ceilingsCache
           }
   pure (planOps, fetchTags)
@@ -1855,6 +1923,7 @@ testGoPlanProgressCoarseSteps = do
               atomicModifyIORef' probeCount (\c -> (c + 1, ()))
               logEv "probe-done",
             ppOnUpstreamTags = \_ -> pure (),
+            ppOnUnreadable = \_ -> pure (),
             ppOnRequirement = \_ _ -> pure ()
           }
   _ <-

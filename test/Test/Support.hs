@@ -192,6 +192,8 @@ mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLo
             dpoListVersions = poListVersions planOps,
             dpoReleases = poReleases planOps,
             dpoOnUpstreamTags = \_ _ _ -> pure (),
+            dpoOnUnreadable = \_ _ _ -> pure (),
+            dpoUnreadableLocalFails = True,
             dpoFetchGoMod = poFetchGoMod planOps,
             dpoWorkBudget = poWorkBudget planOps,
             dpoGoCeilingsCache = poCeilingsCache planOps

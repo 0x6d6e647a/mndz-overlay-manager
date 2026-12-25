@@ -168,7 +168,7 @@ Default location (XDG cache):
 - `$XDG_CACHE_HOME/mndz/overlay-manager/check-cache/` when `XDG_CACHE_HOME` is set and non-empty
 - otherwise `~/.cache/mndz/overlay-manager/check-cache/`
 
-One JSON file per overlay is named `<friendly>-<hash12>.json` (sanitized overlay directory basename plus a short hash of the absolute overlay path). Entries are invalidated when the package’s local non-live versions, update source, or ebuild/Manifest content change. A plan also keeps the upstream tag commits it saw; a GitHub plan stored without them is a miss. DepsAndAssets Bun plans also fingerprint overlay `dev-lang/bun-bin` (a missing field is a miss). Every DepsAndAssets plan records the managed Gentoo tree commit it was planned against, so a tree sync to a new commit makes those plans miss once (latest-version entries are unaffected). Use `--refresh` on either command to ignore existing entries for reads and force live network work (fresh entries are still written when caching is enabled). `--refresh` also syncs the managed Gentoo tree. `rebuild` neither reads nor writes these plans.
+One JSON file per overlay is named `<friendly>-<hash12>.json` (sanitized overlay directory basename plus a short hash of the absolute overlay path). Entries are invalidated when the package’s local non-live versions, update source, or ebuild/Manifest content change. A plan also keeps the upstream tag commits it saw; a GitHub plan stored without them is a miss. It also keeps the versions whose requirement could not be read, so a cached plan gives the same warning; a plan stored without that list is a miss. DepsAndAssets Bun plans also fingerprint overlay `dev-lang/bun-bin` (a missing field is a miss). Every DepsAndAssets plan records the managed Gentoo tree commit it was planned against, so a tree sync to a new commit makes those plans miss once (latest-version entries are unaffected). Use `--refresh` on either command to ignore existing entries for reads and force live network work (fresh entries are still written when caching is enabled). `--refresh` also syncs the managed Gentoo tree. `rebuild` neither reads nor writes these plans.
 
 ### Managed Gentoo tree
 
@@ -305,6 +305,22 @@ dev-util/opencode: skipped 2.6.8: tag v2.6.8 has no full GitHub release
 
 While the tag's commit is at most 24 hours old, this is an info message, which only `-v` shows. After 24 hours, or when the commit's date is unknown, it is a warning. It also stays an info message when the tag's commit is older than that of your newest version: some repositories have an old tag that only looks newer, such as badger's `v20.07.0` from 2020. If you know of a newer tag that `outdated` does not list, run `outdated -v PACKAGE`.
 
+**Versions whose requirement cannot be read.** For DepsAndAssets packages, a version is chosen by the runtime it needs, which a file in its source states: `go.mod`, `Cargo.toml`, `package.json`, `sbcl.version`, a Python lock or `pyproject.toml`, or npm's `engines.node`. When a new version has no such file, or the file states nothing that can be read, that version is skipped and the older ones are still offered. One warning names the newest skipped version, the reason, and how many more were skipped:
+
+```text
+dev-util/codex: skipped 0.180.0 and 26 more: cannot evaluate cfg(target_vendor = "unknown") in tui/Cargo.toml
+```
+
+`outdated -v PACKAGE` lists every skipped version with its own reason. The warning does not change the exit status, and it comes back on each run until newer versions fill every lane.
+
+When planning reads such a version that is already in the overlay, the package fails instead, and `update` changes nothing in it:
+
+```text
+dev-util/beads: runtime-lane plan failed: cannot read what 1.4.2 in the overlay needs: tag v1.4.2 has no go.mod
+```
+
+Without the requirement, the manager cannot tell whether the version still belongs in the overlay, and skipping it would remove an ebuild that works. A failed download is not a skipped version: it always fails the package.
+
 **Moved upstream tags.** An ebuild that downloads a GitHub tag archive has a line `# Upstream commit: <commit>` above `SRC_URI`. When the tag now points to another commit, or no longer exists, `outdated` logs a warning with the version, the tag and the commits:
 
 ```text
@@ -344,7 +360,7 @@ A GitMv package with **release channels** (`dev-util/claude-code-bin`) gets one 
 
 **Flags:** `--refresh` forces live latest fetch / deps plan (ignores the check cache for reads) and a managed Gentoo tree sync. After a successful apply, the package’s cache entry is rewritten with the post-apply fingerprint when caching is enabled. `--exclude 'PACKAGE ...'` accepts a whitespace-separated list of package tokens (`category/package` or an unambiguous package name), subtracted from the positional targets, or from the whole inventory when none are given. A non-empty removal logs one warning. An empty selection is an error. `update` does not pull an excluded package back into the selection. `--exclude dev-lang/bun-bin` leaves bun-bin an unselected ceiling provider and does not add bun-bin back. A dirty ensure-emerge atom is still checked when the materialize recipe will emerge it.
 
-`update` logs the same messages as [`outdated`](#outdated) for upstream tags without a full release and for moved or missing tags. It writes the `# Upstream commit:` line into every ebuild that downloads a GitHub tag archive, and checks that the archive in the Manifest was made from that commit. A cached archive from another commit is downloaded again; if the tag moves during the run, the version fails before its smoke gate. A newer version of a package with a moved tag is applied as usual. A new revision of the version whose tag moved is refused, because it would publish the new source without your approval: the version fails before any write, and the message names the [`rebuild`](#rebuild) command.
+`update` logs the same messages as [`outdated`](#outdated) for upstream tags without a full release, for versions whose requirement cannot be read, and for moved or missing tags. It writes the `# Upstream commit:` line into every ebuild that downloads a GitHub tag archive, and checks that the archive in the Manifest was made from that commit. A cached archive from another commit is downloaded again; if the tag moves during the run, the version fails before its smoke gate. A newer version of a package with a moved tag is applied as usual. A new revision of the version whose tag moved is refused, because it would publish the new source without your approval: the version fails before any write, and the message names the [`rebuild`](#rebuild) command.
 
 Storytold craft apps (the `storytold` Cargo GitTag packages such as `app-text/pdfcraft`) do not use `GIT_CRATES`. Full-path materialize vendors every git package in the app's `Cargo.lock` into its crates tarball, one directory per locked revision under `cargo_home/git/`, plus a `cargo_home/git/sources.toml` of Cargo source replacements. The written ebuild calls `mndz-cargo_git_sources` from `src_prepare`. Because each revision is vendored separately, a lock that pins one crate name at several revisions works. A vendor failure hard-fails the unit with a message that begins `cargo git vendor failed:` and names the git URL and reference, or the duplicate package, its version and both sources. `harfbuzz-subset-sys` compiles files from the root of its repository, so it keeps its repository path (`cargo_home/git/harfbuzz-<commit8>/rust/harfbuzz-subset-sys`) and the tarball also has that repository's `src/` and `COPYING`. A commit without one of those paths fails with the same `cargo git vendor failed:` prefix, the git source and the missing path. So does any vendored package whose build script has a string literal beginning with `../` that the tarball lacks; that message names the package, its git source and the path. After packing, an offline locked `cargo metadata` checks the vendored set, and a failure there begins `cargo offline resolve of vendored git sources failed:` and carries Cargo's error. Reusing a craft app's crates release that was packed before vendored git sources hard-fails before any mutation; remove that release so the full path can republish it.
 
@@ -827,6 +843,8 @@ Each [message about an upstream tag](#outdated) from `outdated`, `update` or `re
 | `missing` | the tag of a local version no longer exists | `recorded_commit` |
 
 The `run_end` counters `upstream_tags.no_release` and `upstream_tags.changed` give the number of skipped versions and of moved or missing tags; both are `0` when nothing was found.
+
+Each version that `outdated` or `update` skipped because its [requirement could not be read](#outdated) is one `unreadable_version` event, whatever the verbosity, with `package`, `version`, `reason` and `from_cache`. The `run_end` counter `unreadable_versions` gives their number, `0` when there were none.
 
 Each container or tree snapshot that a command examines for [leftovers](#overlapping-commands-and-leftovers), except its own, is one `sweep` event with `kind` (`container` or `snapshot`), `name`, `owner_run` and `owner_pid` when recorded, `result` and `cause`:
 

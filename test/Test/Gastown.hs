@@ -165,6 +165,7 @@ testNoWrite = withSystemTempDirectory "gastown-nowrite" $ \root -> do
             poReleases = fullyReleased,
             poFetchGoMod = \_ -> pure (FileFailed "unused"),
             poWorkBudget = budget,
+            poUnreadableLocalFails = True,
             poCeilingsCache = ceilings
           }
   env <-

@@ -52,7 +52,7 @@ For each candidate PV used in npm runtime-lane planning or BDEPEND alignment, th
 
 When registry metadata and the packed `package.json` both omit `engines` or omit `engines.node`, the program SHALL use the minimum version from the donor ebuild’s existing `>=net-libs/nodejs-<version>[npm]` atom as that PV’s node requirement. The donor SHALL be the highest local non-live ebuild the apply rewrite copies. A candidate with this donor-derived requirement SHALL remain eligible for lane selection when the requirement is less than or equal to the lane ceiling. The program SHALL hard-fail planning for that candidate when the donor ebuild has no `net-libs/nodejs` atom.
 
-Unparseable forms (`*`, `<`, hyphen ranges, empty, or other combinators the parser does not support) SHALL still hard-fail planning for a candidate that planning must evaluate, with an error that identifies the parse failure. A present but unparseable `engines.node` SHALL NOT fall back to the donor atom.
+Unparseable forms (`*`, `<`, hyphen ranges, empty, or other combinators the parser does not support) SHALL make that candidate unreadable as specified by `runtime-lanes`: it is skipped with a warning when it is not in the overlay, and it hard-fails planning when it is. Both messages SHALL show the value that could not be parsed. When an ebuild is being written for a version, an unparseable value SHALL hard-fail that version. A present but unparseable `engines.node` SHALL NOT fall back to the donor atom.
 
 #### Scenario: openspec style engines
 
@@ -71,13 +71,19 @@ Unparseable forms (`*`, `<`, hyphen ranges, empty, or other combinators the pars
 
 #### Scenario: Complex engines hard-fails plan
 
-- **WHEN** a candidate’s `engines.node` is a complex range the parser does not support (`*`, `<`, hyphen ranges)
+- **WHEN** planning reads a version that is in the overlay, and its `engines.node` is a complex range the parser does not support (`*`, `<`, hyphen ranges)
 - **THEN** package planning hard-fails rather than silently skipping or inventing a requirement
 
 #### Scenario: star still hard-fails plan
 
-- **WHEN** a candidate’s `engines.node` is `*`
+- **WHEN** planning reads a version that is in the overlay, and its `engines.node` is `*`
 - **THEN** package planning hard-fails rather than silently skipping or inventing a requirement
+
+#### Scenario: Newer version with a complex range
+
+- **WHEN** the newest version is not in the overlay and its `engines.node` is `*`
+- **THEN** planning goes on to older versions
+- **AND** a warning names that version and shows `*`
 
 #### Scenario: absent engines uses the donor atom
 

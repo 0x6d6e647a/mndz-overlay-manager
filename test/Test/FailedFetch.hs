@@ -43,6 +43,7 @@ import Update.GitHub (newGitHubLatch)
 import Update.Go.Lanes (PlanError (..), RuntimeLanePlan (..))
 import Update.Go.Plan (noopPlanProgress, planGoPackageWithLocalsProgress)
 import Update.Http (HttpClient, hostWarnings, httpLbsEither, requestUrl)
+import Update.Requirement (UnreadableVersion (..))
 import Update.Runtime.Ceilings (RuntimeCeilings (..))
 import Update.Spine (UpdateSpineDeps (..), UpdateSpineResult (..), runUpdatePhases)
 import Update.Types (ApplyOutcome (..), CargoSource (..), EcosystemSpec (..), PackageKey, UpdateSource (..), mkPackageKey)
@@ -54,9 +55,8 @@ unitTests =
     "FailedFetch"
     [ testCase "File At A Tag" testFetchFile,
       testGroup "Failure Ends The Plan" [testCase (T.unpack (pcName c)) (testFailureEndsPlan c) | c <- cases],
-      testGroup
-        "Missing File Moves On"
-        [testCase (T.unpack (pcName c)) (testMissingMovesOn c) | c <- cases, pcName c `elem` ["go.mod", "go.mod (Go planner)", "sbcl.version"]],
+      testGroup "Unreadable File Moves On" [testCase (T.unpack name) (testUnreadableMovesOn c body reason) | (name, c, body, reason) <- unreadableCases],
+      testGroup "Missing Lock Ends The Plan" [testCase (T.unpack (pcName c)) (testMissingLock c) | c <- cases, pcName c `elem` ["uv.lock", "pdm.lock"]],
       testCase "Cargo Toolchain File" testToolchainFile
     ]
 
@@ -65,6 +65,7 @@ integrationTests =
   testGroup
     "FailedFetch Integration"
     [ testCase "Update Leaves The Package Alone" testUpdate,
+      testCase "Update Keeps An Unreadable Overlay Version" testUpdateUnreadable,
       testCase "Host Warning When The Run Stops After Planning" testUpdateStops
     ]
 
@@ -126,6 +127,41 @@ cases =
       PlanCase name (GitHub "o" "r" "v") plan (raw "o/r/v1.4.2/go.mod") [(raw "o/r/v1.0.4/go.mod", "module x\ngo 1.25.0\n")]
     uvLock = "version = 1\nrequires-python = \">=3.13\"\n"
     pdmLock = "[metadata]\nrequires_python = \">=3.13\"\n"
+
+-- | What the requirement file of 1.4.2 can hold instead of a requirement
+-- ('Nothing': the tag has no such file), and the reason planning gives.
+unreadableCases :: [(T.Text, PlanCase, Maybe T.Text, T.Text)]
+unreadableCases =
+  [ (pcName c <> ", " <> label, c, body, reason)
+  | (file, examples) <- table,
+    c <- cases,
+    pcName c == file,
+    (label, body, reason) <- examples
+  ]
+  where
+    table =
+      [ ("go.mod", goMod),
+        ("go.mod (Go planner)", goMod),
+        ("Cargo.toml", [("absent", Nothing, "policy Cargo.toml not found"), ("a path dependency is absent", Just (cargoToml <> "[dependencies]\ngone = { path = \"gone\" }\n"), "missing Cargo.toml at gone/Cargo.toml")]),
+        ("sbcl.version", [("absent", Nothing, "tag v1.4.2 has no sbcl.version"), ("no version", Just "latest\n", "sbcl.version has no readable version")]),
+        ("uv.lock", [("not recognized", Just "version = 1\nrequires-python = \"three\"\n", "cannot read requires-python \"three\"")]),
+        ("pyproject.toml (Uv)", pyproject "uv.lock"),
+        ("pdm.lock", [("not recognized", Just "[metadata]\nrequires_python = \"three\"\n", "cannot read requires-python \"three\"")]),
+        ("pyproject.toml (cmake-language-server)", pyproject "pdm.lock"),
+        ("npm engines", [("no minimum", Just "{\"engines\":{\"node\":\"*\"}}", "cannot read engines.node \"*\"")]),
+        ("package.json (Bun)", [("absent", Nothing, "tag v1.4.2 has no package.json"), ("no minimum", Just "{\"engines\":{\"bun\":\"*\"}}", "package.json has no readable engines.bun or packageManager bun@X.Y.Z")])
+      ]
+    goMod =
+      [ ("absent", Nothing, "tag v1.4.2 has no go.mod"),
+        ("no go line", Just "module x\n", "go.mod has no readable go version")
+      ]
+    pyproject lock =
+      [ ("absent", Nothing, none lock),
+        ("no field", Just "[project]\nname = \"x\"\n", none lock),
+        ("not recognized", Just "[project]\nrequires-python = \"three\"\n", "cannot read requires-python \"three\""),
+        ("malformed", Just "[project", "unreadable pyproject.toml")
+      ]
+    none lock = "no requires-python in " <> lock <> " or pyproject.toml"
 
 -- | A plan of @o/r@ in this ecosystem.
 tagCase :: T.Text -> EcosystemSpec -> T.Text -> [(T.Text, T.Text)] -> PlanCase
@@ -190,12 +226,20 @@ testFailureEndsPlan c = do
   assertEq "the error names the URL" (Left (PlanProbeFailed ("HTTP 503 from " <> pcFailing c <> " after 6 attempts"))) (void result)
   assertEq "no older version is read" [] (filter ("1.0.4" `T.isInfixOf`) urls)
 
-testMissingMovesOn :: PlanCase -> IO ()
-testMissingMovesOn c = do
-  (result, urls) <- runCase c (siteOf c)
+testUnreadableMovesOn :: PlanCase -> Maybe T.Text -> T.Text -> IO ()
+testUnreadableMovesOn c body reason = do
+  (result, urls) <- runCase c (maybe id (Map.insert (pcFailing c) . (200,)) body (siteOf c))
   plan <- assertRight "plan" result
   assertEq "the older version" [parseEbuildVersion "1.0.4"] (glpUniquePVs plan)
   assertTrue "the newest version was tried" (pcFailing c `elem` urls)
+  assertEq "the newest one, and why" (Just [UnreadableVersion (parseEbuildVersion "1.4.2") reason]) (glpUnreadable plan)
+
+-- | uv and PDM need the lock itself, so its absence is not skipped.
+testMissingLock :: PlanCase -> IO ()
+testMissingLock c = do
+  (result, urls) <- runCase c (siteOf c)
+  assertEq "fails" True (either (const True) (const False) result)
+  assertEq "no older version is read" [] (filter ("1.0.4" `T.isInfixOf`) urls)
 
 testToolchainFile :: IO ()
 testToolchainFile = do
@@ -209,7 +253,8 @@ testToolchainFile = do
 ------------------------------------------------------------------------
 -- update
 
--- | An @update@ of @beads@, whose 1.4.2 @go.mod@ gets a 503, and @deno-bin@.
+-- | An @update@ of @deno-bin@ and of @beads@, whose 1.4.2 and 1.0.4 are both
+-- in the overlay.
 data UpdateRun = UpdateRun
   { urResult :: Either T.Text UpdateSpineResult,
     urLog :: [T.Text],
@@ -231,8 +276,12 @@ deno = mkPackageKey "dev-lang" "deno-bin"
 beadsDown :: T.Text
 beadsDown = raw "gastownhall/beads/v1.4.2/go.mod"
 
-runUpdate :: GitOps -> (UpdateRun -> IO ()) -> IO ()
-runUpdate git k = withSystemTempDirectory "om-failed-fetch-update-" $ \tmp -> do
+down :: Site
+down = Map.singleton beadsDown (503, "")
+
+-- | 1.0.4 of beads can be read, and so can what @site@ has.
+runUpdate :: Site -> GitOps -> (UpdateRun -> IO ()) -> IO ()
+runUpdate site git k = withSystemTempDirectory "om-failed-fetch-update-" $ \tmp -> do
   let overlay = tmp </> "ov"
       assets = tmp </> "assets"
       dist = tmp </> "dist"
@@ -258,7 +307,7 @@ runUpdate git k = withSystemTempDirectory "om-failed-fetch-update-" $ \tmp -> do
   logged <- newIORef []
   deps <- baseSpine overlay assets dist git releaseMissing 2 preflightOk
   (cache, _) <- openCheckCacheAt getCurrentTime (Just (tmp </> "cache")) (CacheTtl 300) False overlay
-  (client, readUrls) <- serve (Map.fromList [(beadsDown, (503, "")), (raw "gastownhall/beads/v1.0.4/go.mod", (200, "module x\ngo 1.25.0\n"))])
+  (client, readUrls) <- serve (Map.insert (raw "gastownhall/beads/v1.0.4/go.mod") (200, "module x\ngo 1.25.0\n") site)
   latch <- newGitHubLatch
   base <- productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch (tmp </> "tree") Nothing 2 (Just overlay)
   go <- newMVar (Just (dualArchGoCeilings (Just "1.26.0") (Just "1.26.0")))
@@ -301,22 +350,35 @@ hostWarning :: T.Text
 hostWarning = "raw.githubusercontent.com failed 6 times (last: HTTP 503); 1 package failed because of it. This is a problem at that host or the connection to it; try again later."
 
 testUpdate :: IO ()
-testUpdate = runUpdate cleanGit $ \run -> do
+testUpdate = runUpdate down cleanGit $ \run -> do
+  failures <- assertBeadsFails run ("HTTP 503 from " <> beadsDown)
+  assertEq "host warning" [hostWarning] =<< urWarnings run failures
+
+-- | The newest overlay version cannot be read. Planning without it would
+-- remove its ebuild.
+testUpdateUnreadable :: IO ()
+testUpdateUnreadable = runUpdate Map.empty cleanGit $ \run -> do
+  _ <- assertBeadsFails run "cannot read what 1.4.2 in the overlay needs: tag v1.4.2 has no go.mod"
+  assertEq "it is not reported as skipped" [] (filter ("skipped" `T.isInfixOf`) (urLog run))
+
+-- | Only beads fails, for this reason, and it is as before the run.
+assertBeadsFails :: UpdateRun -> T.Text -> IO [(PackageKey, T.Text)]
+assertBeadsFails run reason = do
   outcomes <- usrOutcomes <$> assertRight "spine" (urResult run)
   let failures = [(key, m) | ApplyHardFail key m _ _ <- outcomes]
   assertEq "beads fails" [beads] (map fst failures)
-  assertTrue "names the URL" (all ((("HTTP 503 from " <> beadsDown) `T.isInfixOf`) . snd) failures)
+  assertTrue ("names the reason: " <> show failures) (all ((reason `T.isInfixOf`) . snd) failures)
   assertEq "deno-bin is updated" 1 (length [() | ApplySuccess key _ _ <- outcomes, key == deno])
   assertTrue "the new deno-bin ebuild" (urDeno run)
   assertEq "beads files" (urBefore run) (urAfter run)
   assertEq "the older go.mod is not read" [beadsDown] (urUrls run)
   assertTrue "deno-bin is cached" ("dev-lang/deno-bin" `T.isInfixOf` urCached run)
   assertTrue "beads is not cached" (not ("dev-util/beads" `T.isInfixOf` urCached run))
-  assertEq "host warning" [hostWarning] =<< urWarnings run failures
+  pure failures
 
 -- | The run stops after planning, so its plan results are only logged.
 testUpdateStops :: IO ()
-testUpdateStops = runUpdate cleanGit {goPathsDirty = \_ _ -> pure (Right True)} $ \run -> do
+testUpdateStops = runUpdate down cleanGit {goPathsDirty = \_ _ -> pure (Right True)} $ \run -> do
   _ <- assertLeft "dirty overlay" (urResult run)
   assertEq "host warning after the package results" [hostWarning] (take 1 (reverse (urLog run)))
   assertTrue "beads failure" (any ("dev-util/beads: " `T.isPrefixOf`) (urLog run))

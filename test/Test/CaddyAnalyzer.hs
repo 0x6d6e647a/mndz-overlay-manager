@@ -71,6 +71,7 @@ import Update.Hardcoded (lookupLaneArches, lookupPolicy)
 import Update.Md5Cache (cacheFilePath)
 import Update.Process (ProcessRequest (..), ProcessResult (..), plainTeardown)
 import Update.Process.Docker (MaterializeDockerCfg (..), defaultMaterializeImage)
+import Update.Requirement (Requirement (..))
 import Update.Runtime.Ceilings (ArchCeilings (..), KeywordTier (..), RuntimeCeilings (..))
 import Update.Targets (TargetError (..), resolveTargets)
 import Update.Types
@@ -412,7 +413,7 @@ testFakeHttp = do
             gmkSubdir = Nothing
           }
   req <- fetchGoReq (fetchGoModAtTag httpMod Nothing) key
-  assertEq "go 1.25.13" (Right (Just "1.25.13")) req
+  assertEq "go 1.25.13" (Right (Readable "1.25.13")) req
   requested <- readIORef modPath
   assertTrue
     "root go.mod"
@@ -610,6 +611,7 @@ publish overlayRoot assetsRoot ent probe releaseOps vendorOps dockerArmed manife
             poReleases = fullyReleased,
             poFetchGoMod = \_ -> pure (FileFailed "unused"),
             poWorkBudget = budget,
+            poUnreadableLocalFails = True,
             poCeilingsCache = ceilings
           }
       gitOps =

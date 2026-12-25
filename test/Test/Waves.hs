@@ -125,6 +125,7 @@ import Update.GpgAgent
 import Update.Held (HeldReason (..))
 import Update.Materialize (EnsureOutcome (..), NeededFloors (..))
 import Update.Md5Cache (EgencacheRequest (erAtoms, erJobs))
+import Update.Npm.Cache (NpmEngines (..))
 import Update.OverlayTree (TreeLock, withNewTreeLock)
 import Update.OverlayWaves (imageProviderPaths)
 import Update.Preflight (AssetsPreflight (..))
@@ -139,6 +140,7 @@ import Update.Process
     productionCommandRunner,
   )
 import Update.Process.Docker (resolveMaterializeImage)
+import Update.Requirement (Requirement (..))
 import Update.Runtime.Ceilings (RuntimeCeilings (..))
 import Update.Shutdown (ShutdownOutcome (..), StopSignal (..), guardTeardown, newShutdown, notifyPress, registerPress, setHurry, shutdownOutcome, updateTeardown)
 import Update.Spine
@@ -395,15 +397,16 @@ disabledProgress = do
   mkProgressConfig False ColorOff hold (LogAction (\_ -> pure ()))
 
 bunEngines ::
-  T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text BunProbe)
+  T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text (Requirement BunProbe))
 bunEngines _o _r _p pv =
   pure $
     Right $
-      minimumBunProbe $
-        case pv of
-          "1.0.0" -> "1.1.0"
-          "1.5.0" -> "1.2.0"
-          _ -> "1.0.0"
+      Readable $
+        minimumBunProbe $
+          case pv of
+            "1.0.0" -> "1.1.0"
+            "1.5.0" -> "1.2.0"
+            _ -> "1.0.0"
 
 listRalphAndBun :: UpdateSource -> IO (Either T.Text [EbuildVersion])
 listRalphAndBun src = case src of
@@ -423,7 +426,7 @@ liveBunOps overlay = do
 
 mkWavePlanOps ::
   (UpdateSource -> IO (Either T.Text [EbuildVersion])) ->
-  (T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text BunProbe)) ->
+  (T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text (Requirement BunProbe))) ->
   FilePath ->
   IO DepsPlanOps
 mkWavePlanOps listVers fetchBun overlay = do
@@ -439,6 +442,8 @@ mkWavePlanOps listVers fetchBun overlay = do
         dpoListVersions = listTagged listVers,
         dpoReleases = fullyReleased,
         dpoOnUpstreamTags = \_ _ _ -> pure (),
+        dpoOnUnreadable = \_ _ _ -> pure (),
+        dpoUnreadableLocalFails = True,
         dpoFetchGoMod = \_ -> pure (FileFailed "go.mod unused"),
         dpoFetchNpmEngines = \_ _ -> pure (Left "npm unused"),
         dpoFetchBunEngines = fetchBun,
@@ -2605,11 +2610,12 @@ testT0EnsureHypoBunFloor =
         bunEngines14 _o _r _p pv =
           pure $
             Right $
-              minimumBunProbe $
-                case pv of
-                  "1.0.0" -> "1.3.14"
-                  "1.5.0" -> "1.4.0"
-                  _ -> "1.0.0"
+              Readable $
+                minimumBunProbe $
+                  case pv of
+                    "1.0.0" -> "1.3.14"
+                    "1.5.0" -> "1.4.0"
+                    _ -> "1.0.0"
         ebuilds =
           [ Ebuild "dev-lang" "bun-bin" "1.3.14" bunPath,
             Ebuild "dev-util" "ralph-tui" "1.0.0" ralphPath
@@ -3040,7 +3046,7 @@ testNodeGypImageStages jobs finalImage = withSystemTempDirectory "om-node-gyp-bo
             usdDepsPlanOps =
               plan
                 { dpoListVersions = listTagged (\_ -> pure (Right (map parseEbuildVersion [old, new]))),
-                  dpoFetchNpmEngines = \_ _ -> pure (Right "22.0.0")
+                  dpoFetchNpmEngines = \_ _ -> pure (Right (EnginesMinimum "22.0.0"))
                 },
             usdEnsureNodeGypBootstrap = \_ _ floors -> do
               assertEq "bootstrap only requires node" Nothing (nfNodeGyp floors)
@@ -3255,7 +3261,7 @@ testBootstrapDiskAdmission scenario = withSystemTempDirectory "om-bootstrap-disk
             usdDepsPlanOps =
               plan
                 { dpoListVersions = listTagged (\_ -> pure (Right (map parseEbuildVersion [old, new]))),
-                  dpoFetchNpmEngines = \_ _ -> pure (Right "22.0.0")
+                  dpoFetchNpmEngines = \_ _ -> pure (Right (EnginesMinimum "22.0.0"))
                 },
             usdWithGate = \_ keys action -> makeGate keys >>= \gate -> action gate (pure Nothing),
             usdEgencacheRunner = \req -> do
