@@ -17,16 +17,15 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as T
+import Metrics.Core (noopMetrics)
 import Network.HTTP.Client
   ( RequestBody (RequestBodyLBS),
     method,
-    newManager,
     parseRequest,
     requestBody,
     requestHeaders,
     responseStatus,
   )
-import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Network.HTTP.Types (RequestHeaders, statusCode)
 import System.Directory (makeAbsolute)
 import Update.Auth
@@ -35,7 +34,7 @@ import Update.Auth
     productionSecretPrompt,
   )
 import Update.GitHub (gitRemoteOriginUrl, parseGitHubOrigin)
-import Update.Http (HttpLbs, httpLbsEither)
+import Update.Http (HttpLbs, httpLbsEither, newHttpClient)
 import Update.Process (productionCommandRunner)
 
 -- | Injectable seams for the setter (HTTP, prompts, wrap, origin).
@@ -48,10 +47,11 @@ data GitHubTokenOps = GitHubTokenOps
 
 productionGitHubTokenOps :: IO () -> IO () -> IO GitHubTokenOps
 productionGitHubTokenOps pause resume = do
-  mgr <- newManager tlsManagerSettings
+  -- Not the run's client: these requests are not recorded.
+  client <- newHttpClient noopMetrics
   pure
     GitHubTokenOps
-      { gtoHttp = httpLbsEither mgr,
+      { gtoHttp = httpLbsEither client,
         gtoPrompt = productionSecretPrompt pause resume,
         gtoWrap = wrapToken,
         gtoOriginUrl = gitRemoteOriginUrl productionCommandRunner

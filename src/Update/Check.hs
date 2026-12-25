@@ -41,7 +41,6 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
-import Metrics.Core (Metrics)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion, renderPVNoRev, samePV)
 import System.Directory (doesDirectoryExist, doesFileExist)
@@ -97,7 +96,7 @@ import Update.EbuildSelection
 import Update.Git (isGitWorkTree)
 import Update.GitHub
   ( GitHubLatch,
-    fetchGitHubWithLatch,
+    fetchGitHubWithHttpLbsOn,
     formatGitHubHttpError,
     gitHubAbortLog,
     githubLatchAbortedMessage,
@@ -119,8 +118,8 @@ import Update.Go.Plan
     localNonLivePVs,
   )
 import Update.Hardcoded (isAccountPackage, lookupLaneArches, lookupPolicy)
-import Update.Http (fetchHttpJsonWith, fetchHttpWith, newMetricsManager)
-import Update.Npm (fetchNpmWith)
+import Update.Http (HttpLbs, fetchHttpJsonWithHttp, fetchHttpWithHttp)
+import Update.Npm (fetchNpmWithHttp)
 import Update.OverlayTree (InTree, ObserveOverlay, readEbuild, withNewTreeLock)
 import Update.OverlayWaves
   ( OverlayCeilingPlan (..),
@@ -993,14 +992,12 @@ statusFromCompare local remote =
         )
 
 -- | Production fetcher dispatching to Http / GitHub / npm clients.
-productionFetcherWithLatch :: Metrics -> GitHubLatch -> Maybe T.Text -> IO Fetcher
-productionFetcherWithLatch m latch mToken = do
-  mgr <- newMetricsManager m
-  pure $ \src -> case src of
-    Http {} -> fetchHttpWith mgr src
-    HttpJson {} -> fetchHttpJsonWith mgr src
-    GitHub {} -> fetchGitHubWithLatch latch mgr mToken src
-    Npm {} -> fetchNpmWith mgr src
+productionFetcherWithLatch :: HttpLbs -> GitHubLatch -> Maybe T.Text -> Fetcher
+productionFetcherWithLatch http latch mToken src = case src of
+  Http {} -> fetchHttpWithHttp http src
+  HttpJson {} -> fetchHttpJsonWithHttp http src
+  GitHub {} -> fetchGitHubWithHttpLbsOn latch http mToken src
+  Npm {} -> fetchNpmWithHttp http src
 
 -- | Which command is deciding whether this run calls @api.github.com@.
 --

@@ -2,15 +2,22 @@
 
 -- | Minimal fake HTTP responses for Unit tests (no live network).
 module Test.HttpFake
-  ( fakeResponse,
+  ( fakeClient,
+    fakeResponse,
     fakeResponseHeaders,
   )
 where
 
 import Data.ByteString.Lazy qualified as LBS
+import Data.IORef (newIORef)
 import Network.HTTP.Client (Request, parseRequest_)
 import Network.HTTP.Client.Internal (Response (..), ResponseClose (..))
 import Network.HTTP.Types (ResponseHeaders, Status (..), http11)
+import Update.Http (HttpClient (..))
+
+-- | The run's HTTP client over a fake server. It never waits.
+fakeClient :: (Request -> IO (Response LBS.ByteString)) -> IO HttpClient
+fakeClient send = HttpClient send (\_ -> pure ()) (pure 0) <$> newIORef mempty
 
 -- | Build a Response with the given status code and body.
 fakeResponse :: Int -> LBS.ByteString -> Response LBS.ByteString

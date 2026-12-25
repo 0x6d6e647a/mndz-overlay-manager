@@ -165,6 +165,7 @@ import Update.Sbcl.Deps
   )
 import Update.TempWorkspace (UnitDirs (..))
 import Update.Types (CargoSource (..), PackageKey (..))
+import Update.UpstreamFile (UpstreamFile (..))
 
 unitTests :: TestTree
 unitTests =
@@ -4339,6 +4340,7 @@ testApplyEnvFakeEcoOps =
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
         planOps =
@@ -4346,7 +4348,7 @@ testApplyEnvFakeEcoOps =
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
               poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (Left "unused"),
+              poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
             }

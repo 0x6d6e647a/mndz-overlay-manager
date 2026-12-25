@@ -33,6 +33,7 @@ import Test.Support
     fullyReleased,
     listTagged,
     mkTestApplyEnv,
+    sidecarsDirty,
     unusedReleaseOps,
     unusedVendorOps,
     writeMatchingCachesForPackage,
@@ -77,9 +78,8 @@ import Update.Assets.Release
   )
 import Update.Bun.Cache (BunCacheOps (..))
 import Update.Cargo.Crates (CargoOps (..))
-import Update.Cargo.Msrv (CargoTomlFetch (..))
 import Update.Check (PackageEntry (..))
-import Update.Deps.Plan (BunProbe (..), DepsPlanOps (..), UvFetch (..), minimumBunProbe)
+import Update.Deps.Plan (BunProbe (..), DepsPlanOps (..), minimumBunProbe)
 import Update.Gate (GateFailure (..), GateHandle (..), GateIdentity (..), GateRequest (..), GateResult (..), passThroughGate)
 import Update.Git (GitOps (..), OverlayCandidate (..))
 import Update.Go.Lanes (PlannedEbuild (..))
@@ -98,6 +98,7 @@ import Update.Types
     UpdateSource (..),
     mkPackageKey,
   )
+import Update.UpstreamFile (UpstreamFile (..))
 
 unitTests :: TestTree
 unitTests =
@@ -120,6 +121,7 @@ integrationTests =
       testCase "npm reuse-path apply success" testNpmReusePathSuccess,
       testCase "bun full-path applyDepsAndAssets success" testBunFullPathSuccess,
       testCase "bun reuse-path apply success" testBunReusePathSuccess,
+      testCase "Bun Reuse Names A Failed Lookup" testBunReuseLookupFails,
       testCase "opencode deps-only full path" testOpencodeDepsOnlyFullPath,
       testCase "opencode deps-only reuse path" testOpencodeDepsOnlyReusePath,
       testCase "opencode extra models.json does not block reuse" testOpencodeExtraModelsReuse,
@@ -193,10 +195,10 @@ sbclCeilings = dualArchCeilings "dev-lisp/sbcl" (Just "2.6.2") (Just "2.6.6")
 
 mkDepsPlanOps ::
   (UpdateSource -> IO (Either T.Text [EbuildVersion])) ->
-  (GoModKey -> IO (Either T.Text T.Text)) ->
+  (GoModKey -> IO UpstreamFile) ->
   (T.Text -> T.Text -> IO (Either T.Text T.Text)) ->
   (T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text BunProbe)) ->
-  (T.Text -> T.Text -> T.Text -> T.Text -> Maybe FilePath -> IO CargoTomlFetch) ->
+  (T.Text -> T.Text -> T.Text -> T.Text -> Maybe FilePath -> IO UpstreamFile) ->
   Maybe FilePath ->
   IO DepsPlanOps
 mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
@@ -216,8 +218,8 @@ mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
         dpoFetchNpmEngines = fetchNpm,
         dpoFetchBunEngines = fetchBun,
         dpoFetchCargoToml = fetchCargo,
-        dpoFetchRustToolchain = \_ _ _ _ _ -> pure CargoTomlMissing,
-        dpoFetchSbclVersion = \_ _ _ _ -> pure (Left "sbcl.version unused"),
+        dpoFetchRustToolchain = \_ _ _ _ _ -> pure FileMissing,
+        dpoFetchSbclVersion = \_ _ _ _ -> pure (FileFailed "sbcl.version unused"),
         dpoWorkBudget = budget,
         dpoGoCeilingsCache = goCache,
         dpoNodeCeilingsCache = nodeCache,
@@ -225,15 +227,15 @@ mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
         dpoRustCeilingsCache = rustCache,
         dpoSbclCeilingsCache = sbclCache,
         dpoOverlayRoot = mOverlay,
-        dpoFetchUvFile = \_ _ _ _ -> pure UvMissing,
+        dpoFetchUvFile = \_ _ _ _ -> pure FileMissing,
         dpoProbeUvSync = \_ _ _ _ _ -> pure (Left "uv sync probe unused")
       }
 
 listFixed :: [T.Text] -> UpdateSource -> IO (Either T.Text [EbuildVersion])
 listFixed vers _ = pure (Right (map parseEbuildVersion vers))
 
-unusedGoMod :: GoModKey -> IO (Either T.Text T.Text)
-unusedGoMod _ = pure (Left "go.mod unused")
+unusedGoMod :: GoModKey -> IO UpstreamFile
+unusedGoMod _ = pure (FileFailed "go.mod unused")
 
 unusedNpm :: T.Text -> T.Text -> IO (Either T.Text T.Text)
 unusedNpm _ _ = pure (Left "npm engines unused")
@@ -247,8 +249,8 @@ unusedCargo ::
   T.Text ->
   T.Text ->
   Maybe FilePath ->
-  IO CargoTomlFetch
-unusedCargo _ _ _ _ _ = pure (CargoTomlError "cargo toml unused")
+  IO UpstreamFile
+unusedCargo _ _ _ _ _ = pure (FileFailed "cargo toml unused")
 
 ------------------------------------------------------------------------
 -- Fake eco builders
@@ -338,10 +340,11 @@ cleanGitOps :: GitOps
 cleanGitOps =
   GitOps
     { goIsWorkTree = \_ -> pure True,
-      goPathsDirty = \_ _ -> pure (Right False),
+      goPathsDirty = sidecarsDirty,
       goAddAndCommit = \_ _ _ -> pure (Right ()),
       goPush = \_ -> pure (Right ()),
       goRevParseHead = \_ -> pure (Right "test-head"),
+      goLastCommit = \_ _ -> pure (Right "test-head"),
       goCandidate = Nothing
     }
 
@@ -1125,6 +1128,54 @@ testBunReusePathSuccess =
         hPutStrLn stderr ("bun reuse: expected success, got " <> show other)
         exitFailure
 
+-- | The requirement file loads for the plan and then not for the write.
+testBunReuseLookupFails :: IO ()
+testBunReuseLookupFails =
+  withSystemTempDirectory "mndz-mat-bun-reuse-down-" $ \tmp -> do
+    let overlayRoot = tmp </> "overlay"
+        assetsRoot = tmp </> "assets"
+        pkgDir = overlayRoot </> "dev-util" </> "ralph-tui"
+        pn = "ralph-tui" :: T.Text
+        entry =
+          PackageEntry
+            { peKey = mkPackageKey "dev-util" "ralph-tui",
+              pePN = pn,
+              peLocal = parseEbuildVersion "1.0.0",
+              pePath = pkgDir </> "ralph-tui-1.0.0.ebuild"
+            }
+        down = "HTTP 503 from https://raw.githubusercontent.com/subsy/ralph-tui/v1.5.0/package.json after 6 attempts"
+        found = releaseFound depsKind bunAssetBytes
+    createDirectoryIfMissing True assetsRoot
+    seedBunLocalOk overlayRoot pkgDir pn
+    downNow <- newIORef False
+    depsOps <-
+      mkDepsPlanOps
+        (listFixed ["1.5.0", "1.0.0"])
+        unusedGoMod
+        unusedNpm
+        (\o r p pv -> readIORef downNow >>= \done -> if done then pure (Left down) else bunEngines o r p pv)
+        unusedCargo
+        (Just overlayRoot)
+    env <-
+      mkMatEnv
+        cleanGitOps
+        assetsRoot
+        overlayRoot
+        (manifestRunner pkgDir depsKind bunAssetBytes)
+        found {roDownloadAsset = \url dest -> atomicModifyIORef' downNow (const (True, ())) >> roDownloadAsset found url dest}
+        depsOps
+        fakeNpmSuccessOps
+        fakeBunSuccessOps
+        fakeCargoSuccessOps
+        unusedVendorOps
+        Nothing
+    outcomes <- applyPackagePhase1 env overlayRoot entry
+    case outcomes of
+      [ApplyHardFail _ msg _ _] -> assertTrue ("names the URL: " <> T.unpack msg) (down `T.isInfixOf` msg)
+      other -> do
+        hPutStrLn stderr ("bun reuse: expected a failed lookup, got " <> show other)
+        exitFailure
+
 testBunSoftSkip :: IO ()
 testBunSoftSkip =
   withSystemTempDirectory "mndz-mat-bun-skip-" $ \tmp -> do
@@ -1555,15 +1606,15 @@ cargoTomls ::
   T.Text ->
   T.Text ->
   Maybe FilePath ->
-  IO CargoTomlFetch
+  IO UpstreamFile
 cargoTomls _o _r _p pv mSub =
   pure $
     case (pv, mSub) of
       ("0.40.0", Nothing) ->
-        CargoTomlBody " [package]\nrust-version = \"1.80.0\"\n"
+        FileBody " [package]\nrust-version = \"1.80.0\"\n"
       ("0.50.0", Nothing) ->
-        CargoTomlBody " [package]\nrust-version = \"1.85.0\"\n"
-      _ -> CargoTomlMissing
+        FileBody " [package]\nrust-version = \"1.85.0\"\n"
+      _ -> FileMissing
 
 testCargoFullPathSuccess :: IO ()
 testCargoFullPathSuccess =
@@ -1795,7 +1846,7 @@ testCraftReuseLayout vendored pinned =
         unusedGoMod
         unusedNpm
         unusedBun
-        (\_ _ _ _ _ -> pure (CargoTomlBody " [package]\nrust-version = \"1.85.0\"\n"))
+        (\_ _ _ _ _ -> pure (FileBody " [package]\nrust-version = \"1.85.0\"\n"))
         (Just overlayRoot)
     calls <- newIORef (0 :: Int)
     let count = atomicModifyIORef' calls (\n -> (n + 1, ()))
@@ -1889,7 +1940,7 @@ cargoSoftSkip cat pn keywords =
         unusedGoMod
         unusedNpm
         unusedBun
-        (\_ _ _ _ _ -> pure (CargoTomlBody " [package]\nrust-version = \"1.85.0\"\n"))
+        (\_ _ _ _ _ -> pure (FileBody " [package]\nrust-version = \"1.85.0\"\n"))
         (Just overlayRoot)
     env0 <-
       mkMatEnv
@@ -1936,8 +1987,8 @@ testCargoHarvestAboveCeilingNoWrite =
             pure $
               case (pv, mSub) of
                 ("0.50.0", Nothing) ->
-                  CargoTomlBody "[package]\nrust-version = \"1.91\"\n"
-                _ -> CargoTomlMissing
+                  FileBody "[package]\nrust-version = \"1.91\"\n"
+                _ -> FileMissing
         )
         (Just overlayRoot)
     modifyMVar_
@@ -2038,7 +2089,7 @@ testGoResidualApplyDepsAndAssets =
         (listFixed ["0.84.0", "0.80.0"])
         ( \key ->
             pure $
-              Right $
+              FileBody $
                 case gmkTag key of
                   "v0.80.0" -> "module x\ngo 1.26.3\n"
                   "v0.84.0" -> "module x\ngo 1.26.5\n"
@@ -2748,13 +2799,13 @@ codexTomls ::
   T.Text ->
   T.Text ->
   Maybe FilePath ->
-  IO CargoTomlFetch
+  IO UpstreamFile
 codexTomls _o _r _p _pv mSub =
   pure $
     case mSub of
       Just "codex-rs/cli" ->
-        CargoTomlBody "[package]\nrust-version = \"1.85.0\"\n"
-      _ -> CargoTomlMissing
+        FileBody "[package]\nrust-version = \"1.85.0\"\n"
+      _ -> FileMissing
 
 codexCloneWithPin :: T.Text -> FilePath -> IO (Either T.Text ())
 codexCloneWithPin ver dest = do
@@ -2864,7 +2915,7 @@ testTargetCommitishSidecarSha =
         (Just overlayRoot)
     let gitOps =
           cleanGitOps
-            { goRevParseHead = \_ -> Right <$> readIORef headRef,
+            { goLastCommit = \_ _ -> Right <$> readIORef headRef,
               goPush = \_ -> writeIORef headRef "later-head" >> pure (Right ())
             }
         releaseOps =

@@ -34,7 +34,7 @@ import Update.Go.Lanes
 import Update.Go.ModFetch
   ( GoModFetcher,
     GoModKey (..),
-    parseGoReqFromMod,
+    fetchGoReq,
   )
 import Update.Go.Vendor (versionTag)
 import Update.Runtime.Ceilings
@@ -282,9 +282,12 @@ buildVersionCandidatesWithProgress ops progress ceilings gate owner repo prefix 
             Left err -> pure (reverse skipped, Left (PlanProbeFailed err))
             Right (SkipVersion skip) -> walk (skip : skipped) acc rest
             Right TryVersion -> do
-              vc <- withWorkSlot (poWorkBudget ops) (one pv)
-              ppOnRequirement progress pv (((rcAtom ceilings <> " ") <>) <$> vcGoReq vc)
-              walk skipped (vc : acc) rest
+              fetched <- withWorkSlot (poWorkBudget ops) (one pv)
+              case fetched of
+                Left err -> pure (reverse skipped, Left (PlanProbeFailed err))
+                Right vc -> do
+                  ppOnRequirement progress pv (((rcAtom ceilings <> " ") <>) <$> vcGoReq vc)
+                  walk skipped (vc : acc) rest
     one pv = do
       let tag = versionTag prefix (renderPVNoRev pv)
           key =
@@ -294,14 +297,7 @@ buildVersionCandidatesWithProgress ops progress ceilings gate owner repo prefix 
                 gmkTag = tag,
                 gmkSubdir = mSub
               }
-      body <- poFetchGoMod ops key
-      pure $
-        VersionCandidate
-          { vcPV = stripRev pv,
-            vcGoReq = case body of
-              Left _ -> Nothing
-              Right txt -> parseGoReqFromMod txt
-          }
+      fmap (VersionCandidate (stripRev pv)) <$> fetchGoReq (poFetchGoMod ops) key
     stripRev (Numeric comps _) = Numeric comps Nothing
     stripRev r = r
 

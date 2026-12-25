@@ -83,6 +83,7 @@ import Test.Support
     listTagged,
     mockEgencacheWriteMatching,
     peakFetcher,
+    sidecarsDirty,
     taggedVersions,
     testOverlayTarget,
     writeMatchingCachesForPackage,
@@ -100,14 +101,13 @@ import Update.Assets.Release
     ReleaseMeta (rmTag),
     ReleaseOps (..),
   )
-import Update.Cargo.Msrv (CargoTomlFetch (..))
 import Update.Check (PackageEntry (..), groupNewest)
 import Update.CheckCache
   ( computeFingerprintFromDir,
     lookupDeps,
     openCheckCache,
   )
-import Update.Deps.Plan (BunProbe, DepsPlanOps (..), UvFetch (..), minimumBunProbe)
+import Update.Deps.Plan (BunProbe, DepsPlanOps (..), minimumBunProbe)
 import Update.DiskSpace (DiskSpaceProbe (..), MaterializeClass (FullNpmBun), directoryTreeBytes, estimateNeedBytes, resolveTempRoot)
 import Update.Gate (GateConfig (..), GateFailure (..), GateHandle (..), GateIdentity (..), GateRequest (..), GateResult (..), GateWait (..), md5CacheDependencies, md5CacheEntryPath, newGateScheduler, passThroughGate)
 import Update.Gate.Session (GateSessionCfg (..), UnitGateCfg (..), runUnitGate, withGateSession)
@@ -157,6 +157,7 @@ import Update.Types
     mkPackageKey,
     packageKeyText,
   )
+import Update.UpstreamFile (UpstreamFile (..))
 
 waveSbclCeilings :: RuntimeCeilings
 waveSbclCeilings =
@@ -367,10 +368,11 @@ cleanGit :: GitOps
 cleanGit =
   GitOps
     { goIsWorkTree = \_ -> pure True,
-      goPathsDirty = \_ _ -> pure (Right False),
+      goPathsDirty = sidecarsDirty,
       goAddAndCommit = \_ _ _ -> pure (Right ()),
       goPush = \_ -> pure (Right ()),
       goRevParseHead = \_ -> pure (Right "test-head"),
+      goLastCommit = \_ _ -> pure (Right "test-head"),
       goCandidate = Nothing
     }
 
@@ -437,12 +439,12 @@ mkWavePlanOps listVers fetchBun overlay = do
         dpoListVersions = listTagged listVers,
         dpoReleases = fullyReleased,
         dpoOnUpstreamTags = \_ _ _ -> pure (),
-        dpoFetchGoMod = \_ -> pure (Left "go.mod unused"),
+        dpoFetchGoMod = \_ -> pure (FileFailed "go.mod unused"),
         dpoFetchNpmEngines = \_ _ -> pure (Left "npm unused"),
         dpoFetchBunEngines = fetchBun,
-        dpoFetchCargoToml = \_ _ _ _ _ -> pure (CargoTomlError "cargo unused"),
-        dpoFetchRustToolchain = \_ _ _ _ _ -> pure CargoTomlMissing,
-        dpoFetchSbclVersion = \_ _ _ _ -> pure (Left "sbcl unused"),
+        dpoFetchCargoToml = \_ _ _ _ _ -> pure (FileFailed "cargo unused"),
+        dpoFetchRustToolchain = \_ _ _ _ _ -> pure FileMissing,
+        dpoFetchSbclVersion = \_ _ _ _ -> pure (FileFailed "sbcl unused"),
         dpoWorkBudget = budget,
         dpoGoCeilingsCache = goCache,
         dpoNodeCeilingsCache = nodeCache,
@@ -450,7 +452,7 @@ mkWavePlanOps listVers fetchBun overlay = do
         dpoRustCeilingsCache = rustCache,
         dpoSbclCeilingsCache = sbclCache,
         dpoOverlayRoot = Just overlay,
-        dpoFetchUvFile = \_ _ _ _ -> pure UvMissing,
+        dpoFetchUvFile = \_ _ _ _ -> pure FileMissing,
         dpoProbeUvSync = \_ _ _ _ _ -> pure (Left "uv sync probe unused")
       }
 
@@ -567,6 +569,8 @@ baseSpine overlay assets dist gitOps releaseOps jobs preflight = do
         usdPriority = defaultEffectivePriority,
         usdRunId = freshRunId,
         usdProgress = pcfg,
+        usdHttp = \_ -> pure (Left "unexpected request"),
+        usdHostWarnings = \_ -> pure [],
         usdFetcher = fetchBunLatest,
         usdFetchCargoLock = \_ _ _ _ -> pure (Left "unexpected Cargo.lock fetch"),
         usdHasRepoFile = \_ _ _ _ -> pure (Left "unexpected repository file fetch"),
@@ -677,7 +681,7 @@ testProviderHardFailCascade =
                   { dpoListVersions = \src -> case src of
                       GitHub "jdx" "hk" _ -> pure (Right (taggedVersions src [pdfLatest]))
                       _ -> dpoListVersions ops src,
-                    dpoFetchCargoToml = \_ _ _ _ _ -> pure (CargoTomlBody "[package]\nrust-version = \"1.85.0\"\n")
+                    dpoFetchCargoToml = \_ _ _ _ _ -> pure (FileBody "[package]\nrust-version = \"1.85.0\"\n")
                   }
             }
     result <- runUpdatePhases deps entries ebuilds entries
@@ -2818,7 +2822,7 @@ liveAutolithOps overlay = do
   modifyMVar_ (dpoSbclCeilingsCache base) (\_ -> pure (Just waveSbclCeilings))
   pure
     base
-      { dpoFetchSbclVersion = \_ _ _ _ -> pure (Right "2.6.4\n"),
+      { dpoFetchSbclVersion = \_ _ _ _ -> pure (FileBody "2.6.4\n"),
         dpoListVersions = \src -> case src of
           GitHub "luciusmagn" "autolith" _ ->
             pure (Right (taggedVersions src (map parseEbuildVersion ["0.18.0", "0.17.2"])))
@@ -3613,7 +3617,7 @@ testCargoLockPreflight =
               usdDepsPlanOps =
                 ops
                   { dpoListVersions = listTagged (const (pure (Right [latest]))),
-                    dpoFetchCargoToml = \_ _ _ _ _ -> pure (CargoTomlBody "[package]\nrust-version = \"1.85.0\"\n")
+                    dpoFetchCargoToml = \_ _ _ _ _ -> pure (FileBody "[package]\nrust-version = \"1.85.0\"\n")
                   },
               usdEnsureImage = \_ _ _ -> noCall "image ensure",
               usdSweepMaterialize = noCall "materialize sweep",

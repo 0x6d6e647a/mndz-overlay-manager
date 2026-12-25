@@ -24,7 +24,7 @@ import Network.HTTP.Client
     responseStatus,
   )
 import Network.HTTP.Types.Status (statusCode)
-import Update.Http (HttpLbs)
+import Update.Http (HttpLbs, httpErrorText)
 
 -- | Anonymous pull token for @gentoo/stage3@.
 stage3TokenUrl :: String
@@ -51,7 +51,7 @@ stage3DigestWith :: HttpLbs -> Text -> IO (Either Text Text)
 stage3DigestWith http tag = do
   tokenReq <- parseRequest stage3TokenUrl
   eTok <- http tokenReq
-  case eTok >>= okBody "registry token" >>= tokenOf of
+  case eTok >>= okBody "registry token" tokenReq >>= tokenOf of
     Left err -> pure (Left err)
     Right tok -> do
       req0 <- parseRequest (stage3ManifestUrl tag)
@@ -68,16 +68,16 @@ stage3DigestWith http tag = do
         Left err -> Left ("gentoo/stage3:" <> tag <> " manifest: " <> err)
         Right resp
           | statusCode (responseStatus resp) /= 200 ->
-              Left ("gentoo/stage3:" <> tag <> " manifest: HTTP " <> T.pack (show (statusCode (responseStatus resp))))
+              Left ("gentoo/stage3:" <> tag <> " manifest: " <> httpErrorText req resp)
           | otherwise ->
               case lookup "Docker-Content-Digest" (responseHeaders resp) of
                 Just d
                   | "sha256:" `B8.isPrefixOf` d -> Right (decodeUtf8 d)
                 _ -> Left ("gentoo/stage3:" <> tag <> " manifest: no Docker-Content-Digest header")
   where
-    okBody what resp
+    okBody what req resp
       | statusCode (responseStatus resp) == 200 = Right (responseBody resp)
-      | otherwise = Left (what <> ": HTTP " <> T.pack (show (statusCode (responseStatus resp))))
+      | otherwise = Left (what <> ": " <> httpErrorText req resp)
     tokenOf body = case eitherDecode body of
       Right (Object o)
         | Just (String t) <- KeyMap.lookup "token" o, not (T.null t) -> Right t

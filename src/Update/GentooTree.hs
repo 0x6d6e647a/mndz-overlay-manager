@@ -100,7 +100,7 @@ import Update.FileLock
     releaseFileLock,
     tryAcquireFileLock,
   )
-import Update.Http (HttpLbs, httpLbsEither, newMetricsManager)
+import Update.Http (HttpLbs, httpErrorText)
 import Update.Process
   ( CommandRunner,
     Measure (..),
@@ -382,24 +382,24 @@ data TreeEnv = TreeEnv
     teWarn :: Text -> IO ()
   }
 
--- | Production environment: timed git/gpg spans, metrics HTTP manager.
+-- | Production environment: timed git/gpg spans, the run's HTTP runner.
 productionTreeEnv ::
   Metrics ->
+  HttpLbs ->
   NominalDiffTime ->
   Bool ->
   (Text -> IO ()) ->
   (Text -> IO ()) ->
   IO TreeEnv
-productionTreeEnv m maxAge refresh info warn = do
+productionTreeEnv m http maxAge refresh info warn = do
   paths <- defaultGentooTreePaths
-  mgr <- newMetricsManager m
   uname <- machine <$> getSystemID
   baseEnv <- getEnvironment
   pure
     TreeEnv
       { tePaths = paths,
         teRun = timedRunner m productionCommandRunner,
-        teHttp = httpLbsEither mgr,
+        teHttp = http,
         teNow = getCurrentTime,
         teLock = fileTreeLockOps (gtpLock paths),
         teProbe = productionDiskSpaceProbe,
@@ -732,11 +732,11 @@ fetchBinhostTime env =
       let req = req0 {requestHeaders = [("Range", "bytes=0-8191"), ("User-Agent", "mndz-overlay-manager")]}
       eres <- teHttp env req
       pure $ case eres of
-        Left err -> Left (T.pack url <> ": " <> err)
+        Left err -> Left err
         Right resp
           | code <- statusCode (responseStatus resp),
             code /= 200 && code /= 206 ->
-              Left (T.pack url <> ": HTTP " <> T.pack (show code))
+              Left (httpErrorText req resp)
           | otherwise ->
               case parsePackagesTimestamp (T.pack (L8.unpack (responseBody resp))) of
                 Nothing -> Left (T.pack url <> ": no TIMESTAMP in the index header")
@@ -815,10 +815,10 @@ importMirrorKey env = tryWkd mirrorKeyWkdUrls []
       let req = req0 {requestHeaders = [("User-Agent", "mndz-overlay-manager")]}
       eres <- teHttp env req
       pure $ case eres of
-        Left err -> Left (T.pack url <> ": " <> err)
+        Left err -> Left err
         Right resp
           | statusCode (responseStatus resp) == 200 -> Right (responseBody resp)
-          | otherwise -> Left (T.pack url <> ": HTTP " <> T.pack (show (statusCode (responseStatus resp))))
+          | otherwise -> Left (httpErrorText req resp)
 
 -- | Stop the keyring's dirmngr/agent so no daemon outlives the sync.
 killKeyringDaemons :: TreeEnv -> IO ()

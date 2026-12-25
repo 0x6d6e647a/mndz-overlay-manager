@@ -6,8 +6,8 @@ module Update.Npm.Cache
     productionNpmCacheOps,
     mkNpmCacheOps,
     buildNpmDepsTarball,
-    fetchNpmEnginesNode,
     fetchNpmEnginesNodeHttpLbs,
+    isNpmEnginesOmitted,
     resolveNpmNodeRequirement,
     listNpmVersionsHttpLbs,
     hostNodeVersion,
@@ -29,8 +29,7 @@ import Data.List (isPrefixOf, sortBy)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Network.HTTP.Client
-  ( Manager,
-    method,
+  ( method,
     parseRequest,
     requestHeaders,
     responseBody,
@@ -51,7 +50,7 @@ import Update.Go.Version
   ( compareGoVersions,
     parseGoVersionToken,
   )
-import Update.Http (HttpLbs, httpLbsEither)
+import Update.Http (HttpLbs, httpErrorText)
 import Update.Pack.XzTar (packTarXz)
 import Update.Process
   ( CommandRunner,
@@ -330,11 +329,6 @@ parseDonorNodejsVersion = go
                     else go (T.drop 1 rest)
 
 -- | Fetch engines.node for a package version from the npm registry.
-fetchNpmEnginesNode :: Manager -> Text -> Text -> IO (Either Text Text)
-fetchNpmEnginesNode mgr =
-  fetchNpmEnginesNodeHttpLbs (httpLbsEither mgr)
-
--- | Injectable HTTP path for engines.node registry fetch.
 fetchNpmEnginesNodeHttpLbs :: HttpLbs -> Text -> Text -> IO (Either Text Text)
 fetchNpmEnginesNodeHttpLbs http npmPkg pv = do
   let url =
@@ -380,7 +374,7 @@ fetchNpmEnginesNodeHttpLbs http npmPkg pv = do
                               <> ": "
                               <> raw
                           )
-            else Left ("HTTP " <> T.pack (show code) <> " from " <> T.pack url)
+            else Left (httpErrorText req resp)
 
 -- | List published versions from the npm registry (newest-first).
 listNpmVersionsHttpLbs :: HttpLbs -> Text -> IO (Either Text [EbuildVersion])
@@ -411,7 +405,7 @@ listNpmVersionsHttpLbs http npmPkg = do
                       ( sortNewest
                           (map parseEbuildVersion vers)
                       )
-            else Left ("HTTP " <> T.pack (show code) <> " from " <> T.pack url)
+            else Left (httpErrorText req resp)
 
 parseVersionKeys :: Value -> Parser [Text]
 parseVersionKeys =

@@ -1,39 +1,78 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- | The HTTP client that every request of a run goes through. It decides
+-- which failures are worth another attempt, words them, and counts them per
+-- host, so no caller can leave that out.
 module Update.Http
-  ( HttpLbs,
+  ( -- * Client
+    HttpLbs,
+    HttpClient (..),
+    newHttpClient,
+    newHttpClientWith,
     httpLbsEither,
-    newMetricsManager,
-    fetchHttpWith,
+    tryHttp,
+    nextRetryWait,
+
+    -- * Failures
+    GitHubHttpError (..),
+    formatGitHubHttpError,
+    httpErrorFromResponse,
+    httpErrorText,
+    requestUrl,
+    HostFailures (..),
+    failingHostWarnings,
+    hostWarnings,
+
+    -- * Version feeds
     fetchHttpWithHttp,
-    fetchHttpJsonWith,
     fetchHttpJsonWithHttp,
     resolveGrokBotCommit,
-    tryHttp,
   )
 where
 
-import Control.Exception (SomeException, catch)
-import Data.Aeson (Value (..), eitherDecode)
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.MVar (modifyMVar, newMVar)
+import Control.Exception (SomeAsyncException (..), SomeException, fromException, tryJust)
+import Data.Aeson (Value (..), eitherDecode, withObject, (.:), (.:?))
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KeyMap
+import Data.Aeson.Types (parseMaybe)
+import Data.ByteString (ByteString)
+import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy.Char8 qualified as L8
-import Data.Maybe (isNothing)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (catMaybes, isNothing)
+import Data.Set (Set)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.Encoding (decodeUtf8With)
+import Data.Text.Encoding.Error (lenientDecode)
+import GHC.Clock (getMonotonicTime)
 import Metrics.Core (Metrics)
 import Metrics.Http (instrumentManagerSettings)
 import Network.HTTP.Client
-  ( Manager,
+  ( HttpException (..),
+    HttpExceptionContent (..),
+    ManagerSettings (..),
     Request,
     Response,
+    host,
     httpLbs,
     method,
     newManager,
     parseRequest,
+    path,
+    port,
     responseBody,
+    responseHeaders,
     responseStatus,
+    responseTimeout,
+    secure,
   )
+import Network.HTTP.Client.Internal (ResponseTimeout (..))
 import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Network.HTTP.Types.Status (statusCode)
 import Overlay.Version
@@ -41,21 +80,313 @@ import Overlay.Version
     parseEbuildVersion,
     renderPVNoRev,
   )
-import Update.Types (UpdateSource (..))
+import Text.Read (readMaybe)
+import Update.Types (PackageKey, UpdateSource (..))
 
--- | Injectable HTTP GET/POST runner for tests (no live network).
+------------------------------------------------------------------------
+-- Client
+
+-- | Send a request and read the whole response. 'Left' is a failure that says
+-- nothing about the request itself: no usable reply, or a 5xx status.
+-- Injectable for tests (no live network).
 type HttpLbs = Request -> IO (Either Text (Response L8.ByteString))
 
--- | TLS manager whose requests are run metrics @http@ spans when recording.
-newMetricsManager :: Metrics -> IO Manager
-newMetricsManager m = newManager (instrumentManagerSettings m tlsManagerSettings)
+-- | One per run. Tests replace the first three fields.
+data HttpClient = HttpClient
+  { -- | One attempt.
+    hcSend :: Request -> IO (Response L8.ByteString),
+    -- | Wait this many seconds. An asynchronous exception ends the wait.
+    hcWait :: Double -> IO (),
+    -- | Seconds on a clock that never goes back.
+    hcNow :: IO Double,
+    -- | Failed attempts of reads, by host.
+    hcFailures :: IORef (Map Text HostFailures)
+  }
 
--- | Production runner: @tryHttp (httpLbs req mgr)@.
-httpLbsEither :: Manager -> HttpLbs
-httpLbsEither mgr req = tryHttp (httpLbs req mgr)
+-- | The production client. Each attempt is one run metrics @http@ span when
+-- recording.
+newHttpClient :: Metrics -> IO HttpClient
+newHttpClient m = newHttpClientWith (instrumentManagerSettings m tlsManagerSettings)
 
-fetchHttpWith :: Manager -> UpdateSource -> IO (Either Text EbuildVersion)
-fetchHttpWith mgr = fetchHttpWithHttp (httpLbsEither mgr)
+-- | A client over connections with these settings. A connection manager loads
+-- the TLS certificates, so each is made on first use.
+newHttpClientWith :: ManagerSettings -> IO HttpClient
+newHttpClientWith settings = do
+  readManager <- onFirstUse (newManager settings)
+  -- http-client sends any request again when a reused connection turns out to
+  -- be closed. A write must be sent once, so writes never reuse one.
+  writeManager <- onFirstUse (newManager settings {managerIdleConnectionCount = 0})
+  failures <- newIORef Map.empty
+  pure
+    HttpClient
+      { hcSend = \req -> httpLbs req =<< if isRead req then readManager else writeManager,
+        hcWait = threadDelay . round . (* 1_000_000),
+        hcNow = getMonotonicTime,
+        hcFailures = failures
+      }
+
+onFirstUse :: IO a -> IO (IO a)
+onFirstUse create = do
+  made <- newMVar Nothing
+  pure . modifyMVar made $ \case
+    Just x -> pure (Just x, x)
+    Nothing -> (\x -> (Just x, x)) <$> create
+
+-- | Whether a request only reads, so that sending it again is safe.
+isRead :: Request -> Bool
+isRead req = method req `elem` ["GET", "HEAD"]
+
+-- | The runner. A read is sent again after a transient failure, as
+-- 'nextRetryWait' allows. A write is sent once.
+httpLbsEither :: HttpClient -> HttpLbs
+httpLbsEither client req = do
+  started <- hcNow client
+  attempt started 1
+  where
+    attempt started n = do
+      result <- tryHttp (hcSend client req)
+      case either (Left . exceptionFailure req) (responseFailure req) result of
+        Right resp -> pure (Right resp)
+        Left failure
+          | isRead req && rfTransient failure -> do
+              elapsed <- subtract started <$> hcNow client
+              let next = nextRetryWait n elapsed
+              recordFailure client req failure (isNothing next)
+              case next of
+                Just wait -> hcWait client wait >> attempt started (n + 1)
+                Nothing -> pure (Left (rfText failure n))
+          | otherwise -> pure (Left (rfText failure n))
+
+-- | Seconds to wait before the next attempt of a read, from the number of
+-- failed attempts and the seconds since the first one started. At most 6
+-- attempts, and none starts later than 60 seconds after the first.
+nextRetryWait :: Int -> Double -> Maybe Double
+nextRetryWait failed elapsed =
+  case drop (failed - 1) [0.5, 1, 2, 4, 8] of
+    wait : _ | elapsed + wait <= 60 -> Just wait
+    _ -> Nothing
+
+-- | Catch the exceptions a request can fail with. One that was sent to this
+-- thread, such as a cancellation, passes through.
+tryHttp :: IO a -> IO (Either SomeException a)
+tryHttp = tryJust $ \e -> case fromException e of
+  Just (SomeAsyncException _) -> Nothing
+  Nothing -> Just e
+
+------------------------------------------------------------------------
+-- Failures
+
+data RequestFailure = RequestFailure
+  { -- | What went wrong, without the URL.
+    rfKind :: Text,
+    -- | The message after this many attempts.
+    rfText :: Int -> Text,
+    -- | Whether the same request can succeed on another attempt.
+    rfTransient :: Bool
+  }
+
+-- | A 5xx response is a failure of the server. Any other one is an answer.
+responseFailure :: Request -> Response L8.ByteString -> Either RequestFailure (Response L8.ByteString)
+responseFailure req resp
+  | gheStatus err < 500 = Right resp
+  | otherwise =
+      Left
+        RequestFailure
+          { rfKind = "HTTP " <> tshow (gheStatus err),
+            rfText = formatHttpErrorAfter err,
+            rfTransient = True
+          }
+  where
+    err = httpErrorFromResponse req resp
+
+-- | Exceptions of http-client. Only a few of them carry a detail that is safe
+-- to show: some hold the request or its headers.
+exceptionFailure :: Request -> SomeException -> RequestFailure
+exceptionFailure req e = case fromException e of
+  Just (InvalidUrlException url reason) ->
+    RequestFailure
+      { rfKind = "invalid URL",
+        rfText = const (oneLine ("invalid URL " <> withoutQuery (T.pack url) <> ": " <> T.pack reason)),
+        rfTransient = False
+      }
+  Just (HttpExceptionRequest _ content) -> case content of
+    ResponseTimeout -> transient ("no reply within " <> limit) "from" Nothing
+    ConnectionTimeout -> transient ("no connection within " <> limit) "to" Nothing
+    ConnectionFailure cause -> transient "could not connect" "to" (Just cause)
+    InternalException cause -> transient "connection failed" "to" (Just cause)
+    NoResponseDataReceived -> transient "connection closed without a reply" "from" Nothing
+    IncompleteHeaders -> transient "connection broke during the reply" "from" Nothing
+    ResponseBodyTooShort {} -> transient "connection broke during the reply" "from" Nothing
+    InvalidChunkHeaders -> transient "connection broke during the reply" "from" Nothing
+    ConnectionClosed -> transient "connection broke during the reply" "from" Nothing
+    TooManyRedirects {} -> final "too many redirects"
+    other -> final ("request failed (" <> T.takeWhile (/= ' ') (tshow other) <> ")")
+  -- http-client does not wrap an I/O or TLS error while the body is read.
+  Nothing -> transient "connection failed" "to" (Just e)
+  where
+    transient kind preposition cause =
+      RequestFailure
+        { rfKind = kind,
+          rfText = \attempts ->
+            kind
+              <> " "
+              <> preposition
+              <> " "
+              <> requestUrl req
+              <> afterAttempts attempts
+              <> maybe "" ((": " <>) . oneLine . tshow) cause,
+          rfTransient = True
+        }
+    final kind =
+      RequestFailure
+        { rfKind = kind,
+          rfText = const (kind <> " from " <> requestUrl req),
+          rfTransient = False
+        }
+    limit = case responseTimeout req of
+      ResponseTimeoutMicro us | us >= 1_000_000 -> tshow (us `div` 1_000_000) <> " s"
+      -- The default of http-client, which no manager here changes.
+      _ -> "30 s"
+
+afterAttempts :: Int -> Text
+afterAttempts attempts
+  | attempts > 1 = " after " <> tshow attempts <> " attempts"
+  | otherwise = ""
+
+-- | The URL of a request without its query, which can hold a signature.
+requestUrl :: Request -> Text
+requestUrl req =
+  (if secure req then "https://" else "http://")
+    <> utf8 (host req)
+    <> (if port req == (if secure req then 443 else 80) then "" else ":" <> tshow (port req))
+    <> utf8 (path req)
+
+withoutQuery :: Text -> Text
+withoutQuery = T.takeWhile (/= '?')
+
+utf8 :: ByteString -> Text
+utf8 = decodeUtf8With lenientDecode
+
+oneLine :: Text -> Text
+oneLine = T.unwords . T.words
+
+tshow :: (Show a) => a -> Text
+tshow = T.pack . show
+
+-- | An HTTP error status with what the response says about it: the JSON
+-- message, and the quota headers that @api.github.com@ sends.
+data GitHubHttpError = GitHubHttpError
+  { gheStatus :: Int,
+    gheUrl :: Text,
+    gheMessage :: Maybe Text,
+    gheRemaining :: Maybe Int,
+    gheReset :: Maybe Int
+  }
+  deriving (Eq, Show)
+
+-- | Operator log line: status, URL, JSON message, remaining, reset.
+formatGitHubHttpError :: GitHubHttpError -> Text
+formatGitHubHttpError e = formatHttpErrorAfter e 1
+
+formatHttpErrorAfter :: GitHubHttpError -> Int -> Text
+formatHttpErrorAfter e attempts =
+  "HTTP " <> tshow (gheStatus e) <> " from " <> gheUrl e <> afterAttempts attempts <> msg <> quota
+  where
+    msg = case gheMessage e of
+      Just m | not (T.null m) -> ": " <> m
+      _ -> ""
+    quota =
+      case (gheRemaining e, gheReset e) of
+        (Nothing, Nothing) -> ""
+        (mr, mreset) ->
+          " (remaining="
+            <> maybe "?" tshow mr
+            <> ", reset="
+            <> maybe "?" tshow mreset
+            <> ")"
+
+httpErrorFromResponse :: Request -> Response L8.ByteString -> GitHubHttpError
+httpErrorFromResponse req resp =
+  GitHubHttpError
+    { gheStatus = statusCode (responseStatus resp),
+      gheUrl = requestUrl req,
+      gheMessage = jsonErrorMessage (responseBody resp),
+      gheRemaining = headerInt "x-ratelimit-remaining",
+      gheReset = headerInt "x-ratelimit-reset"
+    }
+  where
+    headerInt name = lookup name (responseHeaders resp) >>= readMaybe . BS8.unpack
+
+-- | The message for a response that is not a success.
+httpErrorText :: Request -> Response L8.ByteString -> Text
+httpErrorText req = formatGitHubHttpError . httpErrorFromResponse req
+
+-- | GitHub's @message@, with the field and code of each validation error.
+jsonErrorMessage :: L8.ByteString -> Maybe Text
+jsonErrorMessage body =
+  case eitherDecode body of
+    Left _ -> Nothing
+    Right val -> parseMaybe parser val
+  where
+    parser = withObject "error" $ \o -> do
+      message <- o .: "message"
+      errors <- o .:? "errors"
+      let details = case errors of
+            Just (Array items) -> concatMap detail items
+            _ -> []
+      pure . oneLine $ message <> if null details then "" else " (" <> T.intercalate ", " details <> ")"
+    detail = \case
+      Object o | Just (String code) <- KeyMap.lookup "code" o -> [T.unwords (catMaybes [text =<< KeyMap.lookup "field" o, Just code])]
+      _ -> []
+    text = \case
+      String t -> Just t
+      _ -> Nothing
+
+-- | The failed attempts of reads from one host in this run.
+data HostFailures = HostFailures
+  { hfAttempts :: Int,
+    -- | What went wrong with the last one.
+    hfLast :: Text,
+    -- | URLs whose attempts ran out.
+    hfExhausted :: Set Text
+  }
+  deriving (Eq, Show)
+
+recordFailure :: HttpClient -> Request -> RequestFailure -> Bool -> IO ()
+recordFailure client req failure exhausted =
+  atomicModifyIORef' (hcFailures client) $ \hosts -> (Map.insertWith add (utf8 (host req)) new hosts, ())
+  where
+    new = HostFailures 1 (rfKind failure) (if exhausted then Set.singleton (requestUrl req) else Set.empty)
+    add latest old = HostFailures (hfAttempts old + 1) (hfLast latest) (hfExhausted old <> hfExhausted latest)
+
+-- | One warning for each host whose attempts ran out for some URL, from the
+-- failed packages and their messages. A package counts for a host when its
+-- message names such a URL.
+failingHostWarnings :: Map Text HostFailures -> [(PackageKey, Text)] -> [Text]
+failingHostWarnings hosts failed =
+  [ name
+      <> " failed "
+      <> counted (hfAttempts failures) "time" "times"
+      <> " (last: "
+      <> hfLast failures
+      <> "); "
+      <> packages (Set.size (Set.fromList [package | (package, message) <- failed, any (`T.isInfixOf` message) (hfExhausted failures)]))
+      <> " failed because of it. This is a problem at that host or the connection to it; try again later."
+  | (name, failures) <- Map.toList hosts,
+    not (Set.null (hfExhausted failures))
+  ]
+  where
+    packages 0 = "no package"
+    packages n = counted n "package" "packages"
+    counted :: Int -> Text -> Text -> Text
+    counted n one many = tshow n <> " " <> if n == 1 then one else many
+
+-- | 'failingHostWarnings' for this run so far.
+hostWarnings :: HttpClient -> [(PackageKey, Text)] -> IO [Text]
+hostWarnings client failed = (`failingHostWarnings` failed) <$> readIORef (hcFailures client)
+
+------------------------------------------------------------------------
+-- Version feeds
 
 -- | Fetch version body from an Http primary (and optional fallback) URL.
 fetchHttpWithHttp :: HttpLbs -> UpdateSource -> IO (Either Text EbuildVersion)
@@ -94,10 +425,7 @@ getUrlBody http urlText = do
       let code = statusCode (responseStatus resp)
        in if code >= 200 && code < 300
             then Right (responseBody resp)
-            else Left ("HTTP " <> T.pack (show code) <> " from " <> urlText)
-
-fetchHttpJsonWith :: Manager -> UpdateSource -> IO (Either Text EbuildVersion)
-fetchHttpJsonWith mgr = fetchHttpJsonWithHttp (httpLbsEither mgr)
+            else Left (httpErrorText req resp)
 
 -- | Read @httpJsonField@ from each URL. Differing values are a fetch error.
 fetchHttpJsonWithHttp :: HttpLbs -> UpdateSource -> IO (Either Text EbuildVersion)
@@ -286,9 +614,3 @@ expectedDebUrl commit arch version =
         <> "_"
         <> debArch
         <> ".deb"
-
--- | Run an HTTP (or other) IO action, mapping any exception to 'Left' with 'show'.
-tryHttp :: IO a -> IO (Either Text a)
-tryHttp action =
-  (Right <$> action) `catch` \(e :: SomeException) ->
-    pure (Left (T.pack (show e)))

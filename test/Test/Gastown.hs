@@ -31,6 +31,7 @@ import Update.Types
     EcosystemSpec (..),
     mkPackageKey,
   )
+import Update.UpstreamFile (UpstreamFile (..))
 
 tests :: TestTree
 tests =
@@ -162,7 +163,7 @@ testNoWrite = withSystemTempDirectory "gastown-nowrite" $ \root -> do
           { poGentooTree = "/nonexistent/gentoo-tree",
             poListVersions = \_ -> pure (Left "unused"),
             poReleases = fullyReleased,
-            poFetchGoMod = \_ -> pure (Left "unused"),
+            poFetchGoMod = \_ -> pure (FileFailed "unused"),
             poWorkBudget = budget,
             poCeilingsCache = ceilings
           }
@@ -253,5 +254,6 @@ cleanGit =
       goAddAndCommit = \_ _ _ -> pure (Right ()),
       goPush = \_ -> pure (Right ()),
       goRevParseHead = \_ -> pure (Right "test-head"),
+      goLastCommit = \_ _ -> pure (Right "test-head"),
       goCandidate = Nothing
     }

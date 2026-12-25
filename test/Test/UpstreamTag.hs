@@ -41,7 +41,6 @@ import Update.Check (checkOverlayWithDepsPlan)
 import Update.CheckCache (flushCheckCache, openCheckCacheAt)
 import Update.Deps.Plan
   ( DepsPlanOps (..),
-    UvFetch (..),
     listUpstreamVersions,
     planDepsPackageWithProgressDonor,
     productionDepsPlanOps,
@@ -67,6 +66,7 @@ import Update.SourceArchive (parseArchiveCommit, readArchiveCommit)
 import Update.TagGuard (tagFindingMessage, tagFindings)
 import Update.TagReport (newTagNotes, noteFindings, noteUpstreamTags, observeTags, reportTagFindings)
 import Update.Types (EcosystemSpec (..), PackageKey (..), UpdateReport (..), UpdateSource (..))
+import Update.UpstreamFile (UpstreamFile (..))
 import Update.UpstreamTag
   ( FindingLevel (..),
     ReleaseLookup (..),
@@ -274,15 +274,15 @@ runWalk walk listed locals released =
                       atomicModifyIORef' dates (\cs -> (commit : cs, ()))
                       pure (Just (if commit == fakeCommit (ver "2.5.1") then localDate else commitDate))
                   },
-              dpoFetchGoMod = \_ -> pure (Right "module x\ngo 1.26.0\n"),
+              dpoFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.0\n"),
               dpoFetchUvFile = \_ _ tag file ->
                 pure $
                   if tagged tag
                     then case file of
-                      "uv.lock" -> UvBody "version = 1\nrequires-python = \">=3.13\"\n"
-                      "pdm.lock" -> UvBody "[metadata]\nrequires_python = \">=3.13\"\n"
-                      _ -> UvMissing
-                    else UvMissing,
+                      "uv.lock" -> FileBody "version = 1\nrequires-python = \">=3.13\"\n"
+                      "pdm.lock" -> FileBody "[metadata]\nrequires_python = \">=3.13\"\n"
+                      _ -> FileMissing
+                    else FileMissing,
               dpoProbeUvSync = \_ _ _ _ slots -> pure (Right (Set.fromList (take 1 slots))),
               dpoWorkBudget = budget,
               dpoGoCeilingsCache = goCache
@@ -524,7 +524,7 @@ testOutdatedFindings = withSystemTempDirectory "om-outdated-tags-" $ \tmp -> do
                     modifyIORef' lists (+ 1)
                     pure (Right (taggedVersions src (map ver ["2.0.0", "1.0.0"]))),
                   dpoReleases = ReleaseLookup (\_ _ _ -> pure (Right False)) (\_ _ _ -> pure (Just (utc "2026-01-01T00:00:00Z"))),
-                  dpoFetchGoMod = \_ -> pure (Right "module x\ngo 1.26.0\n"),
+                  dpoFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.0\n"),
                   dpoGoCeilingsCache = goCache
                 }
         ((reports, logged), evs) <- withRecorded $ \m -> do

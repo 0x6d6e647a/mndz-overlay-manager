@@ -61,7 +61,8 @@ import Update.Go.Lanes
   )
 import Update.Go.ModFetch
   ( GoModKey (..),
-    fetchGoModAtTagHttpLbs,
+    fetchGoModAtTag,
+    fetchGoReq,
     parseGoReqFromMod,
   )
 import Update.Go.Plan (PlanOps (..), noopPlanProgress)
@@ -82,6 +83,7 @@ import Update.Types
     UpdateTechnique (..),
     mkPackageKey,
   )
+import Update.UpstreamFile (UpstreamFile (..))
 import Update.UpstreamTag (UpstreamTags (..), UpstreamVersion (..))
 
 unitTests :: TestTree
@@ -342,10 +344,10 @@ planWithCeilings ceilings arches versions locals fetchReq = do
               modifyIORef' probed (key :)
               ver <- fetchReq (parseEbuildVersion (T.drop 1 (gmkTag key)))
               pure $ case ver of
-                Left err -> Left (planErrorMessage err)
-                Right Nothing -> Right "module x\n"
+                Left err -> FileFailed (planErrorMessage err)
+                Right Nothing -> FileBody "module x\n"
                 Right (Just v) ->
-                  Right ("module github.com/lenny-ts/caddy-analyzer\n\ngo " <> v <> "\n"),
+                  FileBody ("module github.com/lenny-ts/caddy-analyzer\n\ngo " <> v <> "\n"),
             dpoWorkBudget = budget,
             dpoGoCeilingsCache = cache
           }
@@ -409,8 +411,8 @@ testFakeHttp = do
             gmkTag = "v0.7.4",
             gmkSubdir = Nothing
           }
-  body <- assertRight "go.mod" =<< fetchGoModAtTagHttpLbs httpMod Nothing key
-  assertEq "go 1.25.13" (Just "1.25.13") (parseGoReqFromMod body)
+  req <- fetchGoReq (fetchGoModAtTag httpMod Nothing) key
+  assertEq "go 1.25.13" (Right (Just "1.25.13")) req
   requested <- readIORef modPath
   assertTrue
     "root go.mod"
@@ -427,10 +429,8 @@ testFakeHttp = do
     "malformed tags stay package-scoped"
     "Unexpected \"nope\", expecting record key literal or }"
     errBad
-  errNet <-
-    assertLeft "fetch failure"
-      =<< fetchGoModAtTagHttpLbs (\_ -> pure (Left "go.mod down")) Nothing key
-  assertEq "transport" "go.mod down" errNet
+  errNet <- fetchGoModAtTag (\_ -> pure (Left "go.mod down")) Nothing key
+  assertEq "transport" (FileFailed "go.mod down") errNet
   assertEq "malformed module has no requirement" Nothing (parseGoReqFromMod "not a module\n")
 
 testProbeFailures :: IO ()
@@ -440,7 +440,7 @@ testProbeFailures = do
     assertLeft "list failure"
       =<< planEither
         (\_ -> pure (Left "tags unavailable"))
-        (\_ -> pure (Right "module x\n\ngo 1.25.13\n"))
+        (\_ -> pure (FileBody "module x\n\ngo 1.25.13\n"))
   assertEq
     "list error is package scoped"
     "list versions failed: tags unavailable"
@@ -451,17 +451,17 @@ testProbeFailures = do
       ( \key ->
           pure $
             if gmkTag key == "v0.8.0"
-              then Right "not a module\n"
-              else Right "module x\n\ngo 1.25.13\n"
+              then FileBody "not a module\n"
+              else FileBody "module x\n\ngo 1.25.13\n"
       )
   plan <- assertRight "older candidate remains" malformed
   assertEq "does not admit the broken tag" [parseEbuildVersion "0.7.4"] (glpUniquePVs plan)
   fetchFail <-
     planEither
       (\_ -> pure (Right [parseEbuildVersion "0.8.0"]))
-      (\_ -> pure (Left "go.mod down"))
+      (\_ -> pure (FileFailed "go.mod down"))
   err <- assertLeft "no eligible module" fetchFail
-  assertEq "zero targets" PlanZeroPlannedPVs err
+  assertEq "the fetch failure ends the plan" (PlanProbeFailed "go.mod down") err
   writeIORef admitted True
   -- A failed plan never reaches apply. The flag above is the only admission
   -- in this test, and it happens after the error is observed.
@@ -469,12 +469,12 @@ testProbeFailures = do
   assertTrue "admission is explicit" did
   assertTrue "hard fail is not success" (not (isApplySuccess (Left err)))
   where
-    isApplySuccess (Left PlanZeroPlannedPVs) = False
+    isApplySuccess (Left PlanProbeFailed {}) = False
     isApplySuccess _ = True
 
 planEither ::
   (UpdateSource -> IO (Either T.Text [EbuildVersion])) ->
-  (GoModKey -> IO (Either T.Text T.Text)) ->
+  (GoModKey -> IO UpstreamFile) ->
   IO (Either PlanError RuntimeLanePlan)
 planEither list fetch = do
   base <- productionDepsPlanOps "/nonexistent/gentoo-tree" (Just "tok") 2 Nothing
@@ -608,7 +608,7 @@ publish overlayRoot assetsRoot ent probe releaseOps vendorOps dockerArmed manife
           { poGentooTree = "/nonexistent/gentoo-tree",
             poListVersions = \_ -> pure (Left "unused"),
             poReleases = fullyReleased,
-            poFetchGoMod = \_ -> pure (Left "unused"),
+            poFetchGoMod = \_ -> pure (FileFailed "unused"),
             poWorkBudget = budget,
             poCeilingsCache = ceilings
           }
@@ -623,6 +623,7 @@ publish overlayRoot assetsRoot ent probe releaseOps vendorOps dockerArmed manife
                 else pure (Right ()),
             goPush = \_ -> pure (Right ()),
             goRevParseHead = \_ -> pure (Right "assets-head"),
+            goLastCommit = \_ _ -> pure (Right "assets-head"),
             goCandidate = Nothing
           }
       ebuildRun _pkg name = do
@@ -682,7 +683,7 @@ publish overlayRoot assetsRoot ent probe releaseOps vendorOps dockerArmed manife
               (aeDepsPlanOps env0)
                 { dpoFetchGoMod = \key -> do
                     modifyIORef' (prMods probe) (key :)
-                    pure (Right "module github.com/lenny-ts/caddy-analyzer\n\ngo 1.25.13\n")
+                    pure (FileBody "module github.com/lenny-ts/caddy-analyzer\n\ngo 1.25.13\n")
                 }
           }
   steps <- newIORef (0 :: Int)

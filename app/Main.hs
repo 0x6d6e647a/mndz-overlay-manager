@@ -27,6 +27,7 @@ import CLI.Progress
     withSmokeProgress,
     withStepProgress,
   )
+import CLI.Results (reportOutcomes, reportOutdated)
 import Colog (LogAction, Message, WithLog, logError, logInfo, logWarning, usingLoggerT)
 import Config.Loader
   ( configErrorMessage,
@@ -37,7 +38,7 @@ import Config.Loader
 import Config.Types (CacheMaxSize, OverlayConfig (..))
 import Control.Concurrent.MVar (newMVar)
 import Control.Exception (IOException, bracket, finally, handle, throwIO, try)
-import Control.Monad (forM, forM_, unless, void, when)
+import Control.Monad (forM, unless, void, when)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Aeson ((.=))
 import Data.Bifunctor (first)
@@ -45,8 +46,6 @@ import Data.Containers.ListUtils (nubOrd)
 import Data.Either (fromRight)
 import Data.Foldable (for_)
 import Data.IORef (newIORef)
-import Data.Maybe (isJust)
-import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as T
@@ -70,7 +69,6 @@ import Metrics.Startup
 import Overlay.Discovery (collectEbuilds, discoveryErrorMessage)
 import Overlay.Types (Ebuild (..), ebuildAtom)
 import Overlay.Validation (OverlayError (..), validateOverlay)
-import Overlay.Version (prettyVersion)
 import Process.Owner (currentOwner)
 import Process.Priority (EffectivePriority, PriorityRequest)
 import Process.Priority.Apply (applyCommandPriority, productionThreadOps)
@@ -134,7 +132,7 @@ import System.Exit (ExitCode (..), exitWith)
 import System.FilePath ((</>))
 import System.IO (hFlush, stdout)
 import System.Posix.User (getRealUserID)
-import Update.Apply (OutcomeCounts (..), failureReason, outcomeCounts, productionEbuildRunner)
+import Update.Apply (OutcomeCounts (..), outcomeCounts, productionEbuildRunner)
 import Update.Apply.Rebuild (selectRebuild)
 import Update.Assets.Release (ReleaseFailure (..), ReleaseOps (..), productionReleaseOpsWithLatch)
 import Update.Assets.Verify (verifyPublishedAsset, verifyUnitAssets)
@@ -147,7 +145,6 @@ import Update.Check
   ( LiveGitHubMode (..),
     PackageEntry (..),
     checkOverlayWithDepsPlan,
-    finishOutdatedReports,
     groupByPackage,
     groupNewest,
     needsLiveGitHubApi,
@@ -182,7 +179,6 @@ import Update.GitHub
 import Update.GitHubHealth
   ( GitHubHealthScope (..),
     interpretHealthOutcome,
-    productionGitHubHealthHttp,
     runGitHubHealthPreflight,
     runGitOperationsHealth,
   )
@@ -199,7 +195,7 @@ import Update.GpgAgent
   )
 import Update.Hardcoded (lookupPolicy)
 import Update.Held (defaultHeldRoot)
-import Update.Http (httpLbsEither, newMetricsManager)
+import Update.Http (HttpClient, HttpLbs, hostWarnings, httpLbsEither, newHttpClient)
 import Update.Materialize (EnsureConfig (..), RecipeArch (..), defaultMaterializeSidecarDir, ensureMaterializeImage, ensureNodeGypBootstrap, ensureToolsImage, hostMachineArch, lookupRecipeArch, productionEnsureNow, prunePreviousMaterializeImage, stage3DigestWith)
 import Update.Md5Cache
   ( checkLayoutCacheFormats,
@@ -241,7 +237,7 @@ import Update.Targets
     targetErrorMessage,
   )
 import Update.TempWorkspace (newRunId, openRunRootWith, rrPath)
-import Update.Types (ApplyOutcome (..), PackageKey (..), PackagePolicy (..), SuccessLine (..), UpdateReport (..), formatOutdatedLine, mkPackageKey, packageKeyText)
+import Update.Types (PackageKey (..), PackagePolicy (..), UpdateReport (..), mkPackageKey, packageKeyText)
 import Update.Types qualified as U
 
 -- | Per-invocation state. @c@ is the resolved counts: '()' until the config
@@ -263,7 +259,9 @@ data Runtime c = Runtime
     -- | Command-line priority request (merged with the config's at load).
     rtPriority :: PriorityRequest,
     -- | This run's metrics directory, when the run is recorded.
-    rtRunDir :: Maybe FilePath
+    rtRunDir :: Maybe FilePath,
+    -- | Every HTTP request of the run goes through this client.
+    rtHttpClient :: HttpClient
   }
 
 -- | Before the config load: no counts yet.
@@ -277,6 +275,9 @@ rtJobs = cJobs . rtCounts
 rtNetJobs = cNetJobs . rtCounts
 rtMakeJobs = cMakeJobs . rtCounts
 rtXzThreads = cXzThreads . rtCounts
+
+rtHttp :: Runtime c -> HttpLbs
+rtHttp = httpLbsEither . rtHttpClient
 
 main :: IO ()
 main = do
@@ -305,7 +306,7 @@ runProgram = do
           runId
       let -- Warnings about the recording itself keep the plain logger.
           recorded m = recordLogEvents m <> logger
-          rtFor runDir m =
+          rtFor runDir m client =
             Runtime
               { rtOptions = opts,
                 rtCommand = cmd,
@@ -317,11 +318,13 @@ runProgram = do
                 rtRunId = runId,
                 rtTreeSync = Cmd.commandTreeSync cmd,
                 rtPriority = cliPriority,
-                rtRunDir = runDir
+                rtRunDir = runDir,
+                rtHttpClient = client
               }
           dispatch runDir m = do
             registerEnvSecrets m
-            usingLoggerT (recorded m) (runCommand (rtFor runDir m) cmd)
+            client <- newHttpClient m
+            usingLoggerT (recorded m) (runCommand (rtFor runDir m client) cmd)
       -- A failing exit, already logged and by now recorded.
       handle (\(RunFailure _) -> exitWith (ExitFailure 1)) $ case gate of
         Left err -> do
@@ -453,13 +456,14 @@ runOutdated rt0 refresh pkgArgs excludeArgs = do
         mapM_ logWarning warns
         for_ tok (liftIO . mAddSecret (rtMetrics rt))
         l <- liftIO newGitHubLatch
-        when willLive $ runGitHubHealth (rtMetrics rt) l tok
+        when willLive $ runGitHubHealth rt l tok
         pure (tok, l)
-    fetch <- liftIO (productionFetcherWithLatch (rtMetrics rt) latch token)
+    let fetch = productionFetcherWithLatch (rtHttp rt) latch token
     depsOps <-
       liftIO
         ( productionDepsPlanOpsWithLatch
             (rtMetrics rt)
+            (rtHttp rt)
             latch
             (gentooTreePath tree)
             token
@@ -489,15 +493,7 @@ runOutdated rt0 refresh pkgArgs excludeArgs = do
     mapM_ logInfo mSummary
     enterPhase rt "report"
     liftIO (reportTagFindings (rtProgress rt) tagFindingMessage tagNotes byPkg)
-    (keep, mAbort) <- liftIO (finishOutdatedReports latch reports)
-    mapM_ emitReport keep
-    case mAbort of
-      Just err -> do
-        let keptKeys = Set.fromList (map reportKey keep)
-        for_ reports $ \report ->
-          unless (Set.member (reportKey report) keptKeys) (emitReport report)
-        dieError (T.unpack err)
-      Nothing -> pure ()
+    reportOutdated T.putStrLn (hostWarnings (rtHttpClient rt)) latch reports >>= mapM_ failRun
 
 runUpdate ::
   (WithLog env Message m, MonadIO m) =>
@@ -610,32 +606,30 @@ runSpineCommand rt0 refresh pkgArgs excludeArgs noCompileCache phasesFor = do
         mapM_ logWarning warns
         for_ tok (liftIO . mAddSecret (rtMetrics rt))
         l <- liftIO newGitHubLatch
-        when willLive $ runGitHubHealth (rtMetrics rt) l tok
+        when willLive $ runGitHubHealth rt l tok
         pure (tok, l)
-    fetch <- liftIO (productionFetcherWithLatch (rtMetrics rt) latch token)
+    let fetch = productionFetcherWithLatch (rtHttp rt) latch token
     depsOps <-
       liftIO
         ( productionDepsPlanOpsWithLatch
             (rtMetrics rt)
+            (rtHttp rt)
             latch
             (gentooTreePath tree)
             token
             (rtNetJobs rt)
             (Just overlayPath)
         )
-    cargoLockManager <- liftIO (newMetricsManager (rtMetrics rt))
-    dummyReleaseOps <-
-      liftIO $
-        case token of
-          Just t -> productionReleaseOpsWithLatch (rtMetrics rt) latch t
-          Nothing ->
-            pure
+    let dummyReleaseOps =
+          case token of
+            Just t -> productionReleaseOpsWithLatch (rtHttp rt) latch t
+            Nothing ->
               ReleaseOps
                 { roGetReleaseByTag = \_ _ _ -> pure (Left "GitHub token required"),
                   roDownloadAsset = \_ _ -> pure (Left "GitHub token required"),
                   roCreateReleaseWithAssets = \_ _ -> pure (Left (ReleaseCreateFailed "GitHub token required"))
                 }
-    let run = timedRunner (rtMetrics rt) productionCommandRunner
+        run = timedRunner (rtMetrics rt) productionCommandRunner
         gpgOps =
           productionGpgAgentOps
             (rtMetrics rt)
@@ -677,9 +671,11 @@ runSpineCommand rt0 refresh pkgArgs excludeArgs noCompileCache phasesFor = do
                           usdPriority = priority,
                           usdRunId = rtRunId rt,
                           usdProgress = pcfg,
+                          usdHttp = rtHttp rt,
+                          usdHostWarnings = hostWarnings (rtHttpClient rt),
                           usdFetcher = fetch,
-                          usdFetchCargoLock = fetchCommittedCargoLock latch (httpLbsEither cargoLockManager) token,
-                          usdHasRepoFile = fetchHasRepoFile latch (httpLbsEither cargoLockManager) token,
+                          usdFetchCargoLock = fetchCommittedCargoLock latch (rtHttp rt) token,
+                          usdHasRepoFile = fetchHasRepoFile latch (rtHttp rt) token,
                           usdDepsPlanOps = depsOps,
                           usdReleaseOps = dummyReleaseOps,
                           usdDiskProbe = productionDiskSpaceProbe,
@@ -689,7 +685,7 @@ runSpineCommand rt0 refresh pkgArgs excludeArgs noCompileCache phasesFor = do
                           usdAssetsRepo = "mndz-overlay-assets",
                           usdGitHubToken = token,
                           usdUnlockConfigToken = unlockEnvelope,
-                          usdMkReleaseOps = productionReleaseOpsWithLatch (rtMetrics rt) latch,
+                          usdMkReleaseOps = pure . productionReleaseOpsWithLatch (rtHttp rt) latch,
                           usdGitOriginUrl = gitRemoteOriginUrl run,
                           usdGitPushUrl = gitRemotePushUrl run,
                           usdCommandRunner = run,
@@ -711,20 +707,12 @@ runSpineCommand rt0 refresh pkgArgs excludeArgs noCompileCache phasesFor = do
                           usdMaterializeDockerRunner =
                             Just run,
                           usdGitHubLatch = latch,
-                          usdGitOperationsHealth = productionGitOperationsHealth (rtMetrics rt),
-                          usdUpstreamSync = checkUpstreamSync run (productionGitOperationsHealth (rtMetrics rt)),
+                          usdGitOperationsHealth = productionGitOperationsHealth rt,
+                          usdUpstreamSync = checkUpstreamSync run (productionGitOperationsHealth rt),
                           usdResolveOverlay = resolveOverlayTarget run,
-                          usdOverlaySync = checkOverlaySync run (productionGitOperationsHealth (rtMetrics rt)),
+                          usdOverlaySync = checkOverlaySync run (productionGitOperationsHealth rt),
                           usdPushOverlay = pushOverlayCommit run,
-                          usdVerifyAsset = \prefix root key pv names -> do
-                            mgr <- newMetricsManager (rtMetrics rt)
-                            verifyUnitAssets
-                              (verifyPublishedAsset (httpLbsEither mgr))
-                              prefix
-                              root
-                              key
-                              pv
-                              names,
+                          usdVerifyAsset = verifyUnitAssets (verifyPublishedAsset (rtHttp rt)),
                           usdWithGate = productionGateSession shutdown rt senv run overlayAbs tree hostArch noCompileCache,
                           usdGatePrereqs = do
                             pre <- smokePreflight findExecutable run overlayAbs
@@ -765,17 +753,11 @@ runSpineCommand rt0 refresh pkgArgs excludeArgs noCompileCache phasesFor = do
           setCount m "packages.failed" (ocFailed counts)
         mapM_ logWarning (usrWarnings res)
         mapM_ logInfo (usrCacheSummary res)
-        case usrOutcomes res of
-          [ApplyHardFail (PackageKey "") msg _ _] ->
-            dieError (T.unpack msg)
-          outcomes -> do
-            mapM_ emitOutcome outcomes
-            for_ (failureReason outcomes) failRun
+        reportOutcomes T.putStrLn (hostWarnings (rtHttpClient rt)) (usrOutcomes res) >>= mapM_ failRun
 
 -- | Default-tag ensure configuration for this run.
 productionEnsureConfig :: Runtime c -> OverlayConfig -> CommandRunner -> FilePath -> GentooTree -> IO EnsureConfig
 productionEnsureConfig rt cfg run overlayPath tree = do
-  mgr <- newMetricsManager (rtMetrics rt)
   sidecarDir <- defaultMaterializeSidecarDir
   uname <- hostMachineArch
   mOvr <- lookupEnv materializeImageEnvVar
@@ -795,7 +777,7 @@ productionEnsureConfig rt cfg run overlayPath tree = do
         ecPrevImageId = prev,
         ecGentooTree = gentooTreePath tree,
         ecGentooCommit = gentooTreeCommit tree,
-        ecStage3Digest = stage3DigestWith (httpLbsEither mgr),
+        ecStage3Digest = stage3DigestWith (rtHttp rt),
         ecBaseCheckInterval = materializeBaseCheckInterval cfg,
         ecWarn = usingLoggerT (rtLogger rt) . logWarning,
         ecBuildLock = buildLock,
@@ -840,6 +822,7 @@ resolveTreeOrDie rt cfg = do
     liftIO $
       productionTreeEnv
         (rtMetrics rt)
+        (rtHttp rt)
         (gentooTreeMaxAge cfg)
         refresh
         (say logInfo)
@@ -852,41 +835,6 @@ runSpineToolSteps :: ProgressConfig -> AssetsPreflight -> IO (Either T.Text ())
 runSpineToolSteps pcfg ap =
   withStepProgress pcfg 1 $ \step ->
     runProgressStep step "Checking required tools" (preflightUpdateTools ap)
-
-emitOutcome :: (WithLog env Message m, MonadIO m) => ApplyOutcome -> m ()
-emitOutcome = \case
-  ApplySuccess key lines_ _paths -> do
-    liftIO $
-      mapM_ (T.putStrLn . formatSuccessLine key) lines_
-    mapM_
-      ( \sl ->
-          forM_ (slAssetsReused sl) $ \release ->
-            logInfo $
-              packageKeyText key
-                <> ": reused release assets for "
-                <> prettyVersion (slTo sl)
-                <> " (tag/asset "
-                <> release
-                <> "); verify complete"
-      )
-      lines_
-  ApplySoftSkip key reason ->
-    logWarning $ packageKeyText key <> ": " <> reason
-  ApplyHardFail key msg halfApplied assetsPublished -> do
-    logError
-      ( if T.null (packageKeyText key)
-          then msg
-          else packageKeyText key <> ": " <> msg
-      )
-    when halfApplied $
-      logWarning $
-        packageKeyText key
-          <> ": package directory may be left dirty or half-applied; fix or restore before retrying; \
-             \if ebuild and md5-cache disagree, run gencache or gencache --force for this package"
-    when assetsPublished $
-      logWarning $
-        packageKeyText key
-          <> ": assets release may already be published but the overlay update did not complete"
 
 -- | @smoke@: spine, preflight, selection, tree, plan, then 'runSmoke'.
 runSmokeCommand ::
@@ -1033,7 +981,6 @@ mkSmokeEnv rt cfg run overlay tree ebuilds priority mLatch token resetPrefix = d
   cacheDir <- defaultSmokeCacheDir
   let logsRoot = smokeLogsRoot cacheDir
   pruneRunLogs logsRoot
-  mgr <- newMetricsManager m
   uid <- getRealUserID
   self <- currentOwner
   uname <- hostMachineArch
@@ -1070,7 +1017,7 @@ mkSmokeEnv rt cfg run overlay tree ebuilds priority mLatch token resetPrefix = d
               sicGentooCommit = gentooTreeCommit tree,
               sicOverlay = overlay,
               sicNow = getCurrentTime,
-              sicStage3Digest = stage3DigestWith (httpLbsEither mgr),
+              sicStage3Digest = stage3DigestWith (rtHttp rt),
               sicBaseCheckInterval = materializeBaseCheckInterval cfg,
               sicRefreshInterval = smokeImageRefreshInterval cfg,
               sicWarn = say logWarning
@@ -1090,7 +1037,7 @@ mkSmokeEnv rt cfg run overlay tree ebuilds priority mLatch token resetPrefix = d
               picNow = getCurrentTime,
               picRefreshInterval = smokeImageRefreshInterval cfg,
               picPinCheckInterval = materializeBaseCheckInterval cfg,
-              picUpstreamHead = githubUpstreamBootstrapHead latch (httpLbsEither mgr) token,
+              picUpstreamHead = githubUpstreamBootstrapHead latch (rtHttp rt) token,
               picReset = resetPrefix,
               picWarn = say logWarning,
               picProgress = say logInfo . ("prefix image: " <>)
@@ -1294,17 +1241,16 @@ runGitHubToken rt force = do
 
 runGitHubHealth ::
   (WithLog env Message m, MonadIO m) =>
-  Metrics ->
+  Runtime c ->
   GitHubLatch ->
   Maybe T.Text ->
   m ()
-runGitHubHealth metrics latch token = do
-  http <- liftIO (productionGitHubHealthHttp metrics)
+runGitHubHealth rt latch token = do
   outcome <-
     liftIO $
       runGitHubHealthPreflight
         latch
-        http
+        (rtHttp rt)
         token
         GitHubHealthScope
           { ghsCheckApiRequests = True,
@@ -1314,10 +1260,9 @@ runGitHubHealth metrics latch token = do
     Left err -> dieError (T.unpack err)
     Right warns -> mapM_ logWarning warns
 
-productionGitOperationsHealth :: Metrics -> IO (Either T.Text ())
-productionGitOperationsHealth metrics = do
-  http <- productionGitHubHealthHttp metrics
-  outcome <- runGitOperationsHealth http
+productionGitOperationsHealth :: Runtime c -> IO (Either T.Text ())
+productionGitOperationsHealth rt = do
+  outcome <- runGitOperationsHealth (rtHttp rt)
   pure $ case interpretHealthOutcome outcome of
     Left err -> Left err
     Right _ -> Right ()
@@ -1407,18 +1352,6 @@ runGencache rt0 pkgArgs force excludeArgs = do
             <> T.pack (show (length paths))
             <> " cache path(s)"
 
-formatSuccessLine :: PackageKey -> SuccessLine -> T.Text
-formatSuccessLine key sl =
-  packageKeyText key
-    <> " "
-    <> prettyVersion (slFrom sl)
-    <> " -> "
-    <> prettyVersion (slTo sl)
-    <> case slLabel sl of
-      Nothing -> ""
-      Just lab -> " " <> lab
-    <> if isJust (slAssetsReused sl) then " [assets reused]" else ""
-
 loadValidatedEbuilds ::
   (WithLog env Message m, MonadIO m) =>
   BaseRuntime ->
@@ -1453,37 +1386,6 @@ loadValidatedEbuildsFull rt0 = do
     Left err -> dieError (discoveryErrorMessage err)
     Right [] -> dieError ("no ebuilds found in overlay: " <> resolvedOverlay)
     Right ebuilds -> pure (rt, cfg, resolvedOverlay, ebuilds, priority)
-
-emitReport :: (WithLog env Message m, MonadIO m) => UpdateReport -> m ()
-emitReport report = do
-  case reportStatus report of
-    U.Outdated lines_ ->
-      liftIO $
-        mapM_ (T.putStrLn . formatOutdatedLine (reportKey report)) lines_
-    U.Ok _ -> pure ()
-    U.Ahead local remote ->
-      logWarning $
-        packageKeyText (reportKey report)
-          <> " is ahead of upstream ("
-          <> prettyVersion local
-          <> " > "
-          <> prettyVersion remote
-          <> ")"
-    U.SkippedUnsupported _ -> pure ()
-    U.Unconfigured ->
-      logWarning $
-        packageKeyText (reportKey report)
-          <> ": no update source configured"
-    U.FetchError err ->
-      logWarning $
-        packageKeyText (reportKey report)
-          <> ": "
-          <> err
-  for_ (reportWarnings report) $ \err ->
-    logWarning $
-      packageKeyText (reportKey report)
-        <> ": "
-        <> err
 
 loadConfigOrDie :: (WithLog env Message m, MonadIO m) => Maybe FilePath -> m OverlayConfig
 loadConfigOrDie override = do

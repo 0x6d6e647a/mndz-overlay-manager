@@ -11,7 +11,6 @@ module Update.GitHub
     gitHubErrorIsRateLimitClass,
     gitHubErrorIsTokenRejected,
     tripsGitHubLatch,
-    fetchGitHubWithLatch,
     fetchGitHubWithHttpLbs,
     fetchGitHubWithHttpLbsOn,
     listGitHubVersionsWithHttpLbs,
@@ -48,23 +47,19 @@ import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8', encodeUtf8)
 import Data.Time.Clock (UTCTime)
 import Network.HTTP.Client
-  ( Manager,
-    Response,
-    getUri,
+  ( host,
     method,
     parseRequest,
     requestHeaders,
     responseBody,
-    responseHeaders,
     responseStatus,
   )
-import Network.HTTP.Types (HeaderName, RequestHeaders, ResponseHeaders, urlEncode)
+import Network.HTTP.Types (RequestHeaders, urlEncode)
 import Network.HTTP.Types.Status (statusCode)
 import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion, renderPV, samePV)
 import System.Exit (ExitCode (..))
-import Text.Read (readMaybe)
 import Update.Cargo.Lock (isGitCommit)
-import Update.Http (HttpLbs, httpLbsEither)
+import Update.Http (GitHubHttpError (..), HttpLbs, formatGitHubHttpError, httpErrorFromResponse)
 import Update.Process
   ( CommandRunner,
     Measure (..),
@@ -74,16 +69,6 @@ import Update.Process
   )
 import Update.Types (UpdateSource (..))
 import Update.UpstreamTag (ReleaseLookup (..), UpstreamVersion (..))
-
--- | Structured @api.github.com@ HTTP error (status, URL, JSON message, quota).
-data GitHubHttpError = GitHubHttpError
-  { gheStatus :: Int,
-    gheUrl :: Text,
-    gheMessage :: Maybe Text,
-    gheRemaining :: Maybe Int,
-    gheReset :: Maybe Int
-  }
-  deriving (Eq, Show)
 
 -- | Run-scoped abort flag: first rate-limit class or 401 stops new REST.
 newtype GitHubLatch = GitHubLatch (IORef (Maybe GitHubHttpError))
@@ -104,24 +89,6 @@ tripGitHubLatch (GitHubLatch r) err =
   atomicModifyIORef' r $ \case
     Nothing -> (Just err, ())
     Just old -> (Just old, ())
-
--- | Operator log line: status, URL, JSON message, remaining, reset.
-formatGitHubHttpError :: GitHubHttpError -> Text
-formatGitHubHttpError e =
-  let status = "HTTP " <> T.pack (show (gheStatus e)) <> " from " <> gheUrl e
-      msg = case gheMessage e of
-        Just m | not (T.null m) -> ": " <> m
-        _ -> ""
-      quota =
-        case (gheRemaining e, gheReset e) of
-          (Nothing, Nothing) -> ""
-          (mr, mreset) ->
-            " (remaining="
-              <> maybe "?" (T.pack . show) mr
-              <> ", reset="
-              <> maybe "?" (T.pack . show) mreset
-              <> ")"
-   in status <> msg <> quota
 
 -- | Command-level abort text (401 names token rejection).
 gitHubAbortLog :: GitHubHttpError -> Text
@@ -150,15 +117,6 @@ messageIndicatesRateLimit = \case
     let lower = T.toLower msg
      in "rate limit exceeded" `T.isInfixOf` lower
           || "secondary rate limit" `T.isInfixOf` lower
-
-fetchGitHubWithLatch ::
-  GitHubLatch ->
-  Manager ->
-  Maybe Text ->
-  UpdateSource ->
-  IO (Either Text EbuildVersion)
-fetchGitHubWithLatch latch mgr =
-  fetchGitHubWithHttpLbsOn latch (httpLbsEither mgr)
 
 -- | Injectable HTTP path for latest release / max-tag fallback (fresh latch).
 fetchGitHubWithHttpLbs ::
@@ -257,9 +215,8 @@ githubHeaders mToken =
 -- | Wrap an HTTP runner so new @api.github.com@ requests stop after a latch trip.
 -- @raw.githubusercontent.com@ is left alone.
 latchedHttp :: GitHubLatch -> HttpLbs -> HttpLbs
-latchedHttp latch http req = do
-  let url = T.pack (show (getUri req))
-  if not (isApiGitHubUrl url)
+latchedHttp latch http req =
+  if host req /= "api.github.com"
     then http req
     else do
       tripped <- peekGitHubLatch latch
@@ -274,13 +231,8 @@ latchedHttp latch http req = do
               if code >= 200 && code < 300
                 then pure (Right resp)
                 else do
-                  let ghe = gitHubHttpErrorFromResponse url resp
-                  whenLatchClass latch ghe
+                  whenLatchClass latch (httpErrorFromResponse req resp)
                   pure (Right resp)
-
-isApiGitHubUrl :: Text -> Bool
-isApiGitHubUrl url =
-  "api.github.com" `T.isInfixOf` url
 
 whenLatchClass :: GitHubLatch -> GitHubHttpError -> IO ()
 whenLatchClass latch ghe =
@@ -710,29 +662,6 @@ httpGetBody latch http headers url = do
           if code >= 200 && code < 300
             then pure (Right (responseBody resp))
             else do
-              let ghe = gitHubHttpErrorFromResponse (T.pack url) resp
+              let ghe = httpErrorFromResponse req resp
               whenLatchClass latch ghe
               pure (Left (GitHubErrHttp ghe))
-
-gitHubHttpErrorFromResponse :: Text -> Response LBS.ByteString -> GitHubHttpError
-gitHubHttpErrorFromResponse url resp =
-  let hs = responseHeaders resp
-   in GitHubHttpError
-        { gheStatus = statusCode (responseStatus resp),
-          gheUrl = url,
-          gheMessage = githubJsonMessage (responseBody resp),
-          gheRemaining = headerInt hs "x-ratelimit-remaining",
-          gheReset = headerInt hs "x-ratelimit-reset"
-        }
-
-githubJsonMessage :: LBS.ByteString -> Maybe Text
-githubJsonMessage body =
-  case eitherDecode body of
-    Right val ->
-      parseMaybe (withObject "github-error" (.: "message")) val
-    Left _ -> Nothing
-
-headerInt :: ResponseHeaders -> HeaderName -> Maybe Int
-headerInt hs name = do
-  raw <- lookup name hs
-  readMaybe (BS8.unpack raw)

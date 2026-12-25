@@ -6,7 +6,6 @@ import CLI.Progress
   ( noopMultiHandle,
   )
 import Config.Types (CheckCacheTtl (..))
-import Control.Exception (throwIO)
 import Control.Monad (void, when)
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy.Char8 qualified as L8
@@ -14,8 +13,7 @@ import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (sort)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
-import Network.HTTP.Client (newManager, path, queryString, requestHeaders)
-import Network.HTTP.Client.TLS (tlsManagerSettings)
+import Network.HTTP.Client (path, queryString, requestHeaders)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version
   ( EbuildVersion (..),
@@ -58,11 +56,11 @@ import Update.Go.Lanes
   )
 import Update.Go.ModFetch
   ( GoModKey (..),
-    fetchGoModAtTagHttpLbs,
+    fetchGoModAtTag,
   )
 import Update.Hardcoded (isAccountPackage, lookupHardcoded, lookupLaneArches, lookupPolicy)
-import Update.Http (fetchHttpJsonWithHttp, fetchHttpWith, fetchHttpWithHttp, tryHttp)
-import Update.Npm (fetchNpmWith, fetchNpmWithHttp)
+import Update.Http (HttpLbs, fetchHttpJsonWithHttp, fetchHttpWithHttp)
+import Update.Npm (fetchNpmWithHttp)
 import Update.Npm.Cache
   ( fetchNpmEnginesNodeHttpLbs,
     listNpmVersionsHttpLbs,
@@ -94,6 +92,7 @@ import Update.Types
     splitPackageKey,
     techniqueNeedsAssets,
   )
+import Update.UpstreamFile (UpstreamFile (..))
 import Update.UpstreamTag (UpstreamVersion (..))
 
 tests :: TestTree
@@ -120,7 +119,6 @@ tests =
       testCase "Check Package Product Statuses" testCheckPackageProductStatuses,
       testCase "Status From Compare" testStatusFromCompare,
       testCase "Group By Package" testGroupByPackage,
-      testCase "Try Http" testTryHttp,
       testCase "Fetch Http Wrong Source" testFetchHttpWrongSource,
       testCase "Fetch Http With Fake" testFetchHttpWithFake,
       testCase "Fetch HttpJson With Fake" testFetchHttpJsonWithFake,
@@ -1039,27 +1037,18 @@ testGroupByPackage = do
       hPutStrLn stderr $ "expected one groupNewest entry, got " <> show other
       exitFailure
 
-testTryHttp :: IO ()
-testTryHttp = do
-  ok <- tryHttp (pure (42 :: Int))
-  assertEq "success" (Right 42) ok
-  err <- tryHttp (throwIO (userError "boom") :: IO Int)
-  case err of
-    Left msg -> assertTrue "exception message" ("boom" `T.isInfixOf` msg)
-    Right n -> do
-      hPutStrLn stderr $ "expected Left, got Right " <> show n
-      exitFailure
+noRequest :: HttpLbs
+noRequest _ = pure (Left "unexpected request")
 
 testFetchHttpWrongSource :: IO ()
 testFetchHttpWrongSource = do
-  mgr <- newManager tlsManagerSettings
-  err <- fetchHttpWith mgr (Npm "left-pad")
+  err <- fetchHttpWithHttp noRequest (Npm "left-pad")
   case err of
     Left msg -> assertTrue "not Http source" ("not an Http source" `T.isInfixOf` msg)
     Right v -> do
       hPutStrLn stderr $ "expected Left, got Right " <> show v
       exitFailure
-  errGh <- fetchHttpWith mgr (GitHub "o" "r" "v")
+  errGh <- fetchHttpWithHttp noRequest (GitHub "o" "r" "v")
   case errGh of
     Left msg -> assertTrue "github not http" ("not an Http source" `T.isInfixOf` msg)
     Right v -> do
@@ -1160,14 +1149,13 @@ testFetchGrokBotFeedsAgree = do
 
 testFetchNpmWrongSource :: IO ()
 testFetchNpmWrongSource = do
-  mgr <- newManager tlsManagerSettings
-  err <- fetchNpmWith mgr (Http "https://example.com/version" Nothing)
+  err <- fetchNpmWithHttp noRequest (Http "https://example.com/version" Nothing)
   case err of
     Left msg -> assertTrue "not Npm source" ("not an Npm source" `T.isInfixOf` msg)
     Right v -> do
       hPutStrLn stderr $ "expected Left, got Right " <> show v
       exitFailure
-  errGh <- fetchNpmWith mgr (GitHub "o" "r" "v")
+  errGh <- fetchNpmWithHttp noRequest (GitHub "o" "r" "v")
   case errGh of
     Left msg -> assertTrue "github not npm" ("not an Npm source" `T.isInfixOf` msg)
     Right v -> do
@@ -1537,29 +1525,29 @@ testFetchGoModAtTagWithFake = do
         key {gmkSubdir = Just "cmd/tool"}
       body = "module example.com/r\n\ngo 1.22.0\n"
       httpOk _ = pure (Right (fakeResponse 200 (L8.pack body)))
-  text <- assertRight "gomod ok" =<< fetchGoModAtTagHttpLbs httpOk Nothing key
-  assertEq "body" (T.pack body) text
+  fetched <- fetchGoModAtTag httpOk Nothing key
+  assertEq "body" (FileBody (T.pack body)) fetched
 
   -- Subdir path is requested
   pathRef <- newIORef ("" :: BSC.ByteString)
   let httpSub req = do
         writeIORef pathRef (path req)
         pure (Right (fakeResponse 200 "module x\ngo 1.21\n"))
-  void $
-    assertRight "subdir"
-      =<< fetchGoModAtTagHttpLbs httpSub Nothing keySub
+  void $ fetchGoModAtTag httpSub Nothing keySub
   p <- readIORef pathRef
   assertTrue "subdir in path" ("cmd/tool/go.mod" `BSC.isInfixOf` p)
 
-  -- HTTP error
+  -- A missing file and a failed request are different results
   let http404 _ = pure (Right (fakeResponse 404 "missing"))
-  err404 <- assertLeft "404" =<< fetchGoModAtTagHttpLbs http404 Nothing key
-  assertTrue "http 404" ("HTTP 404" `T.isInfixOf` err404)
-
-  -- Network
+  missing <- fetchGoModAtTag http404 Nothing key
+  assertEq "404" FileMissing missing
+  let http503 _ = pure (Right (fakeResponse 503 "busy"))
+      url = "https://raw.githubusercontent.com/o/r/v1.2.3/go.mod"
+  busy <- fetchGoModAtTag http503 Nothing key
+  assertEq "503" (FileFailed ("HTTP 503 from " <> url)) busy
   let httpNet _ = pure (Left "gomod net")
-  errNet <- assertLeft "net" =<< fetchGoModAtTagHttpLbs httpNet Nothing key
-  assertEq "net" "gomod net" errNet
+  errNet <- fetchGoModAtTag httpNet Nothing key
+  assertEq "net" (FileFailed "gomod net") errNet
 
   -- Token present / absent
   tokHdrs <- newIORef False
@@ -1577,15 +1565,9 @@ testFetchGoModAtTagWithFake = do
         let hasAuth = any (\(k, _) -> k == "Authorization") (requestHeaders req)
         when hasAuth $ writeIORef noTokHdrs False
         pure (Right (fakeResponse 200 "go 1.20\n"))
-  void $
-    assertRight "with token"
-      =<< fetchGoModAtTagHttpLbs httpTok (Just "t0k") key
-  void $
-    assertRight "no token"
-      =<< fetchGoModAtTagHttpLbs httpNoTok Nothing key
-  void $
-    assertRight "empty token"
-      =<< fetchGoModAtTagHttpLbs httpNoTok (Just "") key
+  void $ fetchGoModAtTag httpTok (Just "t0k") key
+  void $ fetchGoModAtTag httpNoTok Nothing key
+  void $ fetchGoModAtTag httpNoTok (Just "") key
   hasTok <- readIORef tokHdrs
   noTok <- readIORef noTokHdrs
   assertTrue "bearer set" hasTok

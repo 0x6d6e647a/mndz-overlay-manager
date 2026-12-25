@@ -40,7 +40,7 @@ The parser SHALL accept a `pdm.lock` that records distribution names, versions, 
 
 ### Requirement: Planning does not execute pdm
 
-Planning a `DepsAndAssets Pdm` candidate SHALL read `requires-python` from the lock or, when the lock omits it, from `pyproject.toml`. Planning SHALL NOT execute `pdm`. An unreadable specifier SHALL record no slot for that candidate.
+Planning a `DepsAndAssets Pdm` candidate SHALL read `requires-python` from the lock or, when the lock omits it, from `pyproject.toml`. Planning SHALL NOT execute `pdm`. An unreadable specifier SHALL record no slot for that candidate. A `pyproject.toml` that could not be fetched for a reason other than HTTP 404 SHALL fail the plan as specified by `runtime-lanes`.
 
 #### Scenario: Outdated does not run pdm
 
@@ -52,6 +52,11 @@ Planning a `DepsAndAssets Pdm` candidate SHALL read `requires-python` from the l
 
 - **WHEN** a candidate's `requires-python` is missing or unrecognized
 - **THEN** that candidate records no slot and is not selected for a lane
+
+#### Scenario: pyproject.toml fails to load
+
+- **WHEN** the `pdm.lock` of `dev-util/cmake-language-server` states no `requires-python` and fetching `pyproject.toml` fails with HTTP 503
+- **THEN** the plan fails with that error
 
 ### Requirement: Packing does not refresh the lock
 

@@ -111,6 +111,16 @@ Override with `--config FILE.toml`. Work subcommands always load the config file
 
 When `outdated`, `update` or `rebuild` will call `api.github.com`, they first check GitHub Statuspage (**API Requests**; **Git Operations** immediately before each assets or overlay `git push` and before the overlay and assets sync fetch, even when the run makes no `api.github.com` call) and `GET /rate_limit`. Remaining `0`, HTTP 401, a required component `partial_outage`/`major_outage`, or a `/rate_limit` fetch failure **hard-fails** the command with exit `1`. Rate-limit exhaustion and rejected tokens during package work also exit `1` (not per-package warnings). `gencache` does not use this GitHub health gate.
 
+**Retries.** When a download or another read request gets a 5xx response, no response, or a broken connection, the program sends it again: at most 6 attempts, with waits of 0.5, 1, 2, 4 and 8 seconds between them, and no new attempt later than 60 seconds after the first one started. This applies to every host. HTTP 403, 404 and 429, like every other response below 500, are not retried. Downloads made by `git` or `aria2c` follow those programs' own rules.
+
+A package whose upstream files could not be fetched is reported with the URL that failed, and is left unchanged. When a host still failed on the last attempt, `outdated`, `update` and `rebuild` end with one warning for it:
+
+```text
+raw.githubusercontent.com failed 34 times (last: HTTP 503); 5 packages failed because of it. This is a problem at that host or the connection to it; try again later.
+```
+
+The cause is then that host or your connection to it, not the packages. Run the command again later. The warning does not change the exit status.
+
 The persisted token **must** be a fine-grained PAT (`github_pat_`) limited to the assets GitHub repository with **Contents: write** (Metadata: read comes with that grant). GitHub always includes read-only access to public repositories on a fine-grained PAT, so `github-token` still accepts a PAT when you own other public repositories. **Only select repositories** is operator guidance; the setter does not fail the probe because other owned repositories exist. Store it with `github-token` (see below); do not put a live PAT in the TOML.
 
 Work commands **hard-fail** (error-level log, exit `1`) when the config file is not exactly mode `0600` (owner read/write only), or when its mode cannot be read. Run `chmod 600` on that file (XDG default or `--config` path) before the next work command. Help-only paths do not load the file and do not emit this error.
@@ -514,11 +524,24 @@ Entries are written to `${XDG_CACHE_HOME:-$HOME/.cache}/mndz/overlay-manager/hel
 - `overlay.patch`: the unit's overlay changes against `HEAD` (`git diff --binary -M`, including renames, deletions, and md5-cache entries);
 - `distfiles/`: every distfile the unit built for publishing;
 - `logs/`: copies of its gated runs' logs. For a `stale-gate` hold, the first gate's logs sit next to the re-gate's under names ending in `.first-gate`;
-- `held.json`: schema version, package, PV, technique, path (full or reuse), each gated run's lane and outcome, the reason (`gate`, `container`, `publish`, `verify`, `interrupted`, `halted`, `cycle`, or `stale-gate`), the base `HEAD`, run id, and time. Version 2 added `releases` with each planned tag, asset basenames, cycle status, completed stages, failed stage, and any observed release cleanup or remote uncertainty. Version 3 (version 4 for a prune entry) admits the `stale-gate` reason; a re-gated unit records the re-gate's outcomes in `runs` and the first gate's in `first_gate_runs`. Version 5 (version 6 for a prune entry) admits the `container` reason.
+- `held.json`: schema version, package, PV, technique, path (full or reuse), each gated run's lane and outcome, the reason (`gate`, `container`, `publish`, `verify`, `interrupted`, `halted`, `cycle`, or `stale-gate`), the base `HEAD`, run id, and time. Version 2 added `releases` with each planned tag, asset basenames, cycle status, completed stages, failed stage, and any observed release cleanup or remote uncertainty. Version 3 (version 4 for a prune entry) admits the `stale-gate` reason; a re-gated unit records the re-gate's outcomes in `runs` and the first gate's in `first_gate_runs`. Version 5 (version 6 for a prune entry) admits the `container` reason. Version 7 adds `tag` to a release's `cleanup`: `deleted`, `kept`, or `unconfirmed`. Prune entries stay at version 6.
 
 A `container` hold means that the container of a gated run failed or was stopped, not that the package failed: it could not be created or started, its setup failed, another program removed it, or it was not started because [an earlier container's removal could not be confirmed](#overlapping-commands-and-leftovers). The gate is not retried in the same command. Run the package's `update` again; the entry's `detail` says what happened to the container. A `gate` hold covers every other gate failure: a run that failed while its container was running, or a gate that could not begin.
 
-A `publish` hold restores the overlay paths after a successful capture. Sidecars, a local assets commit, a pushed assets commit, or an earlier completed release can remain. When an upload fails after release creation, the manager attempts to delete that release and records whether deletion was confirmed. An unconfirmed deletion can leave a partial release. Inspect the held release outcomes and reconcile any surviving assets effects before retrying.
+A `publish` hold restores the overlay paths after a successful capture. Sidecars, a local assets commit, a pushed assets commit, or an earlier completed release can remain. The program first tries to recover on its own:
+
+- **Creating the release fails** with a 5xx response, no response, or a broken connection: it looks the release up by its tag, and uses it if it has the requested name and no assets. It never sends the creation request twice.
+- **An upload fails:** it asks GitHub whether the asset arrived complete, comparing size and SHA-256. If not, it deletes an incomplete asset and uploads the file one more time, unless GitHub refused the upload with a 4xx response. GitHub has 5 minutes to answer each upload once the file is sent.
+- **The upload fails for good:** it deletes the release, and the release's git tag if this attempt created it.
+
+Then run `update` for that package again; the assets repository needs no repair first. Checksums that are already committed are reused when the new tarball is identical, and the release names the commit that holds them. Two errors need work first:
+
+- **The release may still exist:** its deletion was not confirmed. Check the assets repository, and delete the release if it is there. A later run that finds such a release fails and names it.
+- **The tag already exists on another commit:** the program does not move or delete a tag it did not create. Delete it from the assets repository, then run `update` again:
+
+  ```bash
+  git -C /path/to/assets push origin --delete dolt-2.9.1
+  ```
 
 The logged error names the entry. To inspect or re-apply a held unit by hand:
 

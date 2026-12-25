@@ -1,8 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 module Update.Npm
-  ( fetchNpmWith,
-    fetchNpmWithHttp,
+  ( fetchNpmWithHttp,
   )
 where
 
@@ -11,8 +10,7 @@ import Data.Aeson.Types (Parser, parseMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Network.HTTP.Client
-  ( Manager,
-    method,
+  ( method,
     parseRequest,
     requestHeaders,
     responseBody,
@@ -20,14 +18,10 @@ import Network.HTTP.Client
   )
 import Network.HTTP.Types.Status (statusCode)
 import Overlay.Version (EbuildVersion, parseEbuildVersion)
-import Update.Http (HttpLbs, httpLbsEither)
+import Update.Http (HttpLbs, httpErrorText)
 import Update.Types (UpdateSource (..))
 
 -- | Fetch latest version from the npm registry.
-fetchNpmWith :: Manager -> UpdateSource -> IO (Either Text EbuildVersion)
-fetchNpmWith mgr = fetchNpmWithHttp (httpLbsEither mgr)
-
--- | Injectable HTTP path for tests.
 fetchNpmWithHttp :: HttpLbs -> UpdateSource -> IO (Either Text EbuildVersion)
 fetchNpmWithHttp http = \case
   Npm pkg -> do
@@ -53,7 +47,7 @@ fetchNpmWithHttp http = \case
                   case parseMaybe parseVersion val of
                     Nothing -> Left "could not parse npm latest version field"
                     Just ver -> Right (parseEbuildVersion ver)
-              else Left ("HTTP " <> T.pack (show code) <> " from " <> T.pack url)
+              else Left (httpErrorText req resp)
   other ->
     pure (Left ("Update.Npm: not an Npm source: " <> T.pack (show other)))
 

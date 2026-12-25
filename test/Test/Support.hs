@@ -8,6 +8,7 @@ module Test.Support
     fakeTagArchive,
     listTagged,
     fullyReleased,
+    sidecarsDirty,
     testOverlayTarget,
     writeMatchingCacheFile,
     writeMatchingCachesForPackage,
@@ -36,6 +37,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy qualified as BL
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
+import Data.List (isSuffixOf)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
@@ -163,6 +165,11 @@ fullyReleased =
     { rlFullRelease = \_ _ _ -> pure (Right True),
       rlCommitDate = \_ _ _ -> pure Nothing
     }
+
+-- | 'goPathsDirty' of a clean worktree in which checksum sidecars were just
+-- written.
+sidecarsDirty :: FilePath -> [FilePath] -> IO (Either T.Text Bool)
+sidecarsDirty _ paths = pure (Right (any (".sha256" `isSuffixOf`) paths))
 
 -- | Minimal ApplyEnv for content-fix / unit-apply tests.
 mkTestApplyEnv ::

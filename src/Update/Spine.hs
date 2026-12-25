@@ -98,7 +98,7 @@ import Update.GitHub (GitHubLatch, gitHubAbortLog, parseGitHubOrigin, peekGitHub
 import Update.Go.Lanes (missingTargets)
 import Update.Go.Vendor (mkVendorOps, versionTag)
 import Update.Hardcoded (isAccountPackage, lookupPolicy)
-import Update.Http (httpLbsEither, newMetricsManager)
+import Update.Http (HttpLbs)
 import Update.Materialize
   ( EnsureOutcome (..),
     NeededFloors (..),
@@ -186,6 +186,9 @@ data UpdateSpineDeps = UpdateSpineDeps
     -- | Invocation run id (temp run root, metrics directory, container labels).
     usdRunId :: String,
     usdProgress :: ProgressConfig,
+    usdHttp :: HttpLbs,
+    -- | The warnings about failing hosts, given each failed package's message.
+    usdHostWarnings :: [(PackageKey, Text)] -> IO [Text],
     usdFetcher :: Fetcher,
     usdFetchCargoLock :: Text -> Text -> Text -> FilePath -> IO (Either Text (Text, Text)),
     -- | Whether a repository has a file at a commit: owner, repo, commit, path.
@@ -404,12 +407,14 @@ runPhases deps entries allEbuilds selected findingMessage plan = do
           languagePins = Set.fromList [k | (k, pin) <- pins, cpLanguagePin pin]
       runAfterPlan deps entries selected plans (Map.fromList [(k, cpCommit pin) | (k, pin) <- pins]) gitLocks languagePins cache overlayRoot distDir jobs pcfg
   case result of
-    Left _ ->
-      usingLoggerT (pcLogger pcfg) $
+    Left _ -> do
+      failing <- usdHostWarnings deps [(key, reason) | PlanHardFail key reason <- planResults]
+      usingLoggerT (pcLogger pcfg) $ do
         for_ planResults $ \case
           PlanSoftSkip key reason -> logWarning (packageKeyText key <> ": " <> reason)
           PlanHardFail key reason -> logError (packageKeyText key <> ": " <> reason)
           PlanNeedsWork {} -> pure ()
+        mapM_ logWarning failing
     Right _ -> pure ()
   pure result
 
@@ -855,7 +860,6 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                               | otherwise -> do
                                   cfg <- resolveMaterializeDockerCfg (usdMakeJobs deps) (rrRunId tempRun) (mTimeDir (pcMetrics pcfg)) (dpoGentooTree (usdDepsPlanOps deps)) (usdPriority deps)
                                   pure (Just (cfg {mdcTeardown = updateTeardown (usdShutdown deps) (usingLoggerT (pcLogger pcfg) . logWarning)}, inner))
-                        httpMgr <- newMetricsManager (pcMetrics pcfg)
                         inFlight <- newIORef Map.empty
                         publishControl0 <- newPublishControl target (usdPushOverlay deps) (usdVerifyAsset deps)
                         let publishControl =
@@ -876,7 +880,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                             env =
                               ApplyEnv
                                 { aeFetcher = usdFetcher deps,
-                                  aeHttpLbs = httpLbsEither httpMgr,
+                                  aeHttpLbs = usdHttp deps,
                                   aeGitOps = usdGitOps deps,
                                   aeEbuildRunner = usdEbuildRunner deps,
                                   aeSeedDistfiles = \_ _ -> seedManagerDistfiles distDir,

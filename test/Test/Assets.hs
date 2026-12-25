@@ -31,7 +31,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (assertFailure, testCase)
+import Test.Tasty.HUnit (testCase)
 import Update.Assets.Hash (FileDigests (..), digestSHA512, hashBytes, sidecarLine)
 import Update.Assets.Layout
   ( DistfileKind (..),
@@ -55,13 +55,9 @@ import Update.Assets.Layout
   )
 import Update.Assets.Release
   ( ReleaseAsset (..),
-    ReleaseCleanup (..),
     ReleaseFailure (..),
     ReleaseInfo (..),
-    ReleaseMeta (..),
     ReleaseOps (..),
-    createReleaseWithAssetHttpLbs,
-    createReleaseWithAssetsHttpLbs,
     downloadReleaseAssetHttpLbs,
     findAssetByName,
     getReleaseByTagHttpLbs,
@@ -111,9 +107,7 @@ tests =
       testCase "Release Lookup" testReleaseLookup,
       testCase "Multi-asset Lookup" testMultiAssetLookup,
       testCase "Release HTTP Get By Tag" testReleaseHttpGetByTag,
-      testCase "Release HTTP Download" testReleaseHttpDownload,
-      testCase "Release HTTP Create Upload Delete" testReleaseHttpCreateUploadDelete,
-      testCase "Release Multi-asset Upload Partial Delete" testReleaseMultiAssetPartialDelete
+      testCase "Release HTTP Download" testReleaseHttpDownload
     ]
 
 -- | Tests that change the environment of the test process. test/Main.hs runs
@@ -526,126 +520,6 @@ testReleaseHttpDownload =
     errNet <-
       assertLeft "net" =<< downloadReleaseAssetHttpLbs httpNet "tok" "https://example/a" (tmp </> "y")
     assertEq "net err" "dl net" errNet
-
-testReleaseHttpCreateUploadDelete :: IO ()
-testReleaseHttpCreateUploadDelete =
-  withSystemTempDirectory "rel-create" $ \tmp -> do
-    let assetPath = tmp </> "pkg.tar.xz"
-    BS.writeFile assetPath "xz-bytes"
-    methodsRef <- newIORef ([] :: [BS.ByteString])
-    let meta =
-          ReleaseMeta
-            { rmOwner = "o",
-              rmRepo = "r",
-              rmTag = "t1",
-              rmName = "n1",
-              rmBody = "b",
-              rmTargetCommitish = "main"
-            }
-        createBody =
-          L8.pack
-            "{\"id\":99,\"upload_url\":\"https://uploads.example/assets{?name,label}\"}"
-        -- Success: create 201 then upload 201
-        httpSuccess req = do
-          atomicModifyIORef' methodsRef (\xs -> (xs <> [method req], ()))
-          pure $
-            Right $
-              if method req == "POST" && "releases" `BSC.isInfixOf` path req
-                then fakeResponse 201 createBody
-                else fakeResponse 201 ""
-    void $
-      assertRight "create+upload"
-        =<< createReleaseWithAssetHttpLbs httpSuccess "tok" meta assetPath
-    methods <- readIORef methodsRef
-    assertEq "create then upload" ["POST", "POST"] methods
-
-    -- Create HTTP failure
-    let httpCreateFail _ = pure (Right (fakeResponse 422 "bad"))
-    errCreate <-
-      assertLeft "create fail"
-        =<< createReleaseWithAssetHttpLbs httpCreateFail "tok" meta assetPath
-    assertTrue "creating release" (case errCreate of ReleaseCreateFailed msg -> "creating release" `T.isInfixOf` msg; _ -> False)
-
-    -- Create ok, upload fails → DELETE best-effort
-    delRef <- newIORef (0 :: Int)
-    let httpUploadFail req = do
-          case method req of
-            "DELETE" -> do
-              atomicModifyIORef' delRef (\n -> (n + 1, ()))
-              pure (Right (fakeResponse 204 ""))
-            "POST"
-              | "releases" `BSC.isInfixOf` path req ->
-                  pure (Right (fakeResponse 201 createBody))
-            "POST" -> pure (Right (fakeResponse 500 "upload boom"))
-            _ -> pure (Right (fakeResponse 500 "unexpected"))
-    errUp <-
-      assertLeft "upload fail"
-        =<< createReleaseWithAssetHttpLbs httpUploadFail "tok" meta assetPath
-    assertTrue "upload msg" (case errUp of ReleaseUploadFailed msg ReleaseDeleted -> "uploading release asset" `T.isInfixOf` msg; _ -> False)
-    deletes <- readIORef delRef
-    assertEq "best-effort delete" 1 deletes
-
-    let httpUnconfirmed req
-          | method req == "DELETE" = pure (Left "delete net")
-          | otherwise = httpUploadFail req
-    uncertain <- assertLeft "unconfirmed cleanup" =<< createReleaseWithAssetHttpLbs httpUnconfirmed "tok" meta assetPath
-    case uncertain of
-      ReleaseUploadFailed _ cleanup -> assertEq "cleanup uncertainty" (ReleaseCleanupUnconfirmed "delete net") cleanup
-      other -> assertFailure ("expected upload failure, got " <> show other)
-
-    missing <- assertLeft "missing upload file" =<< createReleaseWithAssetHttpLbs httpUploadFail "tok" meta (tmp </> "missing")
-    case missing of
-      ReleaseUploadFailed msg ReleaseDeleted -> assertTrue "names missing asset" ("missing" `T.isPrefixOf` msg)
-      other -> assertFailure ("expected upload failure with cleanup, got " <> show other)
-
-    -- Create network error
-    let httpNet _ = pure (Left "create net")
-    errNet <-
-      assertLeft "create net"
-        =<< createReleaseWithAssetHttpLbs httpNet "tok" meta assetPath
-    assertEq "net" (ReleaseCreateFailed "create net") errNet
-
-testReleaseMultiAssetPartialDelete :: IO ()
-testReleaseMultiAssetPartialDelete =
-  withSystemTempDirectory "rel-multi" $ \tmp -> do
-    let depsPath = tmp </> "opencode-1.18.4-deps.tar.xz"
-        modelsPath = tmp </> "opencode-1.18.4-models.json"
-    BS.writeFile depsPath "deps"
-    BS.writeFile modelsPath "{}"
-    delRef <- newIORef (0 :: Int)
-    uploadCount <- newIORef (0 :: Int)
-    let meta =
-          ReleaseMeta
-            { rmOwner = "o",
-              rmRepo = "r",
-              rmTag = "opencode-1.18.4",
-              rmName = "dev-util/opencode-1.18.4",
-              rmBody = "dev-util/opencode: 1.18.4",
-              rmTargetCommitish = "main"
-            }
-        createBody =
-          L8.pack
-            "{\"id\":11,\"upload_url\":\"https://uploads.example/assets{?name,label}\"}"
-        http req = do
-          case method req of
-            "DELETE" -> do
-              atomicModifyIORef' delRef (\n -> (n + 1, ()))
-              pure (Right (fakeResponse 204 ""))
-            "POST"
-              | "releases" `BSC.isInfixOf` path req ->
-                  pure (Right (fakeResponse 201 createBody))
-            "POST" -> do
-              n <- atomicModifyIORef' uploadCount (\x -> (x + 1, x + 1))
-              if n == 1
-                then pure (Right (fakeResponse 201 ""))
-                else pure (Right (fakeResponse 500 "second upload fail"))
-            _ -> pure (Right (fakeResponse 500 "unexpected"))
-    err <-
-      assertLeft "second upload fails"
-        =<< createReleaseWithAssetsHttpLbs http "tok" meta [depsPath, modelsPath]
-    assertTrue "upload err" (case err of ReleaseUploadFailed msg ReleaseDeleted -> "uploading release asset" `T.isInfixOf` msg; _ -> False)
-    deletes <- readIORef delRef
-    assertEq "delete after partial multi upload" 1 deletes
 
 testEnvelopeRoundTrip :: IO ()
 testEnvelopeRoundTrip = do

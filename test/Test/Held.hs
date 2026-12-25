@@ -9,6 +9,7 @@ import Control.Monad (forM_)
 import Data.Aeson (ToJSON (..), Value (..), decode, object, (.=))
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString.Lazy qualified as BL
+import Data.Foldable (toList)
 import Data.List (sort)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -33,6 +34,7 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply (HoldRequest (..))
 import Update.Apply.TestSupport (mkHold)
+import Update.Assets.Release (ReleaseCleanup (..), TagCleanup (..))
 import Update.Distfiles (cleanManagerDistfilesKeeping)
 import Update.Held
 import Update.OverlayTree (newTreeLock)
@@ -46,7 +48,8 @@ tests =
     [ testCase "entry path under the cache home" testEntryPath,
       testCase "patch round-trips with git apply" testRoundTrip,
       testCase "held.json has every field" testMetadata,
-      testCase "container reason: versions 5 and 6" testContainerMetadata,
+      testCase "container reason: versions 7 and 6" testContainerMetadata,
+      testCase "release cleanup records the release and its tag" testReleaseCleanupMetadata,
       testCase "stale-gate entries record both gates and the new schema" testStaleGateMetadata,
       testCase "a stale prune hold uses the package-level identity" testPruneStaleHold,
       testCase "prune hold coexists with PV hold and records deletions" testPruneHold,
@@ -179,7 +182,7 @@ testMetadata = withUnit $ \_ _ input -> do
     Just (Object o) -> do
       forM_ ["version", "package", "pv", "technique", "path", "runs", "reason", "detail", "base_head", "release", "assets", "paths", "run_id", "time"] $ \k ->
         assertTrue ("field " <> show k) (KM.member k o)
-      assertEq "version" (Just (Number 5)) (KM.lookup "version" o)
+      assertEq "version" (Just (Number 7)) (KM.lookup "version" o)
       assertTrue "no first-gate runs for a unit gated once" (not (KM.member "first_gate_runs" o))
       assertEq "reason" (Just (String "gate")) (KM.lookup "reason" o)
       assertEq "package" (Just (String "dev-util/hk")) (KM.lookup "package" o)
@@ -199,12 +202,36 @@ testStaleGateMetadata = withUnit $ \_ _ input -> do
   case decode raw of
     Just (Object o) -> do
       assertEq "reason" (Just (String "stale-gate")) (KM.lookup "reason" o)
-      assertEq "version" (Just (Number 5)) (KM.lookup "version" o)
+      assertEq "version" (Just (Number 7)) (KM.lookup "version" o)
       assertEq "re-gate runs" (Just (toJSON [object ["lane" .= Null, "outcome" .= ("pass" :: T.Text)]])) (KM.lookup "runs" o)
       assertEq
         "first gate runs"
         (Just (toJSON [object ["lane" .= Null, "outcome" .= ("pass" :: T.Text)], object ["lane" .= ("plain" :: T.Text), "outcome" .= ("pass" :: T.Text)]]))
         (KM.lookup "first_gate_runs" o)
+    other -> assertFailure ("held.json is not an object: " <> show other)
+
+testReleaseCleanupMetadata :: IO ()
+testReleaseCleanupMetadata = withUnit $ \tmp _ input -> do
+  let status release tag = ["status" .= (release :: T.Text), "tag" .= (tag :: T.Text)]
+      cases =
+        [ (ReleaseDeleted TagDeleted, status "deleted" "deleted"),
+          (ReleaseDeleted TagKept, status "deleted" "kept"),
+          (ReleaseDeleted (TagUnconfirmed "HTTP 502"), status "deleted" "unconfirmed" <> ["detail" .= ("HTTP 502" :: T.Text)]),
+          (ReleaseCleanupUnconfirmed "HTTP 503", status "unconfirmed" "kept" <> ["detail" .= ("HTTP 503" :: T.Text)])
+        ]
+      record cleanup = ReleaseRecord "hk-2.13.0" ["hk-2.13.0-crates.tar.xz"] "failed" [] (Just "upload") (Just cleanup) False
+      entry = tmp </> "held" </> "cleanup"
+  _ <-
+    assertRight "capture"
+      =<< captureHeld productionCommandRunner input {hiEntry = entry, hiMeta = (hiMeta input) {hmReleases = map (record . fst) cases}}
+  raw <- BL.readFile (entry </> "held.json")
+  case decode raw of
+    Just (Object o) -> do
+      assertEq "version" (Just (Number 7)) (KM.lookup "version" o)
+      case KM.lookup "releases" o of
+        Just (Array releases) ->
+          assertEq "cleanups" [Just (object expected) | (_, expected) <- cases] [KM.lookup "cleanup" r | Object r <- toList releases]
+        other -> assertFailure ("releases is not an array: " <> show other)
     other -> assertFailure ("held.json is not an object: " <> show other)
 
 -- | Both kinds of unit can carry reason @container@.
@@ -224,7 +251,7 @@ testContainerMetadata = withUnit $ \tmp _ input -> do
           }
       pv = input {hiMeta = failed {hmRuns = [GateRunRecord Nothing "fail: container"]}}
       pruned = input {hiEntry = heldPruneEntryPath (tmp </> "held") "r1" key, hiMeta = pruneMeta, hiDistfiles = [], hiLogDirs = []}
-  forM_ [(pv, 5), (pruned, 6)] $ \(unit, version) -> do
+  forM_ [(pv, 7), (pruned, 6)] $ \(unit, version) -> do
     _ <- assertRight "capture" =<< captureHeld productionCommandRunner unit
     raw <- BL.readFile (hiEntry unit </> "held.json")
     case decode raw of

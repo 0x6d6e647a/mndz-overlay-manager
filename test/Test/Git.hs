@@ -2,7 +2,7 @@
 
 -- | Unit coverage for Update.Git production helpers via controlled temp repos
 -- and injectable GpgHandle (no live pinentry).
-module Test.Git (clearGitLocalEnv, withSigningRepo, tests) where
+module Test.Git (clearGitLocalEnv, withSignedRepo, withSigningRepo, tests) where
 
 import Control.Exception (IOException, bracket, try)
 import Control.Monad (forM_, unless, void, when)
@@ -81,6 +81,7 @@ tests =
       testCase "Git Add Commit Commit Failure" testGitAddCommitCommitFails,
       testCase "Production GitOps Wiring" testProductionGitOpsWiring,
       testCase "Rev-parse HEAD" testGitRevParseHead,
+      testCase "Last Commit Of Paths" testLastCommit,
       testGroup
         "Scripted runner"
         [ testCase "isGitWorkTree argv, measure, stdout" testFakeWorkTree,
@@ -330,9 +331,21 @@ testSignOverlayCandidate =
 -- | Give an integration fixture an actual overlay Git repository and signer.
 -- The fake OpenPGP process produces a signature so Git takes its signing path.
 withSigningRepo :: FilePath -> GitOps -> (GitOps -> IO a) -> IO a
-withSigningRepo root base action = do
-  let run = productionCommandRunner
-      git args = callProcess "git" (["-C", root] <> args)
+withSigningRepo root base action = withSignedRepo root $ \ops ->
+  action
+    ops
+      { goAddAndCommit = goAddAndCommit base,
+        goPush = goPush base,
+        goPathsDirty = \dir paths -> goPathsDirty (if dir == root then ops else base) dir paths,
+        goLastCommit = goLastCommit base,
+        goRevParseHead = \dir -> goRevParseHead (if dir == root then ops else base) dir
+      }
+
+-- | Turn a directory with files into a repository whose signed commits pass
+-- without a real key.
+withSignedRepo :: FilePath -> (GitOps -> IO a) -> IO a
+withSignedRepo root action = do
+  let git args = callProcess "git" (["-C", root] <> args)
       signer = root </> ".git" </> "test-signer"
   git ["init", "-q", "-b", "main"]
   git ["config", "user.name", "Test"]
@@ -343,14 +356,7 @@ withSigningRepo root base action = do
   installScript signer fakeSignProgram
   git ["add", "."]
   git ["commit", "-qm", "seed overlay"]
-  bracket (newGpgHandle fakeGpgOps) teardownGpgHandle $ \handle ->
-    action
-      ( (productionGitOps noopMetrics handle)
-          { goAddAndCommit = goAddAndCommit base,
-            goPush = goPush base,
-            goRevParseHead = \dir -> if dir == root then gitRevParseHead run dir else goRevParseHead base dir
-          }
-      )
+  bracket (newGpgHandle fakeGpgOps) teardownGpgHandle (action . productionGitOps noopMetrics)
 
 fakeSignProgram :: String
 fakeSignProgram = "#!/bin/sh\ncat >/dev/null\nprintf '[GNUPG:] SIG_CREATED test\\n' >&2\nprintf '%s\\n' '-----BEGIN PGP SIGNATURE-----' 'test' '-----END PGP SIGNATURE-----'\n"
@@ -506,6 +512,28 @@ testGitRevParseHead =
       assertLeft "missing repo"
         =<< gitRevParseHead productionCommandRunner (tmp </> "not-a-repo")
     assertTrue "rev-parse fail" ("git rev-parse HEAD failed" `T.isInfixOf` missing)
+
+testLastCommit :: IO ()
+testLastCommit =
+  withSystemTempDirectory "git-last-commit" $ \root -> do
+    let paths = ["cat/a/x.sha256", "cat/a/x.b3"]
+        write path = writeFile (root </> path)
+    mapM_ (createDirectoryIfMissing True . (root </>)) ["cat/a", "cat/b"]
+    mapM_ (`write` "1\n") paths
+    withSignedRepo root $ \ops -> do
+      first <- assertRight "HEAD" =<< goRevParseHead ops root
+      write "cat/b/y.sha256" "1\n"
+      assertRight "other package" =<< goAddAndCommit ops root ["cat/b/y.sha256"] "cat/b"
+      assertEq "unchanged" (Right False) =<< goPathsDirty ops root paths
+      assertEq "earlier commit" (Right first) =<< goLastCommit ops root paths
+      write "cat/a/x.b3" "2\n"
+      assertEq "changed" (Right True) =<< goPathsDirty ops root paths
+      assertRight "changed file" =<< goAddAndCommit ops root paths "cat/a"
+      latest <- goRevParseHead ops root
+      assertEq "one changed file is enough" latest =<< goLastCommit ops root paths
+      assertEq "never committed" (Left "no commit touches cat/a/z.b3") =<< goLastCommit ops root ["cat/a/z.b3"]
+      failed <- assertLeft "not a repository" =<< goLastCommit ops (root </> ".git/absent") paths
+      assertTrue "says what failed" ("git log failed" `T.isInfixOf` failed)
 
 ------------------------------------------------------------------------
 -- Scripted runner

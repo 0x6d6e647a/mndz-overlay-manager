@@ -8,7 +8,6 @@ module Update.GitHubHealth
     gitHubRateLimitUrl,
     runGitHubHealthPreflight,
     runGitOperationsHealth,
-    productionGitHubHealthHttp,
     interpretHealthOutcome,
   )
 where
@@ -19,7 +18,6 @@ import Data.Foldable (toList)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Metrics.Core (Metrics)
 import Network.HTTP.Client (method, parseRequest, responseBody, responseStatus)
 import Network.HTTP.Types.Status (statusCode)
 import Update.GitHub
@@ -30,10 +28,7 @@ import Update.GitHub
     githubGetJson,
     peekGitHubLatch,
   )
-import Update.Http (HttpLbs, httpLbsEither, newMetricsManager)
-
-productionGitHubHealthHttp :: Metrics -> IO HttpLbs
-productionGitHubHealthHttp m = httpLbsEither <$> newMetricsManager m
+import Update.Http (HttpLbs, httpErrorText)
 
 interpretHealthOutcome :: GitHubHealthOutcome -> Either Text [Text]
 interpretHealthOutcome = \case
@@ -104,9 +99,7 @@ runStatuspageCheck http names = do
             then
               pure $
                 GitHubHealthOk
-                  [ "GitHub Statuspage could not be fetched: HTTP "
-                      <> T.pack (show code)
-                  ]
+                  ["GitHub Statuspage could not be fetched: " <> httpErrorText req resp]
             else pure $
               case eitherDecode (responseBody resp) of
                 Left _ ->

@@ -10,7 +10,6 @@ module Update.Cargo.Msrv
     maxMaybeRustVersions,
     combineMsrv,
     rustMinVerTooLow,
-    CargoTomlFetch (..),
     cargoFloorPolicyVersion,
     cargoFloorPolicyKey,
     orderedCargoTomlProbePaths,
@@ -62,6 +61,7 @@ import Toml.Semantics.Types
   )
 import Update.Go.Version (compareGoVersions, parseGoVersionToken)
 import Update.TextUtil (stripSurroundingQuotes)
+import Update.UpstreamFile (UpstreamFile (..))
 
 -- | Floor-policy/parser version stored with Cargo deps-plan snapshots.
 cargoFloorPolicyVersion :: Text
@@ -181,15 +181,6 @@ parseRustMinVerFromEbuild content =
            in if T.null unquoted then Nothing else Just unquoted
       | otherwise = Nothing
 
--- | Callback result for one tagged Cargo.toml probe location.
-data CargoTomlFetch
-  = -- | Expected path absence (HTTP 404).
-    CargoTomlMissing
-  | -- | Transport, auth, server, or other fetch failure.
-    CargoTomlError Text
-  | CargoTomlBody Text
-  deriving (Eq, Show)
-
 -- | Ordered, deduplicated probe locations: effective package path
 -- (@package \<|\> lock@), lock path, repository root.
 orderedCargoTomlProbePaths :: Maybe FilePath -> Maybe FilePath -> [Maybe FilePath]
@@ -202,7 +193,7 @@ orderedCargoTomlProbePaths mPkg mLock =
 probeDirectTagFloor ::
   Maybe FilePath ->
   Maybe FilePath ->
-  (Maybe FilePath -> IO CargoTomlFetch) ->
+  (Maybe FilePath -> IO UpstreamFile) ->
   IO (Either Text (Maybe Text))
 probeDirectTagFloor mPkg mLock fetch =
   go (orderedCargoTomlProbePaths mPkg mLock)
@@ -211,9 +202,9 @@ probeDirectTagFloor mPkg mLock fetch =
     go (mSub : rest) = do
       eres <- fetch mSub
       case eres of
-        CargoTomlMissing -> go rest
-        CargoTomlError err -> pure (Left err)
-        CargoTomlBody body ->
+        FileMissing -> go rest
+        FileFailed err -> pure (Left err)
+        FileBody body ->
           case parseDirectRustVersion body of
             Left err -> pure (Left err)
             Right (Just ver) -> pure (Right (Just ver))
@@ -277,7 +268,7 @@ probePolicyTagFloor ::
   Maybe FilePath ->
   Maybe FilePath ->
   Maybe FilePath ->
-  (Maybe FilePath -> IO CargoTomlFetch) ->
+  (Maybe FilePath -> IO UpstreamFile) ->
   IO TagFloorResult
 probePolicyTagFloor mPkg mLock mDisk fetch = do
   cache <- newIORef Map.empty
@@ -305,7 +296,7 @@ normalizePolicy Nothing = Right Nothing
 normalizePolicy (Just p) = collapseRel p
 
 data WalkEnv = WalkEnv
-  { weFetch :: Maybe FilePath -> IO CargoTomlFetch,
+  { weFetch :: Maybe FilePath -> IO UpstreamFile,
     weLock :: Maybe FilePath,
     weDisk :: Maybe FilePath,
     wePkgSet :: Bool,
@@ -787,11 +778,11 @@ loadToml env path = do
     Nothing -> do
       eres <- weFetch env path
       case eres of
-        CargoTomlMissing -> do
+        FileMissing -> do
           modifyIORef' (weCache env) (Map.insert path LoadedMissing)
           pure (Right Nothing)
-        CargoTomlError err -> pure (Left err)
-        CargoTomlBody body ->
+        FileFailed err -> pure (Left err)
+        FileBody body ->
           case parse body of
             Left _ -> pure (Left "malformed Cargo.toml")
             Right tab' -> do
@@ -1344,7 +1335,7 @@ channelFromTable tab =
 -- repository-root @rust-toolchain.toml@ via @fetch@.
 applyRustToolchainFloor ::
   Maybe FilePath ->
-  (Maybe FilePath -> IO CargoTomlFetch) ->
+  (Maybe FilePath -> IO UpstreamFile) ->
   Maybe Text ->
   IO (Either Text (Maybe Text))
 applyRustToolchainFloor mLock fetch mFloor =
@@ -1356,9 +1347,9 @@ applyRustToolchainFloor mLock fetch mFloor =
     go (p : ps) = do
       eres <- fetch p
       case eres of
-        CargoTomlMissing -> go ps
-        CargoTomlError err -> pure (Left err)
-        CargoTomlBody body ->
+        FileMissing -> go ps
+        FileFailed err -> pure (Left err)
+        FileBody body ->
           case parseRustToolchainChannel body of
             Left err -> pure (Left err)
             Right (Just ver) -> pure (Right (Just ver))
@@ -1399,19 +1390,19 @@ windowsOnlyDepNames bodies =
 ------------------------------------------------------------------------
 
 -- | Read @Cargo.toml@ under a clone/workspace root.
-fetchCargoTomlFromDir :: FilePath -> Maybe FilePath -> IO CargoTomlFetch
+fetchCargoTomlFromDir :: FilePath -> Maybe FilePath -> IO UpstreamFile
 fetchCargoTomlFromDir root = fetchNamedFromDir root "Cargo.toml"
 
 -- | Read @rust-toolchain.toml@ under a clone/workspace root.
-fetchRustToolchainFromDir :: FilePath -> Maybe FilePath -> IO CargoTomlFetch
+fetchRustToolchainFromDir :: FilePath -> Maybe FilePath -> IO UpstreamFile
 fetchRustToolchainFromDir root = fetchNamedFromDir root "rust-toolchain.toml"
 
-fetchNamedFromDir :: FilePath -> FilePath -> Maybe FilePath -> IO CargoTomlFetch
+fetchNamedFromDir :: FilePath -> FilePath -> Maybe FilePath -> IO UpstreamFile
 fetchNamedFromDir root name mSub = do
   let path = case mSub of
         Nothing -> root </> name
         Just sub -> root </> sub </> name
   exists <- doesFileExist path
   if not exists
-    then pure CargoTomlMissing
-    else CargoTomlBody <$> TIO.readFile path
+    then pure FileMissing
+    else FileBody <$> TIO.readFile path

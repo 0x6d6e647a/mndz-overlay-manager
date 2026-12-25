@@ -42,7 +42,6 @@ import Update.Apply
     planPackage,
     planPackages,
   )
-import Update.Cargo.Msrv (CargoTomlFetch (..))
 import Update.Channels (ChannelLine (..), ChannelPlan (..), ChannelTarget (..))
 import Update.Check
   ( PackageEntry (..),
@@ -55,7 +54,6 @@ import Update.CheckCache (CheckCacheHandle, flushCheckCache, openCheckCache, ope
 import Update.Deps.Plan
   ( BunProbe,
     DepsPlanOps (..),
-    UvFetch (..),
     minimumBunProbe,
     planDepsPackageWithProgress,
     planDepsPackageWithProgressDonor,
@@ -90,6 +88,7 @@ import Update.Types
     formatOutdatedLine,
     mkPackageKey,
   )
+import Update.UpstreamFile (UpstreamFile (..))
 
 unitTests :: TestTree
 unitTests =
@@ -241,10 +240,10 @@ sbclCeilings = dualArchCeilings "dev-lisp/sbcl" (Just "2.6.2") (Just "2.6.6")
 -- | Fully mocked DepsPlanOps with pre-filled ceiling caches (no portageq / network).
 mkDepsPlanOps ::
   (UpdateSource -> IO (Either T.Text [EbuildVersion])) ->
-  (GoModKey -> IO (Either T.Text T.Text)) ->
+  (GoModKey -> IO UpstreamFile) ->
   (T.Text -> T.Text -> IO (Either T.Text T.Text)) ->
   (T.Text -> T.Text -> T.Text -> T.Text -> IO (Either T.Text BunProbe)) ->
-  (T.Text -> T.Text -> T.Text -> T.Text -> Maybe FilePath -> IO CargoTomlFetch) ->
+  (T.Text -> T.Text -> T.Text -> T.Text -> Maybe FilePath -> IO UpstreamFile) ->
   Maybe FilePath ->
   IO DepsPlanOps
 mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
@@ -264,8 +263,8 @@ mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
         dpoFetchNpmEngines = fetchNpm,
         dpoFetchBunEngines = fetchBun,
         dpoFetchCargoToml = fetchCargo,
-        dpoFetchRustToolchain = \_ _ _ _ _ -> pure CargoTomlMissing,
-        dpoFetchSbclVersion = \_ _ _ _ -> pure (Left "sbcl.version unused"),
+        dpoFetchRustToolchain = \_ _ _ _ _ -> pure FileMissing,
+        dpoFetchSbclVersion = \_ _ _ _ -> pure (FileFailed "sbcl.version unused"),
         dpoWorkBudget = budget,
         dpoGoCeilingsCache = goCache,
         dpoNodeCeilingsCache = nodeCache,
@@ -273,12 +272,12 @@ mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
         dpoRustCeilingsCache = rustCache,
         dpoSbclCeilingsCache = sbclCache,
         dpoOverlayRoot = mOverlay,
-        dpoFetchUvFile = \_ _ _ _ -> pure UvMissing,
+        dpoFetchUvFile = \_ _ _ _ -> pure FileMissing,
         dpoProbeUvSync = \_ _ _ _ _ -> pure (Left "uv sync probe unused")
       }
 
-unusedGoMod :: GoModKey -> IO (Either T.Text T.Text)
-unusedGoMod _ = pure (Left "go.mod unused")
+unusedGoMod :: GoModKey -> IO UpstreamFile
+unusedGoMod _ = pure (FileFailed "go.mod unused")
 
 unusedNpm :: T.Text -> T.Text -> IO (Either T.Text T.Text)
 unusedNpm _ _ = pure (Left "npm engines unused")
@@ -292,8 +291,8 @@ unusedCargo ::
   T.Text ->
   T.Text ->
   Maybe FilePath ->
-  IO CargoTomlFetch
-unusedCargo _ _ _ _ _ = pure (CargoTomlError "cargo toml unused")
+  IO UpstreamFile
+unusedCargo _ _ _ _ _ = pure (FileFailed "cargo toml unused")
 
 unusedFetch :: UpdateSource -> IO (Either T.Text EbuildVersion)
 unusedFetch _ = pure (Left "provider latest unused")
@@ -391,7 +390,7 @@ testCheckPackageDepsGoOutdated = do
       (listFixed ["0.84.0", "0.82.0"])
       ( \key ->
           pure $
-            Right $
+            FileBody $
               case gmkTag key of
                 "v0.82.0" -> "module x\ngo 1.26.3\n"
                 "v0.84.0" -> "module x\ngo 1.26.5\n"
@@ -428,7 +427,7 @@ testCheckPackageDepsSbclOutdated = do
         base
           { dpoFetchSbclVersion = \_ _ _ pv ->
               pure $
-                Right $
+                FileBody $
                   case pv of
                     "0.17.2" -> "2.6.4\n"
                     "0.18.0" -> "2.6.4\n"
@@ -488,7 +487,7 @@ testPlanGoSuccess = do
       (listFixed ["0.84.0", "0.82.0"])
       ( \key ->
           pure $
-            Right $
+            FileBody $
               case gmkTag key of
                 "v0.82.0" -> "module x\ngo 1.26.3\n"
                 "v0.84.0" -> "module x\ngo 1.26.5\n"
@@ -580,10 +579,10 @@ testPlanCargoSuccess = do
           pure $
             case (pv, mSub) of
               ("0.40.0", Nothing) ->
-                CargoTomlBody " [package]\nrust-version = \"1.80.0\"\n"
+                FileBody " [package]\nrust-version = \"1.80.0\"\n"
               ("0.50.0", Nothing) ->
-                CargoTomlBody " [package]\nrust-version = \"1.85.0\"\n"
-              _ -> CargoTomlMissing
+                FileBody " [package]\nrust-version = \"1.85.0\"\n"
+              _ -> FileMissing
       )
       Nothing
   plan <-
@@ -609,7 +608,7 @@ testPlanCargoNamespacedFeatures = do
           pure $
             case (pv, mSub) of
               ("0.50.0", Nothing) ->
-                CargoTomlBody $
+                FileBody $
                   T.unlines
                     [ "[package]",
                       "name = \"mise\"",
@@ -620,7 +619,7 @@ testPlanCargoNamespacedFeatures = do
                       "default = [\"vfox/vendored-lua\"]"
                     ]
               ("0.50.0", Just "crates/vfox") ->
-                CargoTomlBody $
+                FileBody $
                   T.unlines
                     [ "[package]",
                       "name = \"vfox\"",
@@ -628,7 +627,7 @@ testPlanCargoNamespacedFeatures = do
                       "[features]",
                       "vendored-lua = [\"mlua/vendored\"]"
                     ]
-              _ -> CargoTomlMissing
+              _ -> FileMissing
       )
       Nothing
   plan <-
@@ -655,11 +654,11 @@ testPlanCargoIncompleteSkipped = do
           pure $
             case (pv, mSub) of
               ("0.50.0", Nothing) ->
-                CargoTomlBody
+                FileBody
                   "[package]\nname = \"p\"\nrust-version = \"1.80\"\n[dependencies]\ngone = { path = \"gone\" }\n"
               ("0.40.0", Nothing) ->
-                CargoTomlBody "[package]\nname = \"p\"\nrust-version = \"1.85.0\"\n"
-              _ -> CargoTomlMissing
+                FileBody "[package]\nname = \"p\"\nrust-version = \"1.85.0\"\n"
+              _ -> FileMissing
       )
       Nothing
   plan <-
@@ -692,8 +691,8 @@ testPlanCargoCompleteAbsence = do
           pure $
             case (pv, mSub) of
               ("0.50.0", Nothing) ->
-                CargoTomlBody "[package]\nname = \"p\"\nversion = \"0.50.0\"\n"
-              _ -> CargoTomlMissing
+                FileBody "[package]\nname = \"p\"\nversion = \"0.50.0\"\n"
+              _ -> FileMissing
       )
       Nothing
   plan <-
@@ -725,8 +724,8 @@ testPlanCargoParseFails = do
       ( \_o _r _p _pv mSub ->
           pure $
             case mSub of
-              Nothing -> CargoTomlBody "[[[ not toml"
-              _ -> CargoTomlMissing
+              Nothing -> FileBody "[[[ not toml"
+              _ -> FileMissing
       )
       Nothing
   err <-
@@ -747,7 +746,7 @@ testPlanCargoParseFails = do
       unusedGoMod
       unusedNpm
       unusedBun
-      (\_o _r _p _pv _m -> pure (CargoTomlError "HTTP 500 from origin"))
+      (\_o _r _p _pv _m -> pure (FileFailed "HTTP 500 from origin"))
       Nothing
   errHttp <-
     assertLeftPlan
@@ -875,7 +874,7 @@ testPlanZeroPlannedPVs = do
   ops <-
     mkDepsPlanOps
       (listFixed ["9.0.0"])
-      (\_ -> pure (Right "module x\ngo 1.99.0\n"))
+      (\_ -> pure (FileBody "module x\ngo 1.99.0\n"))
       unusedNpm
       unusedBun
       unusedCargo
@@ -1009,7 +1008,7 @@ netJobsEbuilds =
 
 trivialDepsOps :: IO DepsPlanOps
 trivialDepsOps =
-  mkDepsPlanOps (\_ -> pure (Right [])) (\_ -> pure (Left "unused")) (\_ _ -> pure (Left "unused")) unusedBun unusedCargo Nothing
+  mkDepsPlanOps (\_ -> pure (Right [])) (\_ -> pure (FileFailed "unused")) (\_ _ -> pure (Left "unused")) unusedBun unusedCargo Nothing
 
 testNetJobsBoundChecks :: IO ()
 testNetJobsBoundChecks = do
@@ -1084,7 +1083,7 @@ testCheckOverlayWithDepsPlanMulti = do
       )
       ( \key ->
           pure $
-            Right $
+            FileBody $
               case gmkTag key of
                 "v0.82.0" -> "module x\ngo 1.26.3\n"
                 "v0.84.0" -> "module x\ngo 1.26.5\n"
@@ -1207,7 +1206,7 @@ testContentFixGoReusable =
     ops <-
       mkDepsPlanOps
         (listFixed ["0.84.0"])
-        (\_ -> pure (Right "module x\ngo 1.26.5\n"))
+        (\_ -> pure (FileBody "module x\ngo 1.26.5\n"))
         unusedNpm
         unusedBun
         unusedCargo
@@ -1369,8 +1368,8 @@ testContentFixCargoReusable =
         ( \_o _r _p _pv mSub ->
             pure $
               case mSub of
-                Nothing -> CargoTomlBody " [package]\nrust-version = \"1.85.0\"\n"
-                _ -> CargoTomlMissing
+                Nothing -> FileBody " [package]\nrust-version = \"1.85.0\"\n"
+                _ -> FileMissing
         )
         Nothing
     let e =
@@ -1440,8 +1439,8 @@ testCargoWrittenAboveTagAdequate =
         ( \_o _r _p _pv mSub ->
             pure $
               case mSub of
-                Just "cli" -> CargoTomlBody "[package]\nrust-version = \"1.80\"\n"
-                _ -> CargoTomlMissing
+                Just "cli" -> FileBody "[package]\nrust-version = \"1.80\"\n"
+                _ -> FileMissing
         )
         Nothing
     let e =
@@ -1502,8 +1501,8 @@ testCodexRustyV8UrlAdequate =
             pure $
               case mSub of
                 Just "codex-rs/cli" ->
-                  CargoTomlBody "[package]\nrust-version = \"1.95.0\"\n"
-                _ -> CargoTomlMissing
+                  FileBody "[package]\nrust-version = \"1.95.0\"\n"
+                _ -> FileMissing
         )
         Nothing
     modifyMVar_
@@ -1573,15 +1572,15 @@ testUsagePathClosureAdequacy =
             pure $
               case mSub of
                 Just "cli" ->
-                  CargoTomlBody
+                  FileBody
                     "[package]\nname = \"usage\"\nrust-version = \"1.91\"\n[dependencies]\nlib = { path = \"../lib\" }\n"
                 Just "lib" ->
-                  CargoTomlBody "[package]\nname = \"lib\"\nrust-version = \"1.91\"\n"
+                  FileBody "[package]\nname = \"lib\"\nrust-version = \"1.91\"\n"
                 Just "benches/shadows" ->
-                  CargoTomlBody "[package]\nname = \"shadows\"\nrust-version = \"1.99\"\n"
+                  FileBody "[package]\nname = \"shadows\"\nrust-version = \"1.99\"\n"
                 Just "xtask" ->
-                  CargoTomlBody "[package]\nname = \"xtask\"\nrust-version = \"1.99\"\n"
-                _ -> CargoTomlMissing
+                  FileBody "[package]\nname = \"xtask\"\nrust-version = \"1.99\"\n"
+                _ -> FileMissing
         )
         Nothing
     modifyMVar_
@@ -1651,11 +1650,11 @@ testIncompleteNotZeroFloorGap =
             pure $
               case (pv, mSub) of
                 ("0.50.0", Nothing) ->
-                  CargoTomlBody
+                  FileBody
                     "[package]\nname = \"hk\"\nrust-version = \"1.80\"\n[dependencies]\ngone = { path = \"gone\" }\n"
                 ("0.40.0", Nothing) ->
-                  CargoTomlBody "[package]\nname = \"hk\"\nrust-version = \"1.85.0\"\n"
-                _ -> CargoTomlMissing
+                  FileBody "[package]\nname = \"hk\"\nrust-version = \"1.85.0\"\n"
+                _ -> FileMissing
         )
         Nothing
     let e =
@@ -2575,7 +2574,7 @@ testOutdatedPruneOnly =
     ops <-
       mkDepsPlanOps
         (listFixed ["0.84.0"])
-        (\_ -> pure (Right "module x\ngo 1.26.5\n"))
+        (\_ -> pure (FileBody "module x\ngo 1.26.5\n"))
         unusedNpm
         unusedBun
         unusedCargo
@@ -2631,7 +2630,7 @@ testOutdatedPinnedNotRemoved =
     ops <-
       mkDepsPlanOps
         (listFixed ["0.84.0"])
-        (\_ -> pure (Right "module x\ngo 1.26.5\n"))
+        (\_ -> pure (FileBody "module x\ngo 1.26.5\n"))
         unusedNpm
         unusedBun
         unusedCargo
@@ -2685,7 +2684,7 @@ testOutdatedKeepFailure =
     ops <-
       mkDepsPlanOps
         (listFixed ["0.90.0", "0.84.0"])
-        (\_ -> pure (Right "module x\ngo 1.26.5\n"))
+        (\_ -> pure (FileBody "module x\ngo 1.26.5\n"))
         unusedNpm
         unusedBun
         unusedCargo

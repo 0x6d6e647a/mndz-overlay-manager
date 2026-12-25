@@ -36,8 +36,9 @@ where
 
 import Control.Exception (IOException, SomeException, try)
 import Control.Monad (forM_, unless, when)
-import Data.Aeson (ToJSON (..), object, (.=))
+import Data.Aeson (ToJSON (..), Value, object, (.=))
 import Data.Aeson qualified as A
+import Data.Aeson.Types (Pair)
 import Data.ByteString.Lazy qualified as BL
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -57,7 +58,7 @@ import System.Directory
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeFileName, (</>))
-import Update.Assets.Release (ReleaseCleanup (..))
+import Update.Assets.Release (ReleaseCleanup (..), TagCleanup (..))
 import Update.Process
   ( CommandRunner,
     Measure (..),
@@ -71,7 +72,7 @@ import Update.Types (PackageKey, packageKeyText)
 -- Metadata
 
 heldSchemaVersion :: Int
-heldSchemaVersion = 5
+heldSchemaVersion = 7
 
 -- | The schema version of a held prune unit.
 heldPruneSchemaVersion :: Int
@@ -143,9 +144,13 @@ instance ToJSON ReleaseRecord where
         "remote_uncertain" .= rrRemoteUncertain r
       ]
     where
-      cleanupJSON ReleaseDeleted = object ["status" .= ("deleted" :: Text)]
-      cleanupJSON (ReleaseCleanupUnconfirmed err) =
-        object ["status" .= ("unconfirmed" :: Text), "detail" .= err]
+      cleanupJSON = \case
+        ReleaseDeleted TagDeleted -> outcome "deleted" "deleted" []
+        ReleaseDeleted TagKept -> outcome "deleted" "kept" []
+        ReleaseDeleted (TagUnconfirmed err) -> outcome "deleted" "unconfirmed" ["detail" .= err]
+        ReleaseCleanupUnconfirmed err -> outcome "unconfirmed" "kept" ["detail" .= err]
+      outcome :: Text -> Text -> [Pair] -> Value
+      outcome release tag detail = object (["status" .= release, "tag" .= tag] <> detail)
 
 data HeldMeta = HeldMeta
   { hmPackage :: PackageKey,

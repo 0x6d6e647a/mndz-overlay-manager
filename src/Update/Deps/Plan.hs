@@ -2,7 +2,6 @@
 
 module Update.Deps.Plan
   ( DepsPlanOps (..),
-    UvFetch (..),
     BunProbe (..),
     minimumBunProbe,
     productionDepsPlanOps,
@@ -21,8 +20,8 @@ where
 
 import CLI.Jobs (WorkBudget, newWorkBudget, withWorkSlot, workBudgetWithMetrics)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar, withMVar)
-import Control.Exception (SomeException, catch)
-import Data.ByteString.Lazy qualified as BL
+import Control.Monad.Trans.Except (ExceptT (..), runExceptT)
+import Data.Bifunctor (first)
 import Data.Containers.ListUtils (nubOrd)
 import Data.List (sortBy)
 import Data.Map.Strict qualified as Map
@@ -30,11 +29,7 @@ import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
-import Data.Text qualified as T
-import Data.Text.Encoding qualified as TE
 import Metrics.Core (Metrics, noopMetrics)
-import Network.HTTP.Client (Manager, httpLbs, method, parseRequest, requestHeaders, responseBody, responseStatus)
-import Network.HTTP.Types.Status (statusCode)
 import Overlay.Types (Ebuild)
 import Overlay.Version (EbuildVersion (..), comparePV, renderPV, renderPVNoRev, samePV)
 import System.Directory (doesFileExist)
@@ -45,8 +40,7 @@ import Update.Bun.Cache
     parseBunProbeFromPackageJson,
   )
 import Update.Cargo.Msrv
-  ( CargoTomlFetch (..),
-    TagFloorResult (..),
+  ( TagFloorResult (..),
     applyRustToolchainFloor,
     cargoFloorPolicyKey,
     probePolicyTagFloor,
@@ -80,8 +74,8 @@ import Update.Go.Lanes
 import Update.Go.ModFetch
   ( GoModFetcher,
     GoModKey (..),
-    parseGoReqFromMod,
-    productionGoModFetcher,
+    fetchGoModAtTag,
+    fetchGoReq,
     withGoModCache,
   )
 import Update.Go.Plan
@@ -90,9 +84,9 @@ import Update.Go.Plan
     withUpstreamTags,
   )
 import Update.Go.Vendor (versionTag)
-import Update.Http (HttpLbs, httpLbsEither, newMetricsManager)
+import Update.Http (HttpLbs, httpLbsEither, newHttpClient)
 import Update.Npm.Cache
-  ( fetchNpmEnginesNode,
+  ( fetchNpmEnginesNodeHttpLbs,
     listNpmVersionsHttpLbs,
     resolveNpmNodeRequirement,
   )
@@ -109,6 +103,7 @@ import Update.Runtime.Ceilings
 import Update.Sbcl.Deps (parseSbclVersionFloor)
 import Update.TagGuard (VersionGate (..), gateVersion)
 import Update.Types (EcosystemSpec (..), PackageKey, UpdateSource (..))
+import Update.UpstreamFile (UpstreamFile (..), fetchFileAtTag)
 import Update.UpstreamTag
   ( ReleaseLookup (..),
     SkippedVersion,
@@ -147,11 +142,11 @@ data DepsPlanOps = DepsPlanOps
     dpoFetchNpmEngines :: Text -> Text -> IO (Either Text Text),
     dpoFetchBunEngines :: Text -> Text -> Text -> Text -> IO (Either Text BunProbe),
     -- | Fetch package Cargo.toml body at tag for rust-version probe.
-    dpoFetchCargoToml :: Text -> Text -> Text -> Text -> Maybe FilePath -> IO CargoTomlFetch,
+    dpoFetchCargoToml :: Text -> Text -> Text -> Text -> Maybe FilePath -> IO UpstreamFile,
     -- | Fetch rust-toolchain.toml at tag (lock subdir then repository root).
-    dpoFetchRustToolchain :: Text -> Text -> Text -> Text -> Maybe FilePath -> IO CargoTomlFetch,
+    dpoFetchRustToolchain :: Text -> Text -> Text -> Text -> Maybe FilePath -> IO UpstreamFile,
     -- | Fetch @sbcl.version@ body at tag for SBCL floor probe.
-    dpoFetchSbclVersion :: Text -> Text -> Text -> Text -> IO (Either Text Text),
+    dpoFetchSbclVersion :: Text -> Text -> Text -> Text -> IO UpstreamFile,
     dpoWorkBudget :: WorkBudget,
     dpoGoCeilingsCache :: MVar (Maybe RuntimeCeilings),
     dpoNodeCeilingsCache :: MVar (Maybe RuntimeCeilings),
@@ -160,7 +155,7 @@ data DepsPlanOps = DepsPlanOps
     dpoSbclCeilingsCache :: MVar (Maybe RuntimeCeilings),
     dpoOverlayRoot :: Maybe FilePath,
     -- | Fetch a file of a Uv or Pdm source tree: owner, repo, raw tag, path.
-    dpoFetchUvFile :: Text -> Text -> Text -> FilePath -> IO UvFetch,
+    dpoFetchUvFile :: Text -> Text -> Text -> FilePath -> IO UpstreamFile,
     -- | Frozen @uv sync@ on slots in probe order. 'Left' is a missing interpreter
     -- or another probe failure. 'Right' is the winning slot, or empty when every
     -- present interpreter rejected the lock.
@@ -225,10 +220,12 @@ withSuccessCache base = do
 productionDepsPlanOps :: FilePath -> Maybe Text -> Int -> Maybe FilePath -> IO DepsPlanOps
 productionDepsPlanOps gentooTree mToken netJobs mOverlay = do
   latch <- newGitHubLatch
-  productionDepsPlanOpsWithLatch noopMetrics latch gentooTree mToken netJobs mOverlay
+  client <- newHttpClient noopMetrics
+  productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch gentooTree mToken netJobs mOverlay
 
 productionDepsPlanOpsWithLatch ::
   Metrics ->
+  HttpLbs ->
   GitHubLatch ->
   -- | Managed Gentoo tree root.
   FilePath ->
@@ -236,12 +233,11 @@ productionDepsPlanOpsWithLatch ::
   Int ->
   Maybe FilePath ->
   IO DepsPlanOps
-productionDepsPlanOpsWithLatch m latch gentooTree mToken netJobs mOverlay = do
-  mgr <- newMetricsManager m
-  baseMod <- productionGoModFetcher m mToken
-  cachedMod <- withGoModCache baseMod
-  cachedList <- withListVersionsSuccessCache (listUpstreamVersions latch (httpLbsEither mgr) mToken)
-  cachedBun <- withBunEnginesSuccessCache (fetchBunEnginesAtTag mgr mToken)
+productionDepsPlanOpsWithLatch m http latch gentooTree mToken netJobs mOverlay = do
+  let atVersion owner repo prefix = fetchFileAtTag http mToken owner repo . versionTag prefix
+  cachedMod <- withGoModCache (fetchGoModAtTag http mToken)
+  cachedList <- withListVersionsSuccessCache (listUpstreamVersions latch http mToken)
+  cachedBun <- withBunEnginesSuccessCache (fetchBunEnginesAtTag atVersion)
   budget <- workBudgetWithMetrics m <$> newWorkBudget netJobs
   goCache <- newMVar Nothing
   nodeCache <- newMVar Nothing
@@ -253,13 +249,13 @@ productionDepsPlanOpsWithLatch m latch gentooTree mToken netJobs mOverlay = do
       { dpoGentooTree = gentooTree,
         dpoListVersions = cachedList,
         dpoOnUpstreamTags = \_ _ _ -> pure (),
-        dpoReleases = slottedReleases budget (githubReleaseLookup latch (httpLbsEither mgr) mToken),
+        dpoReleases = slottedReleases budget (githubReleaseLookup latch http mToken),
         dpoFetchGoMod = cachedMod,
-        dpoFetchNpmEngines = fetchNpmEnginesNode mgr,
+        dpoFetchNpmEngines = fetchNpmEnginesNodeHttpLbs http,
         dpoFetchBunEngines = cachedBun,
-        dpoFetchCargoToml = fetchCargoTomlAtTag mgr mToken,
-        dpoFetchRustToolchain = fetchRustToolchainAtTag mgr mToken,
-        dpoFetchSbclVersion = fetchSbclVersionAtTag mgr mToken,
+        dpoFetchCargoToml = \owner repo prefix pv -> atVersion owner repo prefix pv . inSub "Cargo.toml",
+        dpoFetchRustToolchain = \owner repo prefix pv -> atVersion owner repo prefix pv . inSub "rust-toolchain.toml",
+        dpoFetchSbclVersion = \owner repo prefix pv -> atVersion owner repo prefix pv "sbcl.version",
         dpoWorkBudget = budget,
         dpoGoCeilingsCache = goCache,
         dpoNodeCeilingsCache = nodeCache,
@@ -267,7 +263,7 @@ productionDepsPlanOpsWithLatch m latch gentooTree mToken netJobs mOverlay = do
         dpoRustCeilingsCache = rustCache,
         dpoSbclCeilingsCache = sbclCache,
         dpoOverlayRoot = mOverlay,
-        dpoFetchUvFile = fetchUvFileAtTag mgr mToken,
+        dpoFetchUvFile = fetchFileAtTag http mToken,
         dpoProbeUvSync = productionProbeUvSync m
       }
 
@@ -382,10 +378,7 @@ planGo ops progress src mSub locals allowlist =
                       gmkTag = tag,
                       gmkSubdir = mSub
                     }
-            body <- dpoFetchGoMod ops key
-            pure $ case body of
-              Left _ -> Right Nothing
-              Right txt -> Right (parseGoReqFromMod txt)
+            first PlanProbeFailed <$> fetchGoReq (dpoFetchGoMod ops) key
         )
     _ -> pure (Left (PlanFailed "DepsAndAssets Go requires a GitHub update source"))
 
@@ -580,14 +573,14 @@ planCargo ops progress src mLockSub mPkgSub locals allowlist =
     _ -> pure (Left (PlanFailed "DepsAndAssets Cargo requires a GitHub update source"))
 
 memoFetchCargo ::
-  MVar (Map.Map (Text, Maybe FilePath) CargoTomlFetch) ->
+  MVar (Map.Map (Text, Maybe FilePath) UpstreamFile) ->
   DepsPlanOps ->
   Text ->
   Text ->
   Text ->
   Text ->
   Maybe FilePath ->
-  IO CargoTomlFetch
+  IO UpstreamFile
 memoFetchCargo memoVar ops owner repo prefix pvText mSub = do
   let tag = versionTag prefix pvText
       key = (tag, mSub)
@@ -599,14 +592,14 @@ memoFetchCargo memoVar ops owner repo prefix pvText mSub = do
         pure (Map.insert key v m, v)
 
 memoFetchToolchain ::
-  MVar (Map.Map (Text, Maybe FilePath) CargoTomlFetch) ->
+  MVar (Map.Map (Text, Maybe FilePath) UpstreamFile) ->
   DepsPlanOps ->
   Text ->
   Text ->
   Text ->
   Text ->
   Maybe FilePath ->
-  IO CargoTomlFetch
+  IO UpstreamFile
 memoFetchToolchain memoVar ops owner repo prefix pvText mSub = do
   let tag = versionTag prefix pvText
       key = (tag <> "#rust-toolchain", mSub)
@@ -648,16 +641,17 @@ planSbcl ops progress src locals allowlist =
             (discoverSbclCeilingsWith (dpoGentooTree ops))
         )
         ( \pv -> do
-            eres <-
+            fetched <-
               dpoFetchSbclVersion
                 ops
                 owner
                 repo
                 prefix
                 (renderPVNoRev pv)
-            pure $ case eres of
-              Left _ -> Right Nothing
-              Right body -> Right (parseSbclVersionFloor body)
+            pure $ case fetched of
+              FileMissing -> Right Nothing
+              FileFailed err -> Left (PlanProbeFailed err)
+              FileBody body -> Right (parseSbclVersionFloor body)
         )
     _ -> pure (Left (PlanFailed "DepsAndAssets Sbcl requires a GitHub update source"))
 
@@ -677,28 +671,25 @@ planUv ops progress src mSub =
   planPythonTags ops progress src "Uv" probeOne
   where
     probeOne inv owner repo pv tag = do
-      lockRes <- fetchUvFile ops owner repo tag mSub "uv.lock"
+      lockRes <- fetchSubFile ops owner repo tag mSub "uv.lock"
       case lockRes of
-        UvMissing ->
+        FileMissing ->
           pure (Left (PlanProbeFailed ("uv.lock is missing at tag " <> tag)))
-        UvFailed err -> pure (Left (PlanProbeFailed err))
-        UvBody body ->
+        FileFailed err -> pure (Left (PlanProbeFailed err))
+        FileBody body ->
           case parseUvLock body of
             Left err ->
               pure (Left (PlanProbeFailed (err <> " at tag " <> tag)))
-            Right lock -> do
-              spec <- requiresPythonOf ops owner repo tag mSub (lockRequiresPython lock)
-              synced <- syncedSlots inv owner repo tag spec
-              pure $ case synced of
-                Left err -> Left (PlanProbeFailed err)
-                Right ok ->
-                  Right
-                    UvCandidate
-                      { ucPV = pv,
-                        ucTag = tag,
-                        ucRequires = spec,
-                        ucSynced = ok
-                      }
+            Right lock -> runExceptT $ do
+              spec <- ExceptT (requiresPythonOf ops owner repo tag mSub (lockRequiresPython lock))
+              synced <- ExceptT (first PlanProbeFailed <$> syncedSlots inv owner repo tag spec)
+              pure
+                UvCandidate
+                  { ucPV = pv,
+                    ucTag = tag,
+                    ucRequires = spec,
+                    ucSynced = synced
+                  }
     syncedSlots inv owner repo tag mSpec =
       case mSpec >>= either (const Nothing) Just . parseRequiresPython of
         Nothing -> pure (Right Set.empty)
@@ -771,19 +762,21 @@ planPythonTags ops progress src ecoName probeOne locals allowlist =
                 _ -> walk inv owner repo listed skipped acc' rest
 
 -- | The lock's Python requirement, else the one in @pyproject.toml@. One that
--- does not parse counts as none.
+-- does not parse counts as none. A @pyproject.toml@ that could not be fetched
+-- is an error.
 requiresPythonOf ::
-  DepsPlanOps -> Text -> Text -> Text -> Maybe FilePath -> Maybe Text -> IO (Maybe Text)
+  DepsPlanOps -> Text -> Text -> Text -> Maybe FilePath -> Maybe Text -> IO (Either PlanError (Maybe Text))
 requiresPythonOf ops owner repo tag mSub = \case
-  Just req -> pure (acceptSpec req)
+  Just req -> pure (Right (acceptSpec req))
   Nothing -> do
-    py <- fetchUvFile ops owner repo tag mSub "pyproject.toml"
+    py <- fetchSubFile ops owner repo tag mSub "pyproject.toml"
     pure $ case py of
-      UvBody body ->
+      FileMissing -> Right Nothing
+      FileFailed err -> Left (PlanProbeFailed err)
+      FileBody body ->
         case parsePyprojectRequiresPython body of
-          Right (Just req) -> acceptSpec req
-          _ -> Nothing
-      _ -> Nothing
+          Right (Just req) -> Right (acceptSpec req)
+          _ -> Right Nothing
   where
     acceptSpec req = either (const Nothing) (const (Just req)) (parseRequiresPython req)
 
@@ -804,59 +797,20 @@ sortNewestFirstPairs pairs wanted =
     samePV p pv
   ]
 
--- | Body of a fetched source file, or why there is none.
-data UvFetch = UvMissing | UvFailed Text | UvBody Text
-
-fetchUvFile ::
+fetchSubFile ::
   DepsPlanOps ->
   Text ->
   Text ->
   Text ->
   Maybe FilePath ->
   FilePath ->
-  IO UvFetch
-fetchUvFile ops owner repo tag mSub file =
-  dpoFetchUvFile ops owner repo tag (maybe file (</> file) mSub)
+  IO UpstreamFile
+fetchSubFile ops owner repo tag mSub file =
+  dpoFetchUvFile ops owner repo tag (inSub file mSub)
 
-fetchUvFileAtTag :: Manager -> Maybe Text -> Text -> Text -> Text -> FilePath -> IO UvFetch
-fetchUvFileAtTag mgr mToken owner repo tag rel =
-  fetchUvUrl mgr mToken $
-    "https://raw.githubusercontent.com/"
-      <> T.unpack owner
-      <> "/"
-      <> T.unpack repo
-      <> "/"
-      <> T.unpack tag
-      <> "/"
-      <> rel
-
-fetchUvUrl :: Manager -> Maybe Text -> String -> IO UvFetch
-fetchUvUrl mgr mToken url = do
-  req0 <- parseRequest url
-  let req =
-        req0
-          { method = "GET",
-            requestHeaders =
-              [ ("User-Agent", "mndz-overlay-manager"),
-                ("Accept", "text/plain")
-              ]
-                <> case mToken of
-                  Just t -> [("Authorization", "Bearer " <> TE.encodeUtf8 t)]
-                  Nothing -> []
-          }
-  eres <-
-    (Right <$> httpLbs req mgr)
-      `catch` \(e :: SomeException) -> pure (Left (T.pack (show e)))
-  pure $ case eres of
-    Left err -> UvFailed err
-    Right resp ->
-      let code = statusCode (responseStatus resp)
-       in if code >= 200 && code < 300
-            then UvBody (TE.decodeUtf8 (BL.toStrict (responseBody resp)))
-            else
-              if code == 404
-                then UvMissing
-                else UvFailed ("HTTP " <> T.pack (show code) <> " from " <> T.pack url)
+-- | A file name under an optional source subdirectory.
+inSub :: FilePath -> Maybe FilePath -> FilePath
+inSub file = maybe file (</> file)
 
 ------------------------------------------------------------------------
 -- Pdm
@@ -876,24 +830,26 @@ planPdm ops progress src mSub =
   planPythonTags ops progress src "Pdm" probeOne
   where
     probeOne inv owner repo pv tag = do
-      lockRes <- fetchUvFile ops owner repo tag mSub "pdm.lock"
+      lockRes <- fetchSubFile ops owner repo tag mSub "pdm.lock"
       case lockRes of
-        UvMissing ->
+        FileMissing ->
           pure (Left (PlanProbeFailed ("pdm.lock is missing at tag " <> tag)))
-        UvFailed err -> pure (Left (PlanProbeFailed err))
-        UvBody body ->
+        FileFailed err -> pure (Left (PlanProbeFailed err))
+        FileBody body ->
           case parsePdmLock body of
             Left err ->
               pure (Left (PlanProbeFailed (err <> " at tag " <> tag)))
             Right lock -> do
-              spec <- requiresPythonOf ops owner repo tag mSub (pdmLockRequiresPython lock)
-              pure . Right $
-                UvCandidate
-                  { ucPV = pv,
-                    ucTag = tag,
-                    ucRequires = spec,
-                    ucSynced = pdmRecordedSync inv spec
-                  }
+              required <- requiresPythonOf ops owner repo tag mSub (pdmLockRequiresPython lock)
+              pure $ do
+                spec <- required
+                pure
+                  UvCandidate
+                    { ucPV = pv,
+                      ucTag = tag,
+                      ucRequires = spec,
+                      ucSynced = pdmRecordedSync inv spec
+                    }
 
 ------------------------------------------------------------------------
 -- Shared spine
@@ -1032,182 +988,24 @@ stripRev :: EbuildVersion -> EbuildVersion
 stripRev (Numeric comps _) = Numeric comps Nothing
 stripRev r = r
 
+-- | Read the Bun requirement from @package.json@ with this file fetcher
+-- (owner, repo, tag prefix, version, path).
 fetchBunEnginesAtTag ::
-  Manager ->
-  Maybe Text ->
+  (Text -> Text -> Text -> Text -> FilePath -> IO UpstreamFile) ->
   Text ->
   Text ->
   Text ->
   Text ->
   IO (Either Text BunProbe)
-fetchBunEnginesAtTag mgr mToken owner repo prefix pv = do
-  let tag = versionTag prefix pv
-      url =
-        "https://raw.githubusercontent.com/"
-          <> T.unpack owner
-          <> "/"
-          <> T.unpack repo
-          <> "/"
-          <> T.unpack tag
-          <> "/package.json"
-  req0 <- parseRequest url
-  let req =
-        req0
-          { method = "GET",
-            requestHeaders =
-              [ ("User-Agent", "mndz-overlay-manager"),
-                ("Accept", "application/json")
-              ]
-                <> case mToken of
-                  Just t -> [("Authorization", "Bearer " <> TE.encodeUtf8 t)]
-                  Nothing -> []
-          }
-  eres <-
-    (Right <$> httpLbs req mgr)
-      `catch` \(e :: SomeException) -> pure (Left (T.pack (show e)))
-  pure $ case eres of
-    Left err -> Left err
-    Right resp ->
-      let code = statusCode (responseStatus resp)
-       in if code >= 200 && code < 300
-            then
-              let txt = TE.decodeUtf8 (BL.toStrict (responseBody resp))
-               in case parseBunProbeFromPackageJson txt of
-                    Just p -> Right p
-                    Nothing ->
-                      Left
-                        ( "missing or unparseable engines.bun / packageManager bun@ for "
-                            <> owner
-                            <> "/"
-                            <> repo
-                            <> "@"
-                            <> tag
-                        )
-            else Left ("HTTP " <> T.pack (show code) <> " from " <> T.pack url)
-
-fetchCargoTomlAtTag ::
-  Manager ->
-  Maybe Text ->
-  Text ->
-  Text ->
-  Text ->
-  Text ->
-  Maybe FilePath ->
-  IO CargoTomlFetch
-fetchCargoTomlAtTag mgr mToken owner repo prefix pv mSub = do
-  let tag = versionTag prefix pv
-      subPath = case mSub of
-        Nothing -> "Cargo.toml"
-        Just sub -> sub </> "Cargo.toml"
-      url =
-        "https://raw.githubusercontent.com/"
-          <> T.unpack owner
-          <> "/"
-          <> T.unpack repo
-          <> "/"
-          <> T.unpack tag
-          <> "/"
-          <> subPath
-  fetchCargoTomlUrl mgr mToken url
-
-fetchRustToolchainAtTag ::
-  Manager ->
-  Maybe Text ->
-  Text ->
-  Text ->
-  Text ->
-  Text ->
-  Maybe FilePath ->
-  IO CargoTomlFetch
-fetchRustToolchainAtTag mgr mToken owner repo prefix pv mSub = do
-  let tag = versionTag prefix pv
-      subPath = case mSub of
-        Nothing -> "rust-toolchain.toml"
-        Just sub -> sub </> "rust-toolchain.toml"
-      url =
-        "https://raw.githubusercontent.com/"
-          <> T.unpack owner
-          <> "/"
-          <> T.unpack repo
-          <> "/"
-          <> T.unpack tag
-          <> "/"
-          <> subPath
-  fetchCargoTomlUrl mgr mToken url
-
-fetchCargoTomlUrl :: Manager -> Maybe Text -> String -> IO CargoTomlFetch
-fetchCargoTomlUrl mgr mToken url = do
-  req0 <- parseRequest url
-  let req =
-        req0
-          { method = "GET",
-            requestHeaders =
-              [ ("User-Agent", "mndz-overlay-manager"),
-                ("Accept", "text/plain")
-              ]
-                <> case mToken of
-                  Just t -> [("Authorization", "Bearer " <> TE.encodeUtf8 t)]
-                  Nothing -> []
-          }
-  eres <-
-    (Right <$> httpLbs req mgr)
-      `catch` \(e :: SomeException) -> pure (Left (T.pack (show e)))
-  pure $ case eres of
-    Left err -> CargoTomlError err
-    Right resp ->
-      let code = statusCode (responseStatus resp)
-       in if code >= 200 && code < 300
-            then CargoTomlBody (TE.decodeUtf8 (BL.toStrict (responseBody resp)))
-            else
-              if code == 404
-                then CargoTomlMissing
-                else CargoTomlError ("HTTP " <> T.pack (show code) <> " from " <> T.pack url)
-
-fetchSbclVersionAtTag ::
-  Manager ->
-  Maybe Text ->
-  Text ->
-  Text ->
-  Text ->
-  Text ->
-  IO (Either Text Text)
-fetchSbclVersionAtTag mgr mToken owner repo prefix pv = do
-  let tag = versionTag prefix pv
-      url =
-        "https://raw.githubusercontent.com/"
-          <> T.unpack owner
-          <> "/"
-          <> T.unpack repo
-          <> "/"
-          <> T.unpack tag
-          <> "/sbcl.version"
-  fetchRawGithubFile mgr mToken url
-
-fetchRawGithubFile ::
-  Manager ->
-  Maybe Text ->
-  String ->
-  IO (Either Text Text)
-fetchRawGithubFile mgr mToken url = do
-  req0 <- parseRequest url
-  let req =
-        req0
-          { method = "GET",
-            requestHeaders =
-              [ ("User-Agent", "mndz-overlay-manager"),
-                ("Accept", "text/plain")
-              ]
-                <> case mToken of
-                  Just t -> [("Authorization", "Bearer " <> TE.encodeUtf8 t)]
-                  Nothing -> []
-          }
-  eres <-
-    (Right <$> httpLbs req mgr)
-      `catch` \(e :: SomeException) -> pure (Left (T.pack (show e)))
-  pure $ case eres of
-    Left err -> Left err
-    Right resp ->
-      let code = statusCode (responseStatus resp)
-       in if code >= 200 && code < 300
-            then Right (TE.decodeUtf8 (BL.toStrict (responseBody resp)))
-            else Left ("HTTP " <> T.pack (show code) <> " from " <> T.pack url)
+fetchBunEnginesAtTag fetchFile owner repo prefix pv = do
+  fetched <- fetchFile owner repo prefix pv "package.json"
+  pure $ case fetched of
+    FileMissing -> Left ("package.json is missing for " <> source)
+    FileFailed err -> Left err
+    FileBody body ->
+      maybe
+        (Left ("missing or unparseable engines.bun / packageManager bun@ for " <> source))
+        Right
+        (parseBunProbeFromPackageJson body)
+  where
+    source = owner <> "/" <> repo <> "@" <> versionTag prefix pv

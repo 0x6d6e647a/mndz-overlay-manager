@@ -174,7 +174,7 @@ The program SHALL NOT delete or prune held entries. `eclean` SHALL NOT remove th
 
 ### Requirement: Publication failure records release outcomes
 
-A `publish` hold SHALL record the planned tags and asset basenames, identify the failed stage and tag, and distinguish completed, failed, and unattempted release cycles. It SHALL report observed cleanup and mark uncertain remote results as uncertain. Recording the outcome SHALL use observations from the current attempt.
+A `publish` hold SHALL record the planned tags and asset basenames, identify the failed stage and tag, and distinguish completed, failed, and unattempted release cycles. It SHALL report observed cleanup and mark uncertain remote results as uncertain. Cleanup of a release SHALL record separately whether the release was deleted and whether its git tag was deleted, kept, or left in an unconfirmed state. Recording the outcome SHALL use observations from the current attempt.
 
 #### Scenario: Crates release survives a failed secondary upload
 
@@ -191,6 +191,16 @@ A `publish` hold SHALL record the planned tags and asset basenames, identify the
 
 - **WHEN** the held entry cannot be written completely after an assets publication failure
 - **THEN** the overlay changes remain in place, no overlay commit is made, and the error names the changed paths and capture failure
+
+#### Scenario: Tag deletion is not confirmed
+
+- **WHEN** cleanup deletes the release and the request that deletes its tag fails
+- **THEN** the hold records the release as deleted and the tag as unconfirmed, and marks the remote outcome as uncertain
+
+#### Scenario: A wrong leftover tag stops publication
+
+- **WHEN** publishing stops because a leftover tag names another commit
+- **THEN** the hold records release creation as the failed stage, and the remote outcome as not uncertain
 
 ### Requirement: Prune held entries have a package-level identity
 

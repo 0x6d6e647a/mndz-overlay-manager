@@ -34,12 +34,14 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess, readProcess)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
-import Test.Git (withSigningRepo)
+import Test.Git (withSignedRepo, withSigningRepo)
 import Test.HttpFake (fakeResponse)
+import Test.ReleaseRecovery (Fault, Hub (..), fault, hubClient, newHub, refusedWith)
 import Test.Support
   ( fakeTagArchive,
     fullyReleased,
     mkTestApplyEnv,
+    sidecarsDirty,
     testOverlayTarget,
     unusedReleaseOps,
     unusedVendorOps,
@@ -69,7 +71,7 @@ import Update.Apply.TestSupport
   )
 import Update.Assets.Hash (digestSHA512, hashBytes)
 import Update.Assets.Layout (vendorTarballName)
-import Update.Assets.Release (ReleaseAsset (..), ReleaseFailure (..), ReleaseInfo (..), ReleaseOps (..))
+import Update.Assets.Release (ReleaseAsset (..), ReleaseCleanup (..), ReleaseFailure (..), ReleaseInfo (..), ReleaseOps (..), TagCleanup (..), productionReleaseOpsWithLatch)
 import Update.Assets.Verify
   ( ManifestDist (..),
     assetsDownloadPrefix,
@@ -82,13 +84,16 @@ import Update.DiskSpace (DiskSpaceProbe (..), MaterializeClass (..), diskGateWai
 import Update.Distfiles (seedManagerDistfiles)
 import Update.Gate (GateFailure (..), GateHandle (..), GateRequest (..), GateResult (..), passThroughGate)
 import Update.Git (GitOps (..), gitRevParseHead, overlayRecoveryCommand)
+import Update.GitHub (newGitHubLatch)
 import Update.Go.Lanes (PlannedEbuild (..), RuntimeLanePlan (..), planFromTargets)
 import Update.Go.Plan (PlanOps (..))
 import Update.Go.Vendor (VendorOps (..))
 import Update.Held (AssetRecord (..), GateRunRecord (..), HeldReason (..), ReleaseRecord (..), renderHeldReason)
+import Update.Http (httpLbsEither)
 import Update.Process (productionCommandRunner)
 import Update.SourceArchive (managerSourceArchives)
 import Update.Types (ApplyOutcome (..), PackageKey, SuccessLine (..), mkPackageKey, packageKeyText)
+import Update.UpstreamFile (UpstreamFile (..))
 import Update.UpstreamTag (UpstreamTags (..), UpstreamVersion (..))
 
 tests :: TestTree
@@ -129,9 +134,16 @@ tests =
           testCase "local Manifest mismatch stops before the gate" (testFullPathManifestFailure True),
           testCase "assets push failure captures and restores the unit" (testAssetsPushHold False),
           testCase "failed publish capture leaves the overlay changes" (testAssetsPushHold True),
+          testCase "failed releases record their stage, cleanup and certainty" testReleaseFailureRecords,
           testCase "filesystem error writing sidecars holds the unit" testSidecarFailure,
           testCase "reuse gate failure is held with assets published" testReuseGateFailureHeld,
           testCase "verification failure is held as verify" testVerifyFailureHeld
+        ],
+      testGroup
+        "assets repository"
+        [ testCase "a second run publishes on the commit of the first" testRepublish,
+          testCase "changed checksums are committed" testChangedSidecars,
+          testCase "a leftover tag on another commit stops before the release" testWrongLeftoverTag
         ],
       testGroup
         "source archive"
@@ -194,12 +206,13 @@ recordingGit :: Events -> FilePath -> GitOps
 recordingGit ev assetsRoot =
   GitOps
     { goIsWorkTree = \_ -> pure True,
-      goPathsDirty = \_ _ -> pure (Right False),
+      goPathsDirty = sidecarsDirty,
       goAddAndCommit = \root _ msg -> do
         note ev ((if root == assetsRoot then "assets-commit " else "commit ") <> msg)
         pure (Right ()),
       goPush = \_ -> note ev "assets-push" >> pure (Right ()),
       goRevParseHead = \_ -> pure (Right "test-head"),
+      goLastCommit = \_ _ -> pure (Right "test-head"),
       goCandidate = Nothing
     }
 
@@ -224,7 +237,7 @@ gatedEnv ev overlayRoot assetsRoot ebuildRun releaseOps vendorOps gateFn = do
           { poGentooTree = "/nonexistent/gentoo-tree",
             poListVersions = \_ -> pure (Left "unused"),
             poReleases = fullyReleased,
-            poFetchGoMod = \_ -> pure (Right "module x\ngo 1.26.5\n"),
+            poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
             poWorkBudget = budget,
             poCeilingsCache = ceilings
           }
@@ -1254,11 +1267,156 @@ testAssetsPushHold breakCapture = withFullPath $ \overlayRoot _ entry mkEnv -> d
           metadata <- decode <$> LBS.readFile (fixtureHeldEntry overlayRoot </> "held.json")
           case metadata of
             Just (Object fields) -> do
-              assertEq "metadata version" (Just (Number 5)) (KM.lookup "version" fields)
+              assertEq "metadata version" (Just (Number 7)) (KM.lookup "version" fields)
               assertEq "on-disk reason" (Just (String "publish")) (KM.lookup "reason" fields)
               assertEq "release stages persisted" (Just (toJSON [release])) (KM.lookup "releases" fields)
             other -> assertFailure ("expected held metadata, got " <> show other)
     other -> assertFailure ("expected assets push failure, got " <> show other)
+
+-- | The hold of a unit whose release could not be published.
+testReleaseFailureRecords :: IO ()
+testReleaseFailureRecords =
+  forM_
+    [ (ReleaseTagRejected "injected", "create", Nothing, False),
+      (ReleaseCreateFailed "injected", "create", Nothing, True),
+      upload (ReleaseDeleted TagDeleted) False,
+      upload (ReleaseDeleted TagKept) False,
+      upload tagLeft True,
+      upload releaseLeft True
+    ]
+    $ \(failure, stage, cleanup, uncertain) -> withFullPath $ \overlayRoot _ entry mkEnv -> do
+      ev <- newIORef []
+      held <- newIORef []
+      env <- mkEnv ev passGate (recordingRelease ev) {roCreateReleaseWithAssets = \_ _ -> pure (Left failure)}
+      outcome <- runFullPath env {aeHold = \req -> modifyIORef' held (<> [req]) >> pure (Right "/held/crush")} overlayRoot entry
+      case outcome of
+        ApplyHardFail _ msg _ _ -> do
+          assertTrue "names the stage" (("crush-0.84.0 (" <> stage <> "): injected") `T.isInfixOf` msg)
+          assertEq
+            ("names what may be left: " <> T.unpack msg)
+            [part | (part, True) <- [("the release may still exist", cleanup == Just releaseLeft), ("the tag may still exist", cleanup == Just tagLeft)]]
+            [part | part <- ["the release may still exist", "the tag may still exist"], (part <> ", because deleting it failed: HTTP 502") `T.isInfixOf` msg]
+        other -> assertFailure ("expected a hard fail, got " <> show other)
+      requests <- readIORef held
+      let before = takeWhile (/= stage) ["sidecars", "commit", "commit-head", "push", "create", "upload"]
+      assertEq
+        (show failure)
+        [(HeldPublish, [ReleaseRecord "crush-0.84.0" ["crush-0.84.0-vendor.tar.xz"] "failed" before (Just stage) cleanup uncertain])]
+        [(hrReason req, hrReleases req) | req <- requests]
+  where
+    upload cleanup = (ReleaseUploadFailed "injected" cleanup,"upload",Just cleanup,)
+    tagLeft = ReleaseDeleted (TagUnconfirmed "HTTP 502")
+    releaseLeft = ReleaseCleanupUnconfirmed "HTTP 502"
+
+-- | The crush full-path unit with a real assets repository and remote.
+data AssetsFixture = AssetsFixture
+  { -- | One @update@ run; a failed unit is held, which restores the overlay.
+    afRun :: IO ApplyOutcome,
+    afHub :: Hub,
+    -- | Git in the assets repository.
+    afGit :: [String] -> IO Text,
+    afRoot :: FilePath,
+    afOverlay :: FilePath,
+    afEvents :: Events
+  }
+
+withAssetsRepo :: [Fault] -> (AssetsFixture -> IO a) -> IO a
+withAssetsRepo faults k = withFullPath $ \overlayRoot assetsRoot entry mkEnv -> do
+  let remote = takeDirectory assetsRoot </> "assets.git"
+      git args = T.strip . T.pack <$> readProcess "git" (["-C", assetsRoot] <> args) ""
+  writeFile (assetsRoot </> "README") "assets\n"
+  withSignedRepo assetsRoot $ \assetsOps -> do
+    callProcess "git" ["init", "-q", "--bare", "-b", "main", remote]
+    _ <- git ["remote", "add", "origin", remote]
+    _ <- git ["push", "-qu", "origin", "main"]
+    ev <- newIORef []
+    hub <- newHub faults
+    client <- hubClient hub
+    latch <- newGitHubLatch
+    env0 <- mkEnv ev passGate (productionReleaseOpsWithLatch (httpLbsEither client) latch "tok")
+    hold <- realFixtureHold overlayRoot env0
+    let overlayOps = aeGitOps env0
+        opsOf dir = if dir == assetsRoot then assetsOps else overlayOps
+        ops =
+          overlayOps
+            { goPathsDirty = \dir -> goPathsDirty (opsOf dir) dir,
+              goAddAndCommit = \dir -> goAddAndCommit (opsOf dir) dir,
+              goPush = \dir -> goPush (opsOf dir) dir,
+              goLastCommit = \dir -> goLastCommit (opsOf dir) dir
+            }
+    k
+      AssetsFixture
+        { afRun = runFullPath env0 {aeGitOps = ops, aeHold = \req -> aeHold env0 req >> hold req} overlayRoot entry,
+          afHub = hub,
+          afGit = git,
+          afRoot = assetsRoot,
+          afOverlay = overlayRoot,
+          afEvents = ev
+        }
+
+-- | Commit and push a file in the assets repository.
+commitAsset :: AssetsFixture -> FilePath -> Text -> IO Text
+commitAsset fx path body = do
+  createDirectoryIfMissing True (takeDirectory (afRoot fx </> path))
+  TIO.writeFile (afRoot fx </> path) body
+  _ <- afGit fx ["add", path]
+  _ <- afGit fx ["commit", "-qm", path]
+  _ <- afGit fx ["push", "-q"]
+  afGit fx ["rev-parse", "HEAD"]
+
+crushSidecar :: FilePath
+crushSidecar = "app-misc/crush/crush-0.84.0-vendor.tar.xz.sha256"
+
+testRepublish :: IO ()
+testRepublish = withAssetsRepo (replicate 2 (fault "POST" "/assets" (refusedWith 502))) $ \fx -> do
+  first <- afRun fx
+  case first of
+    ApplyHardFail _ msg False False -> do
+      assertTrue "names the stage" ("crush-0.84.0 (upload)" `T.isInfixOf` msg)
+      assertTrue "names both uploads" ("the first upload failed too" `T.isInfixOf` msg)
+    other -> assertFailure ("expected a failed upload, got " <> show other)
+  assertEq "overlay restored" "" =<< overlayStatus (afOverlay fx)
+  assertEq "nothing left on GitHub" (0, mempty) =<< ((,) . length <$> readIORef (hubReleases (afHub fx)) <*> readIORef (hubTags (afHub fx)))
+  checksums <- afGit fx ["rev-parse", "HEAD"]
+  assertEq "checksums committed" "app-misc/crush: 0.84.0" =<< afGit fx ["log", "-1", "--format=%s"]
+  assertEq "and pushed" checksums =<< afGit fx ["rev-parse", "origin/main"]
+  other <- commitAsset fx "dev-db/dolt/dolt-2.9.1-vendor.tar.xz.sha256" "x\n"
+
+  writeIORef (afEvents fx) []
+  second <- afRun fx
+  assertTrue ("published: " <> show second) (isSuccess second)
+  assertEq "no assets commit" other =<< afGit fx ["rev-parse", "HEAD"]
+  assertEq "assets clean" "" =<< afGit fx ["status", "--porcelain"]
+  assertEq "released on the commit of the first run" (Map.singleton "crush-0.84.0" ("commit", checksums)) =<< readIORef (hubTags (afHub fx))
+  assertEq
+    "gate, verification and overlay commit"
+    ["gate app-misc/crush", "verify app-misc/crush", "commit app-misc/crush: 0.84.0", "push"]
+    =<< readIORef (afEvents fx)
+
+testChangedSidecars :: IO ()
+testChangedSidecars = withAssetsRepo [] $ \fx -> do
+  old <- commitAsset fx crushSidecar "checksum of another tarball\n"
+  outcome <- afRun fx
+  assertTrue ("published: " <> show outcome) (isSuccess outcome)
+  assertEq "one new commit" old =<< afGit fx ["rev-parse", "HEAD~1"]
+  assertEq "of the checksums" "app-misc/crush: 0.84.0" =<< afGit fx ["log", "-1", "--format=%s"]
+  new <- afGit fx ["rev-parse", "HEAD"]
+  assertEq "released on it" (Map.singleton "crush-0.84.0" ("commit", new)) =<< readIORef (hubTags (afHub fx))
+
+testWrongLeftoverTag :: IO ()
+testWrongLeftoverTag = withAssetsRepo [] $ \fx -> do
+  old <- afGit fx ["rev-parse", "HEAD"]
+  modifyIORef' (hubTags (afHub fx)) (Map.insert "crush-0.84.0" ("commit", old))
+  outcome <- afRun fx
+  checksums <- afGit fx ["rev-parse", "HEAD"]
+  case outcome of
+    ApplyHardFail _ msg False False ->
+      forM_ ["crush-0.84.0 (create)", old, checksums, "delete the tag"] $ \part ->
+        assertTrue ("names " <> T.unpack part) (part `T.isInfixOf` msg)
+    other -> assertFailure ("expected a rejected tag, got " <> show other)
+  assertEq "no release" 0 . length =<< readIORef (hubReleases (afHub fx))
+  assertEq "tag unchanged" (Map.singleton "crush-0.84.0" ("commit", old)) =<< readIORef (hubTags (afHub fx))
+  assertEq "no overlay commit" ["gate app-misc/crush", "hold app-misc/crush publish"] =<< readIORef (afEvents fx)
 
 testSidecarFailure :: IO ()
 testSidecarFailure = withFullPath $ \overlayRoot assetsRoot entry mkEnv -> do

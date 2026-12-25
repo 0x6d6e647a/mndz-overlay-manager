@@ -35,6 +35,7 @@ import Update.Git (GitOps (..))
 import Update.Go.Plan (PlanOps (..))
 import Update.Held (HeldReason (..))
 import Update.Types (ApplyOutcome (..), SuccessLine (..), UpdateSource (..), mkPackageKey)
+import Update.UpstreamFile (UpstreamFile (..))
 
 integrationTests :: TestTree
 integrationTests =
@@ -120,6 +121,7 @@ runChannels su =
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
         writeManifest _ _ = do
@@ -131,7 +133,7 @@ runChannels su =
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
               poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (Left "unused"),
+              poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
             }

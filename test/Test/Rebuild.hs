@@ -45,6 +45,7 @@ import Update.OverlayTree (withNewTreeLock)
 import Update.Process (ProcessMode (..), ProcessRequest (..), ProcessResult (..))
 import Update.Spine (UpdateSpineDeps (..), UpdateSpineResult (..), runRebuildPhases)
 import Update.Types (ApplyOutcome (..), PackageKey (..), UpdateSource (..))
+import Update.UpstreamFile (UpstreamFile (..))
 import Update.UpstreamTag (ReleaseLookup (..))
 
 integrationTests :: TestTree
@@ -174,8 +175,8 @@ crushPlanOps overlay upstream = do
     ops
       { dpoFetchGoMod = \key ->
           pure $ case lookup (T.drop 1 (gmkTag key)) upstream of
-            Just go -> Right ("module x\ngo " <> go <> "\n")
-            Nothing -> Left ("no go.mod at " <> gmkTag key)
+            Just go -> FileBody ("module x\ngo " <> go <> "\n")
+            Nothing -> FileFailed ("no go.mod at " <> gmkTag key)
       }
 
 -- | Plan crush with recorded commits against upstream versions and their Go

@@ -18,6 +18,7 @@ import Test.Distfiles qualified as Distfiles
 import Test.EbuildEdit qualified as EbuildEdit
 import Test.Ecosystems qualified as Ecosystems
 import Test.Ensure qualified as Ensure
+import Test.FailedFetch qualified as FailedFetch
 import Test.Gastown qualified as Gastown
 import Test.Gate qualified as Gate
 import Test.GatedPublish qualified as GatedPublish
@@ -28,6 +29,7 @@ import Test.GitVendor qualified as GitVendor
 import Test.Gpg qualified as Gpg
 import Test.Hangup qualified as Hangup
 import Test.Held qualified as Held
+import Test.HttpClient qualified as HttpClient
 import Test.Lanes qualified as Lanes
 import Test.LanguageData qualified as LanguageData
 import Test.Materialize qualified as Materialize
@@ -44,6 +46,7 @@ import Test.Priority qualified as Priority
 import Test.Progress qualified as Progress
 import Test.Properties qualified as Properties
 import Test.Rebuild qualified as Rebuild
+import Test.ReleaseRecovery qualified as ReleaseRecovery
 import Test.Shutdown qualified as Shutdown
 import Test.SmokeCheck qualified as SmokeCheck
 import Test.SmokeCompileCache qualified as SmokeCompileCache
@@ -140,6 +143,9 @@ main = do
                   DiskSpace.tests,
                   TempWorkspace.tests,
                   Policy.tests,
+                  HttpClient.tests,
+                  FailedFetch.unitTests,
+                  ReleaseRecovery.tests,
                   Pdm.tests,
                   Uv.tests,
                   UpstreamTag.unitTests,
@@ -190,6 +196,7 @@ main = do
                   UpstreamTag.integrationTests,
                   Rebuild.integrationTests,
                   GitHubResilience.integrationTests,
+                  FailedFetch.integrationTests,
                   Waves.integrationTests,
                   SmokeRun.tests,
                   Gate.tests,

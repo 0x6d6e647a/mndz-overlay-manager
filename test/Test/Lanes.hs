@@ -34,8 +34,7 @@ import Update.Apply.TestSupport
     renderPVNoRev,
   )
 import Update.Cargo.Msrv
-  ( CargoTomlFetch (..),
-    TagFloorResult (..),
+  ( TagFloorResult (..),
     combineMsrv,
     maxRustVersion,
     normalizeRustVersion,
@@ -113,6 +112,7 @@ import Update.Runtime.Ceilings
 import Update.Types
   ( UpdateSource (..),
   )
+import Update.UpstreamFile (UpstreamFile (..))
 
 -- | Pure / single-concern lane ceilings, filters, and cache helpers.
 unitTests :: TestTree
@@ -417,7 +417,7 @@ testCargoTomlProbeOrder = do
   logRef <- newIORef ([] :: [Maybe FilePath])
   let fetch mSub = do
         modifyIORef' logRef (<> [mSub])
-        pure CargoTomlMissing
+        pure FileMissing
   r <- probeDirectTagFloor (Just "cli") (Just "lock") fetch
   assertEq "all missing is absent" (Right Nothing) r
   got <- readIORef logRef
@@ -426,15 +426,15 @@ testCargoTomlProbeOrder = do
     probeDirectTagFloor Nothing Nothing $ \mSub ->
       pure $
         if isNothing mSub
-          then CargoTomlError "boom"
-          else CargoTomlMissing
+          then FileFailed "boom"
+          else FileMissing
   assertEq "fetch error fails closed" (Left "boom") rFail
   rParse <-
     probeDirectTagFloor (Just "cli") Nothing $ \mSub ->
       pure $
         case mSub of
-          Just "cli" -> CargoTomlBody "[[[ not toml"
-          _ -> CargoTomlBody "[package]\nrust-version = \"1.91\"\n"
+          Just "cli" -> FileBody "[[[ not toml"
+          _ -> FileBody "[package]\nrust-version = \"1.91\"\n"
   assertEq
     "parse error does not fall through"
     True
@@ -446,13 +446,13 @@ testCargoTomlProbeOrder = do
     probeDirectTagFloor (Just "cli") Nothing $ \mSub ->
       pure $
         case mSub of
-          Just "cli" -> CargoTomlMissing
-          Nothing -> CargoTomlBody "[package]\nrust-version = \"1.91\"\n"
-          _ -> CargoTomlMissing
+          Just "cli" -> FileMissing
+          Nothing -> FileBody "[package]\nrust-version = \"1.91\"\n"
+          _ -> FileMissing
   assertEq "fallback after missing" (Right (Just "1.91.0")) rOk
 
-fetchMap :: [(Maybe FilePath, T.Text)] -> Maybe FilePath -> IO CargoTomlFetch
-fetchMap xs k = pure $ maybe CargoTomlMissing CargoTomlBody (lookup k xs)
+fetchMap :: [(Maybe FilePath, T.Text)] -> Maybe FilePath -> IO UpstreamFile
+fetchMap xs k = pure $ maybe FileMissing FileBody (lookup k xs)
 
 runFloor ::
   Maybe FilePath ->
@@ -1560,7 +1560,7 @@ testCeilingsIgnoreHostTree =
                       parseEbuildVersion "0.84.0"
                     ],
               poFetchGoMod = \key ->
-                pure . Right $
+                pure . FileBody $
                   case gmkTag key of
                     "v0.90.0" -> "module x\ngo 1.30.0\n"
                     "v0.84.0" -> "module x\ngo 1.26.5\n"
@@ -1619,7 +1619,7 @@ testGoPlanIntegrationMocked = do
                     ],
               poFetchGoMod = \key ->
                 pure $
-                  Right $
+                  FileBody $
                     case gmkTag key of
                       "v0.82.0" -> "module x\ngo 1.26.3\n"
                       "v0.84.0" -> "module x\ngo 1.26.5\n"
@@ -1662,7 +1662,7 @@ earlyExitCeilings = dualArchGoCeilings (Just "1.26.3") (Just "1.26.5")
 -- | Mock plan ops that record go.mod fetch tags (newest-first version list).
 mkEarlyExitPlanOps ::
   [EbuildVersion] ->
-  (T.Text -> Either T.Text T.Text) ->
+  (T.Text -> UpstreamFile) ->
   IO (PlanOps, IORef [T.Text])
 mkEarlyExitPlanOps versions fetchBody = do
   budget <- newWorkBudget 2
@@ -1698,10 +1698,10 @@ testGoModProbeEarlyExitTipFillsAll = do
           parseEbuildVersion "0.82.0"
         ]
       fetchBody = \case
-        "v0.90.0" -> Right "module x\ngo 1.26.3\n"
-        "v0.84.0" -> Right "module x\ngo 1.26.5\n"
-        "v0.82.0" -> Right "module x\ngo 1.26.3\n"
-        _ -> Left "missing"
+        "v0.90.0" -> FileBody "module x\ngo 1.26.3\n"
+        "v0.84.0" -> FileBody "module x\ngo 1.26.5\n"
+        "v0.82.0" -> FileBody "module x\ngo 1.26.3\n"
+        _ -> FileMissing
   (planOps, fetchTags) <- mkEarlyExitPlanOps versions fetchBody
   plan <-
     assertRight "tip fills all"
@@ -1730,11 +1730,11 @@ testGoModProbeEarlyExitPlainOlder = do
           parseEbuildVersion "0.80.0"
         ]
       fetchBody = \case
-        "v0.86.0" -> Right "module x\ngo 1.26.5\n"
-        "v0.84.0" -> Right "module x\ngo 1.26.4\n"
-        "v0.82.0" -> Right "module x\ngo 1.26.3\n"
-        "v0.80.0" -> Right "module x\ngo 1.26.0\n"
-        _ -> Left "missing"
+        "v0.86.0" -> FileBody "module x\ngo 1.26.5\n"
+        "v0.84.0" -> FileBody "module x\ngo 1.26.4\n"
+        "v0.82.0" -> FileBody "module x\ngo 1.26.3\n"
+        "v0.80.0" -> FileBody "module x\ngo 1.26.0\n"
+        _ -> FileMissing
   (planOps, fetchTags) <- mkEarlyExitPlanOps versions fetchBody
   plan <-
     assertRight "plain older"
@@ -1773,8 +1773,8 @@ testGoModProbeEarlyExitMatchesFullProbe = do
         _ -> Nothing
       fetchBody tag =
         case goReqFor tag of
-          Just req -> Right ("module x\ngo " <> req <> "\n")
-          Nothing -> Left "missing"
+          Just req -> FileBody ("module x\ngo " <> req <> "\n")
+          Nothing -> FileMissing
       fullCandidates =
         [ VersionCandidate
             { vcPV = pv,
@@ -1803,10 +1803,10 @@ testGoModProbeEarlyExitSkipsUnparseableTip = do
           parseEbuildVersion "0.82.0"
         ]
       fetchBody = \case
-        "v0.90.0" -> Right "module x\n" -- no go directive
-        "v0.84.0" -> Right "module x\ngo 1.26.3\n"
-        "v0.82.0" -> Right "module x\ngo 1.26.3\n"
-        _ -> Left "missing"
+        "v0.90.0" -> FileBody "module x\n" -- no go directive
+        "v0.84.0" -> FileBody "module x\ngo 1.26.3\n"
+        "v0.82.0" -> FileBody "module x\ngo 1.26.3\n"
+        _ -> FileMissing
   (planOps, fetchTags) <- mkEarlyExitPlanOps versions fetchBody
   plan <-
     assertRight "skip unparseable tip"
@@ -1835,8 +1835,8 @@ testGoPlanProgressCoarseSteps = do
           parseEbuildVersion "0.82.0"
         ]
       fetchBody = \case
-        "v0.90.0" -> Right "module x\ngo 1.26.3\n"
-        tag -> Right ("module x\ngo 1.26.5\n" <> tag)
+        "v0.90.0" -> FileBody "module x\ngo 1.26.3\n"
+        tag -> FileBody ("module x\ngo 1.26.5\n" <> tag)
   (planOps, _) <- mkEarlyExitPlanOps versions fetchBody
   events <- newIORef ([] :: [T.Text])
   listCount <- newIORef (0 :: Int)
@@ -1902,7 +1902,7 @@ testGoModCacheConcurrentDistinctKeys = do
         atomicModifyIORef' maxSeen $ \m -> (max m cur, ())
         threadDelay 40_000
         atomicModifyIORef' inFlight $ \n -> (n - 1, ())
-        pure (Right ("body-" <> gmkTag key))
+        pure (FileBody ("body-" <> gmkTag key))
   cached <- withGoModCache base
   let keys =
         [ GoModKey "o" "r" "v1" Nothing,
@@ -1923,13 +1923,13 @@ testGoModCacheHitNoRefetch = do
   let key = GoModKey "o" "r" "v1" Nothing
       base _ = do
         atomicModifyIORef' fetchCount (\n -> (n + 1, ()))
-        pure (Right "mod")
+        pure (FileBody "mod")
   cached <- withGoModCache base
   r1 <- cached key
   r2 <- cached key
   fetches <- readIORef fetchCount
-  assertEq "first hit" (Right "mod") r1
-  assertEq "second hit" (Right "mod") r2
+  assertEq "first hit" (FileBody "mod") r1
+  assertEq "second hit" (FileBody "mod") r2
   assertEq "single fetch on hit" 1 fetches
 
 -- | Empty-cache residual: a temp tree root supplies nodejs/rust; bun from overlay dir.

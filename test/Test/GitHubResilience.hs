@@ -599,6 +599,7 @@ testGencacheNoHealthHttp =
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "abc"),
+              goLastCommit = \_ _ -> pure (Right "abc"),
               goCandidate = Nothing
             }
     result <-

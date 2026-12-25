@@ -67,8 +67,10 @@ data GitOps = GitOps
     goPathsDirty :: FilePath -> [FilePath] -> IO (Either Text Bool),
     goAddAndCommit :: FilePath -> [FilePath] -> Text -> IO (Either Text ()),
     goPush :: FilePath -> IO (Either Text ()),
-    -- | @git rev-parse HEAD@ in @dir@ (sidecar commit SHA for target_commitish).
+    -- | @git rev-parse HEAD@ in @dir@.
     goRevParseHead :: FilePath -> IO (Either Text Text),
+    -- | The last commit that touched any of these paths.
+    goLastCommit :: FilePath -> [FilePath] -> IO (Either Text Text),
     -- | How overlay units are captured, checked and signed as candidates.
     -- Production always sets it. A stand-in without it commits through
     -- 'goAddAndCommit' and skips the checks for pre-existing changes.
@@ -91,6 +93,7 @@ productionGitOps m gpg =
       goAddAndCommit = gitAddAndSignedCommit run gpg,
       goPush = gitPush run,
       goRevParseHead = gitRevParseHead run,
+      goLastCommit = gitLastCommit run,
       goCandidate = Just CandidateOps {coRunner = run, coSign = signOverlayCandidate run gpg}
     }
   where
@@ -349,6 +352,17 @@ gitRevParseHead run dir = do
     if code == ExitSuccess
       then Right (T.strip (T.pack out))
       else Left ("git rev-parse HEAD failed: " <> T.pack err)
+
+-- | The last commit on @HEAD@'s history that touched any of these paths.
+gitLastCommit :: CommandRunner -> FilePath -> [FilePath] -> IO (Either Text Text)
+gitLastCommit run dir relPaths = do
+  rootAbs <- makeAbsolute dir
+  (code, out, err) <-
+    gitRead run (["-C", rootAbs, "log", "-1", "--format=%H", "--"] <> relPaths)
+  pure $ case T.strip (T.pack out) of
+    _ | code /= ExitSuccess -> Left ("git log failed: " <> T.pack err)
+    "" -> Left ("no commit touches " <> T.pack (unwords relPaths))
+    commit -> Right commit
 
 -- | Push the current branch to its configured remote.
 gitPush :: CommandRunner -> FilePath -> IO (Either Text ())

@@ -111,6 +111,7 @@ import Update.Assets.Release
     ReleaseOps (..),
   )
 import Update.Check (PackageEntry (..))
+import Update.Deps.Plan (DepsPlanOps (..))
 import Update.DiskSpace (DiskSpaceProbe (..), MaterializeClass (..), newDiskAdmission, unitPlan)
 import Update.EbuildEdit
   ( ebuildHasDevLangGoBdepend,
@@ -151,6 +152,7 @@ import Update.Types
     UpdateSource (..),
     mkPackageKey,
   )
+import Update.UpstreamFile (UpstreamFile (..))
 
 -- | Single-concern helpers (pure apply math / vendor event order).
 testApplyPressure :: IO ()
@@ -362,7 +364,7 @@ testContentFixManifest =
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
               poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (Right "module x\ngo 1.26.5\n"),
+              poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused budget",
               poCeilingsCache = error "unused ceilings"
             }
@@ -373,6 +375,7 @@ testContentFixManifest =
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
     assetsLock <- newMVar ()
@@ -470,6 +473,7 @@ testReuseVsFullPublish =
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
     vendorCallRef <- newIORef (0 :: Int)
@@ -506,7 +510,7 @@ testReuseVsFullPublish =
               poListVersions = \_ -> pure (Left "unused"),
               poReleases = fullyReleased,
               poFetchGoMod = \_ ->
-                pure (Right "module x\ngo 1.26.5\n"),
+                pure (FileBody "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused budget",
               poCeilingsCache = error "unused ceilings"
             }
@@ -626,6 +630,31 @@ testReuseVsFullPublish =
       other -> do
         hPutStrLn stderr ("expected hard fail, got: " <> show other)
         exitFailure
+    -- A go.mod that cannot be fetched fails the unit with the fetch error.
+    stepsDoneDown <- newIORef (0 :: Int)
+    let goModDown = "HTTP 503 from https://raw.githubusercontent.com/charmbracelet/crush/v0.84.0/go.mod after 6 attempts"
+        withoutGoMod env = env {aeDepsPlanOps = (aeDepsPlanOps env) {dpoFetchGoMod = \_ -> pure (FileFailed goModDown)}}
+    envDown <- withoutGoMod <$> mkEnv releaseFound ebuildRunnerOk assetsLock overlayLock
+    outcomeDown <-
+      goPublishAndOverlay
+        Nothing
+        envDown
+        overlayRoot
+        entry
+        "charmbracelet"
+        "crush"
+        "v"
+        Nothing
+        ["~amd64"]
+        lines_
+        pv
+        stepsDoneDown
+        1
+    case outcomeDown of
+      ApplyHardFail _ msg _ _ -> assertTrue "names the URL" (goModDown `T.isPrefixOf` msg)
+      other -> do
+        hPutStrLn stderr ("expected a failed go.mod fetch, got: " <> show other)
+        exitFailure
     -- Not-found → full path (vendor called). Use lock for full path.
     let vendorOpsFull =
           VendorOps
@@ -703,6 +732,7 @@ testGitMvCommitsOnSuccess =
                 pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
         ebuildRun _pkg name = do
@@ -714,7 +744,7 @@ testGitMvCommitsOnSuccess =
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
               poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (Left "unused"),
+              poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
             }
@@ -850,6 +880,7 @@ runGrokBotGitMv label body x64Body armBody =
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
         ebuildRun dir name = do
@@ -861,7 +892,7 @@ runGrokBotGitMv label body x64Body armBody =
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
               poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (Left "unused"),
+              poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
             }
@@ -1006,6 +1037,7 @@ runWardenGitMv label body =
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
         ebuildRun dir name = do
@@ -1017,7 +1049,7 @@ runWardenGitMv label body =
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
               poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (Left "unused"),
+              poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
             }
@@ -1125,6 +1157,7 @@ runKiroGitMv label body =
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
         ebuildRun dir name = do
@@ -1136,7 +1169,7 @@ runKiroGitMv label body =
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
               poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (Left "unused"),
+              poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
             }
@@ -1246,6 +1279,7 @@ runKiroIdeGitMv label body =
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
         ebuildRun dir name = do
@@ -1257,7 +1291,7 @@ runKiroIdeGitMv label body =
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
               poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (Left "unused"),
+              poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
             }
@@ -1394,6 +1428,7 @@ testGoMultiPvSequentialCommits =
                 pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
         ebuildRun _pkg name = do
@@ -1419,7 +1454,7 @@ testGoMultiPvSequentialCommits =
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
               poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (Right "module x\ngo 1.26.5\n"),
+              poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
             }
@@ -1561,6 +1596,7 @@ testGoMultiPvStopOnHardFail =
                 pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
         ebuildRun _pkg _name = do
@@ -1581,7 +1617,7 @@ testGoMultiPvStopOnHardFail =
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
               poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (Right "module x\ngo 1.26.5\n"),
+              poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
             }
@@ -1786,6 +1822,7 @@ testFullPathApplyProgressSequence =
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
         ebuildRun _pkg _name = do
@@ -1803,7 +1840,7 @@ testFullPathApplyProgressSequence =
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
               poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (Right "module x\ngo 1.26.5\n"),
+              poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
             }
@@ -1971,6 +2008,7 @@ testReusePathApplyProgressSequence =
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
         ebuildRun _pkg _name = do
@@ -1988,7 +2026,7 @@ testReusePathApplyProgressSequence =
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
               poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (Right "module x\ngo 1.26.5\n"),
+              poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
             }
@@ -2170,6 +2208,7 @@ testOverlayCommitLock = do
               pure (Right ()),
             goPush = \_ -> pure (Right ()),
             goRevParseHead = \_ -> pure (Right "test-head"),
+            goLastCommit = \_ _ -> pure (Right "test-head"),
             goCandidate = Nothing
           }
   assetsLock <- newMVar ()
@@ -2181,7 +2220,7 @@ testOverlayCommitLock = do
           { poGentooTree = "/nonexistent/gentoo-tree",
             poListVersions = \_ -> pure (Left "unused"),
             poReleases = fullyReleased,
-            poFetchGoMod = \_ -> pure (Left "unused"),
+            poFetchGoMod = \_ -> pure (FileFailed "unused"),
             poWorkBudget = budget,
             poCeilingsCache = ceilingsCache
           }
@@ -2342,6 +2381,7 @@ testApplyOverlayJobs1SoftHardMix =
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
         ebuildRun pkgDir name = do
@@ -2352,7 +2392,7 @@ testApplyOverlayJobs1SoftHardMix =
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
               poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (Left "unused"),
+              poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
             }
@@ -2440,6 +2480,7 @@ testApplyOverlayJobsConcurrent =
                 pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
         ebuildRun pkgDir name = do
@@ -2450,7 +2491,7 @@ testApplyOverlayJobsConcurrent =
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
               poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (Left "unused"),
+              poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
             }
@@ -2495,7 +2536,7 @@ testGitMvResidualSoftHardDirty =
             { poGentooTree = "/nonexistent/gentoo-tree",
               poListVersions = \_ -> pure (Left "unused"),
               poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (Left "unused"),
+              poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
               poCeilingsCache = error "unused"
             }
@@ -2506,6 +2547,7 @@ testGitMvResidualSoftHardDirty =
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
     assetsLock <- newMVar ()
@@ -2700,7 +2742,7 @@ planOpsUnused =
     { poGentooTree = "/nonexistent/gentoo-tree",
       poListVersions = \_ -> pure (Left "unused"),
       poReleases = fullyReleased,
-      poFetchGoMod = \_ -> pure (Left "unused"),
+      poFetchGoMod = \_ -> pure (FileFailed "unused"),
       poWorkBudget = error "unused",
       poCeilingsCache = error "unused"
     }
@@ -2859,6 +2901,7 @@ runImageStall blocker withRelease = withSystemTempDirectory "mndz-image-stall" $
             goAddAndCommit = \_ _ _ -> pure (Right ()),
             goPush = const (pure (Right ())),
             goRevParseHead = const (pure (Right "test-head")),
+            goLastCommit = \_ _ -> pure (Right "test-head"),
             goCandidate = Nothing
           }
       plans = [PlanNeedsWork key (PlannedGitMv (parseEbuildVersion "1.1.0")) | key <- keys]
@@ -3078,6 +3121,7 @@ runProviderSettle sc = withSystemTempDirectory "mndz-provider-settle" $ \overlay
             goAddAndCommit = \_ paths _ -> note ("commit " <> T.pack (unwords paths)) >> pure (Right ()),
             goPush = const (pure (Right ())),
             goRevParseHead = const (pure (Right "test-head")),
+            goLastCommit = \_ _ -> pure (Right "test-head"),
             goCandidate = Nothing
           }
       hold req = do
@@ -3246,6 +3290,7 @@ testQueuedWriter = withSystemTempDirectory "mndz-queued-write" $ \overlay -> do
             goAddAndCommit = \_ _ _ -> pure (Right ()),
             goPush = const (pure (Right ())),
             goRevParseHead = const (pure (Right "test-head")),
+            goLastCommit = \_ _ -> pure (Right "test-head"),
             goCandidate = Nothing
           }
       manifest dir name = do
@@ -3276,6 +3321,7 @@ testKnownProviderDiskOrder = withSystemTempDirectory "mndz-disk-provider" $ \ove
             goAddAndCommit = \_ _ _ -> pure (Right ()),
             goPush = const (pure (Right ())),
             goRevParseHead = const (pure (Right "test-head")),
+            goLastCommit = \_ _ -> pure (Right "test-head"),
             goCandidate = Nothing
           }
       manifest dir name = do
@@ -3322,6 +3368,7 @@ testAtomClosureWaitUsageBeforeHk =
                 pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
     env <- mkClosureEnv gitOps noopMultiHandle 1 overlayLock
@@ -3385,6 +3432,7 @@ testAtomClosureRefuseNoExpand =
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
     env <- mkClosureEnv gitOps noopMultiHandle 1 overlayLock
@@ -3429,6 +3477,7 @@ testAtomClosureUnversionedNoWait =
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
         mh =
@@ -3478,6 +3527,7 @@ testAtomClosureProviderFail =
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
     env <- mkClosureEnv gitOps noopMultiHandle 1 overlayLock
@@ -3534,6 +3584,7 @@ testAtomClosureWaitCycle =
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
     env <- mkClosureEnv gitOps noopMultiHandle 2 overlayLock
@@ -3586,6 +3637,7 @@ testAtomClosureBunBinAddKeepPin =
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
     env <- mkClosureEnv gitOps noopMultiHandle 1 overlayLock
@@ -3625,6 +3677,7 @@ testAtomClosureRenameAwayPin =
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
     env <- mkClosureEnv gitOps noopMultiHandle 1 overlayLock
@@ -3666,6 +3719,7 @@ testAtomClosureUnreadableConsumer =
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
     env <- mkClosureEnv gitOps noopMultiHandle 1 overlayLock
@@ -3704,6 +3758,7 @@ testAtomClosureRenameAwayGe =
               goAddAndCommit = \_ _ _ -> pure (Right ()),
               goPush = \_ -> pure (Right ()),
               goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
     env <- mkClosureEnv gitOps noopMultiHandle 1 overlayLock

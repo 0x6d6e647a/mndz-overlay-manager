@@ -21,6 +21,7 @@ where
 import CLI.Progress (MultiHandle (..), mhStatus)
 import Control.Applicative ((<|>))
 import Control.Monad (when)
+import Data.Bifunctor (bimap, first)
 import Data.Containers.ListUtils (nubOrd)
 import Data.Either (fromRight)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
@@ -91,6 +92,7 @@ import Update.Assets.Release
     ReleaseFailure (..),
     ReleaseMeta (..),
     ReleaseOps (..),
+    TagCleanup (..),
     findAssetByName,
     lookupNamedAssets,
   )
@@ -147,11 +149,9 @@ import Update.EbuildEdit
   ( bunAtomVersion,
     bunBdependAtomFor,
     cargoProvenanceMismatch,
-    goBdependAtom,
     nodejsBdependAtom,
     parseQuotedAssignment,
     parseSrcCompileCd,
-    sbclBdependAtom,
     writeVersionForPlannedPV,
   )
 import Update.Gastown.Gates (isGastownKey)
@@ -169,7 +169,7 @@ import Update.Go.Lanes
     planFromTargets,
     planNeedsWork,
   )
-import Update.Go.ModFetch (GoModKey (..), parseGoReqFromMod)
+import Update.Go.ModFetch (GoModKey (..), fetchGoReq)
 import Update.Go.Plan
   ( PlanProgress (..),
     isLivePackageVersion,
@@ -188,6 +188,7 @@ import Update.Held (ReleaseRecord (..))
 import Update.Npm.Cache
   ( NpmCacheProgress (..),
     buildNpmDepsTarball,
+    isNpmEnginesOmitted,
     mkNpmCacheOps,
   )
 import Update.OverlayTree
@@ -237,6 +238,7 @@ import Update.Types
     packageKeyText,
     splitPackageKey,
   )
+import Update.UpstreamFile (UpstreamFile (..))
 import Update.UpstreamTag (UpstreamTags)
 import Update.Uv.Deps
   ( UvDepsProgress (..),
@@ -604,24 +606,24 @@ contentFixNeededEnv ::
 contentFixNeededEnv env eco _src pkgDir pn key =
   contentFixFromAssessment env eco key pn pkgDir
 
--- | Full required BDEPEND atom for a planned PV, when obtainable.
+-- | Required BDEPEND atom for a planned PV: 'Nothing' when the ecosystem or
+-- its requirement file states none, an error when that could not be read.
 fetchRequiredBdependAtom ::
   ApplyEnv ->
   EcosystemSpec ->
   UpdateSource ->
   PackageKey ->
   Text ->
-  IO (Maybe Text)
+  IO (Either Text (Maybe Text))
 fetchRequiredBdependAtom env eco src key pvNoRev =
   case (eco, src) of
-    (Go mSub, GitHub owner repo prefix) -> do
-      mGo <- fetchGoModVersion env owner repo prefix pvNoRev mSub
-      pure (goBdependAtom <$> mGo)
     (NpmEco, Npm npmPkg) -> do
       eres <- dpoFetchNpmEngines (aeDepsPlanOps env) npmPkg pvNoRev
       pure $ case eres of
-        Right ver -> Just (nodejsBdependAtom ver)
-        Left _ -> Nothing
+        Right ver -> Right (Just (nodejsBdependAtom ver))
+        Left err
+          | isNpmEnginesOmitted err -> Right Nothing
+          | otherwise -> Left err
     (Bun, GitHub owner repo prefix) -> do
       eres <-
         dpoFetchBunEngines (aeDepsPlanOps env) owner repo prefix pvNoRev
@@ -631,21 +633,9 @@ fetchRequiredBdependAtom env eco src key pvNoRev =
                 if isBunCompilePinPackage key
                   then bunProbeExactPin probe <|> Just (bunProbeMinimum probe)
                   else Just (bunProbeMinimum probe)
-           in bunBdependAtomFor key <$> mVer
-        Left _ -> Nothing
-    (Sbcl, GitHub owner repo prefix) -> do
-      eres <-
-        dpoFetchSbclVersion (aeDepsPlanOps env) owner repo prefix pvNoRev
-      pure $ case eres of
-        Right body -> sbclBdependAtom <$> parseSbclVersionFloor body
-        Left _ -> Nothing
-    (Cargo {}, _) -> pure Nothing
-    (Go _, _) -> pure Nothing
-    (NpmEco, _) -> pure Nothing
-    (Bun, _) -> pure Nothing
-    (Sbcl, _) -> pure Nothing
-    (Uv _, _) -> pure Nothing
-    (Pdm _, _) -> pure Nothing
+           in Right (bunBdependAtomFor key <$> mVer)
+        Left err -> Left err
+    _ -> pure (Right Nothing)
 
 -- | Version token from a nodejs or bun-bin BDEPEND atom.
 nodeOrBunAtomVersion :: Maybe Text -> Maybe Text
@@ -1623,11 +1613,13 @@ materializePrimaryDistfile env eco src entry key plan pvNoRev workDir outDir tar
                     tags <- craftLanguageTags env locales
                     pure ((\langs -> (p, Just msrv, Just (body, langs))) <$> tags)
     (Sbcl, GitHub owner repo prefix) -> do
-      floorResult <-
+      fetched <-
         dpoFetchSbclVersion (aeDepsPlanOps env) owner repo prefix pvNoRev
-      case floorResult of
-        Left err -> pure (Left err)
-        Right body ->
+      case fetched of
+        FileMissing ->
+          pure (Left ("sbcl.version is missing at tag " <> versionTag prefix pvNoRev))
+        FileFailed err -> pure (Left err)
+        FileBody body ->
           case parseSbclVersionFloor body of
             Nothing ->
               pure
@@ -2021,12 +2013,13 @@ reuseDepsReleaseAsset
                   ApplyHardFail key (retainUnitError unit err) False True
               Right () -> do
                 craftLayout <- reuseCraftLayout env key pn pvNoRev release localPaths
+                let lookupFailed err = ApplyHardFail key err False True
                 reqResult <- case eco of
                   Go mSub ->
-                    fmap Right $ case src of
+                    case src of
                       GitHub owner repo prefix ->
-                        fetchGoModVersion env owner repo prefix pvNoRev mSub
-                      _ -> pure Nothing
+                        first lookupFailed <$> fetchGoModVersion env owner repo prefix pvNoRev mSub
+                      _ -> pure (Right Nothing)
                   Cargo {} -> do
                     eDonor <- case craftLayout of
                       Left err -> pure (Left err)
@@ -2058,32 +2051,31 @@ reuseDepsReleaseAsset
                   Sbcl ->
                     case src of
                       GitHub owner repo prefix -> do
-                        eres <-
+                        fetched <-
                           dpoFetchSbclVersion
                             (aeDepsPlanOps env)
                             owner
                             repo
                             prefix
                             pvNoRev
-                        pure $
-                          Right $
-                            case eres of
-                              Right body -> parseSbclVersionFloor body
-                              Left _ -> Nothing
+                        pure $ case fetched of
+                          FileMissing -> Right Nothing
+                          FileFailed err -> Left (lookupFailed err)
+                          FileBody body -> Right (parseSbclVersionFloor body)
                       _ -> pure (Right Nothing)
                   Uv _ ->
                     pure (Right (plannedRuntimeReq plan (parseEbuildVersion pvNoRev)))
                   Pdm _ ->
                     pure (Right (plannedRuntimeReq plan (parseEbuildVersion pvNoRev)))
                   NpmEco -> do
-                    mAtom <-
+                    atom <-
                       case plannedRuntimeReq plan (parseEbuildVersion pvNoRev) of
-                        Just ver -> pure (Just (nodejsBdependAtom ver))
+                        Just ver -> pure (Right (Just (nodejsBdependAtom ver)))
                         Nothing -> fetchRequiredBdependAtom env eco src key pvNoRev
-                    pure (Right (nodeOrBunAtomVersion mAtom))
-                  Bun -> do
-                    mAtom <- fetchRequiredBdependAtom env eco src key pvNoRev
-                    pure (Right (nodeOrBunAtomVersion mAtom))
+                    pure (bimap lookupFailed nodeOrBunAtomVersion atom)
+                  Bun ->
+                    bimap lookupFailed nodeOrBunAtomVersion
+                      <$> fetchRequiredBdependAtom env eco src key pvNoRev
                 case reqResult of
                   Left failOutcome -> do
                     -- Donor-template hard-fail is structured; attach unit path.
@@ -2266,7 +2258,7 @@ fetchGoModVersion ::
   Text ->
   Text ->
   Maybe FilePath ->
-  IO (Maybe Text)
+  IO (Either Text (Maybe Text))
 fetchGoModVersion env owner repo prefix pvNoRev mSub = do
   let tag = versionTag prefix pvNoRev
       key =
@@ -2276,10 +2268,7 @@ fetchGoModVersion env owner repo prefix pvNoRev mSub = do
             gmkTag = tag,
             gmkSubdir = mSub
           }
-  eres <- dpoFetchGoMod (aeDepsPlanOps env) key
-  pure $ case eres of
-    Right body -> parseGoReqFromMod body
-    Left _ -> Nothing
+  fetchGoReq (dpoFetchGoMod (aeDepsPlanOps env)) key
 
 ------------------------------------------------------------------------
 -- Pin-keyed rusty-v8 harvest / publish (Codex only)
@@ -2520,8 +2509,8 @@ publishAssetCycle ::
 publishAssetCycle env key assetsRoot paths sidecarFn relSidecars msg mkMeta stepsDoneRef mh =
   pcWithRepoLock (aePublish env) (aeAssetsLock env) $
     stage "sidecars" (Right <$> writeChecksums) $ \() ->
-      stage "commit" (goAddAndCommit git assetsRoot relSidecars msg) $ \() ->
-        stage "commit-head" (goRevParseHead git assetsRoot) $ \commitSha -> do
+      stage "commit" commitSidecars $ \() ->
+        stage "commit-head" (goLastCommit git assetsRoot relSidecars) $ \commitSha -> do
           markMaterializeStep stepsDoneRef mh key "committing assets"
           mhStatus mh key "pushing assets"
           stage "push" pushAssets $ \() -> do
@@ -2530,10 +2519,12 @@ publishAssetCycle env key assetsRoot paths sidecarFn relSidecars msg mkMeta step
             whilePublishing $ do
               released <- roCreateReleaseWithAssets (aeReleaseOps env) (mkMeta commitSha) paths
               case released of
+                Left (ReleaseTagRejected err) ->
+                  pure (failed "create" Nothing False err)
                 Left (ReleaseCreateFailed err) ->
                   pure (failed "create" Nothing True err)
                 Left (ReleaseUploadFailed err cleanup) ->
-                  pure (failed "upload" (Just cleanup) (cleanup /= ReleaseDeleted) err)
+                  pure (failed "upload" (Just cleanup) (cleanup `notElem` map ReleaseDeleted [TagDeleted, TagKept]) (err <> leftover cleanup))
                 Right () -> do
                   markMaterializeStep stepsDoneRef mh key "uploading release asset"
                   pure (Right (ReleaseRecord tag names "completed" publicationStages Nothing Nothing False))
@@ -2541,6 +2532,10 @@ publishAssetCycle env key assetsRoot paths sidecarFn relSidecars msg mkMeta step
     git = aeGitOps env
     tag = rmTag (mkMeta "")
     names = releaseAssetNames paths
+    leftover = \case
+      ReleaseCleanupUnconfirmed err -> "; the release may still exist, because deleting it failed: " <> err
+      ReleaseDeleted (TagUnconfirmed err) -> "; the tag may still exist, because deleting it failed: " <> err
+      ReleaseDeleted _ -> ""
     failed name cleanup uncertain err =
       let record = ReleaseRecord tag names "failed" (takeWhile (/= name) publicationStages) (Just name) cleanup uncertain
        in Left (StopPublishFailed (tag <> " (" <> name <> "): " <> err) [record])
@@ -2555,6 +2550,12 @@ publishAssetCycle env key assetsRoot paths sidecarFn relSidecars msg mkMeta step
         Left err -> pure (failed name Nothing (name == "push") (T.pack (show err)))
         Right (Left err) -> pure (failed name Nothing (name == "push") err)
         Right (Right value) -> next value
+    -- An earlier attempt may have committed the same checksums.
+    commitSidecars =
+      goPathsDirty git assetsRoot relSidecars >>= \case
+        Left err -> pure (Left err)
+        Right False -> pure (Right ())
+        Right True -> goAddAndCommit git assetsRoot relSidecars msg
     pushAssets =
       aeGitOperationsHealth env >>= \case
         Left err -> pure (Left err)

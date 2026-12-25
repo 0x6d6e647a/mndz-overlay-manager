@@ -1221,6 +1221,7 @@ gitOpsFor dirty commit =
       goAddAndCommit = \_ paths _ -> commit paths,
       goPush = \_ -> pure (Right ()),
       goRevParseHead = \_ -> pure (Right "abc"),
+      goLastCommit = \_ _ -> pure (Right "abc"),
       goCandidate = Nothing
     }
 

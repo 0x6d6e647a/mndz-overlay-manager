@@ -175,7 +175,7 @@ import System.Posix.Process (ProcessTimes (..), getProcessID, getProcessTimes)
 import System.Posix.Unistd (SysVar (ClockTick), getSysVar)
 import System.Process (readProcessWithExitCode)
 import System.Timeout (timeout)
-import Test.Assert (assertEq, assertTrue)
+import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Check (PackageEntry (..), checkPackage)
@@ -194,6 +194,7 @@ import Update.GentooTree
     resolveGentooTree,
   )
 import Update.Git (gitPush, isGitWorkTree, pathsDirty)
+import Update.Http (HttpClient (..), httpLbsEither, newHttpClientWith)
 import Update.Process
   ( Measure (..),
     ProcessMode (..),
@@ -360,7 +361,8 @@ unitTests =
         "Http"
         [ testCase "GitHub route templating" testRouteTemplate,
           testCase "manager span: template, status, bytes, no token" testHttpManagerSpan,
-          testCase "failed request ends the span fail" testHttpManagerFailure
+          testCase "failed request ends the span fail" testHttpManagerFailure,
+          testCase "a repeated request is one span per attempt" testHttpRetrySpans
         ],
       testGroup
         "Sampler"
@@ -2570,6 +2572,20 @@ testHttpManagerFailure = do
   case [sid | (sid, _, "http", _) <- spanStarts evs] of
     [sid] -> assertEq "fail" (Just "fail") (spanEndOutcome evs sid)
     other -> assertFailure ("expected one http span, got " <> show (length other))
+
+-- | A repeated request is one span per attempt.
+testHttpRetrySpans :: IO ()
+testHttpRetrySpans = do
+  replies <- newIORef ["HTTP/1.1 503 Down\r\nContent-Length: 0\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"]
+  let next = atomicModifyIORef' replies (\case r : rs -> (rs, r); [] -> ([], ""))
+      settings = defaultManagerSettings {managerRawConnection = pure (\_ _ _ -> makeConnection next (\_ -> pure ()) (pure ()))}
+  (_, evs) <- withRecorded $ \m -> do
+    client <- newHttpClientWith (instrumentManagerSettings m settings)
+    assertRight "recovers" =<< httpLbsEither client {hcWait = \_ -> pure ()} =<< parseRequest "http://raw.githubusercontent.com/o/r/v1/go.mod"
+  assertEq
+    "statuses"
+    [Just (Number 503), Just (Number 200)]
+    [KM.lookup "status" (spanEndAttrs evs sid) | (sid, _, "http", _) <- spanStarts evs]
 
 ------------------------------------------------------------------------
 -- Counters
