@@ -5,12 +5,16 @@
 -- Ceilings are @dev-lang/python@ slots (major.minor), not package versions.
 -- The tree-wide ceiling is the newest slot on an arch. A candidate's lane
 -- ceiling is the newest of those slots its @requires-python@ still admits.
+-- The version of an ebuild in the slot decides that: the newest one with the
+-- lane's keyword on the lane's arch.
 -- A plain lane accepts the candidate only when that admitted slot synced.
 -- The ebuild slot is the newest bare-keyworded synced slot, else the newest
 -- tilde-keyworded synced slot.
 module Update.Uv.Python
-  ( PyVer (..),
-    PythonSlot (..),
+  ( PyVer,
+    pyVer,
+    parseFinalPyVer,
+    renderPyVer,
     PythonSlotInventory,
     UvCandidate (..),
     ProbeStep (..),
@@ -21,9 +25,10 @@ module Update.Uv.Python
     plainCeilingSlot,
     tildeCeilingSlot,
     parseRequiresPython,
-    slotSatisfies,
+    versionSatisfies,
     slotsInProbeOrder,
     chooseSlot,
+    slotPythonVersion,
     probeOrdered,
     classifyPythonFind,
     planUvFromCandidates,
@@ -32,26 +37,29 @@ module Update.Uv.Python
   )
 where
 
+import Control.Applicative ((<|>))
+import Data.Bifunctor (first)
 import Data.Char (isDigit, isSpace)
 import Data.Containers.ListUtils (nubOrd)
-import Data.List (sort, sortBy)
+import Data.List (dropWhileEnd, find, sort, sortBy, sortOn)
+import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust, mapMaybe)
+import Data.Maybe (catMaybes, isJust, listToMaybe)
+import Data.Ord (Down (..))
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.IO qualified as TIO
 import Overlay.Version
   ( EbuildVersion (..),
     comparePV,
     parseEbuildVersion,
     samePV,
   )
-import System.Directory (doesDirectoryExist, listDirectory)
 import System.Exit (ExitCode (..))
-import System.FilePath (takeFileName, (</>))
-import Update.EbuildEdit (parseEbuildSlot)
+import System.FilePath (takeFileName)
+import Text.Read (readMaybe)
+import Update.EbuildText (ebuildKeywords, inEbuild, parseEbuildSlot, readVariable)
 import Update.Go.Lanes
   ( LaneId (..),
     LaneTarget (..),
@@ -63,23 +71,42 @@ import Update.Go.Lanes
 import Update.Runtime.Ceilings
   ( Arch,
     KeywordTier (..),
+    Skipping,
     isLiveRuntimeVersion,
     keywordsHasBare,
     keywordsHasTildeOrBare,
-    parseKeywordsField,
+    pythonPackageDir,
+    readGentooEbuilds,
   )
 
 pythonRuntimeAtom :: Text
 pythonRuntimeAtom = "dev-lang/python"
 
-data PyVer = PyVer Int Int
+-- | Release numbers of a final Python version, without trailing zeros: @3.13@
+-- and @3.13.0@ are the same version.
+newtype PyVer = PyVer [Integer]
   deriving (Eq, Ord, Show)
+
+pyVer :: [Integer] -> PyVer
+pyVer = PyVer . dropWhileEnd (== 0)
+
+renderPyVer :: PyVer -> Text
+renderPyVer (PyVer numbers) = T.intercalate "." (map (T.pack . show) numbers)
+
+-- | The version of a @dev-lang/python@ ebuild, without the Gentoo patch level
+-- and revision, which PEP 440 does not know. 'Nothing' for a pre-release.
+parseFinalPyVer :: Text -> Maybe PyVer
+parseFinalPyVer pv
+  | any (`T.isInfixOf` pv) ["_alpha", "_beta", "_pre", "_rc"] = Nothing
+  | otherwise = pyVer <$> releaseNumbers (T.takeWhile (`notElem` ("_-" :: String)) pv)
 
 data PythonSlot = PythonSlot
   { psSlot :: Text,
-    psVer :: PyVer,
-    psBare :: Set Arch,
-    psAny :: Set Arch
+    psOrder :: PyVer,
+    -- | The newest version with a bare keyword, for each arch.
+    psStable :: Map Arch PyVer,
+    -- | The newest version with a bare or a tilde keyword, for each arch.
+    psKeyworded :: Map Arch PyVer
   }
   deriving (Eq, Show)
 
@@ -106,33 +133,14 @@ data ProbeStep
   | ProbeOk
   deriving (Eq, Show)
 
--- | Non-live @dev-lang/python@ ebuilds grouped by SLOT. @_rc@ and @9999@ are ignored.
-discoverPythonSlotInventory :: FilePath -> IO (Either Text PythonSlotInventory)
-discoverPythonSlotInventory gentooRoot = readPythonDir (gentooRoot </> "dev-lang" </> "python")
-
-readPythonDir :: FilePath -> IO (Either Text PythonSlotInventory)
-readPythonDir dir = do
-  exists <- doesDirectoryExist dir
-  if not exists
-    then pure (Left ("directory not found: " <> T.pack dir))
-    else do
-      names <- listDirectory dir
-      let ebuilds =
-            [ n
-            | n <- names,
-              ".ebuild" `T.isSuffixOf` T.pack n,
-              "python-" `T.isPrefixOf` T.pack n
-            ]
-      rows <- mapM (readPythonEbuild dir) ebuilds
-      pure (Right (inventoryFromRows (concat rows)))
-
-readPythonEbuild :: FilePath -> FilePath -> IO [(Text, [Text])]
-readPythonEbuild dir name = do
-  content <- TIO.readFile (dir </> name)
-  pure $
-    case rawPythonPv name of
-      Nothing -> []
-      Just pv -> pythonEbuildRows pv content
+-- | Final @dev-lang/python@ versions grouped by SLOT.
+discoverPythonSlotInventory :: FilePath -> IO (Either Text (Skipping PythonSlotInventory))
+discoverPythonSlotInventory gentooRoot =
+  fmap (fmap (inventoryFromRows . concat)) <$> readGentooEbuilds (pythonPackageDir gentooRoot) (Just "python-") rows
+  where
+    rows path content = case rawPythonPv path of
+      Nothing -> Right []
+      Just pv -> first (inEbuild path) (pythonEbuildRows pv content)
 
 rawPythonPv :: FilePath -> Maybe Text
 rawPythonPv name =
@@ -142,54 +150,30 @@ rawPythonPv name =
           Just (T.drop (T.length "python-") rest)
     _ -> Nothing
 
--- | Rows for one @dev-lang/python@ ebuild. @_rc@ and @9999@ contribute nothing.
+-- | Slot, version and keywords of one @dev-lang/python@ ebuild. Pre-releases
+-- and @9999@ contribute nothing.
 -- Gentoo sets @SLOT=\"${PYVER}\"@. Regular ebuilds use @PYVER=$(ver_cut 1-2)@.
 -- Free-threaded ebuilds use @PYVER=\"$(ver_cut 2-3)t\"@ and are not ceiling slots.
-pythonEbuildRows :: Text -> Text -> [(Text, [Text])]
-pythonEbuildRows pv content
-  | "_rc" `T.isInfixOf` pv = []
-  | "9999" `elem` versionComponents pv = []
-  | isLiveRuntimeVersion (parseEbuildVersion pv) = []
-  | otherwise =
-      case pythonEbuildSlot pv content of
-        Nothing -> []
-        Just slot -> [(slot, parseKeywordsField content)]
+pythonEbuildRows :: Text -> Text -> Either Text [(Text, PyVer, [Text])]
+pythonEbuildRows pv content = case parseFinalPyVer pv of
+  Just ver
+    | "9999" `notElem` versionComponents pv,
+      not (isLiveRuntimeVersion (parseEbuildVersion pv)) ->
+        pythonEbuildSlot pv content >>= \case
+          Nothing -> Right []
+          Just slot -> (\kws -> [(slot, ver, kws)]) <$> ebuildKeywords content
+  _ -> Right []
 
 -- | Resolved slot, when this ebuild is a ceiling candidate.
-pythonEbuildSlot :: Text -> Text -> Maybe Text
-pythonEbuildSlot pv content =
-  case pyverAssignment content of
-    Just expr
-      | expr == "$(ver_cut1-2)" -> verCut 1 2 pv
-      | expr == "$(ver_cut2-3)t" -> Nothing
-      | otherwise -> literalSlot
-    Nothing -> literalSlot
+pythonEbuildSlot :: Text -> Text -> Either Text (Maybe Text)
+pythonEbuildSlot pv content = do
+  pyver <- readVariable "PYVER" content
+  case T.filter (not . isSpace) <$> pyver of
+    Just "$(ver_cut1-2)" -> Right (verCut 1 2 pv)
+    Just "$(ver_cut2-3)t" -> Right Nothing
+    _ -> literalSlot <$> parseEbuildSlot content
   where
-    literalSlot =
-      case parseSlotVer (parseEbuildSlot content) of
-        Just _ -> Just (parseEbuildSlot content)
-        Nothing -> Nothing
-
-pyverAssignment :: Text -> Maybe Text
-pyverAssignment content =
-  case mapMaybe one (T.lines content) of
-    (expr : _) -> Just expr
-    [] -> Nothing
-  where
-    one ln =
-      let stripped = T.stripStart ln
-       in if "PYVER=" `T.isPrefixOf` stripped
-            then
-              Just
-                ( T.filter
-                    (not . isSpace)
-                    (stripQuotes (T.strip (T.drop (T.length ("PYVER=" :: Text)) stripped)))
-                )
-            else Nothing
-    stripQuotes t
-      | "\"" `T.isPrefixOf` t && "\"" `T.isSuffixOf` t && T.length t >= 2 =
-          T.drop 1 (T.dropEnd 1 t)
-      | otherwise = t
+    literalSlot slot = slot <$ parseSlotVer slot
 
 verCut :: Int -> Int -> Text -> Maybe Text
 verCut start end pv
@@ -206,32 +190,25 @@ versionComponents pv =
   let lead = T.takeWhile (\c -> isDigit c || c == '.') pv
    in filter (not . T.null) (T.splitOn "." lead)
 
--- | Build an inventory from @(slot, KEYWORDS tokens)@ rows. Test fixture entry.
-inventoryFromRows :: [(Text, [Text])] -> PythonSlotInventory
+-- | Build an inventory from slot, version and @KEYWORDS@ tokens.
+inventoryFromRows :: [(Text, PyVer, [Text])] -> PythonSlotInventory
 inventoryFromRows rows =
   PythonSlotInventory
     { psiSlots =
-        map merge (Map.toList (foldl' insert Map.empty rows))
+        [ PythonSlot
+            { psSlot = slot,
+              psOrder = order,
+              psStable = stable,
+              psKeyworded = keyworded
+            }
+        | (slot, (stable, keyworded)) <- Map.toList (Map.fromListWith newer (map versions rows)),
+          Just order <- [parseSlotVer slot]
+        ]
     }
   where
-    insert acc (slot, kws) =
-      case parseSlotVer slot of
-        Nothing -> acc
-        Just _ ->
-          Map.insertWith
-            (\(a, b) (c, d) -> (a <> c, b <> d))
-            slot
-            (bareArches kws, anyArches kws)
-            acc
-    merge (slot, (bare, anyA)) =
-      PythonSlot
-        { psSlot = slot,
-          psVer = case parseSlotVer slot of
-            Just v -> v
-            Nothing -> PyVer 0 0,
-          psBare = Set.fromList bare,
-          psAny = Set.fromList anyA
-        }
+    newer (a, b) (c, d) = (Map.unionWith max a c, Map.unionWith max b d)
+    versions (slot, ver, kws) =
+      (slot, (Map.fromList (map (,ver) (bareArches kws)), Map.fromList (map (,ver) (anyArches kws))))
 
 bareArches :: [Text] -> [Arch]
 bareArches kws =
@@ -257,29 +234,45 @@ keywordArches kws =
     ]
 
 plainCeilingSlot :: Arch -> PythonSlotInventory -> Maybe Text
-plainCeilingSlot arch inv =
-  psSlot <$> maxSlot [s | s <- psiSlots inv, arch `Set.member` psBare s]
+plainCeilingSlot = ceilingSlot Plain
 
 tildeCeilingSlot :: Arch -> PythonSlotInventory -> Maybe Text
-tildeCeilingSlot arch inv =
-  psSlot <$> maxSlot [s | s <- psiSlots inv, arch `Set.member` psAny s]
+tildeCeilingSlot = ceilingSlot Tilde
+
+ceilingSlot :: KeywordTier -> Arch -> PythonSlotInventory -> Maybe Text
+ceilingSlot tier arch inv =
+  psSlot <$> maxSlot [s | s <- psiSlots inv, isJust (laneVersion arch tier s)]
+
+-- | The version that stands for the slot on a lane.
+laneVersion :: Arch -> KeywordTier -> PythonSlot -> Maybe PyVer
+laneVersion arch tier s = Map.lookup arch (tierVersions tier s)
+
+-- | The version that stands for the slot where no arch is named.
+anyArchVersion :: KeywordTier -> PythonSlot -> Maybe PyVer
+anyArchVersion tier s = listToMaybe (sortOn Down (Map.elems (tierVersions tier s)))
+
+tierVersions :: KeywordTier -> PythonSlot -> Map Arch PyVer
+tierVersions = \case
+  Plain -> psStable
+  Tilde -> psKeyworded
 
 maxSlot :: [PythonSlot] -> Maybe PythonSlot
-maxSlot [] = Nothing
-maxSlot (s : ss) = Just (foldl' newer s ss)
-  where
-    newer a b = if psVer b > psVer a then b else a
+maxSlot = listToMaybe . sortOn (Down . psOrder)
 
 parseSlotVer :: Text -> Maybe PyVer
 parseSlotVer raw =
-  case T.splitOn "." (T.strip raw) of
-    [maj, mn]
-      | Just major <- readInt maj,
-        Just minor <- readInt mn ->
-          Just (PyVer major minor)
+  case releaseNumbers (T.strip raw) of
+    Just numbers@[_, _] -> Just (pyVer numbers)
     _ -> Nothing
 
--- | Comma-separated PEP 440 clauses compared as major.minor.
+releaseNumbers :: Text -> Maybe [Integer]
+releaseNumbers = traverse number . T.splitOn "."
+  where
+    number t
+      | not (T.null t), T.all isDigit t = readMaybe (T.unpack t)
+      | otherwise = Nothing
+
+-- | The clauses of a @requires-python@ specifier, by the rules of PEP 440.
 -- Unrecognized syntax is 'Left'.
 parseRequiresPython :: Text -> Either Text [PyClause]
 parseRequiresPython raw =
@@ -288,85 +281,95 @@ parseRequiresPython raw =
         then Left "empty requires-python"
         else mapM parseClause parts
 
+-- | A condition on a final version.
 data PyClause
-  = CEq PyVer
-  | CNe PyVer
-  | CGe PyVer
-  | CGt PyVer
-  | CLe PyVer
-  | CLt PyVer
-  | CCompat PyVer
+  = -- | How the version may compare with a bound.
+    Compares [Ordering] Bound
+  | -- | The first release numbers, and whether they must be these or must not.
+    StartsWith Bool [Integer]
+  | Both PyClause PyClause
+  deriving (Eq, Show)
+
+-- | A version in a specifier. A final version is above a pre-release and below
+-- a post-release of the same numbers.
+data Bound = Bound PyVer Ordering
   deriving (Eq, Show)
 
 parseClause :: Text -> Either Text PyClause
-parseClause raw =
-  let s = T.filter (/= ' ') raw
-      ops =
-        [ ("~=", CCompat),
-          (">=", CGe),
-          ("<=", CLe),
-          ("!=", CNe),
-          ("==", CEq),
-          (">", CGt),
-          ("<", CLt)
-        ]
-   in case firstOp ops s of
-        Nothing -> Left ("unrecognized requires-python clause: " <> raw)
-        Just (ctor, rest) -> ctor <$> parsePyVer rest
-
-firstOp :: [(Text, PyVer -> PyClause)] -> Text -> Maybe (PyVer -> PyClause, Text)
-firstOp [] _ = Nothing
-firstOp ((op, ctor) : rest) s
-  | op `T.isPrefixOf` s = Just (ctor, T.drop (T.length op) s)
-  | otherwise = firstOp rest s
-
-parsePyVer :: Text -> Either Text PyVer
-parsePyVer raw =
-  let cleaned = T.takeWhile (\c -> c == '.' || isDigit c) raw
-      parts = filter (not . T.null) (T.splitOn "." cleaned)
-   in case parts of
-        [] -> Left ("unrecognized python version: " <> raw)
-        [maj] | Just major <- readInt maj -> Right (PyVer major 0)
-        (maj : mn : _)
-          | Just major <- readInt maj,
-            Just minor <- readInt mn ->
-              Right (PyVer major minor)
-        _ -> Left ("unrecognized python version: " <> raw)
-
-readInt :: Text -> Maybe Int
-readInt t =
-  case reads (T.unpack t) of
-    [(n, "")] -> Just n
+parseClause raw = maybe (Left ("unrecognized requires-python clause: " <> raw)) Right $ do
+  let (operator, rest) = T.span (`elem` ("~<>=!" :: String)) raw
+      operand = T.strip rest
+      prefix = T.stripSuffix ".*" operand >>= releaseNumbers
+  (numbers, suffix) <- (,EQ) <$> prefix <|> splitBound operand
+  let compares orderings = Compares orderings (Bound (pyVer numbers) suffix)
+      isPrefix = isJust prefix
+  case operator of
+    "=="
+      | isPrefix -> Just (StartsWith True numbers)
+      | otherwise -> Just (compares [EQ])
+    "!="
+      | isPrefix -> Just (StartsWith False numbers)
+      | otherwise -> Just (compares [LT, GT])
+    -- PEP 440 has no wildcard for these two, but published packages have it,
+    -- and uv reads it like this.
+    ">=" -> Just (compares [EQ, GT])
+    "<" -> Just (compares [LT])
+    "<=" | not isPrefix -> Just (compares [LT, EQ])
+    ">" | not isPrefix -> Just (compares [GT])
+    "~="
+      | not isPrefix,
+        _ : _ : _ <- numbers ->
+          Just (Both (compares [EQ, GT]) (StartsWith True (init numbers)))
     _ -> Nothing
 
-slotSatisfies :: PyVer -> [PyClause] -> Bool
-slotSatisfies ver = all (clauseOk ver)
+-- | Release numbers, and how a final version of the same numbers compares
+-- with it. No epoch and no local version.
+splitBound :: Text -> Maybe ([Integer], Ordering)
+splitBound operand = (,) <$> releaseNumbers release <*> suffixOrder (T.toLower (T.drop (T.length release) operand))
+  where
+    release = T.dropWhileEnd (== '.') (T.takeWhile (\c -> isDigit c || c == '.') operand)
 
-clauseOk :: PyVer -> PyClause -> Bool
-clauseOk ver = \case
-  CEq v -> ver == v
-  CNe v -> ver /= v
-  CGe v -> ver >= v
-  CGt v -> ver > v
-  CLe v -> ver <= v
-  CLt v -> ver < v
-  CCompat v@(PyVer maj mn) -> ver >= v && ver < PyVer maj (mn + 1)
+-- | 'GT' for a suffix of a pre-release or a development release, 'LT' for one
+-- of a post-release.
+suffixOrder :: Text -> Maybe Ordering
+suffixOrder "" = Just EQ
+suffixOrder suffix = do
+  let separators = T.dropWhile (`elem` ("._-" :: String))
+      word = separators suffix
+  (order, rest) <- listToMaybe [(order, rest) | (name, order) <- kinds, Just rest <- [T.stripPrefix name word]]
+  order <$ suffixOrder (T.dropWhile isDigit (separators rest))
+  where
+    kinds =
+      map (,GT) ["alpha", "beta", "preview", "pre", "rc", "dev", "a", "b", "c"]
+        <> map (,LT) ["post", "rev", "r"]
 
--- | Satisfying bare slots, newest first, then satisfying tilde-only slots.
+versionSatisfies :: PyVer -> [PyClause] -> Bool
+versionSatisfies ver@(PyVer numbers) = all clauseOk
+  where
+    clauseOk = \case
+      Compares orderings (Bound bound suffix) -> (compare ver bound <> suffix) `elem` orderings
+      StartsWith wanted start -> (take (length start) (numbers <> repeat 0) == start) == wanted
+      Both a b -> clauseOk a && clauseOk b
+
+-- | Slots whose stable version satisfies the specifier, newest first, then
+-- slots where only the newest keyworded version does.
 -- The production probe stops at the first success; this list is the order.
 slotsInProbeOrder :: PythonSlotInventory -> [PyClause] -> [Text]
 slotsInProbeOrder inv clauses =
-  let ok = [s | s <- psiSlots inv, slotSatisfies (psVer s) clauses]
-      bare = [s | s <- ok, not (Set.null (psBare s))]
-      tildeOnly =
-        [ s
-        | s <- ok,
-          Set.null (psBare s),
-          not (Set.null (psAny s))
-        ]
-   in map psSlot (newestFirst bare ++ newestFirst tildeOnly)
+  map psSlot (newestFirst (admitted Plain) <> newestFirst [s | s <- admitted Tilde, s `notElem` admitted Plain])
   where
-    newestFirst = sortBy (\a b -> compare (psVer b) (psVer a))
+    admitted tier = [s | s <- psiSlots inv, any (`versionSatisfies` clauses) (anyArchVersion tier s)]
+    newestFirst = sortOn (Down . psOrder)
+
+-- | The Python version that stands for a chosen slot of a candidate with this
+-- specifier: the stable one, unless only the newest keyworded one satisfies
+-- it. 'Nothing' for a slot that is not in the inventory.
+slotPythonVersion :: PythonSlotInventory -> [PyClause] -> Text -> Maybe PyVer
+slotPythonVersion inv clauses slot = do
+  s <- find ((== slot) . psSlot) (psiSlots inv)
+  let stable = anyArchVersion Plain s
+      keyworded = anyArchVersion Tilde s
+  find (`versionSatisfies` clauses) (catMaybes [stable, keyworded]) <|> stable <|> keyworded
 
 -- | Slot recorded for a Pdm candidate: the head of 'slotsInProbeOrder', or
 -- empty when the specifier is missing, unrecognized, or matches no slot.
@@ -380,45 +383,25 @@ pdmRecordedSync inv mSpec =
         (slot : _) -> Set.singleton slot
         [] -> Set.empty
 
--- | Newest bare-keyworded synced slot, else newest tilde-keyworded synced slot.
+-- | Newest synced slot whose stable version satisfies the specifier, else the
+-- newest one where only the newest keyworded version does.
 chooseSlot :: PythonSlotInventory -> Set Text -> [PyClause] -> Maybe Text
-chooseSlot inv synced clauses =
-  let ok =
-        [ s
-        | s <- psiSlots inv,
-          psSlot s `Set.member` synced,
-          slotSatisfies (psVer s) clauses
-        ]
-      bare = [s | s <- ok, not (Set.null (psBare s))]
-      tilde = [s | s <- ok, not (Set.null (psAny s))]
-      pool = if null bare then tilde else bare
-   in psSlot <$> maxSlot pool
+chooseSlot inv synced = find (`Set.member` synced) . slotsInProbeOrder inv
 
 -- | Plain eligibility is the admitted ceiling slot itself. Tilde eligibility
 -- is any synced slot at or below that ceiling. The ceiling is already clipped
 -- to slots the candidate specifier admits.
 laneEligible ::
   PythonSlotInventory ->
-  KeywordTier ->
-  Text ->
+  LaneId ->
+  PythonSlot ->
   Set Text ->
   [PyClause] ->
   Bool
-laneEligible inv tier ceil synced clauses =
-  case parseSlotVer ceil of
-    Nothing -> False
-    Just ceilVer ->
-      case tier of
-        Plain ->
-          ceil `Set.member` synced && slotSatisfies ceilVer clauses
-        Tilde ->
-          any
-            ( \s ->
-                psVer s <= ceilVer
-                  && psSlot s `Set.member` synced
-                  && slotSatisfies (psVer s) clauses
-            )
-            (psiSlots inv)
+laneEligible inv (LaneId arch tier) ceil synced clauses =
+  case tier of
+    Plain -> psSlot ceil `Set.member` synced
+    Tilde -> any (\s -> psOrder s <= psOrder ceil && psSlot s `Set.member` synced) (admittedSlots inv arch tier clauses)
 
 -- | Walk slots until the first success. A hard failure does not try the next slot.
 probeOrdered ::
@@ -499,51 +482,41 @@ inventoryLanes allowlist inv =
           ( nubOrd
               [ arch
               | slot <- psiSlots inv,
-                arch <- Set.toList (psAny slot),
+                arch <- Map.keys (psKeyworded slot),
                 null allowlist || arch `elem` allowlist
               ]
           )
    in [ LaneId arch tier
       | arch <- arches,
         tier <- [Plain, Tilde],
-        isJust (ceilingForTier inv arch tier)
+        isJust (ceilingSlot tier arch inv)
       ]
 
-ceilingForTier :: PythonSlotInventory -> Arch -> KeywordTier -> Maybe Text
-ceilingForTier inv arch = \case
-  Plain -> plainCeilingSlot arch inv
-  Tilde -> tildeCeilingSlot arch inv
-
 -- | Newest slot the specifier admits on this arch for this tier.
-admittedCeiling ::
-  PythonSlotInventory ->
-  Arch ->
-  KeywordTier ->
-  [PyClause] ->
-  Maybe Text
-admittedCeiling inv arch tier clauses =
-  psSlot <$> maxSlot [s | s <- psiSlots inv, slotSatisfies (psVer s) clauses, tierAllows arch tier s]
-  where
-    tierAllows a Plain s = a `Set.member` psBare s
-    tierAllows a Tilde s = a `Set.member` psAny s
+admittedCeiling :: PythonSlotInventory -> Arch -> KeywordTier -> [PyClause] -> Maybe PythonSlot
+admittedCeiling inv arch tier = maxSlot . admittedSlots inv arch tier
+
+admittedSlots :: PythonSlotInventory -> Arch -> KeywordTier -> [PyClause] -> [PythonSlot]
+admittedSlots inv arch tier clauses =
+  [s | s <- psiSlots inv, any (`versionSatisfies` clauses) (laneVersion arch tier s)]
 
 selectLane :: PythonSlotInventory -> [UvCandidate] -> LaneId -> LaneTarget
 selectLane inv candidates lid =
   let arch = liArch lid
       tier = liTier lid
-      treeCeil = ceilingForTier inv arch tier
+      treeCeil = ceilingSlot tier arch inv
       eligible =
         [ c
         | c <- candidates,
           Just spec <- [ucRequires c],
           Right clauses <- [parseRequiresPython spec],
           Just ceil <- [admittedCeiling inv arch tier clauses],
-          laneEligible inv tier ceil (ucSynced c) clauses
+          laneEligible inv lid ceil (ucSynced c) clauses
         ]
       best = newest eligible
       chosen = best >>= \c -> chooseParsed inv (ucSynced c) (ucRequires c)
       mCeil = case best >>= candidateClauses of
-        Just clauses -> admittedCeiling inv arch tier clauses
+        Just clauses -> psSlot <$> admittedCeiling inv arch tier clauses
         Nothing -> treeCeil
    in LaneTarget
         { ltLane = lid,
@@ -602,7 +575,7 @@ oneEbuild inv allowlist targets pv =
         (s : _) -> s
         [] -> ""
       slotArches = case [s | s <- psiSlots inv, psSlot s == slot] of
-        (s : _) -> psAny s
+        (s : _) -> Map.keysSet (psKeyworded s)
         [] -> Set.empty
       laneArches = nubOrd (map (liArch . ltLane) lanes)
       arches = sort [a | a <- laneArches, a `Set.member` slotArches]

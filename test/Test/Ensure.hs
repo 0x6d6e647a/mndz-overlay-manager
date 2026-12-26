@@ -1370,6 +1370,7 @@ mkCfgUname overlay sidecar fake probe mOverride uname = do
         ecStage3Digest = \_ -> pure (Right testStage3Digest),
         ecBaseCheckInterval = 3 * 24 * 60 * 60,
         ecWarn = \_ -> pure (),
+        ecOnSkippedEbuilds = \_ -> pure (),
         ecBuildLock = buildLock,
         ecProgress = Nothing
       }

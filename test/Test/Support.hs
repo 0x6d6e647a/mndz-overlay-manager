@@ -1,7 +1,10 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 module Test.Support
-  ( dualArchGoCeilings,
+  ( referenceRows,
+    fromJson,
+    pythonSlots,
+    dualArchGoCeilings,
     mkTestApplyEnv,
     taggedVersions,
     fakeCommit,
@@ -35,12 +38,14 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (MVar)
 import Control.Exception (IOException, try)
 import Control.Monad (void)
+import Data.Aeson qualified as Aeson
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy qualified as BL
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.List (isSuffixOf)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
@@ -104,6 +109,21 @@ import Update.UpstreamTag
     untaggedVersion,
   )
 import Update.Uv.Deps (UvDepsOps (..), productionUvDepsOps)
+import Update.Uv.Python (PythonSlotInventory, inventoryFromRows, parseFinalPyVer)
+
+-- | The rows of a table in @test/fixtures/references@, without its header.
+referenceRows :: FilePath -> IO [[T.Text]]
+referenceRows name = map (T.splitOn "\t") . drop 1 . T.lines <$> TIO.readFile ("test/fixtures/references" </> name)
+
+-- | Python slots from the slot, version and keywords of ebuilds.
+pythonSlots :: [(T.Text, T.Text, [T.Text])] -> PythonSlotInventory
+pythonSlots rows = inventoryFromRows [(slot, version pv, keywords) | (slot, pv, keywords) <- rows]
+  where
+    version pv = fromMaybe (error ("not a final version: " <> T.unpack pv)) (parseFinalPyVer pv)
+
+-- | A reference column that holds JSON.
+fromJson :: (Aeson.FromJSON a) => T.Text -> a
+fromJson column = either (\err -> error ("not the expected JSON: " <> T.unpack column <> ": " <> err)) id (Aeson.eitherDecodeStrict (encodeUtf8 column))
 
 -- | Dual-arch Go ceilings helper for tests.
 dualArchGoCeilings :: Maybe T.Text -> Maybe T.Text -> RuntimeCeilings
@@ -196,6 +216,7 @@ mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLo
             dpoReleases = poReleases planOps,
             dpoOnUpstreamTags = \_ _ _ -> pure (),
             dpoOnUnreadable = \_ _ _ -> pure (),
+            dpoOnSkippedEbuilds = \_ -> pure (),
             dpoUnreadableLocalFails = True,
             dpoFetchGoMod = poFetchGoMod planOps,
             dpoWorkBudget = poWorkBudget planOps,

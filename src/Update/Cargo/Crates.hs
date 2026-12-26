@@ -116,7 +116,6 @@ import Update.Cargo.Msrv
     fetchRustToolchainFromDir,
     maxMaybeRustVersions,
     parseDirectRustVersion,
-    parseRustMinVerFromEbuild,
     probePolicyTagFloor,
   )
 import Update.Cargo.V8Deps
@@ -131,6 +130,7 @@ import Update.DiskSpace
     getFreeBytes,
   )
 import Update.EbuildEdit (gitCratesConflict, isStorytoldCraftApp, stripWindowsOnlyGitCrates)
+import Update.EbuildText (ebuildRustMinVer, inEbuild)
 import Update.Go.Vendor (githubCloneUrl, versionTag)
 import Update.Pack.XzTar (packTarXzAtomic)
 import Update.Process
@@ -328,20 +328,25 @@ buildCargoCratesTarball
             Right () -> do
               cgpOnCloneDone progress
               pure (Right ())
-    populated <- case cargoSrc of
-      CargoGitTag -> cloneTag
-      CargoGitTagGenerateLock -> cloneTag
-      CargoCratesIo -> do
-        cgpOnCloneStart progress
-        fetched <- coFetchUnpackCrate ops pn pv distDir srcDir
-        case fetched of
-          Left err -> pure (Left err)
-          Right () -> do
-            cgpOnCloneDone progress
-            pure (Right ())
+        populate = case cargoSrc of
+          CargoGitTag -> cloneTag
+          CargoGitTagGenerateLock -> cloneTag
+          CargoCratesIo -> do
+            cgpOnCloneStart progress
+            fetched <- coFetchUnpackCrate ops pn pv distDir srcDir
+            case fetched of
+              Left err -> pure (Left err)
+              Right () -> do
+                cgpOnCloneDone progress
+                pure (Right ())
+        -- Read before the long steps, so that an error comes early.
+        donorFloor
+          | useDonorFloor = either (Left . inEbuild ebuildName) Right (ebuildRustMinVer donorContent)
+          | otherwise = Right Nothing
+    populated <- either (pure . Left) (\mDonor -> fmap (mDonor <$) populate) donorFloor
     case populated of
       Left err -> pure (Left err)
-      Right () -> do
+      Right mDonor -> do
         -- The source root is the clone (GitTag) or the unpacked crate tree
         -- (CratesIo); the unpack itself lands as srcDir/<p>/ in both cases.
         spaceOk <- checkPostCloneForClass (coFreeBytes ops) (if isStorytoldCraftApp pn then FullCargoGitVendor else FullCargo) srcDir
@@ -438,10 +443,6 @@ buildCargoCratesTarball
                                 regH <-
                                   harvestRegistryPackageRoots
                                     (stageDir </> "cargo_home" </> "gentoo")
-                                let mDonor =
-                                      if useDonorFloor
-                                        then parseRustMinVerFromEbuild donorContent
-                                        else Nothing
                                 pure $
                                   case (srcH, regH) of
                                     (Left err, _) -> Left err

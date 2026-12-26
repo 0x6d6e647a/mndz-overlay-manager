@@ -9,6 +9,7 @@ import CLI.Jobs
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (mapConcurrently)
 import Control.Concurrent.MVar (newMVar, readMVar)
+import Data.Foldable (for_)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (sortBy)
 import Data.Map.Strict qualified as Map
@@ -25,10 +26,26 @@ import System.Exit (exitFailure)
 import System.FilePath ((</>))
 import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
-import Test.Assert (assertEq, assertRight, assertTrue)
-import Test.Support (dualArchGoCeilings, fullyReleased, listTagged)
+import Test.Assert (assertEq, assertRight, assertTrue, orFail)
+import Test.Support (dualArchGoCeilings, fullyReleased, listTagged, referenceRows)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
+import Test.Tasty.QuickCheck
+  ( Arbitrary (..),
+    Property,
+    checkCoverage,
+    choose,
+    cover,
+    elements,
+    frequency,
+    ioProperty,
+    property,
+    scale,
+    sized,
+    testProperty,
+    vectorOf,
+    (===),
+  )
 import Update.Apply.TestSupport
   ( harvestVsLaneCeiling,
     renderPVNoRev,
@@ -39,7 +56,6 @@ import Update.Cargo.Msrv
     maxRustVersion,
     normalizeRustVersion,
     orderedCargoTomlProbePaths,
-    parseRustMinVerFromEbuild,
     parseRustVersionField,
     probeDirectTagFloor,
     probePolicyTagFloor,
@@ -49,6 +65,7 @@ import Update.Check
     selectCanonicalSamePV,
     selectHighestNonLive,
   )
+import Update.EbuildEdit (ebuildKeywords, ebuildRustMinVer)
 import Update.Engines (parseEnginesMinimum)
 import Update.GitHub (stripAndParse)
 import Update.Go.Lanes
@@ -106,7 +123,6 @@ import Update.Runtime.Ceilings
     keywordsHasTildeOrBare,
     mergeCeilingsMax,
     normalizeArchToken,
-    parseKeywordsField,
     parseRuntimeEbuildMeta,
   )
 import Update.Types
@@ -130,6 +146,9 @@ unitTests =
       testCase "Cargo Policy Tag Floor Walker" testPolicyTagFloorWalker,
       testCase "cargoTargetCfg" testCargoTargetCfg,
       testCase "Cargo undecidable target tables" testCargoUndecidableTargets,
+      testCase "Cargo condition forms" testCargoConditionForms,
+      testCase "rustc evaluates conditions the same way" testCargoConditionReference,
+      testGroup "Properties" [testProperty "conditions follow the rules of not, any and all" propConditionRules],
       testCase "Canonical Ebuild Revision" testCanonicalEbuildRevision,
       testCase "Go Lane Selection" testGoLaneSelection,
       testCase "Go Lane Collapse" testGoLaneCollapse,
@@ -160,19 +179,15 @@ integrationTests =
 
 testGoTreeCeilings :: IO ()
 testGoTreeCeilings = do
-  let kwPlain = parseKeywordsField "KEYWORDS=\"amd64 ~arm64\"\n"
-      kwTilde = parseKeywordsField "KEYWORDS=\"~amd64 ~arm64\"\n"
+  let kwPlain = orFail (ebuildKeywords "KEYWORDS=\"amd64 ~arm64\"\n")
+      kwTilde = orFail (ebuildKeywords "KEYWORDS=\"~amd64 ~arm64\"\n")
   assertTrue "bare amd64" (keywordsHasBare "amd64" kwPlain)
   assertTrue "not bare when tilde only" (not (keywordsHasBare "amd64" kwTilde))
   assertTrue "tilde or bare for ~amd64" (keywordsHasTildeOrBare "amd64" kwTilde)
   assertTrue "tilde or bare for bare" (keywordsHasTildeOrBare "amd64" kwPlain)
   assertTrue "live 9999" (isLiveRuntimeVersion (parseEbuildVersion "9999"))
   assertTrue "not live" (not (isLiveRuntimeVersion (parseEbuildVersion "1.26.3")))
-  case parseRuntimeEbuildMeta "/x/go-9999.ebuild" "KEYWORDS=\"~amd64\"\n" of
-    Nothing -> pure ()
-    Just _ -> do
-      hPutStrLn stderr "expected Nothing for live go ebuild"
-      exitFailure
+  assertEq "live go ebuild" (Right Nothing) (parseRuntimeEbuildMeta "/x/go-9999.ebuild" "KEYWORDS=\"~amd64\"\n")
   let metas =
         [ RuntimeEbuildMeta (parseEbuildVersion "1.26.3") ["amd64", "arm64"],
           RuntimeEbuildMeta (parseEbuildVersion "1.26.4") ["~amd64", "~arm64"],
@@ -329,8 +344,8 @@ testCargoMsrvAndCeilings = do
     (maxRustVersion "1.100" "1.99")
   assertEq
     "parse RUST_MIN_VER"
-    (Just "1.95.0")
-    (parseRustMinVerFromEbuild "RUST_MIN_VER=\"1.95.0\"\n")
+    (Right (Just "1.95.0"))
+    (ebuildRustMinVer "RUST_MIN_VER=\"1.95.0\"\n")
   -- max(root missing, deps 1.90, donor 1.95) = 1.95
   assertEq
     "max deps vs donor"
@@ -387,8 +402,7 @@ testCargoMsrvAndCeilings = do
     (laneLabelWith "dev-lang/rust|rust-bin" LaneAmd64Tilde)
   -- rust-bin-style KEYWORDS with trailing shell comment must not invent arches
   let rustBinKw =
-        parseKeywordsField
-          "KEYWORDS=\"~amd64 ~arm64 ~x86\" # \"~mips ~sparc\"\n"
+        orFail (ebuildKeywords "KEYWORDS=\"~amd64 ~arm64 ~x86\" # \"~mips ~sparc\"\n")
   assertTrue "has amd64" ("~amd64" `elem` rustBinKw || "amd64" `elem` rustBinKw)
   assertTrue "no hash token" ("#" `notElem` rustBinKw)
   assertTrue "no quoted mips" (not (any ("mips" `T.isInfixOf`) (filter (T.isPrefixOf "\"") rustBinKw)))
@@ -1284,6 +1298,113 @@ testCargoUndecidableTargets = do
     "1.99.0"
     [cli pointer ["helper = \"1\""] ["[patch.crates-io]", "helper = { path = \"../helper\" }"], helper]
 
+-- | What the walk does with a crate that is reachable only through this
+-- condition.
+conditionClass :: T.Text -> IO T.Text
+conditionClass condition =
+  runFloor
+    Nothing
+    Nothing
+    [ ( Nothing,
+        T.unlines
+          [ "[package]",
+            "name = \"root\"",
+            "rust-version = \"1.91\"",
+            "[target.'" <> condition <> "'.dependencies]",
+            "dep = { path = \"dep\" }"
+          ]
+      ),
+      (Just "dep", pkgToml "dep" "1.99")
+    ]
+    >>= \case
+      TagFloorComplete (Just "1.99.0") _ -> pure "active"
+      TagFloorComplete (Just "1.91.0") _ -> pure "ignored"
+      TagFloorFailed _ -> pure "watched"
+      TagFloorIncomplete [reason] _
+        | reason == "cannot evaluate " <> condition <> " in Cargo.toml" -> pure "refused"
+      other -> assertFailure (T.unpack condition <> ": " <> show other)
+
+-- | The class of a condition that holds or does not on Linux, macOS and BSD.
+classOf :: Bool -> Bool -> Bool -> T.Text
+classOf linux macos bsd
+  | linux = "active"
+  | macos || bsd = "watched"
+  | otherwise = "ignored"
+
+testCargoConditionForms :: IO ()
+testCargoConditionForms = do
+  let floorWith condition version =
+        runFloor
+          Nothing
+          Nothing
+          [ (Nothing, "[package]\nname = \"root\"\nrust-version = \"1.91\"\n[target.'" <> condition <> "'.dependencies]\ndep = { path = \"dep\" }\n"),
+            (Just "dep", pkgToml "dep" version)
+          ]
+  floorWith "cfg(any(unix,))" "1.93" >>= \case
+    TagFloorComplete floor' _ -> assertEq "comma at the end of the list" (Just "1.93.0") floor'
+    other -> assertFailure ("comma at the end: " <> show other)
+  floorWith "cfg(false)" "1.99" >>= \case
+    TagFloorComplete floor' _ -> assertEq "condition that never holds" (Just "1.91.0") floor'
+    other -> assertFailure ("cfg(false): " <> show other)
+  assertEq "condition that always holds" "active" =<< conditionClass "cfg(true)"
+  assertEq "comma after one negated condition" "ignored" =<< conditionClass "cfg(not(unix,))"
+
+testCargoConditionReference :: IO ()
+testCargoConditionReference = do
+  rows <- referenceRows "cfg.tsv"
+  assertTrue "has rows" (length rows > 60)
+  for_ rows $ \case
+    [condition, answers]
+      | [linux, macos, bsd, _windows, _wasm] <- T.words answers ->
+          assertEq (T.unpack condition) (if linux == "invalid" then "refused" else classOf (linux == "true") (macos == "true") (bsd == "true"))
+            =<< conditionClass condition
+    row -> assertFailure ("unexpected row: " <> show row)
+
+-- | A condition, and whether it holds on Linux, macOS and BSD.
+data Condition = Condition T.Text [Bool]
+  deriving (Show)
+
+instance Arbitrary Condition where
+  arbitrary = scale (`div` 10) (sized condition)
+    where
+      condition size
+        | size <= 0 = atom
+        | otherwise = frequency [(1, atom), (3, combined (size `div` 2))]
+      atom =
+        elements
+          [ Condition "true" [True, True, True],
+            Condition "false" [False, False, False],
+            Condition "unix" [True, True, True],
+            Condition "windows" [False, False, False],
+            Condition "target_os = \"linux\"" [True, False, False],
+            Condition "target_os=\"macos\"" [False, True, False],
+            Condition "target_os = \"freebsd\"" [False, False, True],
+            Condition "target_env = \"gnu\"" [True, False, False]
+          ]
+      combined size = do
+        (name, rule) <- elements [("not", map not . concat), ("any", columns or), ("all", columns and)]
+        count <- if name == "not" then pure 1 else choose (0, 3)
+        parts <- vectorOf count (condition size)
+        spaces <- vectorOf 4 (elements ["", " "])
+        comma <- if null parts then pure "" else elements ["", ",", ", "]
+        let gap i = spaces !! i
+            list = T.intercalate (gap 0 <> "," <> gap 1) [text | Condition text _ <- parts]
+        pure (Condition (name <> "(" <> gap 2 <> list <> comma <> gap 3 <> ")") (rule [holds | Condition _ holds <- parts]))
+      columns rule parts = [rule (map (!! i) parts) | i <- [0 .. 2]]
+
+propConditionRules :: Property
+propConditionRules = checkCoverage $ \(Condition text holds) ->
+  cover 5 ("not(" `T.isInfixOf` text) "not"
+    . cover 5 ("any(" `T.isInfixOf` text) "any"
+    . cover 5 ("all(" `T.isInfixOf` text) "all"
+    . cover 5 (any (`T.isInfixOf` text) [",)", ", )", ",  )"]) "comma at the end"
+    . ioProperty
+    $ do
+      found <- conditionClass ("cfg(" <> text <> ")")
+      pure $ case holds of
+        [linux, macos, bsd] -> found === classOf linux macos bsd
+        _ -> property False
+
 testCanonicalEbuildRevision :: IO ()
 testCanonicalEbuildRevision = do
   let mk v = InventoryFile (parseEbuildVersion v)
@@ -1632,6 +1753,7 @@ testCeilingsIgnoreHostTree =
                     _ -> "module x\n",
               poWorkBudget = budget,
               poUnreadableLocalFails = True,
+              poOnSkippedEbuilds = \_ -> pure (),
               poCeilingsCache = ceilingsCache
             }
     plan <-
@@ -1659,7 +1781,7 @@ testGoPlanIntegrationMocked = do
     TIO.writeFile
       (goDir </> "go-9999.ebuild")
       "KEYWORDS=\"~amd64\"\n"
-    ceilings <-
+    (_, ceilings) <-
       assertRight "discover ceilings"
         =<< discoverGoCeilingsWith gentoo
     assertEq
@@ -1692,6 +1814,7 @@ testGoPlanIntegrationMocked = do
                       _ -> "module x\n",
               poWorkBudget = budget,
               poUnreadableLocalFails = True,
+              poOnSkippedEbuilds = \_ -> pure (),
               poCeilingsCache = ceilingsCache
             }
     plan <-
@@ -1745,6 +1868,7 @@ mkEarlyExitPlanOps versions fetchBody = do
               pure (fetchBody (gmkTag key)),
             poWorkBudget = budget,
             poUnreadableLocalFails = True,
+            poOnSkippedEbuilds = \_ -> pure (),
             poCeilingsCache = ceilingsCache
           }
   pure (planOps, fetchTags)
@@ -2047,7 +2171,7 @@ testRuntimeCeilingDiscoverResidual =
       Right _ -> do
         hPutStrLn stderr "expected Left for missing nodejs"
         exitFailure
-    nodeC <-
+    (_, nodeC) <-
       assertRight "nodejs ceilings" =<< discoverNodejsCeilingsWith gentoo
     assertEq
       "nodejs plain"
@@ -2067,7 +2191,7 @@ testRuntimeCeilingDiscoverResidual =
     assertTrue
       "bun no plain"
       (isNothing (acPlain (Map.findWithDefault (ArchCeilings Nothing Nothing) "amd64" (rcByArch bunC))))
-    rustC <-
+    (_, rustC) <-
       assertRight "rust union" =<< discoverRustUnionCeilingsWith gentoo
     assertEq "rust union atom" "dev-lang/rust|rust-bin" (rcAtom rustC)
     assertEq
@@ -2089,7 +2213,7 @@ testRuntimeCeilingDiscoverResidual =
       Right _ -> do
         hPutStrLn stderr "expected Left when both rust dirs missing"
         exitFailure
-    sbclC <-
+    (_, sbclC) <-
       assertRight "sbcl ceilings" =<< discoverSbclCeilingsWith gentoo
     assertEq "sbcl atom" "dev-lisp/sbcl" (rcAtom sbclC)
     assertEq

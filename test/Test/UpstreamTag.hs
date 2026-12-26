@@ -62,6 +62,7 @@ import Update.GitHub
 import Update.Go.Lanes
   ( PlanError (..),
     RuntimeLanePlan (..),
+    filterCandidateVersions,
   )
 import Update.Go.ModFetch (GoModKey (..))
 import Update.Go.Plan
@@ -73,7 +74,7 @@ import Update.OverlayTree (withNewTreeLock)
 import Update.PlanReport (newPlanNotes, noteFindings, noteUnreadable, noteUpstreamTags, observePlans, reportPlans)
 import Update.Requirement (UnreadableVersion (..))
 import Update.SourceArchive (parseArchiveCommit, readArchiveCommit)
-import Update.TagGuard (tagFindingMessage, tagFindings)
+import Update.TagGuard (collectUpstreamTags, tagFindingMessage, tagFindings)
 import Update.Types (EcosystemSpec (..), PackageKey (..), UpdateReport (..), UpdateSource (..), UpdateStatus (..))
 import Update.UpstreamFile (UpstreamFile (..))
 import Update.UpstreamTag
@@ -98,6 +99,7 @@ unitTests =
       testCase "commit date" testCommitDate,
       testCase "commit of a tag archive" testArchiveCommit,
       testCase "findings by age, tag and commit line" testFindings,
+      testCase "two tags for one release" testTwoTagsOneRelease,
       testCase "one finding per version, a listing over the cache" testNoteFindings,
       testCase "findings are logged and recorded once" testFindingsRecorded,
       testCase "nothing found counts zero" testNothingFound,
@@ -529,6 +531,19 @@ testFindings = do
     "a version that no listing can name"
     []
     (tagFindings False now (UpstreamTags [] [] Nothing) "crush" [(ver "nightly", taggedBody (Just recorded))])
+
+-- | dolt tagged one release both ways.
+testTwoTagsOneRelease :: IO ()
+testTwoTagsOneRelease = do
+  let tag name = "{\"name\":\"" <> name <> "\",\"commit\":{\"sha\":\"" <> T.unpack recorded <> "\",\"url\":\"u\"}}"
+      http _ = pure . Right . fakeResponse 200 . L8.pack $ "[" <> tag "v1" <> "," <> tag "v1.0.0" <> "," <> tag "v0.9.0" <> "]"
+      planned locals = filterCandidateVersions (map ver locals) . map upVersion
+  listed <- assertRight "listing" =<< listGitHubVersionsWithHttpLbs http Nothing (GitHub "dolthub" "dolt" "v")
+  assertEq "neither is newer than the ebuild" (Right [ver "1.0.0"]) (planned ["1.0.0"] listed)
+  assertEq "nor than an ebuild of the short form" (Right [ver "1"]) (planned ["1"] listed)
+  let known = collectUpstreamTags [ver "1.0.0"] listed [] Nothing
+  assertEq "both name the version" (Just "v1", Just "v1.0.0") (case utKnown known of [a, b] -> (upTag a, upTag b); _ -> (Nothing, Nothing))
+  assertEq "the tag of the ebuild has not changed" [] (tagFindings False (utc "2026-12-23T12:00:00Z") known "dolt" [(ver "1.0.0-r1", taggedBody (Just recorded))])
 
 testNoteFindings :: IO ()
 testNoteFindings = do

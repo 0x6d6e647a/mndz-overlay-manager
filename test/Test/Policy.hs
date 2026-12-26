@@ -1492,7 +1492,7 @@ testNpmEnginesDonorFallback = do
     assertRight
       "bdepend rewrite"
       (ensureNodejsBdepend ver donorNode22)
-  assertTrue "donor atom kept" (nodejsBdependMatches "22" fixed)
+  assertEq "donor atom kept" (Right True) (nodejsBdependMatches "22" fixed)
   let depLines = [ln | ln <- T.lines fixed, "nodejs" `T.isInfixOf` ln]
   assertEq "single [npm]" 1 (sum (map (T.count "[npm]") depLines))
   assertTrue "no mangled use" (not ("[npm]npm]" `T.isInfixOf` fixed))

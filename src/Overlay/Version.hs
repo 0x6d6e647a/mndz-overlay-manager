@@ -11,6 +11,7 @@ module Overlay.Version
   )
 where
 
+import Data.Bits (toIntegralSized)
 import Data.Char (isDigit)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -30,7 +31,8 @@ data EbuildVersion
       Show
     )
 
--- | Parse a Gentoo-style version string. Non-numeric forms become 'Raw'.
+-- | Parse a Gentoo-style version string. Non-numeric forms become 'Raw', and
+-- so does a version with a number that does not fit into a 'Word'.
 parseEbuildVersion :: Text -> EbuildVersion
 parseEbuildVersion t =
   case parseNumeric (T.unpack t) of
@@ -65,7 +67,7 @@ parseNumeric s = do
     parseWord :: String -> Maybe Word
     parseWord xs
       | null xs = Nothing
-      | all isDigit xs = Just (fromInteger (read xs :: Integer))
+      | all isDigit xs = toIntegralSized (read xs :: Integer)
       | otherwise = Nothing
 
 -- | Pretty-render for display as PV form (optional @-rN@, no leading @v@).

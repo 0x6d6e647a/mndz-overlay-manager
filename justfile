@@ -43,6 +43,22 @@ test *pattern:
         exec ./scripts/with-flavor dev -- test all --test-option=-p --test-option="${pattern}"
     fi
 
+# Property tests with a new random seed and many cases. Optional number of cases.
+[positional-arguments]
+properties cases="100000":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ $# -ne 1 || ! "$1" =~ ^[1-9][0-9]*$ ]]; then
+        printf 'Unsupported number of cases %q. Expected a whole number above zero.\n' "$*" >&2
+        exit 1
+    fi
+    seed="$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
+    printf 'Seed %s, %s cases for each property. To repeat this run:\n' "${seed}" "$1"
+    printf '  TASTY_TIMEOUT=30m TASTY_QUICKCHECK_REPLAY=%s TASTY_QUICKCHECK_TESTS=%s just test Properties\n' "${seed}" "$1"
+    exec ./scripts/with-flavor dev -- test all --test-show-details=direct \
+        --test-option=-p --test-option=/Properties/ --test-option=--timeout=30m \
+        --test-option="--quickcheck-replay=${seed}" --test-option="--quickcheck-tests=$1"
+
 # Run the manager from the release flavor. Arguments are the manager's own argv.
 [positional-arguments]
 run-release *args:

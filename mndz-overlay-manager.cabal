@@ -223,8 +223,10 @@ library
       , Update.Cargo.LanguageData
       , Update.Cargo.Lock
       , Update.Cargo.V8Deps
+      , Update.DependText
       , Update.DiskSpace.StatVfs
       , Update.EbuildSelection
+      , Update.EbuildText
       , Update.Materialize.BuildProgress
       , Update.Materialize.Ensure
       , Update.Materialize.Floors
@@ -340,9 +342,12 @@ test-suite mndz-overlay-manager-test
         Test.CLI
         Test.Config
         Test.CoverageGate
+        Test.DependText
         Test.DiskSpace
         Test.Distfiles
         Test.EbuildEdit
+        Test.EbuildText
+        Test.Engines
         Test.Ensure
         Test.Ecosystems
         Test.Gastown
@@ -375,7 +380,6 @@ test-suite mndz-overlay-manager-test
         Test.Preflight
         Test.Priority
         Test.Progress
-        Test.Properties
         Test.PythonPackages
         Test.Rebuild
         Test.ReleaseRecovery

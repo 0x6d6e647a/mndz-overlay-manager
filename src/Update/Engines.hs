@@ -12,7 +12,7 @@ import Update.Go.Version (compareGoVersions)
 
 -- | Parse a minimum engines version from:
 --
--- * bare @X.Y.Z@, optional leading @v@, or @>=X.Y.Z@
+-- * bare @X.Y.Z@ or its first parts, optional leading @v@, or @>=X.Y.Z@
 -- * caret @^X.Y.Z@ (minimum @X.Y.Z@; caret cap is not encoded)
 -- * a disjunction of those clauses joined by @||@ (lowest lower-bound)
 --
@@ -55,7 +55,7 @@ parseEnginesMinimum raw =
       let parts = T.splitOn "." t
        in not (null parts)
             && all (\p -> not (T.null p) && T.all isDigit p) parts
-            && length parts <= 4
+            && length parts <= 3
     minVer a b = case compareGoVersions a b of
       Just GT -> b
       _ -> a

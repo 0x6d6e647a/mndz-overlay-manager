@@ -10,11 +10,13 @@ module Update.PlanReport
     observePlans,
     noteFindings,
     reportPlans,
+    newSkippedEbuildReport,
   )
 where
 
 import CLI.Progress (ProgressConfig (..))
 import Colog (logInfo, logWarning, usingLoggerT)
+import Control.Monad (when)
 import Data.Aeson ((.=))
 import Data.Aeson.Types (Pair)
 import Data.Foldable (for_)
@@ -22,6 +24,7 @@ import Data.Function (on)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (nubBy, partition, sortBy, sortOn)
 import Data.Map.Strict qualified as Map
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time.Clock (UTCTime, getCurrentTime)
@@ -124,6 +127,16 @@ reportPlans ::
 reportPlans pcfg message notes byPkg = do
   reportTagFindings pcfg message notes byPkg
   reportUnreadable pcfg notes
+
+-- | A reporter for ebuilds of the managed Gentoo tree that were left out
+-- because they cannot be read. It warns about each file once, however often a
+-- run reads it.
+newSkippedEbuildReport :: (Text -> IO ()) -> IO ([Text] -> IO ())
+newSkippedEbuildReport warn = do
+  seen <- newIORef Set.empty
+  pure $ mapM_ $ \reason -> do
+    new <- atomicModifyIORef' seen (\s -> (Set.insert reason s, Set.notMember reason s))
+    when new (warn ("skipped a Gentoo ebuild: " <> reason))
 
 -- | One warning for each package with versions that were skipped because their
 -- requirement cannot be read. The older ones are logged at info level.

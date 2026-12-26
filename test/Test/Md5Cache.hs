@@ -279,6 +279,7 @@ testMd5CacheGateBlocksGitMv =
               poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = budget,
               poUnreadableLocalFails = True,
+              poOnSkippedEbuilds = \_ -> pure (),
               poCeilingsCache = ceilingsCache
             }
     env0 <-

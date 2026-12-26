@@ -102,6 +102,7 @@ tests =
       testCase "Shared lock holder blocks exclusive taker" testSharedBlocksExclusive,
       testCase "Released lock is free while a copy of its descriptor is open" testReleaseWithOpenCopy,
       testCase "Corrupt is empty" testCorruptEmpty,
+      testCase "A document of version 1 is ignored and written again" testOldVersionIgnored,
       testCase "Bun-bin tree change misses ralph deps" testOverlayProviderMiss,
       testCase "GitMv latest ignores overlay provider field" testLatestNoProviderField,
       testCase "Tree commit change misses deps entry" testTreeCommitMissesDeps,
@@ -348,6 +349,36 @@ testCorruptEmpty =
     assertTrue "warn present" (maybe False (not . T.null) warn)
     st <- cacheStats h
     assertEq "no packages loaded as hits" 0 (csHits st)
+
+-- | Version 1 can hold plans that compared @major.minor@ only.
+testOldVersionIgnored :: IO ()
+testOldVersionIgnored =
+  withSystemTempDirectory "om-cc-old" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        cacheDir = tmp </> "check-cache"
+        src = GitHub "o" "r" "v"
+        key = PackageKey "dev-lang/foo"
+        remote = parseEbuildVersion "2.0.0"
+    pkgDir <- setupPkg overlay
+    path <- (cacheDir </>) . checkCacheFileName <$> makeAbsolute overlay
+    now <- getCurrentTime
+    fp <- withNewTreeLock $ \tree -> computeFingerprintFromDir tree src pkgDir "foo"
+    let open = openAt (pure now) cacheDir (CacheTtl (5 * 60)) False overlay
+        store = do
+          (h, warn) <- open
+          found <- lookupLatest h key fp
+          storeLatest h key fp remote
+          flushCheckCache h
+          pure (warn, found)
+    assertEq "new cache" (Nothing, Nothing) =<< store
+    written <- TIO.readFile path
+    assertTrue "version 2 is written" ("\"version\":2" `T.isInfixOf` written)
+    assertEq "and used" (Nothing, Just remote) =<< store
+    TIO.writeFile path (T.replace "\"version\":2" "\"version\":1" written)
+    (warn, found) <- store
+    assertTrue "says so" (maybe False ("unsupported check-cache version: 1" `T.isInfixOf`) warn)
+    assertEq "not used" Nothing found
+    assertEq "written again" written =<< TIO.readFile path
 
 emptyDepsPlan :: RuntimeLanePlan
 emptyDepsPlan =

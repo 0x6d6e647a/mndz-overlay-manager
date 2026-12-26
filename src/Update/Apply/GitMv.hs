@@ -17,6 +17,7 @@ where
 
 import CLI.Progress (mhStatus)
 import Control.Monad (unless, when)
+import Data.Bifunctor (first)
 import Data.Containers.ListUtils (nubOrd)
 import Data.Foldable (for_)
 import Data.List (sortBy)
@@ -78,7 +79,7 @@ import Update.CheckCache
     storeChannelTargets,
     storeLatest,
   )
-import Update.EbuildEdit (replaceQuotedAssignment, setSlotField)
+import Update.EbuildText (inEbuild, replaceVariable, setSlotField)
 import Update.Gate (GateIdentity (..))
 import Update.Git (CandidateOps (..), GitOps (..), relativeOverlayPath)
 import Update.Go.Plan (isLivePackageVersion)
@@ -352,7 +353,7 @@ publishGitMv env key local remote oldPath pkgDir pn overlayRoot ebuildRel src wa
               case eBody of
                 Left err -> pure (GitMvTreePlainFail err)
                 Right body ->
-                  case prepareGrokBotBody mCommit body of
+                  case first (inEbuild oldPath) (prepareGrokBotBody mCommit body) of
                     Left err -> pure (GitMvTreePlainFail err)
                     Right body' -> do
                       ePlan <- case goCandidate (aeGitOps env) of
@@ -387,17 +388,19 @@ publishGitMv env key local remote oldPath pkgDir pn overlayRoot ebuildRel src wa
                                           gwNewName = newName,
                                           gwNewPath = newPath
                                         }
-                                GitMvAddKeepPin -> do
-                                  let pinSlot = renderPVNoRev local
-                                  writeEbuild tree newPath (setSlotField "0" body')
-                                  writeEbuild tree oldPath (setSlotField pinSlot body)
-                                  pure $
-                                    GitMvTreeWrote
-                                      GitMvWrote
-                                        { gwOldRels = [ebuildRel],
-                                          gwNewName = newName,
-                                          gwNewPath = newPath
-                                        }
+                                GitMvAddKeepPin ->
+                                  case first (inEbuild oldPath) ((,) <$> setSlotField "0" body' <*> setSlotField (renderPVNoRev local) body) of
+                                    Left err -> pure (GitMvTreePlainFail err)
+                                    Right (newBody, pinBody) -> do
+                                      writeEbuild tree newPath newBody
+                                      writeEbuild tree oldPath pinBody
+                                      pure $
+                                        GitMvTreeWrote
+                                          GitMvWrote
+                                            { gwOldRels = [ebuildRel],
+                                              gwNewName = newName,
+                                              gwNewPath = newPath
+                                            }
       case eStep of
         Left err ->
           pure $ Left $ ApplyHardFail key err True False
@@ -442,7 +445,7 @@ grokBotCommitForApply env key src remote =
 prepareGrokBotBody :: Maybe Text -> Text -> Either Text Text
 prepareGrokBotBody Nothing body = Right body
 prepareGrokBotBody (Just commit) body =
-  replaceQuotedAssignment "GROK_BOT_COMMIT" commit body
+  replaceVariable "GROK_BOT_COMMIT" commit body
 
 data GitMvTreeStep
   = GitMvTreeWait PackageKey

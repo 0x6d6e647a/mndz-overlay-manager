@@ -65,11 +65,12 @@ import Control.Concurrent.MVar
     tryReadMVar,
   )
 import Control.Exception (bracket_)
-import Control.Monad (foldM, join, unless, void)
-import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE)
-import Data.Char (isAlphaNum)
+import Control.Monad (join, unless, void, when)
+import Control.Monad.Trans.Except (ExceptT (..), except, runExceptT, throwE)
+import Data.Bifunctor (first)
 import Data.Containers.ListUtils (nubOrd)
-import Data.Foldable (find, for_)
+import Data.Either (fromRight, rights)
+import Data.Foldable (find, for_, traverse_)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -90,7 +91,8 @@ import System.Directory (doesDirectoryExist)
 import System.Exit (ExitCode (..))
 import System.FilePath (splitDirectories, (</>))
 import System.IO.Error (tryIOError)
-import Update.EbuildEdit (parseEbuildSlot)
+import Update.DependText (AtomParts (..), DependToken (..), atomParts, dependTokens, expandDependFamily)
+import Update.EbuildText (inEbuild, parseEbuildSlot)
 import Update.Git (OverlayCandidate (..), gitRevParseHead)
 import Update.Go.Plan (isLivePackageVersion)
 import Update.OverlayTree
@@ -128,10 +130,11 @@ data OverlayAtom = OverlayAtom
   }
   deriving (Eq, Show)
 
--- | Retained provider ebuild PV plus whether @SLOT@ is @0@ (or omitted).
+-- | Retained provider ebuild PV plus whether @SLOT@ is @0@ (or omitted). An
+-- error when @SLOT@ cannot be read; see 'readableSlots'.
 data ProviderVer = ProviderVer
   { pvVersion :: EbuildVersion,
-    pvSlotZero :: Bool
+    pvSlotZero :: Either Text Bool
   }
   deriving (Eq, Show)
 
@@ -142,7 +145,7 @@ data GitMvRenamePlan
   deriving (Eq, Show)
 
 asSlotZero :: [EbuildVersion] -> [ProviderVer]
-asSlotZero = map (`ProviderVer` True)
+asSlotZero = map (`ProviderVer` Right True)
 
 bunBinKey :: PackageKey
 bunBinKey = mkPackageKey "dev-lang" "bun-bin"
@@ -273,8 +276,19 @@ atomMatchesProvider atom pv =
   where
     bunSlotOk
       | oaKey atom /= bunBinKey = True
-      | oaOp atom == OpEq || oaOp atom == OpApprox = True
-      | otherwise = pvSlotZero pv
+      | not (slotMatters atom) = True
+      | otherwise = fromRight False (pvSlotZero pv)
+
+-- | Only a floor on bun-bin looks at the slot.
+slotMatters :: OverlayAtom -> Bool
+slotMatters atom = oaKey atom == bunBinKey && oaOp atom `notElem` [OpEq, OpApprox]
+
+-- | Fails when a dependency on the provider has to know a slot that cannot be
+-- read. A decision about the provider's versions must check it first.
+readableSlots :: PackageKey -> (PackageKey -> [ProviderVer]) -> [DepNeed] -> Either Text ()
+readableSlots provider pvs needs =
+  when (any (any slotMatters . needAtoms) (filter (needMentions provider) needs)) $
+    traverse_ pvSlotZero (pvs bunBinKey)
 
 pvsSatisfyNeed :: (PackageKey -> [ProviderVer]) -> DepNeed -> Bool
 pvsSatisfyNeed pvsOf = \case
@@ -321,7 +335,7 @@ remainingAfterRename ::
   EbuildVersion ->
   [ProviderVer]
 remainingAfterRename disk old new =
-  ProviderVer new True
+  ProviderVer new (Right True)
     : [p | p <- disk, not (samePV (pvVersion p) old)]
 
 -- | 'Just' the first remaining consumer need that remaining provider PVs
@@ -392,9 +406,6 @@ pathTo target from waiting = go Set.empty from
 -- DEPEND-family parse
 ------------------------------------------------------------------------
 
-dependVars :: [Text]
-dependVars = ["DEPEND", "RDEPEND", "BDEPEND", "PDEPEND", "IDEPEND"]
-
 parseConsumerNeeds ::
   Set PackageKey ->
   PackageKey ->
@@ -405,133 +416,9 @@ parseConsumerNeeds overlayKeys consumer body =
     Left err -> Left (atomClosureParseMessage consumer err)
     Right expanded -> parseDepString overlayKeys consumer expanded
 
-expandDependFamily :: Text -> Either Text Text
-expandDependFamily body = do
-  assigns <- extractDependAssignments body
-  let env0 = Map.fromList [(v, "") | v <- dependVars]
-  env <- foldM applyAssign env0 assigns
-  let parts = [Map.findWithDefault "" v env | v <- dependVars]
-  pure (T.unwords (filter (not . T.null) parts))
-
-data AssignOp = AssignSet | AssignAppend
-  deriving (Eq)
-
-applyAssign :: Map Text Text -> (Text, AssignOp, Text) -> Either Text (Map Text Text)
-applyAssign env (var, op, raw) =
-  let expanded = expandVars env raw
-   in Right $
-        case op of
-          AssignSet -> Map.insert var expanded env
-          AssignAppend ->
-            Map.insert
-              var
-              (T.unwords (filter (not . T.null) [Map.findWithDefault "" var env, expanded]))
-              env
-
-expandVars :: Map Text Text -> Text -> Text
-expandVars env t =
-  foldl'
-    (\acc v -> T.replace ("${" <> v <> "}") (Map.findWithDefault "" v env) acc)
-    t
-    dependVars
-
--- | DEPEND-family assignments in file order, including @+=@.
-extractDependAssignments :: Text -> Either Text [(Text, AssignOp, Text)]
-extractDependAssignments body = go True [] (T.unpack body)
-  where
-    go _ acc [] = Right (reverse acc)
-    go lined acc xs@(c : cs)
-      | lined,
-        Just (var, rest) <- matchVar (dropWhile isHoriz xs),
-        Just (op, afterEq) <- matchEq rest =
-          case takeAssignValue afterEq of
-            Left err -> Left err
-            Right (val, rest') ->
-              -- Remainder starts after the value; not a line start until a newline.
-              go False ((var, op, val) : acc) rest'
-      | otherwise = go (c == '\n') acc cs
-    isHoriz ch = ch == ' ' || ch == '\t'
-
-matchVar :: String -> Maybe (Text, String)
-matchVar s = go dependVars
-  where
-    go [] = Nothing
-    go (v : vs) =
-      let u = T.unpack v
-       in if u `isPrefixOf` s
-            then Just (v, drop (length u) s)
-            else go vs
-
-matchEq :: String -> Maybe (AssignOp, String)
-matchEq s =
-  let s' = dropWhile (\c -> c == ' ' || c == '\t') s
-   in case s' of
-        '+' : '=' : rest -> Just (AssignAppend, rest)
-        '=' : rest -> Just (AssignSet, rest)
-        _ -> Nothing
-
-isPrefixOf :: String -> String -> Bool
-isPrefixOf pref xs = take (length pref) xs == pref
-
-takeAssignValue :: String -> Either Text (Text, String)
-takeAssignValue s =
-  let s' = dropWhile (\c -> c == ' ' || c == '\t') s
-   in case s' of
-        '"' : rest ->
-          case spanUnescaped '"' rest of
-            Nothing -> Left "unparseable DEPEND-family assignment (unterminated \")"
-            Just (val, after) -> Right (T.pack val, after)
-        '\'' : rest ->
-          case spanUnescaped '\'' rest of
-            Nothing -> Left "unparseable DEPEND-family assignment (unterminated ')"
-            Just (val, after) -> Right (T.pack val, after)
-        _ ->
-          let (tok, rest) = span (\c -> c /= ' ' && c /= '\t' && c /= '\n' && c /= '#') s'
-           in Right (T.pack tok, rest)
-
-spanUnescaped :: Char -> String -> Maybe (String, String)
-spanUnescaped q = go []
-  where
-    go _ [] = Nothing
-    go acc (x : xs)
-      | x == '\\',
-        y : ys <- xs =
-          go (acc ++ [y]) ys
-      | x == q = Just (acc, xs)
-      | otherwise = go (acc ++ [x]) xs
-
 ------------------------------------------------------------------------
--- Dep string tokenizer / parser
+-- Dep string parser
 ------------------------------------------------------------------------
-
-data Tok
-  = TokWord Text
-  | TokUse Text
-  | TokOr
-  | TokLParen
-  | TokRParen
-  deriving (Eq, Show)
-
-tokenizeDep :: Text -> [Tok]
-tokenizeDep = go . T.unpack
-  where
-    go [] = []
-    go (c : cs)
-      | c == '#' = go (dropWhile (/= '\n') cs)
-      | c == ' ' || c == '\t' || c == '\n' || c == '\r' = go cs
-      | c == '(' = TokLParen : go cs
-      | c == ')' = TokRParen : go cs
-      | c == '|', '|' : rest <- cs = TokOr : go rest
-      | otherwise =
-          let (w, rest) = span atomChar (c : cs)
-           in if null w
-                then go cs
-                else case rest of
-                  '?' : rest' -> TokUse (T.pack w) : go rest'
-                  _ -> TokWord (T.pack w) : go rest
-    atomChar ch =
-      isAlphaNum ch
-        || ch `elem` ("_+-./:~!<>=*[]" :: String)
 
 parseDepString ::
   Set PackageKey ->
@@ -539,22 +426,26 @@ parseDepString ::
   Text ->
   Either Text [DepNeed]
 parseDepString overlayKeys consumer txt = do
-  let toks = tokenizeDep txt
-  (items, rest) <- parseSeq overlayKeys consumer toks
+  -- A flag or @||@ and its group have white space between them.
+  (items, rest) <- parseSeq overlayKeys consumer [t | t <- dependTokens txt, not (isGap t)]
   unless (null rest) $
     Left "unparseable DEPEND-family (unbalanced group)"
   pure (concat items)
+  where
+    isGap = \case
+      DependGap _ -> True
+      _ -> False
 
 -- | Sequence of items until RParen or end. Each item yields zero or more needs.
 parseSeq ::
   Set PackageKey ->
   PackageKey ->
-  [Tok] ->
-  Either Text ([[DepNeed]], [Tok])
+  [DependToken] ->
+  Either Text ([[DepNeed]], [DependToken])
 parseSeq overlayKeys consumer = go []
   where
     go acc [] = Right (reverse acc, [])
-    go acc (TokRParen : rest) = Right (reverse acc, TokRParen : rest)
+    go acc (DependClose : rest) = Right (reverse acc, DependClose : rest)
     go acc toks = do
       (item, rest) <- parseItem overlayKeys consumer toks
       go (item : acc) rest
@@ -562,38 +453,39 @@ parseSeq overlayKeys consumer = go []
 parseItem ::
   Set PackageKey ->
   PackageKey ->
-  [Tok] ->
-  Either Text ([DepNeed], [Tok])
+  [DependToken] ->
+  Either Text ([DepNeed], [DependToken])
 parseItem overlayKeys consumer = \case
   [] -> Left "unparseable DEPEND-family (unexpected end)"
-  (TokOr : TokLParen : rest) -> do
+  (DependGap _ : rest) -> Right ([], rest)
+  (DependAny : DependOpen : rest) -> do
     (inner, rest') <- parseSeq overlayKeys consumer rest
     case rest' of
-      (TokRParen : more) -> do
+      (DependClose : more) -> do
         let atoms = concatMap needAtoms (concat inner)
         if null atoms
           then Right ([], more)
           else Right ([NeedOr atoms], more)
       _ -> Left "unparseable DEPEND-family (unterminated || group)"
-  (TokUse _ : TokLParen : rest) -> do
+  (DependUse _ : DependOpen : rest) -> do
     -- USE over-approx: still required.
     (inner, rest') <- parseSeq overlayKeys consumer rest
     case rest' of
-      (TokRParen : more) -> Right (concat inner, more)
+      (DependClose : more) -> Right (concat inner, more)
       _ -> Left "unparseable DEPEND-family (unterminated USE group)"
-  (TokUse _ : rest) ->
+  (DependUse _ : rest) ->
     -- Flag token without a group; ignore.
     Right ([], rest)
-  (TokLParen : rest) -> do
+  (DependOpen : rest) -> do
     (inner, rest') <- parseSeq overlayKeys consumer rest
     case rest' of
-      (TokRParen : more) -> Right (concat inner, more)
+      (DependClose : more) -> Right (concat inner, more)
       _ -> Left "unparseable DEPEND-family (unterminated group)"
-  (TokRParen : _) -> Left "unparseable DEPEND-family (unexpected )"
-  (TokWord w : rest) -> do
+  (DependClose : _) -> Left "unparseable DEPEND-family (unexpected )"
+  (DependWord w : rest) -> do
     mNeed <- classifyWord overlayKeys consumer w
     Right (maybeToList mNeed, rest)
-  (TokOr : _) -> Left "unparseable DEPEND-family (|| without group)"
+  (DependAny : _) -> Left "unparseable DEPEND-family (|| without group)"
 
 needAtoms :: DepNeed -> [OverlayAtom]
 needAtoms = \case
@@ -649,132 +541,41 @@ data AtomFail
   | AtomFailUnknownOp Text
   | AtomFailUnparseable Text
 
--- | Best-effort cat/pkg from a failed token (strip ops/blockers/slot).
+-- | The package that a refused token names.
 atomKeyFromFail :: Text -> Maybe PackageKey
-atomKeyFromFail tok =
-  let t0 = T.dropWhile (== '!') tok
-      t1 = dropOpPrefix t0
-      noUse = T.takeWhile (/= '[') t1
-      noSlot = T.takeWhile (/= ':') noUse
-   in parseCatPkgKey noSlot
+atomKeyFromFail tok = partsKey <$> atomParts tok
 
-dropOpPrefix :: Text -> Text
-dropOpPrefix t
-  | ">=" `T.isPrefixOf` t = T.drop 2 t
-  | "<=" `T.isPrefixOf` t = T.drop 2 t
-  | "=" `T.isPrefixOf` t = T.drop 1 t
-  | ">" `T.isPrefixOf` t = T.drop 1 t
-  | "<" `T.isPrefixOf` t = T.drop 1 t
-  | "~" `T.isPrefixOf` t = T.drop 1 t
-  | "*" `T.isPrefixOf` t = T.drop 1 t
-  | otherwise = t
-
-parseCatPkgKey :: Text -> Maybe PackageKey
-parseCatPkgKey t =
-  case T.breakOn "/" t of
-    (cat, rest)
-      | not (T.null cat),
-        Just ('/', pkgVer) <- T.uncons rest,
-        not (T.null pkgVer) ->
-          let pkg = stripVersionSuffix pkgVer
-           in if T.null pkg then Nothing else Just (mkPackageKey cat pkg)
-    _ -> Nothing
-
-stripVersionSuffix :: Text -> Text
-stripVersionSuffix pkgVer =
-  case parseEbuildFileName (T.unpack (pkgVer <> ".ebuild")) of
-    Just (pkg, _) -> T.pack pkg
-    Nothing -> pkgVer
+partsKey :: AtomParts -> PackageKey
+partsKey p = uncurry mkPackageKey (T.drop 1 <$> T.breakOn "/" (apPackage p))
 
 parseAtomToken :: Text -> Either AtomFail OverlayAtom
-parseAtomToken raw0
-  | T.null raw0 = Left (AtomFailUnparseable raw0)
-  | otherwise =
-      let (bang, afterBang) = T.span (== '!') raw0
-          noUse = T.takeWhile (/= '[') afterBang
-       in if T.length bang >= 1
-            then Left (AtomFailBlocker raw0)
-            else parseOpAtom noUse raw0
-
-parseOpAtom :: Text -> Text -> Either AtomFail OverlayAtom
-parseOpAtom tok raw =
-  case splitOp tok of
-    Left err -> Left err
-    Right (op, rest) ->
-      case splitSlot rest of
-        Left err -> Left err
-        Right restNoSlot ->
-          case splitCatPkgVer restNoSlot of
-            Nothing -> Left (AtomFailUnparseable raw)
-            Just (key, mVer) ->
-              case (op, mVer) of
-                (OpUnversioned, Nothing) ->
-                  Right OverlayAtom {oaKey = key, oaOp = op, oaVersion = Nothing}
-                (OpUnversioned, Just v) ->
-                  -- Bare cat/pkg-ver without operator is still an unversioned
-                  -- name with a version suffix in the token; treat as exact PV
-                  -- (Portage simple atom). Overlay-internal simple atoms in
-                  -- mndz-overlay are unversioned cat/pkg *or* operator+ver.
-                  -- A versioned atom without operator is valid Portage
-                  -- (equals implied). Map to OpEq.
-                  Right OverlayAtom {oaKey = key, oaOp = OpEq, oaVersion = Just v}
-                (_, Nothing) -> Left (AtomFailUnknownOp raw)
-                (_, Just v) ->
-                  Right OverlayAtom {oaKey = key, oaOp = op, oaVersion = Just v}
-
-splitOp :: Text -> Either AtomFail (VersionOp, Text)
-splitOp t
-  | ">=" `T.isPrefixOf` t = Right (OpGe, T.drop 2 t)
-  | "<=" `T.isPrefixOf` t = Right (OpLe, T.drop 2 t)
-  | "=" `T.isPrefixOf` t = Right (OpEq, T.drop 1 t)
-  | ">" `T.isPrefixOf` t = Right (OpGt, T.drop 1 t)
-  | "<" `T.isPrefixOf` t = Right (OpLt, T.drop 1 t)
-  | "~" `T.isPrefixOf` t = Right (OpApprox, T.drop 1 t)
-  | "*" `T.isPrefixOf` t = Left (AtomFailUnknownOp t)
-  | otherwise = Right (OpUnversioned, t)
-
--- | Strip @:=@ / omitted-or-0 slots; fail on explicit non-0 slot.
-splitSlot :: Text -> Either AtomFail Text
-splitSlot t =
-  case T.breakOn ":" t of
-    (_, rest)
-      | T.null rest -> Right t
-      | otherwise ->
-          let slotPart = T.drop 1 rest
-              pkg = fst (T.breakOn ":" t)
-           in if slotIsOmittedOrZero slotPart
-                then Right pkg
-                else Left (AtomFailSlot t)
+parseAtomToken raw = case atomParts raw of
+  Nothing -> Left (AtomFailUnparseable raw)
+  Just p
+    | not (T.null (apBlocker p)) -> Left (AtomFailBlocker raw)
+    | not (slotIsOmittedOrZero (T.drop 1 (apSlot p))) -> Left (AtomFailSlot raw)
+    | otherwise -> OverlayAtom (partsKey p) <$> atomOp (apOperator p) (apVersion p) <*> traverse atomVersion (apVersion p)
+  where
+    atomOp operator version = case (operator, version) of
+      ("", Nothing) -> Right OpUnversioned
+      -- A version without an operator means exactly that version.
+      ("", Just _) -> Right OpEq
+      (">=", Just _) -> Right OpGe
+      ("<=", Just _) -> Right OpLe
+      (">", Just _) -> Right OpGt
+      ("<", Just _) -> Right OpLt
+      ("=", Just _) -> Right OpEq
+      ("~", Just _) -> Right OpApprox
+      _ -> Left (AtomFailUnknownOp raw)
+    atomVersion version
+      | T.null version || "*" `T.isSuffixOf` version = Left (AtomFailUnparseable raw)
+      | otherwise = Right (parseEbuildVersion version)
 
 slotIsOmittedOrZero :: Text -> Bool
 slotIsOmittedOrZero s =
   let noEq = T.dropWhileEnd (== '=') s
       noSub = fst (T.breakOn "/" noEq)
    in T.null noEq || noSub == "0"
-
-splitCatPkgVer :: Text -> Maybe (PackageKey, Maybe EbuildVersion)
-splitCatPkgVer t =
-  case T.breakOn "/" t of
-    (cat, rest)
-      | not (T.null cat),
-        Just ('/', pkgVer) <- T.uncons rest,
-        not (T.null pkgVer),
-        validCatPkg cat pkgVer ->
-          case parseEbuildFileName (T.unpack (pkgVer <> ".ebuild")) of
-            Just (pkg, verStr) ->
-              Just (mkPackageKey cat (T.pack pkg), Just (parseEbuildVersion (T.pack verStr)))
-            Nothing ->
-              Just (mkPackageKey cat pkgVer, Nothing)
-    _ -> Nothing
-
-validCatPkg :: Text -> Text -> Bool
-validCatPkg cat pkgVer =
-  T.all validCatChar cat
-    && not (T.null pkgVer)
-    && T.all validPkgChar pkgVer
-  where
-    validCatChar c = isAlphaNum c || c == '-' || c == '+' || c == '_'
-    validPkgChar c = isAlphaNum c || c == '-' || c == '+' || c == '_' || c == '.'
 
 ------------------------------------------------------------------------
 -- Overlay tree IO
@@ -827,18 +628,27 @@ validateCandidateClosure run root candidate = do
             let providers =
                   Map.fromListWith
                     (<>)
-                    [(key, [ProviderVer version (parseEbuildSlot body == "0")]) | ((key, _, version), Right body) <- bodies]
+                    [(key, [providerVer version body]) | ((key, _, version), Right body) <- bodies]
                 pvs key = Map.findWithDefault [] key providers
                 keys = keySet before <> keySet entries
-                findings ((key, path, _), body) =
-                  case body >>= parseConsumerNeeds keys key of
-                    Left err -> [(path, "could not read or parse ebuild: " <> err)]
+                parsed = [(path, body >>= parseConsumerNeeds keys key) | ((key, path, _), body) <- bodies]
+                slotErrors =
+                  [ (path, unreadable err)
+                  | any (any (any slotMatters . needAtoms)) (rights (map snd parsed)),
+                    ((key, path, version), Right body) <- bodies,
+                    key == bunBinKey,
+                    Left err <- [pvSlotZero (providerVer version body)]
+                  ]
+                unreadable err = "could not read or parse ebuild: " <> err
+                findings (path, result) =
+                  case result of
+                    Left err -> [(path, unreadable err)]
                     Right needs ->
                       [ (path, "unsatisfied overlay dependency " <> T.intercalate " or " (map prettyOverlayAtom (needAtoms need)))
                       | need <- needs,
                         not (pvsSatisfyNeed pvs need)
                       ]
-            pure (concatMap findings bodies)
+            pure (slotErrors <> concatMap findings parsed)
       violations <- check after
       case violations of
         [] -> pure (Right ())
@@ -912,6 +722,16 @@ observablePath (ObservePackages keys) path =
 firstObservableChange :: ObservableSet -> [FilePath] -> Maybe FilePath
 firstObservableChange observable = find (observablePath observable)
 
+-- | A provider version as its ebuild describes it.
+providerVer :: EbuildVersion -> Text -> ProviderVer
+providerVer version body = ProviderVer version ((== "0") <$> parseEbuildSlot body)
+
+-- | Like 'providerVer', with the file in the error.
+providerVerIn :: FilePath -> EbuildVersion -> Text -> ProviderVer
+providerVerIn path version body = ver {pvSlotZero = first (inEbuild path) (pvSlotZero ver)}
+  where
+    ver = providerVer version body
+
 -- | Observe a single committed parent for early provider decisions.
 committedProviderInputs :: CommandRunner -> FilePath -> PackageKey -> IO (Either Text (Map PackageKey [ProviderVer], [DepNeed]))
 committedProviderInputs run root provider = runExceptT $ do
@@ -926,11 +746,12 @@ committedProviderInputs run root provider = runExceptT $ do
       | (key, _, body) <- ready,
         key /= provider
       ]
+  except (readableSlots provider (\key -> Map.findWithDefault [] key pvs) (concat needs))
   pure (pvs, concat needs)
   where
     readEntry (key, path, version, readBody) = do
-      body <- ExceptT (fmap (either (Left . ((T.pack path <> ": ") <>)) Right) readBody)
-      pure (key, ProviderVer version (parseEbuildSlot body == "0"), body)
+      body <- ExceptT (first (inEbuild path) <$> readBody)
+      pure (key, providerVerIn path version body, body)
 
 committedKeepPVs :: CommandRunner -> FilePath -> PackageKey -> [EbuildVersion] -> IO (Either Text [EbuildVersion])
 committedKeepPVs run root provider unique = fmap keep <$> committedProviderInputs run root provider
@@ -944,14 +765,16 @@ committedRenamePlan run root provider old new body = do
   observed <- committedProviderInputs run root provider
   pure $ do
     (providers, needs) <- observed
-    let pvs key = Map.findWithDefault [] key providers
+    let renamedVer = providerVer new body
+        pvs key = Map.findWithDefault [] key providers
         current = pvs provider
         relevant = filter (\need -> needMentions provider need && pvsSatisfyNeed pvs need) needs
-        withReplacement newSlot oldPin key
-          | key == provider = ProviderVer new newSlot : oldPin <> filter ((/= old) . pvVersion) current
+        withReplacement newVer oldPin key
+          | key == provider = newVer : oldPin <> filter ((/= old) . pvVersion) current
           | otherwise = pvs key
-        renamed = withReplacement (parseEbuildSlot body == "0") []
-        addKeep = withReplacement True [ProviderVer old False]
+        renamed = withReplacement renamedVer []
+        addKeep = withReplacement (ProviderVer new (Right True)) [ProviderVer old (Right False)]
+    first ((packageKeyText provider <> ": ") <>) (readableSlots provider renamed relevant)
     case filter (not . pvsSatisfyNeed renamed) relevant of
       [] -> Right GitMvRenameNewest
       broken@(need : _)
@@ -1063,13 +886,7 @@ foldProviderNames tree pkgDir pn acc (n : ns) =
               eBody <- readEbuildEither tree (pkgDir </> n)
               case eBody of
                 Left err -> pure (Left err)
-                Right body ->
-                  foldProviderNames
-                    tree
-                    pkgDir
-                    pn
-                    (ProviderVer v (parseEbuildSlot body == "0") : acc)
-                    ns
+                Right body -> foldProviderNames tree pkgDir pn (providerVerIn (pkgDir </> n) v body : acc) ns
     _ -> foldProviderNames tree pkgDir pn acc ns
 
 readPackageEbuildBodies ::
@@ -1193,7 +1010,7 @@ keepPVsForProvider mSession tree overlayRoot provider unique = do
                                 | Just ps <- Map.lookup k (acsPlannedRemaining s) ->
                                     asSlotZero ps
                               _ -> otherPvs k
-                      pure (Right (keepProviderPVs provider unique diskP pvsOf needs))
+                      pure (keepProviderPVs provider unique diskP pvsOf needs <$ readableSlots provider otherPvs needs)
 
 ------------------------------------------------------------------------
 -- Session / wait
@@ -1254,11 +1071,10 @@ bunBinWouldKeepPin tree overlayRoot provider old new = do
                   case eOther of
                     Left err -> pure (Left err)
                     Right otherPvs ->
-                      pure $
-                        Right $
-                          case renameAwayUnsatisfied provider disk old new otherPvs needs of
-                            Just atom -> isExactBunBinPin provider old atom
-                            Nothing -> False
+                      pure . (<$ readableSlots provider otherPvs needs) $
+                        case renameAwayUnsatisfied provider disk old new otherPvs needs of
+                          Just atom -> isExactBunBinPin provider old atom
+                          Nothing -> False
 
 mkAtomClosureSession ::
   Map PackageKey [EbuildVersion] ->
@@ -1349,12 +1165,13 @@ observeCommittedAtomClosure run session root consumer body waited = runExceptT $
   needs <- either throwE pure (parseConsumerNeeds keys consumer body)
   let required = Set.fromList (map oaKey (concatMap needAtoms needs))
   providers <- traverse readProvider [entry | entry@(key, _, version, _) <- entries, key `Set.member` required, not (isLivePackageVersion version)]
-  let pvs = Map.fromListWith (<>) providers
-  pure (observeNeeds session consumer waited needs (\key -> Map.findWithDefault [] key pvs))
+  let pvs key = Map.findWithDefault [] key (Map.fromListWith (<>) providers)
+  except (for_ (nubOrd (map oaKey (concatMap needAtoms needs))) (\provider -> readableSlots provider pvs needs))
+  pure (observeNeeds session consumer waited needs pvs)
   where
     readProvider (key, path, version, readBody) = do
-      text <- ExceptT (fmap (either (Left . ((T.pack path <> ": ") <>)) Right) readBody)
-      pure (key, [ProviderVer version (parseEbuildSlot text == "0")])
+      text <- ExceptT (first (inEbuild path) <$> readBody)
+      pure (key, [providerVerIn path version text])
 
 observeNeeds :: Maybe AtomClosureSession -> PackageKey -> Set PackageKey -> [DepNeed] -> (PackageKey -> [ProviderVer]) -> AtomClosureObserve
 observeNeeds session consumer waited needs pvs =
@@ -1541,7 +1358,7 @@ guardGitMvRenameAway tree mSession overlayRoot provider old new = do
                                 | Just ps <- Map.lookup k (acsPlannedRemaining s) ->
                                     asSlotZero ps
                               _ -> otherPvs k
-                      pure $
+                      pure . (readableSlots provider otherPvs needs >>) $
                         case renameAwayUnsatisfied provider disk old new pvsOf needs of
                           Nothing -> Right GitMvRenameNewest
                           Just atom

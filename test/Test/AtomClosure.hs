@@ -64,6 +64,7 @@ unitTests =
       testCase "keep-set drops unneeded siblings" testKeepDropsUnversionedExtra,
       testCase "keep-set handles alternatives and disjoint exact pins together" testJointPins,
       testCase "keep-set does not invent a missing PV" testKeepDoesNotInvent,
+      testCase "a pin in a shared variable keeps its version" testKeepSharedVariable,
       testCase "rename-away exact pin fails; >= and unversioned succeed" testRenameAway,
       testCase "bun-bin :0 floor matches SLOT=0 only" testBunBinSlotSatisfy,
       testCase "wait cycle path names both packages" testWaitCycle,
@@ -305,6 +306,13 @@ testKeepDoesNotInvent = do
   assertEq "does not invent 6.6.1" disk keep
   assertTrue "6.6.1 absent" (parseEbuildVersion "6.6.1" `notElem` keep)
 
+testKeepSharedVariable :: IO ()
+testKeepSharedVariable = do
+  needs <- needsOf hkKey "COMMON_DEPEND=\"=dev-util/usage-6.6.1\"\nRDEPEND=\"${COMMON_DEPEND}\"\n"
+  let unique = [parseEbuildVersion "6.8.0"]
+      disk = [parseEbuildVersion "6.6.1", parseEbuildVersion "6.8.0"]
+  assertEq "nothing is pruned" disk (keepProviderPVs usageKey unique (asSlotZero disk) (pvsUsage unique) needs)
+
 testRenameAway :: IO ()
 testRenameAway = do
   let bunDisk = [parseEbuildVersion "1.3.14"]
@@ -354,8 +362,8 @@ testBunBinSlotSatisfy = do
             oaOp = OpEq,
             oaVersion = Just (parseEbuildVersion "1.3.14")
           }
-      latest = ProviderVer (parseEbuildVersion "1.4.2") True
-      pin = ProviderVer (parseEbuildVersion "1.3.14") False
+      latest = ProviderVer (parseEbuildVersion "1.4.2") (Right True)
+      pin = ProviderVer (parseEbuildVersion "1.3.14") (Right False)
       pvsBoth k
         | k == bunBinKey = [latest, pin]
         | otherwise = []
@@ -455,6 +463,15 @@ testCommittedClosure = withSystemTempDirectory "atom-candidate-" $ \root -> do
   write pin "BDEPEND=\"unterminated\n"
   malformed <- assertLeft "candidate parse fails closed" =<< validate [pin]
   assertTrue "invalid dependency text names its ebuild" (T.pack pin `T.isInfixOf` malformed)
+  -- An unreadable slot matters only for a floor on that package.
+  let slotless = "dev-lang/bun-bin/bun-bin-1.4.3.ebuild"
+  write slotless "SLOT=\"0\"${EXTRA}\n"
+  write pin "BDEPEND=\"~dev-lang/bun-bin-1.4.2\"\n"
+  assertRight "a pin does not look at the slot" =<< validate [bun, revision, pin, slotless]
+  write pin "BDEPEND=\">=dev-lang/bun-bin-1.4.2\"\n"
+  slotFailure <- assertLeft "a floor does" =<< validate [bun, revision, pin, slotless]
+  assertTrue (T.unpack slotFailure) ((T.pack slotless <> ": could not read or parse ebuild: 1: cannot read SLOT") `T.isInfixOf` slotFailure)
+  removeFile (root </> slotless)
   removeFile (root </> pin)
   createFileLink "missing-target" (root </> pin)
   unreadable <- assertLeft "candidate requires a readable ebuild" =<< validate [pin]

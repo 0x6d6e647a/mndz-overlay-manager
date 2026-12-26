@@ -65,6 +65,8 @@ data PlanOps = PlanOps
     poWorkBudget :: WorkBudget,
     -- | See 'Update.Deps.Plan.dpoUnreadableLocalFails'.
     poUnreadableLocalFails :: Bool,
+    -- | See 'Update.Deps.Plan.dpoOnSkippedEbuilds'.
+    poOnSkippedEbuilds :: [Text] -> IO (),
     -- | Process-wide successful ceiling cache for one command run.
     -- 'Nothing' = uncached; failures are not stored as success.
     poCeilingsCache :: MVar (Maybe RuntimeCeilings)
@@ -187,7 +189,8 @@ discoverCeilingsCached ops = do
           discoverGoCeilingsWith (poGentooTree ops)
       case result of
         Left err -> pure (Left err)
-        Right c -> do
+        Right (skipped, c) -> do
+          poOnSkippedEbuilds ops skipped
           modifyMVar_ (poCeilingsCache ops) $ \m ->
             pure $ case m of
               Just existing -> Just existing

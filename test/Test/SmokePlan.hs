@@ -63,36 +63,36 @@ tests =
       testGroup
         "floors"
         [ testCase "beads Go floor" $
-            assertEq "beads" (Just (v "1.26.5")) (goFloor beadsText),
+            assertEq "beads" (Right (Just (v "1.26.5"))) (goFloor beadsText),
           testCase "gastown Go floor" $
-            assertEq "gastown" (Just (v "1.25.8")) (goFloor gastownText),
+            assertEq "gastown" (Right (Just (v "1.25.8"))) (goFloor gastownText),
           testCase "node-gyp Node.js floor" $
-            assertEq "node-gyp" (Just (v "22.22.2")) (nodejsFloor nodeGypText),
+            assertEq "node-gyp" (Right (Just (v "22.22.2"))) (nodejsFloor nodeGypText),
           testCase "claude-agent-acp bare-major Node.js floor" $
-            assertEq "claude-agent-acp" (Just (v "22")) (nodejsFloor claudeAgentAcpText),
+            assertEq "claude-agent-acp" (Right (Just (v "22"))) (nodejsFloor claudeAgentAcpText),
           testCase "autolith SBCL floor" $
-            assertEq "autolith" (Just (v "2.6.6")) (sbclFloor autolithText),
+            assertEq "autolith" (Right (Just (v "2.6.6"))) (sbclFloor autolithText),
           testCase "mise RUST_MIN_VER floor" $
-            assertEq "mise" (Just (v "1.95.0")) (cargoFloor miseText),
+            assertEq "mise" (Right (Just (v "1.95.0"))) (cargoFloor miseText),
           testCase "opencode compile pin is its exact version" $
-            assertEq "opencode" (Just (v "1.4.4")) (bunFloor opencodeText),
+            assertEq "opencode" (Right (Just (v "1.4.4"))) (bunFloor opencodeText),
           testCase "ralph-tui Bun floor" $
-            assertEq "ralph-tui" (Just (v "1.3.6")) (bunFloor ralphTuiText),
+            assertEq "ralph-tui" (Right (Just (v "1.3.6"))) (bunFloor ralphTuiText),
           testCase "codex-as-mcp Python slot" $
             assertEq "codex-as-mcp" (Just "3.13") (pythonSlot codexAsMcpText),
           testCase "ebuild without a floor" $ do
-            assertEq "go" Nothing (goFloor denoBinText)
-            assertEq "cargo" Nothing (cargoFloor denoBinText)
+            assertEq "go" (Right Nothing) (goFloor denoBinText)
+            assertEq "cargo" (Right Nothing) (cargoFloor denoBinText)
             assertEq "slot" Nothing (pythonSlot denoBinText),
           testCase "upper bounds and comments are not floors" $
             assertEq
               "go"
-              (Just (v "1.24"))
+              (Right (Just (v "1.24")))
               (goFloor "# >=dev-lang/go-1.30\nBDEPEND=\"<dev-lang/go-1.29 >=dev-lang/go-1.24:= <=dev-lang/go-1.28\"\n"),
           testCase "go-bootstrap is not a Go floor" $
-            assertEq "go" Nothing (goFloor "BDEPEND=\">=dev-lang/go-bootstrap-1.24\"\n"),
+            assertEq "go" (Right Nothing) (goFloor "BDEPEND=\">=dev-lang/go-bootstrap-1.24\"\n"),
           testCase "Uv and Pdm have no lane floor" $
-            assertEq "uv" Nothing (ecosystemFloor (Uv Nothing) codexAsMcpText)
+            assertEq "uv" (Right Nothing) (ecosystemFloor (Uv Nothing) codexAsMcpText)
         ],
       testGroup
         "plan"
@@ -444,7 +444,8 @@ testLoaderLocal =
     writeEbuild (gentoo </> "dev-lang" </> "go") "go-9999.ebuild" "KEYWORDS=\"\"\n"
     writeEbuild (overlay </> "dev-lang" </> "bun-bin") "bun-bin-1.4.4.ebuild" "KEYWORDS=\"-* ~amd64 ~arm64\"\n"
     got <- loadHostCeilings "amd64" gentoo overlay [RuntimeGo, RuntimeBun, RuntimeSbcl]
-    m <- assertRight "loaded" got
+    (skipped, m) <- assertRight "loaded" got
+    assertEq "nothing skipped" [] skipped
     assertEq
       "go amd64"
       (Just (HostCeilings [] (Just (v "1.26.11")) (Just (v "1.27.4"))))
@@ -465,7 +466,7 @@ testLoaderRust :: IO ()
 testLoaderRust =
   withSystemTempDirectory "om-smoke-ceilings" $ \tmp -> do
     let gentoo = tmp </> "gentoo"
-        load arch = loadHostCeilings arch gentoo (tmp </> "ov")
+        load arch runtimes = fmap snd <$> loadHostCeilings arch gentoo (tmp </> "ov") runtimes
         rustDir = gentoo </> "dev-lang" </> "rust"
         rustBinDir = gentoo </> "dev-lang" </> "rust-bin"
         none = HostCeilings [] Nothing Nothing
@@ -626,13 +627,13 @@ testLanguageFlags = do
         [ ("empty CRAFT_LANGS", "CRAFT_LANGS=\"\"\nIUSE=\"test\"\n"),
           ("blank CRAFT_LANGS", "CRAFT_LANGS=\" \"\n"),
           ("CRAFT_LANGS without a value", "CRAFT_LANGS=\nIUSE=\"test\"\n"),
-          ("CRAFT_LANGS that is only read", "for tag in ${CRAFT_LANGS}; do\n"),
+          ("CRAFT_LANGS that is only read", "for tag in ${CRAFT_LANGS}; do\n\t:\ndone\n"),
           ("a comment line", "# l10n_de\n\t# CRAFT_LANGS=\"de\"\n"),
           ("a trailing comment", "IUSE=\"test\"\t# no l10n_ flags\n"),
           ("no flags", denoBinText)
         ]
-  forM_ recognized $ \(name, body) -> assertTrue name (hasLanguageFlags body)
-  forM_ ignored $ \(name, body) -> assertTrue name (not (hasLanguageFlags body))
+  forM_ recognized $ \(name, body) -> assertEq name (Right True) (hasLanguageFlags body)
+  forM_ ignored $ \(name, body) -> assertEq name (Right False) (hasLanguageFlags body)
 
 -- | 'goPkg' with language flags in the versions named in @flagged@.
 langPkg :: [Text] -> [(Text, Text)] -> PackageInput

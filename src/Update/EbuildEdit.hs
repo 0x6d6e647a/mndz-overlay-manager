@@ -1,7 +1,17 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 module Update.EbuildEdit
-  ( AssetsHost (..),
+  ( -- * Assignments and dependencies, for the tests
+    AssignOp (..),
+    Assignment (..),
+    assignmentsTo,
+    assignedValue,
+    inEbuild,
+    dependTokens,
+    renderDependTokens,
+
+    -- * Rewrites and checks
+    AssetsHost (..),
     defaultAssetsHost,
     assetsDownloadMarker,
     assetsSrcUriParameterized,
@@ -21,6 +31,7 @@ module Update.EbuildEdit
     ebuildNeedsContentFixFor,
     ebuildNeedsContentFixAtom,
     ebuildNeedsContentFixAtomFor,
+    anyNeeded,
     ebuildNeedsCargoContentFix,
     ebuildNeedsCargoBodyFix,
     ebuildNeedsCargoBodyFixFor,
@@ -53,10 +64,10 @@ module Update.EbuildEdit
     ensurePythonSlot,
     ensureUvArchiveTag,
     pythonCompatToken,
+    ebuildRustMinVer,
     ensureRustMinVer,
-    parseQuotedAssignment,
-    replaceQuotedAssignment,
-    ensureQuotedAssignment,
+    readVariable,
+    replaceVariable,
     ensureCodexV8Overlay,
     ensureCodexV8OverlayFor,
     ensureCargoAssetsSrcUri,
@@ -75,14 +86,15 @@ module Update.EbuildEdit
     cargoCratesSrcUriLineFor,
     sbclBdependAtom,
     sbclBdependMatches,
-    parseKeywordsLine,
+    ebuildCrates,
+    ebuildKeywords,
     setKeywords,
     keywordsMatch,
   )
 where
 
 import Control.Applicative ((<|>))
-import Data.Char (isAlpha, isAlphaNum, isDigit, isSpace)
+import Data.Char (isAlphaNum, isDigit, isSpace)
 import Data.List (dropWhileEnd, findIndex, sort)
 import Data.Maybe (fromMaybe)
 import Data.Maybe qualified as Maybe
@@ -92,14 +104,13 @@ import Overlay.Version (EbuildVersion (..), renderPV, samePV)
 import Update.Bun.Cache (isBunCompilePinPackage)
 import Update.Cargo.Lock (GitCheckout (..), gitLiteralConflict, isGitCommit, parseGitPackageNames)
 import Update.Cargo.Msrv
-  ( normalizeRustVersion,
-    parseRustMinVerFromEbuild,
-    rustMinVerTooLow,
+  ( rustMinVerTooLow,
     windowsOnlyDepNames,
   )
+import Update.DependText (alignDependency, alignDependencySlot, dependTokens, dependencyAligned, dependsOn, renderDependTokens)
+import Update.EbuildText
 import Update.Hardcoded (isStorytoldCraftApp, storytoldCraftAppNames)
 import Update.Manifest.Dist (exactDistSHA512, manifestHasExactDist)
-import Update.TextUtil (stripSurroundingQuotes)
 import Update.Types
   ( CargoSource (..),
     PackageKey,
@@ -277,42 +288,24 @@ parameterizeAssetsSrcUriFor host pn content =
         (s : _) -> s
         [] -> t
 
--- | The @ASSETS_REV@ of an ebuild: the revision suffix of its assets release.
--- 'Left' for any value that is not a Gentoo revision suffix.
-ebuildAssetsRev :: Text -> Either Text (Maybe Text)
-ebuildAssetsRev content =
-  case [T.strip rhs | ln <- T.lines content, Just rhs <- [T.stripPrefix assetsRevAssign ln]] of
-    [] -> Right Nothing
-    rhs : _
-      | Just digits <- T.stripPrefix "-r" value,
-        not (T.null digits),
-        T.all isDigit digits ->
-          Right (Just value)
-      | otherwise -> Left (assetsRevAssign <> rhs <> " is not a Gentoo revision suffix such as -r1")
-      where
-        value = stripSurroundingQuotes rhs
-
 -- | Give the package's asset names a revision: @ASSETS_REV@ above @SRC_URI@,
 -- and its use in the package-owned release URLs and wherever else the ebuild
 -- names their files. 'Nothing' removes the variable and every use.
-setAssetsRev :: AssetsHost -> Text -> Maybe Text -> Text -> Text
-setAssetsRev host pn mRev content =
-  case mRev of
-    Nothing
-      | bare == T.lines content -> content
-      | otherwise -> T.unlines bare
-    Just rev ->
-      let (before, after) = break (("SRC_URI=" `T.isPrefixOf`) . T.stripStart) (useAssetsRev host pn bare)
-       in T.unlines (before <> [assetsRevAssign <> "\"" <> rev <> "\""] <> after)
+setAssetsRev :: AssetsHost -> Text -> Maybe Text -> Text -> Either Text Text
+setAssetsRev host pn mRev content = do
+  assigned <- assignmentsTo "ASSETS_REV" content
+  case (mRev, assigned) of
+    (Nothing, _) -> withoutUses <$> dropAssignments assigned content
+    (Just rev, _ : _) -> ensureVariable "ASSETS_REV" [] rev used
+    (Just rev, []) ->
+      firstAssignment "SRC_URI" used >>= \case
+        Just uri -> Right (insertAbove uri ["ASSETS_REV=\"" <> rev <> "\""] used)
+        Nothing -> addVariable "ASSETS_REV" rev used
   where
-    bare =
-      [ T.replace assetsRevUse "" ln
-      | ln <- T.lines content,
-        not (assetsRevAssign `T.isPrefixOf` ln)
-      ]
+    withoutUses = T.replace assetsRevUse ""
+    used = T.unlines (useAssetsRev host pn (T.lines (withoutUses content)))
 
-assetsRevAssign, assetsRevUse :: Text
-assetsRevAssign = "ASSETS_REV="
+assetsRevUse :: Text
 assetsRevUse = "${ASSETS_REV}"
 
 -- | Add the revision to asset names that have none. A line whose URLs are all
@@ -388,46 +381,55 @@ manifestHasVendorDist = manifestHasExactDist
 -- | True when ebuild content needs overlay fix (SRC_URI / BDEPEND / KEYWORDS).
 --
 -- When @mRequiredGo@ is @Just ver@, BDEPEND adequacy requires the exact atom
--- @>=dev-lang\/go-\<ver\>:@= (not mere presence of @dev-lang\/go@). When
+-- @>=dev-lang\/go-\<ver\>:@= (not mere presence of @dev-lang\/go@), with
+-- any further USE flags. When
 -- unknown (@Nothing@), only a missing @dev-lang\/go@ atom counts as needs-work.
-ebuildNeedsContentFix :: Text -> [Text] -> Text -> Maybe Text -> Bool
+ebuildNeedsContentFix :: Text -> [Text] -> Text -> Maybe Text -> Either Text Bool
 ebuildNeedsContentFix = ebuildNeedsContentFixFor defaultAssetsHost
 
-ebuildNeedsContentFixFor :: AssetsHost -> Text -> [Text] -> Text -> Maybe Text -> Bool
+ebuildNeedsContentFixFor :: AssetsHost -> Text -> [Text] -> Text -> Maybe Text -> Either Text Bool
 ebuildNeedsContentFixFor host pn keywords content mRequiredGo =
-  not (assetsSrcUriParameterizedFor host pn content)
-    || not (keywordsMatch keywords content)
-    || bdependNeedsFix mRequiredGo content
+  anyNeeded
+    [ pure (not (assetsSrcUriParameterizedFor host pn content)),
+      not <$> keywordsMatch keywords content,
+      bdependNeedsFix mRequiredGo content
+    ]
+
+-- | Every check runs, so an assignment that cannot be read is always an error.
+anyNeeded :: [Either Text Bool] -> Either Text Bool
+anyNeeded = fmap or . sequence
 
 -- | Content fix when the full required BDEPEND atom string is known.
 -- @Nothing@ means no BDEPEND check (KEYWORDS / SRC_URI only).
-ebuildNeedsContentFixAtom :: Text -> [Text] -> Text -> Maybe Text -> Bool
+ebuildNeedsContentFixAtom :: Text -> [Text] -> Text -> Maybe Text -> Either Text Bool
 ebuildNeedsContentFixAtom = ebuildNeedsContentFixAtomFor defaultAssetsHost
 
 ebuildNeedsContentFixAtomFor ::
-  AssetsHost -> Text -> [Text] -> Text -> Maybe Text -> Bool
+  AssetsHost -> Text -> [Text] -> Text -> Maybe Text -> Either Text Bool
 ebuildNeedsContentFixAtomFor host pn keywords content mAtom =
-  not (assetsSrcUriParameterizedFor host pn content)
-    || not (keywordsMatch keywords content)
-    || case mAtom of
-      Just atom -> not (atom `T.isInfixOf` content)
-      Nothing -> False
+  anyNeeded
+    [ pure (not (assetsSrcUriParameterizedFor host pn content)),
+      not <$> keywordsMatch keywords content,
+      maybe (pure False) (\atom -> not <$> dependencyAligned atom content) mAtom
+    ]
 
 -- | Cargo body fix excluding RUST_MIN_VER (SRC_URI, KEYWORDS, CRATES, list-era).
 -- CratesIo provenance additionally requires the canonical crates.io primary
 -- source line; GitTag requirements are unchanged.
-ebuildNeedsCargoBodyFix :: CargoSource -> Text -> [Text] -> Text -> Bool
+ebuildNeedsCargoBodyFix :: CargoSource -> Text -> [Text] -> Text -> Either Text Bool
 ebuildNeedsCargoBodyFix = ebuildNeedsCargoBodyFixFor defaultAssetsHost
 
 ebuildNeedsCargoBodyFixFor ::
-  AssetsHost -> CargoSource -> Text -> [Text] -> Text -> Bool
+  AssetsHost -> CargoSource -> Text -> [Text] -> Text -> Either Text Bool
 ebuildNeedsCargoBodyFixFor host CargoCratesIo pn keywords content =
-  not (assetsSrcUriParameterizedFor host pn content)
-    || not (keywordsMatch keywords content)
-    || not (hasCratesAssetsSrcUriFor host content)
-    || not (hasCleanCratesIoSourceLine content)
-    || hasListEraCargoDepsFor CargoCratesIo content
-    || cratesFieldNonEmpty content
+  anyNeeded
+    [ pure (not (assetsSrcUriParameterizedFor host pn content)),
+      not <$> keywordsMatch keywords content,
+      pure (not (hasCratesAssetsSrcUriFor host content)),
+      not <$> hasCleanCratesIoSourceLine content,
+      hasListEraCargoDepsFor CargoCratesIo content,
+      cratesFieldNonEmpty content
+    ]
 ebuildNeedsCargoBodyFixFor host CargoGitTag pn keywords content =
   cargoGitTagBodyNeedsFix host pn keywords content
 ebuildNeedsCargoBodyFixFor host CargoGitTagGenerateLock pn keywords content =
@@ -435,24 +437,25 @@ ebuildNeedsCargoBodyFixFor host CargoGitTagGenerateLock pn keywords content =
 
 -- | GitHub-archive Cargo body: parameterized assets URL, planned KEYWORDS,
 -- crates tarball line, no list-era registry URIs, and an empty @CRATES@.
-cargoGitTagBodyNeedsFix :: AssetsHost -> Text -> [Text] -> Text -> Bool
+cargoGitTagBodyNeedsFix :: AssetsHost -> Text -> [Text] -> Text -> Either Text Bool
 cargoGitTagBodyNeedsFix host pn keywords content =
-  not (assetsSrcUriParameterizedFor host pn content)
-    || not (keywordsMatch keywords content)
-    || not (hasCratesAssetsSrcUriFor host content)
-    || hasListEraCargoDeps content
-    || cratesFieldNonEmpty content
+  anyNeeded
+    [ pure (not (assetsSrcUriParameterizedFor host pn content)),
+      not <$> keywordsMatch keywords content,
+      pure (not (hasCratesAssetsSrcUriFor host content)),
+      hasListEraCargoDeps content,
+      cratesFieldNonEmpty content
+    ]
 
 -- | Cargo content fix: body plus too-low-only RUST_MIN_VER vs the decision floor.
-ebuildNeedsCargoContentFix :: CargoSource -> Text -> [Text] -> Text -> Maybe Text -> Bool
+ebuildNeedsCargoContentFix :: CargoSource -> Text -> [Text] -> Text -> Maybe Text -> Either Text Bool
 ebuildNeedsCargoContentFix cargoSrc pn keywords content mRequiredMsrv =
-  ebuildNeedsCargoBodyFix cargoSrc pn keywords content
-    || case mRequiredMsrv of
-      Just ver ->
-        case parseRustMinVerFromEbuild content of
-          Just existing -> rustMinVerTooLow existing ver
-          Nothing -> True
-      Nothing -> False
+  anyNeeded
+    [ ebuildNeedsCargoBodyFix cargoSrc pn keywords content,
+      case mRequiredMsrv of
+        Just ver -> maybe True (`rustMinVerTooLow` ver) <$> ebuildRustMinVer content
+        Nothing -> pure False
+    ]
 
 hasCratesAssetsSrcUriFor :: AssetsHost -> Text -> Bool
 hasCratesAssetsSrcUriFor host content =
@@ -464,51 +467,22 @@ hasCratesAssetsSrcUriFor host content =
 -- non-empty. Empty @CRATES@ plus @CARGO_CRATE_URIS@ is the git-crates form.
 -- For CratesIo provenance the canonical crates.io download line is manager-owned,
 -- so only @CARGO_CRATE_URIS@ is list-era (still gated on non-empty @CRATES@).
-hasListEraCargoDeps :: Text -> Bool
+hasListEraCargoDeps :: Text -> Either Text Bool
 hasListEraCargoDeps content =
-  (cratesFieldNonEmpty content && "CARGO_CRATE_URIS" `T.isInfixOf` content)
-    || "crates.io/api/v1/crates" `T.isInfixOf` content
+  (|| "crates.io/api/v1/crates" `T.isInfixOf` content) <$> hasListEraCrates content
 
-hasListEraCargoDepsFor :: CargoSource -> Text -> Bool
+hasListEraCargoDepsFor :: CargoSource -> Text -> Either Text Bool
 hasListEraCargoDepsFor CargoGitTag = hasListEraCargoDeps
 hasListEraCargoDepsFor CargoGitTagGenerateLock = hasListEraCargoDeps
-hasListEraCargoDepsFor CargoCratesIo = \content ->
-  cratesFieldNonEmpty content && "CARGO_CRATE_URIS" `T.isInfixOf` content
+hasListEraCargoDepsFor CargoCratesIo = hasListEraCrates
+
+hasListEraCrates :: Text -> Either Text Bool
+hasListEraCrates content = (&& "CARGO_CRATE_URIS" `T.isInfixOf` content) <$> cratesFieldNonEmpty content
 
 -- | True when @CRATES=@ is present and not empty (quoted empty is OK).
 -- Multiline @CRATES="\\n"@ (pycargoebuild empty list) is empty, not list-era.
-cratesFieldNonEmpty :: Text -> Bool
-cratesFieldNonEmpty = not . T.null . T.strip . cratesAssignmentInner
-
--- | Inner text of the first @CRATES=@ assignment, surrounding quotes stripped.
-cratesAssignmentInner :: Text -> Text
-cratesAssignmentInner content =
-  case break isCratesLine (T.lines content) of
-    (_, []) -> ""
-    (_, first : rest0) ->
-      if isCompleteCratesLine first
-        then stripSurroundingQuotes (T.strip (cratesRhs first))
-        else
-          let (mid, rest1) = break lineClosesQuote rest0
-              closeLn = case rest1 of
-                (c : _) -> c
-                [] -> ""
-              firstRest = dropOpeningQuote (cratesRhs first)
-              closeBody = T.dropWhileEnd (== '"') (T.stripEnd closeLn)
-           in T.strip (T.unlines (firstRest : mid) <> closeBody)
-  where
-    isCratesLine ln = "CRATES=" `T.isPrefixOf` T.stripStart ln
-    cratesRhs ln = T.drop (T.length ("CRATES=" :: Text)) (T.stripStart ln)
-    isCompleteCratesLine ln =
-      let s = T.strip ln
-          afterEq = T.drop 1 (T.dropWhile (/= '=') s)
-       in T.length afterEq >= 2 && T.head afterEq == '"' && T.count "\"" afterEq >= 2
-    lineClosesQuote ln =
-      let t = T.stripEnd ln
-       in not (T.null t) && T.last t == '"'
-    dropOpeningQuote rhs =
-      let t = T.stripStart rhs
-       in if not (T.null t) && T.head t == '"' then T.drop 1 t else t
+cratesFieldNonEmpty :: Text -> Either Text Bool
+cratesFieldNonEmpty = fmap (not . null) . ebuildCrates
 
 -- | Assets crates SRC_URI line (parameterized).
 cargoCratesSrcUriLine :: Text -> Text
@@ -532,41 +506,52 @@ cargoCratesIoSrcUriLine pn =
     <> pn
     <> "-${PV}.crate\""
 
+-- | Where a line of a @SRC_URI@ value is: on the line of @SRC_URI=@, on the
+-- line of @SRC_URI+=@, or below one of them.
+data SrcUriLine = SetLine Text | AppendLine Text | InnerLine Text
+
+srcUriLines :: Text -> Either Text [SrcUriLine]
+srcUriLines content = concatMap valueLines <$> assignmentsTo "SRC_URI" content
+  where
+    valueLines a = case T.lines (assignedValue a) of
+      [] -> []
+      start : inner -> (if asOp a == AssignSet then SetLine start else AppendLine start) : map InnerLine inner
+
 -- | True when some @SRC_URI=@ line is the clean crates.io download form.
-hasCleanCratesIoSourceLine :: Text -> Bool
-hasCleanCratesIoSourceLine content =
-  any
-    ( \ln ->
-        let s = T.stripStart ln
-         in "SRC_URI=\"" `T.isPrefixOf` s
-              && "crates.io/api/v1/crates/" `T.isInfixOf` s
-              && "/download" `T.isInfixOf` s
-    )
-    (T.lines content)
+hasCleanCratesIoSourceLine :: Text -> Either Text Bool
+hasCleanCratesIoSourceLine content = any clean <$> srcUriLines content
+  where
+    clean = \case
+      SetLine ln -> "crates.io/api/v1/crates/" `T.isInfixOf` ln && "/download" `T.isInfixOf` ln
+      _ -> False
 
 -- | Ensure the provenance-appropriate SRC_URI form (GitTag: github archive;
 -- CratesIo: canonical crates.io download distfile) plus the assets crates line.
-ensureCargoAssetsSrcUriFor :: CargoSource -> Text -> Text -> Text
+ensureCargoAssetsSrcUriFor :: CargoSource -> Text -> Text -> Either Text Text
 ensureCargoAssetsSrcUriFor =
   ensureCargoAssetsSrcUriForHost defaultAssetsHost
 
 ensureCargoAssetsSrcUriForHost ::
-  AssetsHost -> CargoSource -> Text -> Text -> Text
+  AssetsHost -> CargoSource -> Text -> Text -> Either Text Text
 ensureCargoAssetsSrcUriForHost host cargoSrc pn content = case cargoSrc of
   CargoGitTag -> ensureCargoAssetsSrcUriHost host pn content
   CargoGitTagGenerateLock -> ensureCargoAssetsSrcUriHost host pn content
-  CargoCratesIo ->
+  CargoCratesIo -> do
+    cleanSource <- hasCleanCratesIoSourceLine content
+    listEra <- hasListEraCargoDepsFor CargoCratesIo content
     -- Already in clean single-line crates.io + crates form: only parameterize.
-    if hasCratesAssetsSrcUriFor host content
-      && hasCleanCratesIoSourceLine content
-      && not (hasListEraCargoDepsFor CargoCratesIo content)
-      then parameterizeAssetsSrcUriFor host pn content
-      else
-        let (pre, _oldBlock, post) = splitSrcUriAssignment (T.lines content)
-            sourceLine = cargoCratesIoSrcUriLine pn
-            cratesLine = cargoCratesSrcUriLineFor host pn
-            rebuilt = T.unlines (pre <> [sourceLine, cratesLine] <> post)
-         in parameterizeAssetsSrcUriFor host pn rebuilt
+    parameterizeAssetsSrcUriFor host pn
+      <$> if hasCratesAssetsSrcUriFor host content && cleanSource && not listEra
+        then Right content
+        else replaceSrcUri (const [cargoCratesIoSrcUriLine pn, cargoCratesSrcUriLineFor host pn]) content
+
+-- | Write other lines in place of the @SRC_URI@ block. The function gets the
+-- lines of its values. An ebuild without a @SRC_URI@ gets them after @inherit@.
+replaceSrcUri :: ([Text] -> [Text]) -> Text -> Either Text Text
+replaceSrcUri new content =
+  splitSrcUri content >>= \case
+    Just block -> Right (joinSrcUri block (new (suValues block)))
+    Nothing -> addLines "SRC_URI" (new []) content
 
 ------------------------------------------------------------------------
 -- Provenance coherence (policy provenance <-> ebuild source-line form)
@@ -584,25 +569,26 @@ data CargoSourceForm
 
 -- | Primary source-line form of an ebuild body: crates.io download beats
 -- github archive when both appear; assets release URLs are never primary.
-ebuildCargoSourceForm :: Text -> CargoSourceForm
-ebuildCargoSourceForm content
-  | hasCleanCratesIoSourceLine content = SourceFormCratesIo
-  | hasCleanGithubSourceLine content = SourceFormGithubArchive
-  | otherwise = SourceFormOther
+ebuildCargoSourceForm :: Text -> Either Text CargoSourceForm
+ebuildCargoSourceForm content = do
+  cratesIo <- hasCleanCratesIoSourceLine content
+  github <- hasCleanGithubSourceLineFor defaultAssetsHost content
+  pure $
+    if cratesIo
+      then SourceFormCratesIo
+      else if github then SourceFormGithubArchive else SourceFormOther
 
 -- | Provenance coherence error for one ebuild body: 'Nothing' when the
 -- observed primary source form agrees with the policy provenance (or is
--- unrecognizable); @Just@ names the expected and observed forms otherwise.
+-- unrecognizable); @Just@ names the expected and observed forms otherwise, or
+-- says why the sources cannot be read.
 cargoProvenanceMismatch :: CargoSource -> Text -> Text -> Maybe Text
 cargoProvenanceMismatch cargoSrc name content =
-  let observed = ebuildCargoSourceForm content
-      expected = case cargoSrc of
-        CargoGitTag -> SourceFormGithubArchive
-        CargoGitTagGenerateLock -> SourceFormGithubArchive
-        CargoCratesIo -> SourceFormCratesIo
-   in if observed == expected || observed == SourceFormOther
-        then Nothing
-        else
+  case ebuildCargoSourceForm content of
+    Left err -> Just (name <> ": " <> err)
+    Right observed
+      | observed == expected || observed == SourceFormOther -> Nothing
+      | otherwise ->
           Just $
             "cargo provenance mismatch for "
               <> name
@@ -611,8 +597,12 @@ cargoProvenanceMismatch cargoSrc name content =
               <> " requires primary source line "
               <> expectedForm
               <> " but observed "
-              <> observedForm
+              <> observedForm observed
   where
+    expected = case cargoSrc of
+      CargoGitTag -> SourceFormGithubArchive
+      CargoGitTagGenerateLock -> SourceFormGithubArchive
+      CargoCratesIo -> SourceFormCratesIo
     expectedForm = case cargoSrc of
       CargoGitTag -> githubArchiveForm
       CargoGitTagGenerateLock -> githubArchiveForm
@@ -621,7 +611,7 @@ cargoProvenanceMismatch cargoSrc name content =
         \(crates.io/api/v1/crates/<crate>/<pv>/download)"
     githubArchiveForm =
       "the upstream GitHub source archive (github.com/.../archive/)"
-    observedForm = case ebuildCargoSourceForm content of
+    observedForm = \case
       SourceFormGithubArchive -> "a GitHub archive source line"
       SourceFormCratesIo -> "a crates.io download source line"
       SourceFormOther -> "an unrecognized primary source line"
@@ -642,30 +632,27 @@ cargoSourceName CargoCratesIo = "CargoCratesIo"
 --
 -- so multi-line donor\/pycargoebuild blocks (with @${CARGO_CRATE_URIS}@) cannot
 -- swallow the @SRC_URI+=@ line inside the quoted string.
-ensureCargoAssetsSrcUri :: Text -> Text -> Text
+ensureCargoAssetsSrcUri :: Text -> Text -> Either Text Text
 ensureCargoAssetsSrcUri = ensureCargoAssetsSrcUriHost defaultAssetsHost
 
-ensureCargoAssetsSrcUriHost :: AssetsHost -> Text -> Text -> Text
-ensureCargoAssetsSrcUriHost host pn content0
+ensureCargoAssetsSrcUriHost :: AssetsHost -> Text -> Text -> Either Text Text
+ensureCargoAssetsSrcUriHost host pn content0 = do
+  cleanSource <- hasCleanGithubSourceLineFor host content
+  listEra <- hasListEraCargoDeps content
+  mSource <- extractGithubSourceArchiveUriFor host content
+  let sourceLine = "SRC_URI=\"" <> fromMaybe "" mSource <> "\""
+      cratesLine = cargoCratesSrcUriLineFor host pn
+      dropCrateUris = listEra || isStorytoldCraftApp pn
+      rebuilt values = [sourceLine, cratesLine] <> extraCargoSrcUriLines host pn dropCrateUris values
   -- Already in clean single-line source + crates form: only parameterize.
   -- Extra companion SRC_URI+= lines (V8 snapshot, GCS clang, git-crate URIs)
   -- are part of the assignment block; skip rewrite when the primary+crates
   -- pair is already present and this is not list-era.
-  | hasCratesAssetsSrcUriFor host content
-      && hasCleanGithubSourceLineFor host content
-      && not (hasListEraCargoDeps content) =
-      ensureGitCrateSrcUri pn (parameterizeAssetsSrcUriFor host pn content)
-  | otherwise =
-      let (pre, oldBlock, post) = splitSrcUriAssignment (T.lines content)
-          mSource = extractGithubSourceArchiveUriFor host content
-          sourceLine = case mSource of
-            Just uri -> "SRC_URI=\"" <> uri <> "\""
-            Nothing -> "SRC_URI=\"\""
-          cratesLine = cargoCratesSrcUriLineFor host pn
-          dropCrateUris = hasListEraCargoDeps content || isStorytoldCraftApp pn
-          extras = extraCargoSrcUriLines host pn dropCrateUris oldBlock
-          rebuilt = T.unlines (pre <> [sourceLine, cratesLine] <> extras <> post)
-       in ensureGitCrateSrcUri pn (parameterizeAssetsSrcUriFor host pn rebuilt)
+  written <-
+    if hasCratesAssetsSrcUriFor host content && cleanSource && not listEra
+      then Right content
+      else replaceSrcUri rebuilt content
+  ensureGitCrateSrcUri pn (parameterizeAssetsSrcUriFor host pn written)
   where
     content
       | isStorytoldCraftApp pn = stripCraftGitCrates content0
@@ -676,22 +663,15 @@ ensureCargoAssetsSrcUriHost host pn content0
 -- clean source and crates-tarball lines does not otherwise grow that line.
 -- Storytold craft apps take git crates from the crates tarball instead, so
 -- they never gain the line.
-ensureGitCrateSrcUri :: Text -> Text -> Text
+ensureGitCrateSrcUri :: Text -> Text -> Either Text Text
 ensureGitCrateSrcUri pn content
-  | isStorytoldCraftApp pn = content
-  | hasListEraCargoDeps content = content
-  | not (hasGitCratesDecl content) = content
-  | "CARGO_CRATE_URIS" `T.isInfixOf` content = content
-  | otherwise =
-      let lns = T.lines content
-          (pre, post) = break isCratesTarballLine lns
-       in case post of
-            (hit : rest) ->
-              T.unlines (pre <> [hit, "SRC_URI+=\" ${CARGO_CRATE_URIS}\""] <> rest)
-            [] -> content
-  where
-    isCratesTarballLine ln =
-      "SRC_URI" `T.isInfixOf` ln && "-crates.tar.xz" `T.isInfixOf` ln
+  | isStorytoldCraftApp pn || not (hasGitCratesDecl content) || "CARGO_CRATE_URIS" `T.isInfixOf` content = Right content
+  | otherwise = do
+      listEra <- hasListEraCargoDeps content
+      uris <- assignmentsTo "SRC_URI" content
+      case filter (("-crates.tar.xz" `T.isInfixOf`) . assignedValue) uris of
+        a : _ | not listEra -> insertBelow a (["SRC_URI+=\" ${CARGO_CRATE_URIS}\""] <>) content
+        _ -> Right content
 
 hasGitCratesDecl :: Text -> Bool
 hasGitCratesDecl content =
@@ -785,9 +765,9 @@ ensureCraftLanguageData :: Text -> [Text] -> Text -> Either Text Text
 ensureCraftLanguageData pn tags content
   | not (isStorytoldCraftApp pn) = Right content
   | null tags =
-      Right (finish (filter (not . isLanguageDataCall) (dropCraftLangs lns)))
+      finish . filter (not . isLanguageDataCall) . T.lines <$> dropCraftLangs content
   | otherwise = do
-      inherited <- ensureMndzCargoInherit hook (dropCraftLangs lns)
+      inherited <- dropCraftLangs content >>= ensureMndzCargoInherit hook . T.lines
       finish <$> ensurePrepareCall hook languageDataHookCall isLanguageDataCall anchor (insertCraftLangs inherited)
   where
     hook = "language-data"
@@ -803,21 +783,6 @@ ensureCraftLanguageData pn tags content
             <> ["" | not (null before)]
             <> ["CRAFT_LANGS=\"" <> T.unwords (sort tags) <> "\"", ""]
             <> post
-
--- | Remove every @CRAFT_LANGS@ assignment, with the blank line after it when
--- another one is before it.
-dropCraftLangs :: [Text] -> [Text]
-dropCraftLangs lns =
-  case break ("CRAFT_LANGS=" `T.isPrefixOf`) lns of
-    (_, []) -> lns
-    (pre, assignment : rest0) ->
-      let rest1
-            | T.count "\"" assignment == 1 = drop 1 (dropWhile (not . T.isInfixOf "\"") rest0)
-            | otherwise = rest0
-          rest2 = case (reverse pre, rest1) of
-            (prev : _, next : more) | T.null prev && T.null next -> more
-            _ -> rest1
-       in pre <> dropCraftLangs rest2
 
 ensureMndzCargoInherit :: Text -> [Text] -> Either Text [Text]
 ensureMndzCargoInherit hook lns =
@@ -949,25 +914,12 @@ isPhaseDef ln =
 -- source nor the assets crates tarball. List-era drops @CARGO_CRATE_URIS@;
 -- empty-@CRATES@ git-crate form keeps it.
 extraCargoSrcUriLines :: AssetsHost -> Text -> Bool -> [Text] -> [Text]
-extraCargoSrcUriLines host pn dropCrateUris block =
-  [ "SRC_URI+=\" " <> T.strip body <> "\""
-  | ln <- block,
-    Just body <- [srcUriLineBody ln],
-    not (T.null (T.strip body)),
-    keepCompanion host pn dropCrateUris (T.strip body)
+extraCargoSrcUriLines host pn dropCrateUris values =
+  [ "SRC_URI+=\" " <> uri <> "\""
+  | uri <- map T.strip values,
+    not (T.null uri),
+    keepCompanion host pn dropCrateUris uri
   ]
-
-srcUriLineBody :: Text -> Maybe Text
-srcUriLineBody ln =
-  let s = T.strip ln
-      stripped
-        | "SRC_URI+=\"" `T.isPrefixOf` s =
-            T.drop (T.length ("SRC_URI+=\"" :: Text)) s
-        | "SRC_URI=\"" `T.isPrefixOf` s =
-            T.drop (T.length ("SRC_URI=\"" :: Text)) s
-        | otherwise = s
-      unquoted = T.dropWhileEnd (== '"') (T.strip stripped)
-   in if T.null unquoted then Nothing else Just unquoted
 
 keepCompanion :: AssetsHost -> Text -> Bool -> Text -> Bool
 keepCompanion host pn dropCrateUris body
@@ -983,106 +935,32 @@ keepCompanion host pn dropCrateUris body
   | "crates.io/api/v1/crates" `T.isInfixOf` body = False
   | otherwise = True
 
-hasCleanGithubSourceLine :: Text -> Bool
-hasCleanGithubSourceLine = hasCleanGithubSourceLineFor defaultAssetsHost
-
-hasCleanGithubSourceLineFor :: AssetsHost -> Text -> Bool
-hasCleanGithubSourceLineFor host content =
-  any
-    ( \ln ->
-        let s = T.stripStart ln
-         in ( "SRC_URI=\"" `T.isPrefixOf` s
-                || (not ("SRC_URI" `T.isPrefixOf` s) && "https://github.com/" `T.isPrefixOf` s)
-            )
-              && "/archive/" `T.isInfixOf` s
-              && not (ahRepo host `T.isInfixOf` s)
-              && not ("SRC_URI=\"SRC_URI=" `T.isInfixOf` s)
-    )
-    (T.lines content)
-
--- | Split ebuild lines into (before SRC_URI, SRC_URI lines, after).
--- Handles both single-line and multi-line @SRC_URI=\"…\"@ blocks, and adjacent
--- @SRC_URI+=@ lines.
-splitSrcUriAssignment :: [Text] -> ([Text], [Text], [Text])
-splitSrcUriAssignment lns =
-  let (pre, rest) = break isSrcUriStart lns
-   in case rest of
-        [] -> (lns, [], [])
-        _ ->
-          let (block, after) = takeSrcUriBlock rest
-           in (pre, block, after)
+hasCleanGithubSourceLineFor :: AssetsHost -> Text -> Either Text Bool
+hasCleanGithubSourceLineFor host content = any clean <$> srcUriLines content
   where
-    isSrcUriStart ln =
-      let s = T.stripStart ln
-       in "SRC_URI=" `T.isPrefixOf` s || "SRC_URI+=" `T.isPrefixOf` s
+    clean = \case
+      SetLine ln -> archive ln && not ("SRC_URI=" `T.isPrefixOf` ln)
+      InnerLine ln -> archive ln && "https://github.com/" `T.isPrefixOf` T.stripStart ln
+      AppendLine _ -> False
+    archive ln = "/archive/" `T.isInfixOf` ln && not (ahRepo host `T.isInfixOf` ln)
 
-    takeSrcUriBlock [] = ([], [])
-    takeSrcUriBlock (x : xs)
-      | isSrcUriStart x =
-          if isCompleteSrcUriLine x
-            then
-              let (morePlus, rest) = span isSrcUriPlus xs
-               in (x : morePlus, rest)
-            else
-              -- Multi-line SRC_URI=" … " — consume until a line with closing quote.
-              let (mid, rest0) = break lineClosesQuote xs
-               in case rest0 of
-                    (closeLn : rest1) ->
-                      let (morePlus, rest2) = span isSrcUriPlus rest1
-                       in (x : mid <> [closeLn] <> morePlus, rest2)
-                    [] -> (x : mid, [])
-      | otherwise = ([], x : xs)
-
-    isSrcUriPlus ln = "SRC_URI+=" `T.isPrefixOf` T.stripStart ln
-
-    -- Single-line assignment: SRC_URI="…" or SRC_URI+="…" with closing " on same line.
-    isCompleteSrcUriLine ln =
-      let s = T.strip ln
-          afterEq = T.drop 1 (T.dropWhile (/= '=') s)
-       in T.length afterEq >= 2 && T.head afterEq == '"' && T.count "\"" afterEq >= 2
-
-    lineClosesQuote ln =
-      let t = T.stripEnd ln
-       in not (T.null t) && T.last t == '"'
-
--- | Prefer the GitHub source archive URI (including @-> ${P}.tar.gz@ rename) from ebuild text.
-extractGithubSourceArchiveUriFor :: AssetsHost -> Text -> Maybe Text
+-- | Prefer the GitHub source archive URI (including @-> ${P}.tar.gz@ rename)
+-- among the lines of @SRC_URI@.
+extractGithubSourceArchiveUriFor :: AssetsHost -> Text -> Either Text (Maybe Text)
 extractGithubSourceArchiveUriFor host content =
-  go (T.lines content)
+  go . concatMap (map T.strip . T.lines . assignedValue) <$> assignmentsTo "SRC_URI" content
   where
-    go [] = Nothing
-    go (ln : rest) =
-      case cleanLine ln of
-        Nothing -> go rest
-        Just u ->
-          Just $
-            if "->" `T.isInfixOf` u
-              then u
-              else case rest of
-                (n : _)
-                  | "->" `T.isPrefixOf` T.strip n ->
-                      T.strip (u <> " " <> T.strip n)
-                _ -> u
-    cleanLine ln
-      | ahRepo host `T.isInfixOf` ln = Nothing
-      | "crates.io" `T.isInfixOf` ln = Nothing
-      | not ("github.com/" `T.isInfixOf` ln) = Nothing
-      | not ("/archive/" `T.isInfixOf` ln) = Nothing
-      | otherwise =
-          let t0 = T.strip ln
-              t1
-                | "SRC_URI+=" `T.isPrefixOf` t0 =
-                    T.drop (T.length ("SRC_URI+=" :: Text)) t0
-                | "SRC_URI=" `T.isPrefixOf` t0 =
-                    T.drop (T.length ("SRC_URI=" :: Text)) t0
-                | otherwise = t0
-              t2 = T.strip t1
-              t3 =
-                if T.length t2 >= 1 && T.head t2 == '"'
-                  then T.drop 1 t2
-                  else t2
-              t4 = T.dropWhileEnd (\c -> c == '"' || c == '\r') (T.strip t3)
-           in if T.null t4 then Nothing else Just t4
+    go = \case
+      [] -> Nothing
+      uri : rest
+        | not (isArchive uri) -> go rest
+        | next : _ <- rest, "->" `T.isPrefixOf` next, not ("->" `T.isInfixOf` uri) -> Just (uri <> " " <> next)
+        | otherwise -> Just uri
+    isArchive uri =
+      "github.com/" `T.isInfixOf` uri
+        && "/archive/" `T.isInfixOf` uri
+        && not (ahRepo host `T.isInfixOf` uri)
+        && not ("crates.io" `T.isInfixOf` uri)
 
 -- | Drop @GIT_CRATES@ entries for @dev-util/codex@ whose lock git package is
 -- reached only through windows-only or wasm-only edges. Every other package
@@ -1212,122 +1090,19 @@ gitCratesEntryName name ln =
         || ("[" <> name <> "]=") `T.isPrefixOf` t
         || ("[" <> name <> "] =") `T.isPrefixOf` t
 
--- | Force @CRATES=""@ (tarball packaging). Replaces multi-line CRATES blocks.
-ensureEmptyCrates :: Text -> Text
-ensureEmptyCrates content =
-  let lns = T.lines content
-      (pre, post) = break isCratesLine lns
-      line = "CRATES=\"\""
-   in case post of
-        [] -> content
-        (first : rest0) ->
-          let rest =
-                if isCompleteCratesLine first
-                  then rest0
-                  else drop 1 (dropWhile (not . lineClosesQuote) rest0)
-           in T.unlines (pre <> [line] <> rest)
-  where
-    isCratesLine ln = "CRATES=" `T.isPrefixOf` T.stripStart ln
-    isCompleteCratesLine ln =
-      let s = T.strip ln
-          afterEq = T.drop 1 (T.dropWhile (/= '=') s)
-       in T.length afterEq >= 2 && T.head afterEq == '"' && T.count "\"" afterEq >= 2
-    lineClosesQuote ln =
-      let t = T.stripEnd ln
-       in not (T.null t) && T.last t == '"'
-
--- | Ensure @RUST_MIN_VER="…"@ is present and matches @ver@ (normalized).
--- Removes every duplicate direct assignment so the body has exactly one.
-ensureRustMinVer :: Text -> Text -> Either Text Text
-ensureRustMinVer ver content =
-  case normalizeRustVersion ver of
-    Nothing -> Left ("invalid RUST_MIN_VER: " <> ver)
-    Just norm ->
-      let line = "RUST_MIN_VER=\"" <> norm <> "\""
-          lns = T.lines content
-          (pre, post) = break isRustMin lns
-          restWithout = filter (not . isRustMin) (drop 1 post)
-       in case post of
-            (_old : _) -> Right (T.unlines (pre <> [line] <> restWithout))
-            [] ->
-              case findLastInheritIdx lns of
-                Nothing -> Right (T.unlines (lns <> ["", line]))
-                Just idx ->
-                  let (before, after) = splitAt (idx + 1) lns
-                      (blanks, rest) = span T.null after
-                   in Right (T.unlines (before <> blanks <> [line] <> rest))
-  where
-    isRustMin ln = "RUST_MIN_VER=" `T.isPrefixOf` T.stripStart ln
-
--- | Value of the first @KEY=\"...\"@ assignment, if present.
-parseQuotedAssignment :: Text -> Text -> Maybe Text
-parseQuotedAssignment key content =
-  case [ln | ln <- T.lines content, prefix `T.isPrefixOf` T.stripStart ln] of
-    (ln : _) ->
-      let rhs = T.drop (T.length prefix) (T.stripStart ln)
-       in Just (stripSurroundingQuotes (T.strip rhs))
-    [] -> Nothing
-  where
-    prefix = key <> "="
-
--- | Replace the single @KEY=\"...\"@ assignment. Missing or repeated keys fail.
-replaceQuotedAssignment :: Text -> Text -> Text -> Either Text Text
-replaceQuotedAssignment key value content =
-  case filter isKey (T.lines content) of
-    [_] -> Right (ensureQuotedAssignment key value content)
-    [] -> Left ("ebuild has no " <> key <> " assignment")
-    _ -> Left ("ebuild has multiple " <> key <> " assignments")
-  where
-    isKey ln = (key <> "=") `T.isPrefixOf` T.stripStart ln
-
--- | Replace or insert @KEY=\"value\"@. Inserts after an existing @RUSTY_V8_VER@,
--- else @RUST_MIN_VER@, else last @inherit@, else at the end.
-ensureQuotedAssignment :: Text -> Text -> Text -> Text
-ensureQuotedAssignment key value content =
-  let line = key <> "=\"" <> value <> "\""
-      lns = T.lines content
-      isKey ln = (key <> "=") `T.isPrefixOf` T.stripStart ln
-      (pre, post) = break isKey lns
-      restWithout = filter (not . isKey) (drop 1 post)
-   in case post of
-        (_old : _) -> T.unlines (pre <> [line] <> restWithout)
-        [] ->
-          let insertAfter p =
-                case findLastPrefixIdx p lns of
-                  Nothing -> Nothing
-                  Just idx ->
-                    let (before, after) = splitAt (idx + 1) lns
-                        (blanks, rest) = span T.null after
-                     in Just (T.unlines (before <> blanks <> [line] <> rest))
-           in case insertAfter "RUSTY_V8_VER="
-                <|> insertAfter "RUST_MIN_VER=" of
-                Just t -> t
-                Nothing ->
-                  case findLastInheritIdx lns of
-                    Nothing -> T.unlines (lns <> ["", line])
-                    Just idx ->
-                      let (before, after) = splitAt (idx + 1) lns
-                          (blanks, rest) = span T.null after
-                       in T.unlines (before <> blanks <> [line] <> rest)
-
-findLastPrefixIdx :: Text -> [Text] -> Maybe Int
-findLastPrefixIdx p lns =
-  case [i | (i, ln) <- zip [0 ..] lns, p `T.isPrefixOf` T.stripStart ln] of
-    [] -> Nothing
-    xs -> Just (last xs)
-
 -- | Write @RUSTY_V8_VER@ and rusty-v8 SRC_URI tag from the lock pin.
 -- When clang/rust-toolchain names are @Just@, rewrite those assignments too.
-ensureCodexV8Overlay :: Text -> Maybe Text -> Maybe Text -> Text -> Text
+ensureCodexV8Overlay :: Text -> Maybe Text -> Maybe Text -> Text -> Either Text Text
 ensureCodexV8Overlay = ensureCodexV8OverlayFor defaultAssetsHost
 
 ensureCodexV8OverlayFor ::
-  AssetsHost -> Text -> Maybe Text -> Maybe Text -> Text -> Text
+  AssetsHost -> Text -> Maybe Text -> Maybe Text -> Text -> Either Text Text
 ensureCodexV8OverlayFor host ver mClang mRust content =
-  let withVer = ensureQuotedAssignment "RUSTY_V8_VER" ver content
-      withUri = rewriteRustyV8AssetsTagFor host withVer
-      withClang = maybe withUri (\c -> ensureQuotedAssignment "CLANG_DIST" c withUri) mClang
-   in maybe withClang (\r -> ensureQuotedAssignment "RUST_TC_DIST" r withClang) mRust
+  ensurePin "RUSTY_V8_VER" ver content
+    >>= maybe Right (ensurePin "CLANG_DIST") mClang . rewriteRustyV8AssetsTagFor host
+    >>= maybe Right (ensurePin "RUST_TC_DIST") mRust
+  where
+    ensurePin var = ensureVariable var ["RUSTY_V8_VER", "RUST_MIN_VER"]
 
 -- | Keep rusty-v8 download tags on @${RUSTY_V8_VER}@ (never @{pn}-${PV}@).
 rewriteRustyV8AssetsTagFor :: AssetsHost -> Text -> Text
@@ -1351,9 +1126,9 @@ rewriteRustyV8AssetsTagFor host content =
             _ -> newTag <> snd (T.breakOn "/" seg)
 
 -- | BDEPEND adequacy vs optional known go.mod language version.
-bdependNeedsFix :: Maybe Text -> Text -> Bool
-bdependNeedsFix (Just ver) content = not (goBdependMatches ver content)
-bdependNeedsFix Nothing content = not (ebuildHasDevLangGoBdepend content)
+bdependNeedsFix :: Maybe Text -> Text -> Either Text Bool
+bdependNeedsFix (Just ver) content = not <$> goBdependMatches ver content
+bdependNeedsFix Nothing content = not <$> ebuildHasDevLangGoBdepend content
 
 -- | Portage atom for a go.mod language version (e.g. @"1.26.5"@).
 goBdependAtom :: Text -> Text
@@ -1389,62 +1164,47 @@ bunAtomVersion raw =
 sbclBdependAtom :: Text -> Text
 sbclBdependAtom ver = ">=dev-lisp/sbcl-" <> ver <> ":=[source]"
 
--- | True when the ebuild text mentions a @dev-lang/go@ dependency atom.
-ebuildHasDevLangGoBdepend :: Text -> Bool
-ebuildHasDevLangGoBdepend content =
-  "dev-lang/go" `T.isInfixOf` content
+-- | True when a dependency variable has a @dev-lang/go@ atom.
+ebuildHasDevLangGoBdepend :: Text -> Either Text Bool
+ebuildHasDevLangGoBdepend = dependsOn "dev-lang/go"
 
--- | True when the ebuild already has the exact required go BDEPEND atom.
-goBdependMatches :: Text -> Text -> Bool
-goBdependMatches goVer content =
-  goBdependAtom goVer `T.isInfixOf` content
+-- | True when a dependency variable has the required go atom.
+goBdependMatches :: Text -> Text -> Either Text Bool
+goBdependMatches = dependencyAligned . goBdependAtom
 
-nodejsBdependMatches :: Text -> Text -> Bool
-nodejsBdependMatches ver content =
-  nodejsBdependAtom ver `T.isInfixOf` content
+nodejsBdependMatches :: Text -> Text -> Either Text Bool
+nodejsBdependMatches = dependencyAligned . nodejsBdependAtom
 
-sbclBdependMatches :: Text -> Text -> Bool
-sbclBdependMatches ver content =
-  sbclBdependAtom ver `T.isInfixOf` content
+sbclBdependMatches :: Text -> Text -> Either Text Bool
+sbclBdependMatches = dependencyAligned . sbclBdependAtom
 
--- | Ensure the ebuild declares @BDEPEND@ with @>=dev-lang/go-<ver>:=@.
+-- | Ensure the ebuild depends on @>=dev-lang/go-<ver>:=@.
 ensureGoBdepend :: Text -> Text -> Either Text Text
-ensureGoBdepend goVer =
-  ensureBdependAtom
-    "go"
-    "dev-lang/go"
-    (goBdependAtom goVer)
-    goVer
+ensureGoBdepend = ensureRuntimeAtom "go" goBdependAtom
 
--- | Ensure @>=net-libs/nodejs-<ver>[npm]@ in BDEPEND.
+-- | Ensure @>=net-libs/nodejs-<ver>[npm]@.
 ensureNodejsBdepend :: Text -> Text -> Either Text Text
-ensureNodejsBdepend ver =
-  ensureBdependAtom
-    "nodejs"
-    "net-libs/nodejs"
-    (nodejsBdependAtom ver)
-    ver
+ensureNodejsBdepend = ensureRuntimeAtom "nodejs" nodejsBdependAtom
 
--- | Ensure floor @>=dev-lang/bun-bin-\<ver\>:0@ in BDEPEND (and any existing atoms).
+-- | Ensure floor @>=dev-lang/bun-bin-\<ver\>:0@.
 ensureBunBdepend :: Text -> Text -> Either Text Text
-ensureBunBdepend = ensureBunBdependForFloor
-
-ensureBunBdependForFloor :: Text -> Text -> Either Text Text
-ensureBunBdependForFloor ver =
-  ensureBdependAtom
-    "bun-bin"
-    "dev-lang/bun-bin"
-    (bunFloorBdependAtom ver)
-    ver
+ensureBunBdepend = ensureRuntimeAtom "bun-bin" bunFloorBdependAtom
 
 -- | Ensure the packaging-mode bun-bin atom for @key@.
 ensureBunBdependFor :: PackageKey -> Text -> Text -> Either Text Text
-ensureBunBdependFor key ver =
-  ensureBdependAtom
-    "bun-bin"
-    "dev-lang/bun-bin"
-    (bunBdependAtomFor key ver)
-    ver
+ensureBunBdependFor key = ensureRuntimeAtom "bun-bin" (bunBdependAtomFor key)
+
+-- | Ensure @>=dev-lisp/sbcl-<floor>:=[source]@.
+ensureSbclAtom :: Text -> Text -> Either Text Text
+ensureSbclAtom = ensureRuntimeAtom "sbcl" sbclBdependAtom
+
+-- | Align the atoms of a runtime package, or add one to @BDEPEND@.
+ensureRuntimeAtom :: Text -> (Text -> Text) -> Text -> Text -> Either Text Text
+ensureRuntimeAtom label atomFor ver content
+  | T.null (T.strip ver) = Left ("empty " <> label <> " version for BDEPEND")
+  | not (all (\p -> not (T.null p) && T.all isDigit p) (T.splitOn "." ver)) =
+      Left ("invalid " <> label <> " version for BDEPEND: " <> ver)
+  | otherwise = alignDependency (atomFor ver) content
 
 -- | First @cd@ target in @src_compile@, with @${S}/@ stripped.
 -- Comment lines are ignored. Does not rewrite the ebuild.
@@ -1598,17 +1358,16 @@ pythonCompatToken slot =
           Just ("python" <> maj <> "_" <> mn)
     _ -> Nothing
 
--- | Rewrite @dev-lang/python:<slot>@, the two-part @PYTHON_COMPAT@ token, and
--- @/usr/bin/python<major>.<minor>@. @python3_14t@ stays. The rest of
--- @src_install@ stays.
-ensurePythonSlot :: Text -> Text -> Text
+-- | Rewrite the slot of the @dev-lang/python@ atoms, the two-part
+-- @PYTHON_COMPAT@ token, and @/usr/bin/python<major>.<minor>@. @python3_14t@
+-- stays. The rest of @src_install@ stays.
+ensurePythonSlot :: Text -> Text -> Either Text Text
 ensurePythonSlot slot content =
   case pythonCompatToken slot of
-    Nothing -> content
+    Nothing -> Right content
     Just token ->
-      rewritePythonBinPath
-        slot
-        (rewritePythonCompatToken token (rewritePythonSlotAtoms slot content))
+      rewritePythonBinPath slot . rewritePythonCompatToken token
+        <$> alignDependencySlot "dev-lang/python" slot content
 
 -- | Point each @/usr/bin/python<major>.<minor>@ at @slot@.
 rewritePythonBinPath :: Text -> Text -> Text
@@ -1630,21 +1389,6 @@ rewritePythonBinPath slot = go
                         T.all isDigit mn ->
                           before <> marker <> slot <> go more
                     _ -> before <> marker <> ver <> go more
-
-rewritePythonSlotAtoms :: Text -> Text -> Text
-rewritePythonSlotAtoms slot = go
-  where
-    marker = "dev-lang/python:"
-    go t =
-      case T.breakOn marker t of
-        (before, rest)
-          | T.null rest -> t
-          | otherwise ->
-              let after = T.drop (T.length marker) rest
-                  (old, more) = T.span (\c -> c == '.' || isDigit c) after
-               in if T.null old
-                    then before <> marker <> go more
-                    else before <> marker <> slot <> go more
 
 rewritePythonCompatToken :: Text -> Text -> Text
 rewritePythonCompatToken token = go
@@ -1725,18 +1469,18 @@ ebuildUpstreamCommit content =
 
 -- | Record @commit@ on one line directly above @SRC_URI=@, replacing any
 -- earlier record. 'Nothing' only removes the record.
-setUpstreamCommit :: Maybe Text -> Text -> Text
+setUpstreamCommit :: Maybe Text -> Text -> Either Text Text
 setUpstreamCommit mCommit content =
-  case (mCommit, break isSrcUri kept) of
-    (Just commit, (before, uri : after)) ->
-      T.unlines (before <> [upstreamCommitMarker <> commit, uri] <> after)
-    _
-      | length kept == length lns -> content
-      | otherwise -> T.unlines kept
+  case mCommit of
+    Nothing -> Right unrecorded
+    Just commit -> maybe content (record commit) <$> firstAssignment "SRC_URI" unrecorded
   where
+    record commit uri = insertAbove uri [upstreamCommitMarker <> commit] unrecorded
     lns = T.lines content
     kept = filter (not . (T.stripEnd upstreamCommitMarker `T.isPrefixOf`)) lns
-    isSrcUri ln = "SRC_URI=" `T.isPrefixOf` T.stripStart ln
+    unrecorded
+      | length kept == length lns = content
+      | otherwise = T.unlines kept
 
 -- | Point the first GitHub @archive/refs/tags/<old>.tar.gz@ at @tag@.
 ensureUvArchiveTag :: Text -> Text -> Text
@@ -1752,228 +1496,11 @@ ensureUvArchiveTag tag content =
                     then content
                     else before <> marker <> tag <> tail'
 
--- | Ensure @>=dev-lisp/sbcl-<floor>:=[source]@ (RDEPEND/BDEPEND body).
--- Replaces every @dev-lisp/sbcl@ atom when present; otherwise inserts BDEPEND.
-ensureSbclAtom :: Text -> Text -> Either Text Text
-ensureSbclAtom ver =
-  ensureBdependAtom
-    "sbcl"
-    "dev-lisp/sbcl"
-    (sbclBdependAtom ver)
-    ver
-
-ensureBdependAtom ::
-  Text ->
-  Text ->
-  Text ->
-  Text ->
-  Text ->
-  Either Text Text
-ensureBdependAtom label pkgInfix atom ver content
-  | T.null (T.strip ver) = Left ("empty " <> label <> " version for BDEPEND")
-  | not (validVer ver) =
-      Left ("invalid " <> label <> " version for BDEPEND: " <> ver)
-  | pkgInfix `T.isInfixOf` content =
-      Right (replacePkgAtoms pkgInfix atom content)
-  | otherwise =
-      case insertAfterInherit atom content of
-        Just fixed -> Right fixed
-        Nothing ->
-          Left "could not insert BDEPEND: no inherit line found in ebuild"
-  where
-    validVer v =
-      let parts = T.splitOn "." v
-       in not (null parts)
-            && all (\p -> not (T.null p) && T.all isDigit p) parts
-
--- | Replace each @pkgInfix…@ dependency atom with the required atom.
-replacePkgAtoms :: Text -> Text -> Text -> Text
-replacePkgAtoms pkgInfix atom content =
-  T.unlines (map (replaceInLine atom) (T.lines content))
-  where
-    replaceInLine a ln
-      | pkgInfix `T.isInfixOf` ln = replaceAtomsInText pkgInfix a ln
-      | otherwise = ln
-
--- | Replace @>=pkg-1.x@-style tokens (optional operators, version, slot, USE).
---
--- The old atom tail after @pkgInfix@ is dropped as: optional @-version@,
--- optional slot (@:=@ / @:\<slot\>@ / @:\<slot\>=@), optional USE (@[\…]@).
--- USE flag *names* (letters) must be consumed so rewrites of e.g.
--- @>=net-libs/nodejs-20.19.0[npm]@ do not leave a dangling @npm]@.
-replaceAtomsInText :: Text -> Text -> Text -> Text
-replaceAtomsInText pkgInfix atom = go
-  where
-    go t =
-      case T.breakOn pkgInfix t of
-        (_, rest)
-          | T.null rest -> t
-        (before, rest) ->
-          let prefix = T.dropWhileEnd isAtomOp before
-              afterAtom = dropPkgAtom rest
-           in prefix <> atom <> go afterAtom
-
-    isAtomOp c = c == '>' || c == '=' || c == '<' || c == '~'
-
-    -- @rest@ starts with @pkgInfix@.
-    dropPkgAtom rest =
-      dropUse (dropSlot (dropVersion (T.drop (T.length pkgInfix) rest)))
-
-    -- @-20.19.0@, @-1.26.5_p1@, etc.
-    dropVersion t =
-      case T.uncons t of
-        Just ('-', rs) ->
-          let (ver, rest) = T.span isVersionChar rs
-           in if T.null ver then t else rest
-        _ -> t
-
-    isVersionChar c =
-      isDigit c || c == '.' || c == '_' || isAlpha c
-
-    -- @:=@, @:0@, @:0/@, @:slot=@ — stop at USE or whitespace/quote.
-    dropSlot t =
-      case T.uncons t of
-        Just (':', rs) ->
-          let (_slotBody, rest0) = T.span isSlotChar rs
-           in case T.uncons rest0 of
-                Just ('=', r) -> r
-                _ -> rest0
-        _ -> t
-
-    isSlotChar c =
-      isDigit c
-        || c == '.'
-        || c == '+'
-        || c == '_'
-        || c == '/'
-        || isAlpha c
-
-    -- @[npm]@, @[npm(+)]@, multi-flag USE lists.
-    dropUse t =
-      case T.uncons t of
-        Just ('[', rs) ->
-          case T.break (== ']') rs of
-            (_inside, rest)
-              | Just (']', after) <- T.uncons rest -> after
-              | otherwise -> t
-        _ -> t
-
-insertAfterInherit :: Text -> Text -> Maybe Text
-insertAfterInherit atom content =
-  let lns = T.lines content
-      bdependLine = "BDEPEND=\"" <> atom <> "\""
-   in case findLastInheritIdx lns of
-        Nothing -> Nothing
-        Just idx ->
-          let (pre, post) = splitAt (idx + 1) lns
-              -- Skip a blank line after inherit if present, insert after that blank.
-              (blanks, rest) = span T.null post
-              insertion =
-                case blanks of
-                  [] -> [""] <> [bdependLine] <> [""]
-                  (_ : _) -> blanks <> [bdependLine] <> [""]
-           in Just (T.unlines (pre <> insertion <> rest))
-
-findLastInheritIdx :: [Text] -> Maybe Int
-findLastInheritIdx lns =
-  case [i | (i, ln) <- zip [0 ..] lns, "inherit" `T.isPrefixOf` T.stripStart ln] of
-    [] -> Nothing
-    xs -> Just (last xs)
-
--- | Parse KEYWORDS tokens from ebuild content (first KEYWORDS= line).
-parseKeywordsLine :: Text -> [Text]
-parseKeywordsLine content =
-  case mapMaybe lineKeywords (T.lines content) of
-    (toks : _) -> toks
-    [] -> []
-  where
-    mapMaybe f = foldr (\x acc -> case f x of Just y -> y : acc; Nothing -> acc) []
-    lineKeywords ln =
-      let stripped = T.stripStart ln
-       in if "KEYWORDS=" `T.isPrefixOf` stripped
-            then Just (tokenize (T.drop (T.length ("KEYWORDS=" :: Text)) stripped))
-            else Nothing
-    tokenize raw =
-      let unquoted = stripSurroundingQuotes (T.strip raw)
-       in filter (not . T.null) (T.words unquoted)
-
 -- | True when KEYWORDS tokens match exactly (order-insensitive multiset).
-keywordsMatch :: [Text] -> Text -> Bool
-keywordsMatch expected content =
-  let actual = parseKeywordsLine content
-   in length expected == length actual
-        && all (`elem` actual) expected
-        && all (`elem` expected) actual
-
--- | SLOT assignment value; omitted SLOT is treated as @0@.
-parseEbuildSlot :: Text -> Text
-parseEbuildSlot content =
-  case mapMaybe lineSlot (T.lines content) of
-    (s : _) -> s
-    [] -> "0"
-  where
-    mapMaybe f = foldr (\x acc -> case f x of Just y -> y : acc; Nothing -> acc) []
-    lineSlot ln =
-      let stripped = T.stripStart ln
-       in if "SLOT=" `T.isPrefixOf` stripped
-            then
-              Just
-                ( stripSurroundingQuotes
-                    (T.strip (T.takeWhile (/= '#') (T.drop (T.length ("SLOT=" :: Text)) stripped)))
-                )
-            else Nothing
-
--- | Set or replace a one-line @SLOT=\"…\"@ assignment.
-setSlotField :: Text -> Text -> Text
-setSlotField slot content =
-  let line = "SLOT=\"" <> slot <> "\""
-      lns = T.lines content
-      (pre, post) = break isSlotLine lns
-   in case post of
-        [] ->
-          case findLastInheritIdx lns of
-            Nothing -> T.unlines (lns <> ["", line])
-            Just idx ->
-              let (before, after) = splitAt (idx + 1) lns
-                  (blanks, rest) = span T.null after
-               in T.unlines (before <> blanks <> [line] <> rest)
-        (_old : rest) -> T.unlines (pre <> [line] <> rest)
-  where
-    isSlotLine ln = "SLOT=" `T.isPrefixOf` T.stripStart ln
-
--- | Set or replace KEYWORDS to the given space-joined tokens (quoted).
--- Replaces a multi-line @KEYWORDS=\"…\"@ block when present.
-setKeywords :: [Text] -> Text -> Text
-setKeywords toks content =
-  let line = "KEYWORDS=\"" <> T.unwords (map stripTok toks) <> "\""
-      lns = T.lines content
-      (pre, post) = break isKeywordsLine lns
-   in case post of
-        [] ->
-          -- Insert after inherit block when missing.
-          case findLastInheritIdx lns of
-            Nothing -> T.unlines (lns <> ["", line])
-            Just idx ->
-              let (before, after) = splitAt (idx + 1) lns
-                  (blanks, rest) = span T.null after
-               in T.unlines (before <> blanks <> [line] <> rest)
-        (first : rest0) ->
-          let rest =
-                if isCompleteKeywordsLine first
-                  then rest0
-                  else drop 1 (dropWhile (not . lineClosesQuote) rest0)
-           in T.unlines (pre <> [line] <> rest)
-  where
-    isKeywordsLine ln = "KEYWORDS=" `T.isPrefixOf` T.stripStart ln
-    isCompleteKeywordsLine ln =
-      let s = T.strip ln
-          afterEq = T.drop 1 (T.dropWhile (/= '=') s)
-       in T.length afterEq >= 2 && T.head afterEq == '"' && T.count "\"" afterEq >= 2
-    lineClosesQuote ln =
-      let t = T.stripEnd ln
-       in not (T.null t) && T.last t == '"'
-    stripTok t =
-      let t1 = T.strip t
-       in if T.length t1 >= 2 && T.head t1 == '"' && T.last t1 == '"'
-            then T.init (T.tail t1)
-            else t1
+keywordsMatch :: [Text] -> Text -> Either Text Bool
+keywordsMatch expected content = do
+  actual <- ebuildKeywords content
+  pure $
+    length expected == length actual
+      && all (`elem` actual) expected
+      && all (`elem` expected) actual

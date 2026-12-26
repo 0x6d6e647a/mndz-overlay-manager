@@ -13,6 +13,7 @@ module Update.Uv.Lock
     parseUvLock,
     parsePyprojectRequiresPython,
     lockRequiresPython,
+    tableLookup,
   )
 where
 
@@ -195,5 +196,6 @@ parsePyprojectRequiresPython body =
             _ -> Right Nothing
         _ -> Right Nothing
 
+-- | The value under a key of this table.
 tableLookup :: Text -> Table -> Maybe Value
 tableLookup key (MkTable m) = snd <$> Map.lookup key m

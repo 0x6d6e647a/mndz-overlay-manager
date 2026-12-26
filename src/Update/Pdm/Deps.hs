@@ -25,6 +25,7 @@ import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Types (Parser, parseEither, parseJSON, (.!=))
 import Data.Bifunctor (first)
 import Data.Char (isAlphaNum)
+import Data.Foldable (fold)
 import Data.List (find)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -45,8 +46,7 @@ import System.Directory
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (</>))
 import Toml (forgetTableAnns, parse)
-import Toml qualified
-import Toml.Semantics.Types (Table' (MkTable), pattern Table, pattern Text)
+import Toml.Semantics.Types (pattern Table, pattern Text)
 import Update.Assets.Hash (verifyFileHash)
 import Update.DiskSpace
   ( MaterializeClass (FullPdm),
@@ -61,6 +61,7 @@ import Update.Pdm.Lock
     PdmLock (..),
     PdmPackage (..),
     parsePdmLock,
+    pdmLockRequiresPython,
   )
 import Update.Pdm.Pack
   ( BackendOffer (..),
@@ -79,6 +80,7 @@ import Update.Process
     ProcessResult (..),
     productionCommandRunner,
   )
+import Update.Uv.Lock (parsePyprojectRequiresPython, tableLookup)
 import Update.Uv.Pack
   ( PyprojectBuild (NoBuildSystem),
     buildRequiresOf,
@@ -86,6 +88,7 @@ import Update.Uv.Pack
     normalizeName,
     requirementName,
   )
+import Update.Uv.Python (PyVer, PythonSlotInventory, parseRequiresPython, slotPythonVersion)
 
 -- | Injectable container ops for PDM deps materialize.
 data PdmDepsOps = PdmDepsOps
@@ -130,6 +133,8 @@ productionPdmDepsOps slot = mkPdmDepsOps 1 slot productionCommandRunner
 -- | Clone the raw tag, dry-run the dev set, and pack @dists/@.
 buildPdmDepsTarball ::
   PdmDepsOps ->
+  -- | The slots of the Gentoo tree, for the version of the chosen one.
+  PythonSlotInventory ->
   PdmDepsProgress ->
   Text ->
   Text ->
@@ -142,7 +147,7 @@ buildPdmDepsTarball ::
   FilePath ->
   FilePath ->
   IO (Either Text FilePath)
-buildPdmDepsTarball ops progress owner repo tag mSub slot workDir outDir tarballName = do
+buildPdmDepsTarball ops inventory progress owner repo tag mSub slot workDir outDir tarballName = do
   createDirectoryIfMissing True outDir
   createDirectoryIfMissing True workDir
   let url = githubCloneUrl owner repo
@@ -170,9 +175,9 @@ buildPdmDepsTarball ops progress owner repo tag mSub slot workDir outDir tarball
               case pyE of
                 Left err -> pure (Left err)
                 Right pyBody ->
-                  case projectMeta pyBody of
+                  case (,) <$> first ((repo <> ": ") <>) (projectMeta pyBody) <*> slotPython inventory slot lock pyBody of
                     Left err -> pure (Left err)
-                    Right (project, projectRequires) -> do
+                    Right ((project, projectRequires), python) -> do
                       used <- pdoPdm ops projectDir (pdmUseArgs slot)
                       case used of
                         Left err -> pure (Left err)
@@ -193,7 +198,7 @@ buildPdmDepsTarball ops progress owner repo tag mSub slot workDir outDir tarball
                                       lock
                                       project
                                       selected
-                                      slot
+                                      python
                                       projectRequires
                                   case packed of
                                     Left err -> pure (Left err)
@@ -213,6 +218,13 @@ buildPdmDepsTarball ops progress owner repo tag mSub slot workDir outDir tarball
                                                       <> T.pack outPath
                                                   )
 
+-- | The version that stands for the chosen slot, by the specifier that chose it.
+slotPython :: PythonSlotInventory -> Text -> PdmLock -> Text -> Either Text PyVer
+slotPython inventory slot lock pyBody = do
+  spec <- maybe (parsePyprojectRequiresPython pyBody) (Right . Just) (pdmLockRequiresPython lock)
+  clauses <- traverse parseRequiresPython spec
+  maybe (Left ("no dev-lang/python ebuild of slot " <> slot <> " in the Gentoo tree")) Right (slotPythonVersion inventory (fold clauses) slot)
+
 stagePack ::
   PdmDepsOps ->
   FilePath ->
@@ -220,15 +232,15 @@ stagePack ::
   PdmLock ->
   Text ->
   [(Text, Text)] ->
-  Text ->
+  PyVer ->
   [Text] ->
   IO (Either Text ())
-stagePack ops workDir stageDir lock project selected slot projectRequires = do
+stagePack ops workDir stageDir lock project selected python projectRequires = do
   catalog0 <- fetchCatalogs ops workDir lock Map.empty projectRequires
   case catalog0 of
     Left err -> pure (Left err)
     Right catalog ->
-      walk 0 ops workDir stageDir lock project selected slot projectRequires Map.empty catalog Set.empty
+      walk 0 ops workDir stageDir lock project selected python projectRequires Map.empty catalog Set.empty
 
 walk ::
   Int ->
@@ -238,7 +250,7 @@ walk ::
   PdmLock ->
   Text ->
   [(Text, Text)] ->
-  Text ->
+  PyVer ->
   [Text] ->
   Map Text [Text] ->
   Map Text [BackendOffer] ->
@@ -246,8 +258,8 @@ walk ::
   IO (Either Text ())
 walk n _ _ _ _ _ _ _ _ _ _ _
   | n > 8 = pure (Left "pdm pack walk did not finish")
-walk n ops workDir stageDir lock project selected slot projectRequires sdistRequires catalog seen = do
-  case finalizePack lock project selected slot sdistRequires projectRequires catalog of
+walk n ops workDir stageDir lock project selected python projectRequires sdistRequires catalog seen = do
+  case finalizePack lock project selected python sdistRequires projectRequires catalog of
     Left err -> pure (Left err)
     Right planned -> do
       let missing = [pk | pk <- planned, pkFile pk `Set.notMember` seen]
@@ -270,7 +282,7 @@ walk n ops workDir stageDir lock project selected slot projectRequires sdistRequ
                     lock
                     project
                     selected
-                    slot
+                    python
                     projectRequires
                     sdistRequires'
                     catalog'
@@ -355,7 +367,7 @@ sdistBuildRequires ops workDir stageDir pk = do
             Left err -> Left err
             Right body ->
               case classifyPyprojectBuild body of
-                Left err -> Left err
+                Left err -> Left (pkFile pk <> ": " <> err)
                 Right build -> Right (key, buildRequiresOf build)
 
 needsCatalog :: PdmLock -> Map Text [BackendOffer] -> Text -> Bool
@@ -540,10 +552,8 @@ decodeJson body =
 projectMeta :: Text -> Either Text (Text, [Text])
 projectMeta body = do
   name <- projectName body
-  reqs <- case classifyPyprojectBuild body of
-    Left err -> Left err
-    Right build -> Right (buildRequiresOf build)
-  pure (name, reqs)
+  build <- classifyPyprojectBuild body
+  pure (name, buildRequiresOf build)
 
 projectName :: Text -> Either Text Text
 projectName body =
@@ -556,9 +566,6 @@ projectName body =
             Just (Text name) | not (T.null name) -> Right name
             _ -> Left "pyproject.toml has no project name"
         _ -> Left "pyproject.toml has no project name"
-
-tableLookup :: Text -> Toml.Table -> Maybe Toml.Value
-tableLookup key (MkTable m) = snd <$> Map.lookup key m
 
 isSdist :: PackedFile -> Bool
 isSdist pk = ".tar.gz" `T.isSuffixOf` T.toLower (pkFile pk)

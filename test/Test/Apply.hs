@@ -369,6 +369,7 @@ testContentFixManifest =
               poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused budget",
               poUnreadableLocalFails = True,
+              poOnSkippedEbuilds = \_ -> pure (),
               poCeilingsCache = error "unused ceilings"
             }
         gitOps =
@@ -415,16 +416,7 @@ testContentFixManifest =
       "DIST crush-0.84.0-vendor.tar.xz 123 BLAKE2B aa SHA512 abcdef0123456789\n"
     fix3 <- contentFixNeeded env "charmbracelet" "crush" "v" Nothing pkgDir pn plan
     assertEq "complete Manifest no content fix" [] fix3
-    assertTrue
-      "ebuild content ok"
-      ( not
-          ( ebuildNeedsContentFix
-              "crush"
-              ["~amd64"]
-              ebuildBody
-              (Just "1.26.5")
-          )
-      )
+    assertEq "ebuild content ok" (Right False) (ebuildNeedsContentFix "crush" ["~amd64"] ebuildBody (Just "1.26.5"))
 
 testMarkSuccessLinesReused :: IO ()
 testMarkSuccessLinesReused = do
@@ -516,6 +508,7 @@ testReuseVsFullPublish =
                 pure (FileBody "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused budget",
               poUnreadableLocalFails = True,
+              poOnSkippedEbuilds = \_ -> pure (),
               poCeilingsCache = error "unused ceilings"
             }
     budget <- newWorkBudget 2
@@ -753,6 +746,7 @@ testGitMvCommitsOnSuccess =
               poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
               poUnreadableLocalFails = True,
+              poOnSkippedEbuilds = \_ -> pure (),
               poCeilingsCache = error "unused"
             }
     assetsLock <- newMVar ()
@@ -902,6 +896,7 @@ runGrokBotGitMv label body x64Body armBody =
               poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
               poUnreadableLocalFails = True,
+              poOnSkippedEbuilds = \_ -> pure (),
               poCeilingsCache = error "unused"
             }
         http req =
@@ -1060,6 +1055,7 @@ runWardenGitMv label body =
               poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
               poUnreadableLocalFails = True,
+              poOnSkippedEbuilds = \_ -> pure (),
               poCeilingsCache = error "unused"
             }
     assetsLock <- newMVar ()
@@ -1181,6 +1177,7 @@ runKiroGitMv label body =
               poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
               poUnreadableLocalFails = True,
+              poOnSkippedEbuilds = \_ -> pure (),
               poCeilingsCache = error "unused"
             }
     assetsLock <- newMVar ()
@@ -1304,6 +1301,7 @@ runKiroIdeGitMv label body =
               poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
               poUnreadableLocalFails = True,
+              poOnSkippedEbuilds = \_ -> pure (),
               poCeilingsCache = error "unused"
             }
     assetsLock <- newMVar ()
@@ -1469,6 +1467,7 @@ testGoMultiPvSequentialCommits =
               poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused",
               poUnreadableLocalFails = True,
+              poOnSkippedEbuilds = \_ -> pure (),
               poCeilingsCache = error "unused"
             }
         releaseOps =
@@ -1634,6 +1633,7 @@ testGoMultiPvStopOnHardFail =
               poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused",
               poUnreadableLocalFails = True,
+              poOnSkippedEbuilds = \_ -> pure (),
               poCeilingsCache = error "unused"
             }
         releaseOps =
@@ -1859,6 +1859,7 @@ testFullPathApplyProgressSequence =
               poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused",
               poUnreadableLocalFails = True,
+              poOnSkippedEbuilds = \_ -> pure (),
               poCeilingsCache = error "unused"
             }
         releaseOps =
@@ -2047,6 +2048,7 @@ testReusePathApplyProgressSequence =
               poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
               poWorkBudget = error "unused",
               poUnreadableLocalFails = True,
+              poOnSkippedEbuilds = \_ -> pure (),
               poCeilingsCache = error "unused"
             }
         releaseOps =
@@ -2242,6 +2244,7 @@ testOverlayCommitLock = do
             poFetchGoMod = \_ -> pure (FileFailed "unused"),
             poWorkBudget = budget,
             poUnreadableLocalFails = True,
+            poOnSkippedEbuilds = \_ -> pure (),
             poCeilingsCache = ceilingsCache
           }
   env <-
@@ -2274,25 +2277,27 @@ testBdependMismatchNeedsFix = do
             "KEYWORDS=\"~amd64\"",
             "SRC_URI+=\" https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/crush-${PV}/crush-${PV}-vendor.tar.xz\""
           ]
-  assertTrue
+  assertEq
     "presence alone does not satisfy"
+    (Right True)
     (ebuildHasDevLangGoBdepend body)
-  assertTrue
+  assertEq
     "mismatch needs fix"
+    (Right True)
     (ebuildNeedsContentFix "crush" ["~amd64"] body (Just "1.26.5"))
-  assertTrue
+  assertEq
     "matching does not need fix"
-    ( not
-        ( ebuildNeedsContentFix
-            "crush"
-            ["~amd64"]
-            (T.replace "1.24.11" "1.26.5" body)
-            (Just "1.26.5")
-        )
-    )
-  assertTrue
+    (Right False)
+    (ebuildNeedsContentFix "crush" ["~amd64"] (T.replace "1.24.11" "1.26.5" body) (Just "1.26.5"))
+  assertEq
     "goBdependMatches rejects wrong ver"
-    (not (goBdependMatches "1.26.5" body))
+    (Right False)
+    (goBdependMatches "1.26.5" body)
+  -- A kept USE flag must not make every run find work again.
+  let withFlags = T.replace "go-1.24.11:=" "go-1.24.11:=[cet,-pie]" body
+  fixed <- assertRight "aligned" (ensureGoBdepend "1.26.5" withFlags)
+  assertEq "flags kept" (T.replace "1.24.11" "1.26.5" withFlags) fixed
+  assertEq "needs fix once" (Right [True, False]) (traverse (\text -> ebuildNeedsContentFix "crush" ["~amd64"] text (Just "1.26.5")) [withFlags, fixed])
 
 -- | Missing BDEPEND with known go.mod still needs-work; ensureGoBdepend still works.
 
@@ -2306,14 +2311,16 @@ testBdependMissingNeedsFix = do
             "KEYWORDS=\"~amd64\"",
             "SRC_URI+=\" https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/crush-${PV}/crush-${PV}-vendor.tar.xz\""
           ]
-  assertTrue
+  assertEq
     "missing needs fix"
+    (Right True)
     (ebuildNeedsContentFix "crush" ["~amd64"] body (Just "1.26.5"))
   inserted <- assertRight "insert" (ensureGoBdepend "1.26.5" body)
-  assertTrue "matches after insert" (goBdependMatches "1.26.5" inserted)
-  assertTrue
+  assertEq "matches after insert" (Right True) (goBdependMatches "1.26.5" inserted)
+  assertEq
     "no longer needs fix"
-    (not (ebuildNeedsContentFix "crush" ["~amd64"] inserted (Just "1.26.5")))
+    (Right False)
+    (ebuildNeedsContentFix "crush" ["~amd64"] inserted (Just "1.26.5"))
   let withOld =
         T.unlines
           [ "EAPI=8",
@@ -2323,7 +2330,7 @@ testBdependMissingNeedsFix = do
             "SRC_URI+=\" https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/crush-${PV}/crush-${PV}-vendor.tar.xz\""
           ]
   replaced <- assertRight "replace" (ensureGoBdepend "1.26.5" withOld)
-  assertTrue "replace matches" (goBdependMatches "1.26.5" replaced)
+  assertEq "replace matches" (Right True) (goBdependMatches "1.26.5" replaced)
 
 ------------------------------------------------------------------------
 -- applyOverlay multi-package orchestration (jobs=1 and jobs>1)
@@ -2415,6 +2422,7 @@ testApplyOverlayJobs1SoftHardMix =
               poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
               poUnreadableLocalFails = True,
+              poOnSkippedEbuilds = \_ -> pure (),
               poCeilingsCache = error "unused"
             }
     assetsLock <- newMVar ()
@@ -2515,6 +2523,7 @@ testApplyOverlayJobsConcurrent =
               poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
               poUnreadableLocalFails = True,
+              poOnSkippedEbuilds = \_ -> pure (),
               poCeilingsCache = error "unused"
             }
     assetsLock <- newMVar ()
@@ -2561,6 +2570,7 @@ testGitMvResidualSoftHardDirty =
               poFetchGoMod = \_ -> pure (FileFailed "unused"),
               poWorkBudget = error "unused",
               poUnreadableLocalFails = True,
+              poOnSkippedEbuilds = \_ -> pure (),
               poCeilingsCache = error "unused"
             }
         cleanGit =
@@ -2768,6 +2778,7 @@ planOpsUnused =
       poFetchGoMod = \_ -> pure (FileFailed "unused"),
       poWorkBudget = error "unused",
       poUnreadableLocalFails = True,
+      poOnSkippedEbuilds = \_ -> pure (),
       poCeilingsCache = error "unused"
     }
 

@@ -246,6 +246,7 @@ just check                 # full gate (release build + coverage-dev + analyzers
 just format                # preflight + ormolu inplace; does not stage files
 just test                  # uninstrumented dev-flavor suite
 just test Unit             # tasty pattern on the dev flavor
+just properties            # long random run of the property tests; not the gate
 just coverage              # coverage-dev reports and floors (the gate's coverage step)
 just coverage Overlay      # one pattern on the coverage-dev binary
 just coverage-release      # optimized coverage reports; not the gate, no floors
@@ -278,6 +279,41 @@ just coverage-release      # optimized coverage reports; does not replace covera
 ```
 
 **Captured tool output.** A fixture that stands for the output of uv or pdm, or for a response of the PyPI API, is captured from that source, not written by hand. These files are in `test/fixtures/uv/`, `test/fixtures/pdm/`, and `test/fixtures/pypi/`. `test/fixtures/README-tool-output.md` names the tool version, the command or address, and what was trimmed for each file. To add one, run the same kind of command, trim the result if it is large, replace local paths with `/work`, and add a row to that table in the same change. Do not change a captured file by hand. A document written in a test is fine for input that no tool produces, such as a broken lock.
+
+**Property tests.** A property states a law, and QuickCheck looks for an input that breaks it. The properties of a test module are in a group named `Properties` next to its examples. In the gate and in `just test` they run with a fixed seed and 1,000 cases each, so two runs on the same sources test the same inputs. A property with `checkCoverage` can run more cases, until it is sure how often each form occurs. For new inputs, run them longer with a random seed:
+
+```bash
+just properties            # 100,000 cases for each property, new seed
+just properties 5000       # another number of cases
+just test Properties       # what the gate runs, properties only
+```
+
+Use the long run after changing a parser, a rewrite or a generator, and before a change to one of them ships. It is not part of the gate.
+
+A property that fails prints a reduced input and a line `Use --quickcheck-replay="…" to reproduce.` Pass that value to run the same case again. With a value from `just properties`, pass the number of cases too, because the size of an input depends on it, and a longer time limit than the usual 60 s for a test:
+
+```bash
+TASTY_QUICKCHECK_REPLAY="(SMGen 1 3,47)" just test Properties
+TASTY_TIMEOUT=30m TASTY_QUICKCHECK_REPLAY="(SMGen 1 3,47)" TASTY_QUICKCHECK_TESTS=100000 just test Properties
+```
+
+Values from the command line or the environment win over the defaults in `test/Main.hs`. The one exception is an explicit number of 100 cases: tasty cannot tell it from its own default, so 1,000 cases run.
+
+To add a property:
+
+- Put it into the `Properties` group of the module's tests, and name the law, not the function.
+- Generate a record and render it, so that a failing input shrinks to something short. Limit its size.
+- When the law is about certain forms, use `checkCoverage` with `cover` for each of them. The property then fails when the generator stops producing one.
+- Break the function on purpose once, and check that the property fails.
+- Add an example test with a small input for every fault that a property finds. The example stays when the generator or the seed changes.
+
+**Reference answers.** Some tests compare the program with another implementation, such as Portage, bash or `packaging`. They read its answers from the tables in `test/fixtures/references/`, so the suite does not run these tools. The README there names their versions. To refresh the tables or after adding a row to the script, run it on a Gentoo host that has the tools:
+
+```bash
+python3 test/fixtures/references/generate.py
+```
+
+Where the program differs on purpose, the test names the rows and the reason.
 
 **Free disk space.** A test result must not depend on how much space is free on the temp filesystem. Tests that build or materialize use `plentyOfSpace` from `Test.Support` as the measurement, and tests of a free-space refusal use `nearlyFull`.
 

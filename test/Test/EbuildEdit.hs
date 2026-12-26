@@ -21,7 +21,7 @@ import System.Exit (exitFailure)
 import System.FilePath ((</>))
 import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
-import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
+import Test.Assert (assertEq, assertLeft, assertRight, assertTrue, orFail)
 import Test.Support (plentyOfSpace)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
@@ -38,19 +38,10 @@ import Update.EbuildEdit
     cargoProvenanceMismatch,
     defaultAssetsHost,
     ebuildAssetsRev,
-    ebuildHasDevLangGoBdepend,
-    ebuildNeedsCargoBodyFix,
-    ebuildNeedsCargoContentFix,
-    ebuildNeedsContentFix,
-    ebuildNeedsContentFixAtom,
     ebuildTagArchive,
     ebuildUpstreamCommit,
     ensureBunBdepend,
     ensureBunBdependFor,
-    ensureCargoAssetsSrcUri,
-    ensureCargoAssetsSrcUriFor,
-    ensureCodexV8Overlay,
-    ensureEmptyCrates,
     ensureGoBdepend,
     ensureNodejsBdepend,
     ensureRustMinVer,
@@ -58,29 +49,20 @@ import Update.EbuildEdit
     ensureStorytoldGitSourcesHook,
     gitCratesConflict,
     goBdependAtom,
-    goBdependMatches,
-    hasCleanCratesIoSourceLine,
-    keywordsMatch,
     manifestHasVendorDist,
     nextRevisionVersion,
-    nodejsBdependMatches,
     parameterizeAssetsSrcUri,
     parameterizeAssetsSrcUriFor,
-    parseEbuildSlot,
     parseManifestVendorSHA512,
     parseSrcCompileCd,
     pnCollidesWithPinIdentity,
     rewriteBunExactInvocations,
     rustyV8PinIdentity,
-    sbclBdependMatches,
-    setAssetsRev,
-    setKeywords,
-    setSlotField,
-    setUpstreamCommit,
     storytoldCraftAppNames,
     stripWindowsOnlyGitCrates,
     writeVersionForPlannedPV,
   )
+import Update.EbuildEdit qualified as Edit
 import Update.Go.Lanes
   ( assembleKeywords,
     pattern LaneAmd64Plain,
@@ -2789,3 +2771,63 @@ testTagArchive = do
         ]
     )
   assertEq "comments are ignored" Nothing (archive "foo" "1.0" ["# " <> gh <> "o/foo/archive/refs/tags/v${PV}.tar.gz"])
+
+------------------------------------------------------------------------
+-- Reads and rewrites of ebuilds that these tests expect to be readable.
+
+ebuildHasDevLangGoBdepend :: T.Text -> Bool
+ebuildHasDevLangGoBdepend = orFail . Edit.ebuildHasDevLangGoBdepend
+
+ebuildNeedsCargoBodyFix :: CargoSource -> T.Text -> [T.Text] -> T.Text -> Bool
+ebuildNeedsCargoBodyFix source pn keywords = orFail . Edit.ebuildNeedsCargoBodyFix source pn keywords
+
+ebuildNeedsCargoContentFix :: CargoSource -> T.Text -> [T.Text] -> T.Text -> Maybe T.Text -> Bool
+ebuildNeedsCargoContentFix source pn keywords content = orFail . Edit.ebuildNeedsCargoContentFix source pn keywords content
+
+ebuildNeedsContentFix :: T.Text -> [T.Text] -> T.Text -> Maybe T.Text -> Bool
+ebuildNeedsContentFix pn keywords content = orFail . Edit.ebuildNeedsContentFix pn keywords content
+
+ebuildNeedsContentFixAtom :: T.Text -> [T.Text] -> T.Text -> Maybe T.Text -> Bool
+ebuildNeedsContentFixAtom pn keywords content = orFail . Edit.ebuildNeedsContentFixAtom pn keywords content
+
+ensureCargoAssetsSrcUri :: T.Text -> T.Text -> T.Text
+ensureCargoAssetsSrcUri pn = orFail . Edit.ensureCargoAssetsSrcUri pn
+
+ensureCargoAssetsSrcUriFor :: CargoSource -> T.Text -> T.Text -> T.Text
+ensureCargoAssetsSrcUriFor source pn = orFail . Edit.ensureCargoAssetsSrcUriFor source pn
+
+ensureCodexV8Overlay :: T.Text -> Maybe T.Text -> Maybe T.Text -> T.Text -> T.Text
+ensureCodexV8Overlay ver clang rust = orFail . Edit.ensureCodexV8Overlay ver clang rust
+
+ensureEmptyCrates :: T.Text -> T.Text
+ensureEmptyCrates = orFail . Edit.ensureEmptyCrates
+
+goBdependMatches :: T.Text -> T.Text -> Bool
+goBdependMatches ver = orFail . Edit.goBdependMatches ver
+
+hasCleanCratesIoSourceLine :: T.Text -> Bool
+hasCleanCratesIoSourceLine = orFail . Edit.hasCleanCratesIoSourceLine
+
+keywordsMatch :: [T.Text] -> T.Text -> Bool
+keywordsMatch keywords = orFail . Edit.keywordsMatch keywords
+
+nodejsBdependMatches :: T.Text -> T.Text -> Bool
+nodejsBdependMatches ver = orFail . Edit.nodejsBdependMatches ver
+
+parseEbuildSlot :: T.Text -> T.Text
+parseEbuildSlot = orFail . Edit.parseEbuildSlot
+
+sbclBdependMatches :: T.Text -> T.Text -> Bool
+sbclBdependMatches ver = orFail . Edit.sbclBdependMatches ver
+
+setAssetsRev :: AssetsHost -> T.Text -> Maybe T.Text -> T.Text -> T.Text
+setAssetsRev host pn rev = orFail . Edit.setAssetsRev host pn rev
+
+setKeywords :: [T.Text] -> T.Text -> T.Text
+setKeywords keywords = orFail . Edit.setKeywords keywords
+
+setSlotField :: T.Text -> T.Text -> T.Text
+setSlotField slot = orFail . Edit.setSlotField slot
+
+setUpstreamCommit :: Maybe T.Text -> T.Text -> T.Text
+setUpstreamCommit commit = orFail . Edit.setUpstreamCommit commit

@@ -1,8 +1,11 @@
+{-# LANGUAGE MultiWayIf #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module Test.Overlay (tests) where
 
-import Data.List (sort)
+import Data.Foldable (for_)
+import Data.List (dropWhileEnd, sort)
+import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Overlay.Discovery
@@ -27,8 +30,28 @@ import System.FilePath ((</>))
 import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
+import Test.Support (referenceRows)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
+import Test.Tasty.QuickCheck
+  ( Arbitrary (..),
+    Gen,
+    Property,
+    checkCoverage,
+    choose,
+    cover,
+    elements,
+    forAll,
+    frequency,
+    listOf1,
+    oneof,
+    property,
+    resize,
+    testProperty,
+    vectorOf,
+    (.&&.),
+    (===),
+  )
 
 tests :: TestTree
 tests =
@@ -49,7 +72,18 @@ tests =
       testCase "Version Parse" testVersionParse,
       testCase "Version Render" testVersionRender,
       testCase "Version Compare" testVersionCompare,
-      testCase "Version Residual Edges" testVersionResidualEdges
+      testCase "Version Residual Edges" testVersionResidualEdges,
+      testCase "a version keeps a number that is too large" testLargeNumbers,
+      testCase "Portage gives the same order" testVersionReference,
+      testGroup
+        "Properties"
+        [ testProperty "comparing a version with itself gives equal" propComparePVReflexive,
+          testProperty "comparing the other way round gives the opposite" propComparePVAntisymmetric,
+          testProperty "the order is transitive" propComparePVTransitive,
+          testProperty "a rendered version has the numbers of the text" propRenderKeepsValue,
+          testProperty "parsing a rendered version gives it back" propParseRenderRoundTrip,
+          testProperty "a package and a version make a file name" propParseEbuildFileName
+        ]
     ]
 
 testEbuildAtom :: IO ()
@@ -275,3 +309,122 @@ testVersionResidualEdges = do
   assertTrue
     "samePV false on raw"
     (not (samePV (Raw "a") (parseEbuildVersion "1.0")))
+
+testLargeNumbers :: IO ()
+testLargeNumbers = do
+  for_ ["18446744073709551616.1", "1.18446744073709551616", "1.0-r18446744073709551616"] $ \text -> do
+    let version = parseEbuildVersion text
+    assertEq "stays text" (Raw text) version
+    assertEq "renders as it was" text (renderPV version)
+    assertEq "incomparable" Nothing (comparePV version (parseEbuildVersion "0.1"))
+  assertEq "the largest number" (Numeric [18446744073709551615, 1] Nothing) (parseEbuildVersion "18446744073709551615.1")
+
+testVersionReference :: IO ()
+testVersionReference = do
+  rows <- referenceRows "versions.tsv"
+  assertTrue "has rows" (length rows > 200)
+  for_ rows $ \case
+    [left, order, right] ->
+      assertEq
+        (T.unpack (T.unwords [left, "and", right]))
+        ( if
+            | any tooLarge [left, right] -> Nothing
+            -- Portage orders these. Here a missing part, leading zeros and the
+            -- revision make no difference.
+            | plain left == plain right -> Just EQ
+            | otherwise -> Map.lookup order (Map.fromList [("<", LT), ("=", EQ), (">", GT)])
+        )
+        (comparePV (parseEbuildVersion left) (parseEbuildVersion right))
+    row -> assertEq "three columns" 3 (length row)
+  where
+    tooLarge = T.isInfixOf "18446744073709551616"
+    plain = dropWhileEnd T.null . map (T.dropWhile (== '0')) . T.splitOn "." . fst . T.breakOn "-r"
+
+newtype NumericVersion = NumericVersion EbuildVersion
+  deriving (Eq, Show)
+
+instance Arbitrary NumericVersion where
+  arbitrary = NumericVersion <$> oneof [smallVersion, Numeric <$> listOf1 (choose (0, 99)) <*> arbitrary]
+
+propComparePVReflexive :: NumericVersion -> Bool
+propComparePVReflexive (NumericVersion v) =
+  comparePV v v == Just EQ
+
+propComparePVAntisymmetric :: NumericVersion -> NumericVersion -> Property
+propComparePVAntisymmetric (NumericVersion a) (NumericVersion b) =
+  case (comparePV a b, comparePV b a) of
+    (Just x, Just y) -> property (x == flipOrd y)
+    _ -> property False
+  where
+    flipOrd LT = GT
+    flipOrd EQ = EQ
+    flipOrd GT = LT
+
+-- | Few components with small numbers, so that equal versions are common.
+smallVersion :: Gen EbuildVersion
+smallVersion = do
+  size <- choose (1, 3)
+  (`Numeric` Nothing) <$> vectorOf size (choose (0, 2))
+
+propComparePVTransitive :: Property
+propComparePVTransitive =
+  forAll ((,,) <$> smallVersion <*> smallVersion <*> smallVersion) $ \(a, b, c) ->
+    case (comparePV a b, comparePV b c) of
+      (Just x, Just y)
+        | x == y || y == EQ -> comparePV a c === Just x
+        | x == EQ -> comparePV a c === Just y
+      _ -> property True
+
+propRenderKeepsValue :: Property
+propRenderKeepsValue =
+  checkCoverage $
+    forAll (resize 4 (listOf1 component)) $ \parts ->
+      forAll (frequency [(2, pure Nothing), (1, Just <$> component)]) $ \revision ->
+        let text = T.intercalate "." parts <> foldMap ("-r" <>) revision
+            numbers = map number (parts <> foldMap pure revision)
+            fits = all (<= 18446744073709551615) numbers
+            rendered = renderPV (parseEbuildVersion text)
+         in cover 20 fits "numeric" . cover 10 (not fits) "too large" $
+              if fits
+                then map number (T.split (`elem` (".-" :: String)) (T.replace "-r" "-" rendered)) === numbers
+                else rendered === text
+  where
+    component =
+      frequency
+        [ (8, T.pack . show <$> choose (0, 3000 :: Integer)),
+          (2, ("0" <>) . T.pack . show <$> choose (0, 99 :: Integer)),
+          (1, T.pack . show <$> choose (18446744073709551610, 18446744073709551700 :: Integer))
+        ]
+    number :: T.Text -> Integer
+    number = read . T.unpack
+
+propParseRenderRoundTrip :: NumericVersion -> Property
+propParseRenderRoundTrip (NumericVersion v) =
+  parseEbuildVersion (renderPV v) === v
+
+pkgNameGen :: Gen String
+pkgNameGen = do
+  let firstChars = ['a' .. 'z']
+  let restChars = ['a' .. 'z'] ++ ['0' .. '9'] ++ ['+', '_', '-']
+  n <- choose (1, 8 :: Int)
+  rest <- mapM (\_ -> elements restChars) [1 .. n]
+  c0 <- elements firstChars
+  pure (c0 : rest)
+
+verCompGen :: Gen String
+verCompGen = do
+  comps <- listOf1 (choose (0, 99 :: Int))
+  pure $ go (map show comps)
+  where
+    go [] = ""
+    go [x] = x
+    go (x : xs) = x ++ "." ++ go xs
+
+propParseEbuildFileName :: Property
+propParseEbuildFileName =
+  forAll pkgNameGen $ \pn ->
+    forAll verCompGen $ \ver ->
+      let fname = pn ++ "-" ++ ver ++ ".ebuild"
+       in case parseEbuildFileName fname of
+            Just (pn', ver') -> (pn' === pn) .&&. (ver' === ver)
+            Nothing -> property False

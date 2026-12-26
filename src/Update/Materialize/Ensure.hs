@@ -54,7 +54,9 @@ import Control.Exception
   )
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
+import Data.Either (fromRight)
 import Data.Foldable (for_)
+import Data.Functor.Compose (Compose (..))
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -138,6 +140,7 @@ import Update.Process.Docker
   )
 import Update.Runtime.Ceilings
   ( RuntimeEbuildMeta,
+    Skipping,
     discoverBunBinMetas,
     discoverNodeGypMetas,
     discoverQlotMetas,
@@ -194,6 +197,8 @@ data EnsureConfig = EnsureConfig
     -- | @materialize-base-check-interval@.
     ecBaseCheckInterval :: NominalDiffTime,
     ecWarn :: Text -> IO (),
+    -- | Told of Gentoo ebuilds that were left out because they cannot be read.
+    ecOnSkippedEbuilds :: [Text] -> IO (),
     -- | Serializes default-tag ensures of one run (full-path prepare and the
     -- Portage tools image).
     ecBuildLock :: MVar ()
@@ -260,21 +265,22 @@ readOverlayNodeGypFloor tree overlayRoot = do
   pure $ overlayBunFloorFromMetas <$> eMetas
 
 -- | Missing package dir (including @-bin@) is an empty meta list, not a fail.
-loadGentooToolchainMetas :: FilePath -> IO GentooToolchainMetas
+loadGentooToolchainMetas :: FilePath -> IO (Skipping GentooToolchainMetas)
 loadGentooToolchainMetas gentooRoot =
-  GentooToolchainMetas
-    <$> metasOrEmpty (goPackageDir gentooRoot) (Just "go-")
-    <*> metasOrEmpty (goBinPackageDir gentooRoot) (Just "go-bin-")
-    <*> metasOrEmpty (nodejsPackageDir gentooRoot) (Just "nodejs-")
-    <*> metasOrEmpty (nodejsBinPackageDir gentooRoot) (Just "nodejs-bin-")
-    <*> metasOrEmpty (rustPackageDir gentooRoot) (Just "rust-")
-    <*> metasOrEmpty (rustBinPackageDir gentooRoot) (Just "rust-bin-")
-    <*> metasOrEmpty (sbclPackageDir gentooRoot) (Just "sbcl-")
-    <*> metasOrEmpty (sbclBinPackageDir gentooRoot) (Just "sbcl-bin-")
-    <*> metasOrEmpty (pythonPackageDir gentooRoot) (Just "python-")
-    <*> metasOrEmpty (uvPackageDir gentooRoot) (Just "uv-")
-    <*> metasOrEmpty (uvBinPackageDir gentooRoot) (Just "uv-bin-")
-    <*> metasOrEmpty (pdmPackageDir gentooRoot) (Just "pdm-")
+  getCompose $
+    GentooToolchainMetas
+      <$> metasOrEmpty (goPackageDir gentooRoot) (Just "go-")
+      <*> metasOrEmpty (goBinPackageDir gentooRoot) (Just "go-bin-")
+      <*> metasOrEmpty (nodejsPackageDir gentooRoot) (Just "nodejs-")
+      <*> metasOrEmpty (nodejsBinPackageDir gentooRoot) (Just "nodejs-bin-")
+      <*> metasOrEmpty (rustPackageDir gentooRoot) (Just "rust-")
+      <*> metasOrEmpty (rustBinPackageDir gentooRoot) (Just "rust-bin-")
+      <*> metasOrEmpty (sbclPackageDir gentooRoot) (Just "sbcl-")
+      <*> metasOrEmpty (sbclBinPackageDir gentooRoot) (Just "sbcl-bin-")
+      <*> metasOrEmpty (pythonPackageDir gentooRoot) (Just "python-")
+      <*> metasOrEmpty (uvPackageDir gentooRoot) (Just "uv-")
+      <*> metasOrEmpty (uvBinPackageDir gentooRoot) (Just "uv-bin-")
+      <*> metasOrEmpty (pdmPackageDir gentooRoot) (Just "pdm-")
 
 loadBunMetas :: InTree -> FilePath -> IO (Either Text [RuntimeEbuildMeta])
 loadBunMetas tree overlayRoot =
@@ -298,12 +304,9 @@ tolerateMissingDir other = other
 metasOrEmpty ::
   FilePath ->
   Maybe Text ->
-  IO [RuntimeEbuildMeta]
-metasOrEmpty pkgDir mPrefix = do
-  result <- discoverRuntimeMetasInDir pkgDir mPrefix
-  pure $ case result of
-    Left _ -> []
-    Right metas -> metas
+  Compose IO ((,) [Text]) [RuntimeEbuildMeta]
+metasOrEmpty pkgDir mPrefix =
+  Compose (fromRight ([], []) <$> discoverRuntimeMetasInDir pkgDir mPrefix)
 
 -- | Inspect/satisfy or generate+build the default tag. Override tags are
 -- inspect-only (never built or deleted).
@@ -414,7 +417,8 @@ ensureDefaultTag tag lock cfg needed = withMVar (ecBuildLock cfg) $ \() -> do
           let oldSatisfies = maybe emptyFloors isSatisfies mSide
               oldId = either (const Nothing) Just eId
           do
-            metas <- loadGentooToolchainMetas (ecGentooTree cfg)
+            (skipped, metas) <- loadGentooToolchainMetas (ecGentooTree cfg)
+            ecOnSkippedEbuilds cfg skipped
             eOverlay <-
               withOverlayTreeChecked lock $ \tree -> do
                 bun <- loadBunMetas tree (ecOverlayRoot cfg)

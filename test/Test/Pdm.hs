@@ -11,8 +11,21 @@ import Data.Text qualified as T
 import Overlay.Version (parseEbuildVersion, samePV)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.FakeTools (fixture)
+import Test.Support (pythonSlots)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
+import Test.Tasty.QuickCheck
+  ( Property,
+    checkCoverage,
+    conjoin,
+    cover,
+    elements,
+    forAll,
+    listOf1,
+    resize,
+    testProperty,
+    (===),
+  )
 import Update.EbuildEdit (ensurePythonSlot, ensureUvArchiveTag)
 import Update.Go.Lanes
   ( GapLine (..),
@@ -44,11 +57,12 @@ import Update.Pdm.Pack
 import Update.Runtime.Ceilings (KeywordTier (..))
 import Update.Uv.Lock (parsePyprojectRequiresPython)
 import Update.Uv.Python
-  ( PythonSlotInventory,
+  ( PyVer,
+    PythonSlotInventory,
     UvCandidate (..),
-    inventoryFromRows,
     pdmRecordedSync,
     planUvFromCandidates,
+    pyVer,
   )
 
 tests :: TestTree
@@ -68,9 +82,11 @@ tests =
       testCase "slot rewrite keeps BROOT and EPREFIX" testRewritePrefixed,
       testCase "dry-run is the closure authority" testDryRunArgs,
       testCase "dry-run with updates and removals" testDryRunSections,
+      testCase "dry-run with colours, markup and links" testStyledReport,
       testCase "pack plan" testPackPlan,
       testCase "a dotted backend name finds the lock entry" testBackendName,
-      testCase "order of backend releases" testBackendOrder
+      testCase "order of backend releases" testBackendOrder,
+      testGroup "Properties" [testProperty "styling does not change the report" propStyledReport]
     ]
 
 cmakeLock :: IO PdmLock
@@ -198,11 +214,11 @@ testSlot312Keywords = do
 testExcludedCeiling :: IO ()
 testExcludedCeiling = do
   let inv =
-        inventoryFromRows
-          [ ("3.12", ["amd64", "arm64"]),
-            ("3.13", ["amd64", "arm64"]),
-            ("3.14", ["amd64", "arm64"]),
-            ("3.15", ["~amd64", "~arm64"])
+        pythonSlots
+          [ ("3.12", "3.12.12_p3", ["amd64", "arm64"]),
+            ("3.13", "3.13.18_p1", ["amd64", "arm64"]),
+            ("3.14", "3.14.10", ["amd64", "arm64"]),
+            ("3.15", "3.15.3", ["~amd64", "~arm64"])
           ]
       req = ">=3.8,<3.14"
       one =
@@ -237,7 +253,7 @@ testRewrite = do
   let body = ensureUvArchiveTag "v0.1.10" seedUri
   assertTrue "raw tag" ("refs/tags/v0.1.10.tar.gz" `T.isInfixOf` body)
   assertTrue "parameterized assets" ("cmake-language-server-${PV}" `T.isInfixOf` body)
-  let rewritten = ensurePythonSlot "3.13" donor
+  rewritten <- assertRight "rewritten" (ensurePythonSlot "3.13" donor)
   assertTrue "format flag" ("IUSE=\"+format\"" `T.isInfixOf` rewritten)
   assertTrue "format install" ("cmakelang==0.6.13" `T.isInfixOf` rewritten)
   assertTrue "six pin" ("six==1.16.0" `T.isInfixOf` rewritten)
@@ -254,11 +270,11 @@ testRewrite = do
 -- | A prefix-aware ebuild names its interpreters under two roots.
 testRewritePrefixed :: IO ()
 testRewritePrefixed =
-  assertEq "both interpreters move to the new slot" (body "3.14") (ensurePythonSlot "3.14" (body "3.13"))
+  assertEq "both interpreters move to the new slot" (Right (body "3.14")) (ensurePythonSlot "3.14" (body "3.13"))
   where
     body slot =
       T.unlines
-        [ "\t\"${BROOT}/usr/bin/python" <> slot <> "\" -c '",
+        [ "\t\"${BROOT}/usr/bin/python" <> slot <> "\" -c 'import sys' || die",
           "\t\"${EPREFIX}/usr/bin/python" <> slot <> "\" -m venv \"${venv}\" || die"
         ]
 
@@ -289,6 +305,65 @@ testDryRunSections =
           ]
     )
 
+testStyledReport :: IO ()
+testStyledReport = do
+  let expected = Right [("requests", "2.32.4"), ("uvicorn", "0.30.0"), ("changed", "0.2")]
+      report add update name version =
+        T.unlines
+          [ add,
+            "  - " <> name "requests" <> " " <> version "2.32.4",
+            "  - " <> name "uvicorn[standard]" <> " " <> version "0.30.0",
+            update,
+            "  - " <> name "changed" <> " " <> version "0.1" <> " -> " <> version "0.2"
+          ]
+      colour code text = "\ESC[" <> code <> "m" <> text <> "\ESC[0m"
+      markup tag text = "[" <> tag <> "]" <> text <> "[/]"
+  assertEq "plain" expected (parsePdmDryRun (report "Packages to add:" "Packages to update:" id id))
+  assertEq
+    "colours"
+    expected
+    (parsePdmDryRun (report (colour "1" "Packages to add" <> ":") (colour "1" "Packages to update" <> ":") (colour "1;32") (colour "33")))
+  assertEq
+    "markup"
+    expected
+    (parsePdmDryRun (report (markup "bold" "Packages to add" <> ":") (markup "bold" "Packages to update" <> ":") (markup "req") (markup "warning")))
+  assertEq
+    "a link"
+    (Right [("requests", "2.32.4")])
+    (parsePdmDryRun "Packages to add:\n  - \ESC]8;id=1;https://example.org\ESC\\requests\ESC]8;;\a \ESC(B2.32.4\n")
+
+-- | The lines of a report, styled and plain, and its entries.
+propStyledReport :: Property
+propStyledReport =
+  checkCoverage . forAll (resize 4 (listOf1 entry)) $ \entries ->
+    let styledReport = report (\(_, styled, _) -> styled)
+        report part = "Packages to add:\n" <> T.concat (map part entries)
+        expected = Right [found | (_, _, found) <- entries]
+     in cover 20 ("\ESC" `T.isInfixOf` styledReport) "colours"
+          . cover 20 ("[/" `T.isInfixOf` styledReport) "markup"
+          . cover 20 ("[standard]" `T.isInfixOf` styledReport) "extras"
+          $ conjoin
+            [ parsePdmDryRun (report (\(plain, _, _) -> plain)) === expected,
+              parsePdmDryRun styledReport === expected
+            ]
+  where
+    entry = do
+      name <- elements ["requests", "ruamel.yaml", "a_b", "info"]
+      extras <- elements ["", "", "[standard]", "[info]", "[a,b]"]
+      version <- elements ["1.0", "2024.1.dev3", "1!2.0+cu12"]
+      let parts = ["  - ", name <> extras, " ", version]
+      styled <- traverse style parts
+      pure (T.concat parts <> "\n", T.concat styled <> "\n", (name, version))
+    style text = do
+      code <- elements ["1", "1;32", "38;5;208", "0", ""]
+      tag <- elements ["req", "warning", "bold", "success"]
+      end <- elements ["/", "/" <> tag]
+      elements
+        [ text,
+          "\ESC[" <> code <> "m" <> text <> "\ESC[0m",
+          "[" <> tag <> "]" <> text <> "[" <> end <> "]"
+        ]
+
 testPackPlan :: IO ()
 testPackPlan = do
   lock <- cmakeLock
@@ -299,7 +374,7 @@ testPackPlan = do
         lock
         "cmake-language-server"
         (("cmake-language-server", "0.1.11") : names)
-        "3.13"
+        python313
         ( Map.fromList
             [ ("coverage", ["setuptools"]),
               ("setuptools", ["wheel"])
@@ -339,7 +414,7 @@ testBackendName = do
     assertEq
       (T.unpack requirement)
       (Right ["dotty.name-1.1.0-py3-none-any.whl"])
-      (map pkFile <$> finalizePack lock "demo" [] "3.13" Map.empty [requirement] Map.empty)
+      (map pkFile <$> finalizePack lock "demo" [] python313 Map.empty [requirement] Map.empty)
 
 testBackendOrder :: IO ()
 testBackendOrder = do
@@ -350,14 +425,17 @@ testBackendOrder = do
   picks "only final releases" ["1.0", "2.0a1", "2.0rc1", "2.0.dev1", "2.0.post1.dev2", "2.0+local"] "1.0"
   assertEq
     "only pre-releases"
-    (Left "build backend tool has no final release with a pure wheel for python 3.13")
+    (Left "build backend tool has no final release with a pure wheel for python 3.13.18")
     (choose ["2.0a1", "2.0rc1"])
   where
     picks label versions expected =
       assertEq label (Right ["tool-" <> expected <> "-py3-none-any.whl"]) (choose versions)
     choose versions =
       map pkFile
-        <$> finalizePack (PdmLock Nothing []) "demo" [] "3.13" Map.empty ["tool"] (Map.singleton "tool" [backend "tool" version ">=3.8" | version <- versions])
+        <$> finalizePack (PdmLock Nothing []) "demo" [] python313 Map.empty ["tool"] (Map.singleton "tool" [backend "tool" version ">=3.8" | version <- versions])
+
+python313 :: PyVer
+python313 = pyVer [3, 13, 18]
 
 -- | A release with one pure wheel.
 backend :: T.Text -> T.Text -> T.Text -> BackendOffer
@@ -435,13 +513,13 @@ donor =
 
 pdmInv :: PythonSlotInventory
 pdmInv =
-  inventoryFromRows
-    [ ("3.12", ["amd64", "arm64"]),
-      ("3.12", ["~amd64", "~arm64"]),
-      ("3.13", ["amd64", "arm64"]),
-      ("3.13", ["~amd64", "~arm64"]),
-      ("3.14", ["~amd64", "~arm64"]),
-      ("3.15", ["~amd64", "~arm64"])
+  pythonSlots
+    [ ("3.12", "3.12.12_p3", ["amd64", "arm64"]),
+      ("3.12", "3.12.12_p3", ["~amd64", "~arm64"]),
+      ("3.13", "3.13.18_p1", ["amd64", "arm64"]),
+      ("3.13", "3.13.18_p1", ["~amd64", "~arm64"]),
+      ("3.14", "3.14.10", ["~amd64", "~arm64"]),
+      ("3.15", "3.15.3", ["~amd64", "~arm64"])
     ]
 
 cand :: T.Text -> T.Text -> T.Text -> UvCandidate

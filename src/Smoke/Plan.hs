@@ -28,9 +28,9 @@ module Smoke.Plan
 where
 
 import Control.Exception (IOException, try)
-import Data.Char (isSpace)
+import Data.Bifunctor (first)
 import Data.Either (fromRight)
-import Data.List (isSuffixOf, nubBy, sort, sortBy, tails)
+import Data.List (isSuffixOf, nubBy, sort, sortBy)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isNothing)
@@ -47,7 +47,7 @@ import Smoke.Type (SmokeType (..))
 import System.Directory (listDirectory)
 import System.FilePath ((</>))
 import Update.AtomClosure (DepNeed (..), OverlayAtom (..), VersionOp (..), parseConsumerNeeds, prettyOverlayAtom)
-import Update.EbuildEdit (parseKeywordsLine)
+import Update.EbuildText (ebuildKeywords, hasCraftLangs, inEbuild)
 import Update.Go.Lanes (LaneId (..), laneLabelWith)
 import Update.Hardcoded (isAccountPackage, lookupPolicy)
 import Update.Runtime.Ceilings
@@ -226,21 +226,45 @@ readPackageInput root key technique = case splitPackageKey key of
           Left err -> Left ("could not read the ebuilds of " <> packageKeyText key <> ": " <> T.pack (show err))
           Right texts -> Right PackageInput {piKey = key, piTechnique = technique, piEbuilds = zip ebuilds texts}
 
+-- | What planning needs to know from an ebuild's text.
+data EbuildFacts = EbuildFacts
+  { -- | Has the host architecture, plain or testing.
+    efKeyworded :: Bool,
+    efFloor :: Maybe EbuildVersion,
+    -- | The exact Bun compiler it needs.
+    efPin :: Either Text (Maybe OverlayAtom),
+    efPythonSlot :: Maybe Text,
+    efLanguageFlags :: Bool
+  }
+
 planPackage :: Text -> Map LaneRuntime HostCeilings -> PackageInput -> [PlannedItem]
-planPackage arch ceilings pkg =
-  concatMap (\e@(_, body) -> markLanguages body (itemsFor e)) ordered
+planPackage arch ceilings pkg = concatMap planEbuild ordered
   where
+    planEbuild (eb, facts) = case facts of
+      Left err -> [PlannedFail eb err]
+      Right known -> markLanguages (efLanguageFlags known) (itemsFor eb known)
+    factsOf eb body = first (inEbuild (ebuildPath eb)) $ do
+      keywords <- ebuildKeywords body
+      floor' <- floorOf body
+      languageFlags <- hasLanguageFlags body
+      pure
+        EbuildFacts
+          { efKeyworded = keywordsHasTildeOrBare arch keywords,
+            efFloor = floor',
+            efPin = pins body,
+            efPythonSlot = if needsSlot then pythonSlot body else Nothing,
+            efLanguageFlags = languageFlags
+          }
     ordered =
       sortBy
         (\(a, _) (b, _) -> runtimeOrder (ebuildPV a) (ebuildPV b))
-        [e | e@(eb, _) <- piEbuilds pkg, not (isLiveRuntimeVersion (ebuildPV eb))]
-    keyworded = [e | e@(_, body) <- ordered, hostKeyworded body]
-    hostKeyworded = keywordsHasTildeOrBare arch . parseKeywordsLine
+        [(eb, factsOf eb body) | (eb, body) <- piEbuilds pkg, not (isLiveRuntimeVersion (ebuildPV eb))]
+    keyworded = [(eb, facts) | (eb, Right facts) <- ordered, efKeyworded facts]
     mRuntime = laneRuntimeFor (piTechnique pkg)
     host = fromMaybe (HostCeilings [] Nothing Nothing) (mRuntime >>= (`Map.lookup` ceilings))
     floorOf body = case piTechnique pkg of
       DepsAndAssets eco -> ecosystemFloor eco body
-      _ -> Nothing
+      _ -> Right Nothing
     lanes = [(t, c) | (t, Just c) <- [(Plain, hcPlain host), (Tilde, hcTilde host)]]
     servers =
       [ (tier, ceil', eb)
@@ -248,13 +272,13 @@ planPackage arch ceilings pkg =
         (eb, _) : _ <-
           [ reverse
               [ e
-              | e@(_, body) <- keyworded,
-                fits body ceil'
+              | e@(_, facts) <- keyworded,
+                fits facts ceil'
               ]
           ]
       ]
-    itemsFor (eb, body)
-      | not (hostKeyworded body) =
+    itemsFor eb facts
+      | not (efKeyworded facts) =
           [ PlannedSkip eb $
               "KEYWORDS has neither "
                 <> arch
@@ -263,10 +287,10 @@ planPackage arch ceilings pkg =
           ]
       | otherwise = case mRuntime of
           Nothing
-            | needsSlot && isNothing (pythonSlot body) -> [PlannedFail eb "missing Python slot"]
-            | otherwise -> [PlannedRun (mkRun eb Nothing (if needsSlot then pythonSlot body else Nothing))]
-          Just RuntimeBun | Left err <- pins body -> [PlannedFail eb err]
-          Just rt -> laneItems rt eb body
+            | needsSlot && isNothing (efPythonSlot facts) -> [PlannedFail eb "missing Python slot"]
+            | otherwise -> [PlannedRun (mkRun eb Nothing (efPythonSlot facts))]
+          Just RuntimeBun | Left err <- efPin facts -> [PlannedFail eb err]
+          Just rt -> laneItems rt eb facts
     needsSlot = case piTechnique pkg of
       DepsAndAssets (Uv _) -> True
       DepsAndAssets (Pdm _) -> True
@@ -289,25 +313,25 @@ planPackage arch ceilings pkg =
             [] -> Right Nothing
             a : rest | all (== a) rest -> Right (Just a)
             _ -> Left "conflicting Bun compiler pins"
-    pin = fromRight Nothing . pins
-    fits body c =
-      floorAtOrBelow (floorOf body) c && case pin body of
+    pin = fromRight Nothing . efPin
+    fits facts c =
+      floorAtOrBelow (efFloor facts) c && case pin facts of
         Just OverlayAtom {oaOp = OpEq, oaVersion = Just v} -> runtimeOrder v c /= GT
         _ -> True
-    targets rt body t c = case pin body of
+    targets rt facts t c = case pin facts of
       Just atom -> [prettyOverlayAtom atom]
       Nothing -> ["=" <> name <> "-" <> renderPV c | name <- providers]
       where
         providers
           | rt == RuntimeRust = [name | (name, ac) <- hcProviders host, Just v <- [if t == Plain then acPlain ac else acTilde ac], runtimeOrder v c == EQ]
           | otherwise = [runtimeLabelAtom rt]
-    laneItems rt eb body =
+    laneItems rt eb facts =
       case distinctCeilings [(t, c) | (t, c, e) <- servers, ebuildPath e == ebuildPath eb] of
-        [] -> case [(t, c) | (t, c) <- lanes, fits body c] of
-          (t, c) : _ -> [PlannedRun (mkRun eb (Just (RuntimeCap (targets rt body t c) rt t c)) Nothing)]
-          [] -> [PlannedFail eb (noCeilingReason rt (maybe (floorOf body) oaVersion (pin body)))]
+        [] -> case [(t, c) | (t, c) <- lanes, fits facts c] of
+          (t, c) : _ -> [PlannedRun (mkRun eb (Just (RuntimeCap (targets rt facts t c) rt t c)) Nothing)]
+          [] -> [PlannedFail eb (noCeilingReason rt (maybe (efFloor facts) oaVersion (pin facts)))]
         served ->
-          [PlannedRun (mkRun eb (Just (RuntimeCap (targets rt body t c) rt t c)) Nothing) | (t, c) <- served]
+          [PlannedRun (mkRun eb (Just (RuntimeCap (targets rt facts t c) rt t c)) Nothing) | (t, c) <- served]
     noCeilingReason rt mFloor =
       case lanes of
         [] -> "no " <> runtimeLabelAtom rt <> " ceiling for " <> arch
@@ -326,9 +350,9 @@ planPackage arch ceilings pkg =
 
 -- | Mark one ebuild's runs when it has language flags: the tilde run of two is
 -- the native run with languages off, and an only run gets a second one.
-markLanguages :: Text -> [PlannedItem] -> [PlannedItem]
-markLanguages body items
-  | not (hasLanguageFlags body) = items
+markLanguages :: Bool -> [PlannedItem] -> [PlannedItem]
+markLanguages languageFlags items
+  | not languageFlags = items
   | otherwise = case items of
       [PlannedRun run] -> [PlannedRun run {srLanguages = LanguagesOffInExtraNative}]
       _ -> map markTilde items
@@ -341,18 +365,10 @@ markLanguages body items
 -- | Whether an ebuild has language flags: outside comments, it assigns a
 -- non-empty @CRAFT_LANGS@, which @mndz-cargo@ turns into flags, or contains
 -- @l10n_@.
-hasLanguageFlags :: Text -> Bool
-hasLanguageFlags body =
-  any ("l10n_" `T.isInfixOf`) code || any assignsLangs (tails code)
+hasLanguageFlags :: Text -> Either Text Bool
+hasLanguageFlags body = (namesFlag ||) <$> hasCraftLangs body
   where
-    code = map (fst . T.breakOn " #" . T.replace "\t" " ") (codeLines body)
-    assignsLangs = \case
-      ln : rest | Just value <- T.stripPrefix "CRAFT_LANGS=" (T.stripStart ln) -> hasValue (T.unlines (value : rest))
-      _ -> False
-    -- A quoted list can span lines.
-    hasValue value = case T.uncons value of
-      Just (quote, quoted) | quote `elem` ("\"'" :: String) -> not (T.null (T.strip (T.takeWhile (/= quote) quoted)))
-      _ -> not (T.null (T.takeWhile (not . isSpace) value))
+    namesFlag = any (("l10n_" `T.isInfixOf`) . fst . T.breakOn " #" . T.replace "\t" " ") (codeLines body)
 
 -- | Lanes served by one ebuild, collapsed by equal ceiling (plain kept).
 distinctCeilings :: [(KeywordTier, EbuildVersion)] -> [(KeywordTier, EbuildVersion)]

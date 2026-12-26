@@ -8,7 +8,8 @@ import Data.Text qualified as T
 import Test.Assert (assertEq)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
-import Update.Manifest.Dist (exactDistSHA512, exactDistSize, manifestHasExactDist)
+import Test.Tasty.QuickCheck (Property, elements, forAll, listOf, sublistOf, testProperty, (===))
+import Update.Manifest.Dist (exactDistSHA512, exactDistSize, manifestHasExactDist, removeDistRecords)
 
 tests :: TestTree
 tests =
@@ -17,8 +18,27 @@ tests =
     [ testCase "one record by its exact name" testExactName,
       testCase "duplicate records" testDuplicates,
       testCase "size" testSize,
-      testCase "SHA512" testSha512
+      testCase "SHA512" testSha512,
+      testGroup "Properties" [testProperty "exactly the named records are removed" propRemoveRecords]
     ]
+
+propRemoveRecords :: Property
+propRemoveRecords =
+  forAll (sublistOf names) $ \removed ->
+    forAll (listOf line) $ \content ->
+      let kept = [body | (body, distfile) <- content, maybe True (`notElem` removed) distfile]
+       in removeDistRecords removed (T.unlines (map fst content)) === T.unlines kept
+  where
+    names = ["a-1.tar.gz", "a-1.tar.gz.sig", "a-1.0.tar.gz", "b.patch"]
+    line = do
+      distfile <- elements names
+      gap <- elements [" ", "  ", "\t"]
+      elements
+        [ ("DIST" <> gap <> distfile <> gap <> "9 SHA512 ab", Just distfile),
+          ("EBUILD " <> distfile <> " 9 SHA512 ab", Nothing),
+          ("DIST x-" <> distfile <> " 9 SHA512 ab", Nothing),
+          ("", Nothing)
+        ]
 
 name :: FilePath
 name = "crush-1.0.0.tar.gz"

@@ -10,9 +10,10 @@ module Update.Apply.OverlayWrite
 where
 
 import Control.Applicative ((<|>))
-import Control.Monad (when)
+import Control.Monad (when, (>=>))
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE)
+import Data.Bifunctor (first)
 import Data.Containers.ListUtils (nubOrd)
 import Data.List (partition)
 import Data.Maybe (catMaybes, fromMaybe)
@@ -56,11 +57,9 @@ import Update.EbuildEdit
     ensureCargoAssetsSrcUriForHost,
     ensureCodexV8OverlayFor,
     ensureCraftLanguageData,
-    ensureEmptyCrates,
     ensureGoBdepend,
     ensureNodejsBdepend,
     ensurePythonSlot,
-    ensureRustMinVer,
     ensureSbclAtom,
     ensureStorytoldGitSourcesHook,
     ensureUvArchiveTag,
@@ -69,13 +68,13 @@ import Update.EbuildEdit
     parameterizeAssetsSrcUriFor,
     rewriteBunExactInvocations,
     setAssetsRev,
-    setKeywords,
     setUpstreamCommit,
   )
 import Update.EbuildSelection
   ( InventoryFile (..),
     selectCanonicalSamePV,
   )
+import Update.EbuildText (ensureEmptyCrates, ensureRustMinVer, inEbuild, setKeywords)
 import Update.Gastown.Gates (isGastownKey, prepareGastownEbuild)
 import Update.Gate (GateIdentity (..))
 import Update.Git (CandidateOps (..), GitOps (..), relativeOverlayPath)
@@ -110,10 +109,10 @@ data CodexV8Overlay = CodexV8Overlay
   }
   deriving (Eq, Show)
 
-applyCodexV8 :: AssetsHost -> PackageKey -> Maybe CodexV8Overlay -> Text -> Text
+applyCodexV8 :: AssetsHost -> PackageKey -> Maybe CodexV8Overlay -> Text -> Either Text Text
 applyCodexV8 host (PackageKey "dev-util/codex") (Just ov) content =
   ensureCodexV8OverlayFor host (cvoVer ov) (cvoClangDist ov) (cvoRustTcDist ov) content
-applyCodexV8 _ _ _ content = content
+applyCodexV8 _ _ _ content = Right content
 
 overlayAfterAssets ::
   ApplyEnv ->
@@ -261,27 +260,31 @@ publishPrepared
             { ahOwner = aeAssetsOwner env,
               ahRepo = aeAssetsRepo env
             }
-        -- The rewrites below know asset names without a revision.
-        content = setAssetsRev assetsHost pn Nothing (fromMaybe templateContent mEbuildBody)
-        -- Empty CRATES first so list-era detection does not treat
-        -- pycargoebuild's multiline CRATES="\\n" as a crate list.
-        prepared = case eco of
-          Cargo {} -> ensureEmptyCrates content
-          Go _ -> content
-          NpmEco -> content
-          Bun -> content
-          Sbcl -> content
-          Uv _ -> content
-          Pdm _ -> content
-    let conflict = case eco of
+        inTemplate :: Either Text a -> Either Text a
+        inTemplate = first (inEbuild templatePath)
+        preparedOrErr = do
+          -- The rewrites below know asset names without a revision.
+          content <- inTemplate (setAssetsRev assetsHost pn Nothing (fromMaybe templateContent mEbuildBody))
+          -- Empty CRATES first so list-era detection does not treat
+          -- pycargoebuild's multiline CRATES="\\n" as a crate list.
+          prepared <- case eco of
+            Cargo {} -> inTemplate (ensureEmptyCrates content)
+            Go _ -> Right content
+            NpmEco -> Right content
+            Bun -> Right content
+            Sbcl -> Right content
+            Uv _ -> Right content
+            Pdm _ -> Right content
+          maybe (Right prepared) Left (conflict content <|> assetsOwnedTagCollisionFor assetsHost pn prepared)
+        conflict content = case eco of
           Cargo {cargoSource = CargoGitTag}
             -- Craft apps write no GIT_CRATES, so their literal is not checked.
             | isStorytoldCraftApp pn -> Nothing
             | otherwise -> gitCratesConflict key (renderPVNoRev targetVer) content
           _ -> Nothing
-    case conflict <|> assetsOwnedTagCollisionFor assetsHost pn prepared of
-      Just err -> pure $ ApplyHardFail key err False orphan
-      Nothing -> do
+    case preparedOrErr of
+      Left err -> pure $ ApplyHardFail key err False orphan
+      Right prepared -> do
         -- Before the SRC_URI rewrite strips a craft app's GIT_CRATES, which
         -- tells the hook that the lock has git packages. A hook error must
         -- not write the ebuild, Manifest, or commit.
@@ -300,7 +303,13 @@ publishPrepared
               Sbcl -> Right prepared
               Uv _ -> Right prepared
               Pdm _ -> Right prepared
-            pinnedOrErr = withAssetsFor <$> hookedOrErr
+            alignedOrErr =
+              hookedOrErr
+                >>= inTemplate
+                  . ( withAssetsFor
+                        >=> setAssetsRev assetsHost pn (assetsRevision (wsAssets source) targetVer)
+                        >=> setKeywords keywords
+                    )
             withAssetsFor hooked = case eco of
               Cargo {} ->
                 ensureCargoAssetsSrcUriForHost
@@ -308,31 +317,28 @@ publishPrepared
                   (cargoSource eco)
                   pn
                   hooked
-              Go _ -> parameterizeAssetsSrcUriFor assetsHost pn hooked
-              NpmEco -> parameterizeAssetsSrcUriFor assetsHost pn hooked
-              Bun -> parameterizeAssetsSrcUriFor assetsHost pn hooked
-              Sbcl -> parameterizeAssetsSrcUriFor assetsHost pn hooked
-              Uv _ -> parameterizeAssetsSrcUriFor assetsHost pn hooked
-              Pdm _ -> parameterizeAssetsSrcUriFor assetsHost pn hooked
-        case pinnedOrErr of
+              Go _ -> Right (parameterizeAssetsSrcUriFor assetsHost pn hooked)
+              NpmEco -> Right (parameterizeAssetsSrcUriFor assetsHost pn hooked)
+              Bun -> Right (parameterizeAssetsSrcUriFor assetsHost pn hooked)
+              Sbcl -> Right (parameterizeAssetsSrcUriFor assetsHost pn hooked)
+              Uv _ -> Right (parameterizeAssetsSrcUriFor assetsHost pn hooked)
+              Pdm _ -> Right (parameterizeAssetsSrcUriFor assetsHost pn hooked)
+        case alignedOrErr of
           Left err -> pure (ApplyHardFail key err False orphan)
-          Right pinned -> do
-            let withRev = setAssetsRev assetsHost pn (assetsRevision (wsAssets source) targetVer) pinned
-                withKw = setKeywords keywords withRev
+          Right withKw -> do
             contentFixed <- case (eco, mReqVer) of
-              (Go _, Just goVer) -> pure (ensureGoBdepend goVer withKw)
-              (Go _, Nothing)
-                | ebuildHasDevLangGoBdepend withKw -> pure (Right withKw)
-                | otherwise ->
-                    pure $
-                      Left
-                        "could not obtain go.mod version required for BDEPEND alignment"
-              (NpmEco, Just ver) -> pure (ensureNodejsBdepend ver withKw)
+              (Go _, Just goVer) -> pure (inTemplate (ensureGoBdepend goVer withKw))
+              (Go _, Nothing) ->
+                pure $
+                  inTemplate (ebuildHasDevLangGoBdepend withKw) >>= \case
+                    True -> Right withKw
+                    False -> Left "could not obtain go.mod version required for BDEPEND alignment"
+              (NpmEco, Just ver) -> pure (inTemplate (ensureNodejsBdepend ver withKw))
               (NpmEco, Nothing) ->
                 pure (Left "could not obtain engines.node for BDEPEND alignment")
               (Bun, Just ver) ->
                 pure $
-                  case ensureBunBdependFor key ver withKw of
+                  case inTemplate (ensureBunBdependFor key ver withKw) of
                     Left err -> Left err
                     Right withBun
                       | isBunCompilePinPackage key ->
@@ -341,14 +347,14 @@ publishPrepared
               (Bun, Nothing) ->
                 pure (Left "could not obtain engines.bun for BDEPEND alignment")
               (Cargo {}, Just msrv) ->
-                pure (fmap (applyCodexV8 assetsHost key mCodexV8) (ensureRustMinVer msrv withKw))
+                pure (inTemplate (ensureRustMinVer msrv withKw >>= applyCodexV8 assetsHost key mCodexV8))
               (Cargo {}, Nothing) ->
                 pure
                   ( Left
                       "could not determine RUST_MIN_VER (no package.rust-version, \
                       \dependency rust-version, or donor RUST_MIN_VER)"
                   )
-              (Sbcl, Just ver) -> pure (ensureSbclAtom ver withKw)
+              (Sbcl, Just ver) -> pure (inTemplate (ensureSbclAtom ver withKw))
               (Sbcl, Nothing) ->
                 pure (Left "could not obtain sbcl.version floor for SBCL atom alignment")
               (Uv _, Just slot) ->
@@ -356,7 +362,7 @@ publishPrepared
                   Nothing ->
                     pure (Left "could not obtain the raw git tag for Uv archive alignment")
                   Just tag ->
-                    pure (Right (ensurePythonSlot slot (ensureUvArchiveTag tag withKw)))
+                    pure (inTemplate (ensurePythonSlot slot (ensureUvArchiveTag tag withKw)))
               (Uv _, Nothing) ->
                 pure (Left "could not obtain dev-lang/python slot for Uv alignment")
               (Pdm _, Just slot) ->
@@ -364,7 +370,7 @@ publishPrepared
                   Nothing ->
                     pure (Left "could not obtain the raw git tag for Pdm archive alignment")
                   Just tag ->
-                    pure (Right (ensurePythonSlot slot (ensureUvArchiveTag tag withKw)))
+                    pure (inTemplate (ensurePythonSlot slot (ensureUvArchiveTag tag withKw)))
               (Pdm _, Nothing) ->
                 pure (Left "could not obtain dev-lang/python slot for Pdm alignment")
             case contentFixed of
@@ -374,7 +380,7 @@ publishPrepared
                 case gated of
                   Left err -> pure $ ApplyHardFail key err False orphan
                   Right (gastownBody, mNotice) ->
-                    case recordUpstreamCommit pn targetVer (wsUpstreamTags source) gastownBody of
+                    case recordUpstreamCommit templatePath pn targetVer (wsUpstreamTags source) gastownBody of
                       Left err -> pure $ ApplyHardFail key err False orphan
                       Right (body, mArchive) ->
                         publishOverlayBody
@@ -410,14 +416,16 @@ data WriteSource = WriteSource
 -- | Name the commit of the tag archive an ebuild downloads. The second part is
 -- that commit and the archive's file name.
 recordUpstreamCommit ::
-  Text -> EbuildVersion -> Maybe UpstreamTags -> Text -> Either Text (Text, Maybe (Text, FilePath))
-recordUpstreamCommit pn ver mTags body =
+  FilePath -> Text -> EbuildVersion -> Maybe UpstreamTags -> Text -> Either Text (Text, Maybe (Text, FilePath))
+recordUpstreamCommit path pn ver mTags body =
   case ebuildTagArchive pn (renderPVNoRev ver) body of
-    Nothing -> Right (setUpstreamCommit Nothing body, Nothing)
+    Nothing -> (,Nothing) <$> withCommit Nothing
     Just archive ->
       case mTags >>= (`lookupTagCommit` taTag archive) of
         Nothing -> Left ("the commit of upstream tag " <> taTag archive <> " is not known")
-        Just commit -> Right (setUpstreamCommit (Just commit) body, Just (commit, taDistfile archive))
+        Just commit -> (,Just (commit, taDistfile archive)) <$> withCommit (Just commit)
+  where
+    withCommit commit = first (inEbuild path) (setUpstreamCommit commit body)
 
 -- | Regenerate the Manifest as if this version's upstream files were new:
 -- they are downloaded again, and what upstream serves now is recorded. A file

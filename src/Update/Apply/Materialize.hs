@@ -21,7 +21,8 @@ where
 import CLI.Progress (MultiHandle (..), mhStatus)
 import Control.Applicative ((<|>))
 import Control.Monad (mfilter, when)
-import Data.Bifunctor (bimap)
+import Control.Monad.Trans.Except (ExceptT (..), runExceptT)
+import Data.Bifunctor (bimap, first)
 import Data.Containers.ListUtils (nubOrd)
 import Data.Either (fromRight)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
@@ -112,10 +113,7 @@ import Update.Cargo.Crates
     reuseLanguageLocales,
     tarballMembers,
   )
-import Update.Cargo.Msrv
-  ( parseRustMinVerFromEbuild,
-    rustMinVerTooLow,
-  )
+import Update.Cargo.Msrv (rustMinVerTooLow)
 import Update.Cargo.V8Deps
   ( V8GcsLinuxDists (..),
     extractV8DepsFromSnapshot,
@@ -135,6 +133,7 @@ import Update.CheckCache
   )
 import Update.Deps.Plan
   ( DepsPlanOps (..),
+    discoverPythonSlots,
     planDepsPackageWithProgressDonor,
     readNpmDonorBody,
   )
@@ -149,10 +148,10 @@ import Update.EbuildEdit
     bunBdependAtomFor,
     cargoProvenanceMismatch,
     nodejsBdependAtom,
-    parseQuotedAssignment,
     parseSrcCompileCd,
     writeVersionForPlannedPV,
   )
+import Update.EbuildText (ebuildRustMinVer, inEbuild, readVariable)
 import Update.Gastown.Gates (isGastownKey)
 import Update.Git (GitOps (..))
 import Update.Go.Lanes
@@ -1691,18 +1690,21 @@ materializePrimaryDistfile env eco src entry key plan pvNoRev workDir outDir tar
           pure (Left "Pdm plan is missing the raw git tag for this PV")
         (Just slot, Just tag) -> do
           let progress = pdmDepsProgress stepsDoneRef mh key
-          built <-
-            buildPdmDepsTarball
-              (aePdmDepsOps env)
-              progress
-              owner
-              repo
-              tag
-              mSub
-              slot
-              workDir
-              outDir
-              tarballName
+          built <- runExceptT $ do
+            inventory <- ExceptT (discoverPythonSlots (aeDepsPlanOps env))
+            ExceptT $
+              buildPdmDepsTarball
+                (aePdmDepsOps env)
+                inventory
+                progress
+                owner
+                repo
+                tag
+                mSub
+                slot
+                workDir
+                outDir
+                tarballName
           pure $ case built of
             Left err -> Left err
             Right p -> Right (p, Just slot, Nothing)
@@ -2046,10 +2048,13 @@ reuseDepsReleaseAsset
                               )
                               False
                               True
-                      Right (Right (_donorPath, donorContent)) -> do
+                      Right (Right (donorPath, donorContent)) -> do
                         let mTag = fromMaybe Nothing (lookupDirectTagFloor plan targetVer)
-                            mTemplate = parseRustMinVerFromEbuild donorContent
-                        pure (Right (cargoReuseWriteFloor mTag mTemplate))
+                        pure $
+                          bimap
+                            (\err -> ApplyHardFail key (inEbuild donorPath err) False True)
+                            (cargoReuseWriteFloor mTag)
+                            (ebuildRustMinVer donorContent)
                   Sbcl ->
                     case src of
                       GitHub owner repo prefix ->
@@ -2328,16 +2333,19 @@ prepareCodexRustyV8 env _overlayRoot entry eco pn pv assetsRoot workDir outDir _
                   pn
                   (parseEbuildVersion pv)
                   (pePath entry)
-              donorContent <- case eDonor of
-                Right (Right (_, body)) -> pure body
-                _ -> pure ""
-              resolveCodexRustyV8
-                env
-                assetsRoot
-                workDir
-                outDir
-                ver
-                donorContent
+              let donorPin = case eDonor of
+                    Right (Right (path, body)) -> first (inEbuild path) (readVariable "RUSTY_V8_VER" body)
+                    _ -> Right Nothing
+              case donorPin of
+                Left err -> pure (Left err)
+                Right pin ->
+                  resolveCodexRustyV8
+                    env
+                    assetsRoot
+                    workDir
+                    outDir
+                    ver
+                    (pin == Just ver)
 
 resolveCodexRustyV8 ::
   ApplyEnv ->
@@ -2345,17 +2353,16 @@ resolveCodexRustyV8 ::
   FilePath ->
   FilePath ->
   Text ->
-  Text ->
+  -- | The donor ebuild has this version already.
+  Bool ->
   IO (Either Text (Maybe FilePath, Maybe CodexV8Overlay))
-resolveCodexRustyV8 env assetsRoot workDir outDir ver donorContent = do
+resolveCodexRustyV8 env assetsRoot workDir outDir ver samePin = do
   let base = rustyV8SnapshotBasename ver
       tag = rustyV8ReleaseTag ver
       sp = rustyV8SidecarPaths assetsRoot base
       ops = aeReleaseOps env
       owner = aeAssetsOwner env
       repo = aeAssetsRepo env
-      donorPin = parseQuotedAssignment "RUSTY_V8_VER" donorContent
-      samePin = donorPin == Just ver
   tagRes <- roGetReleaseByTag ops owner repo tag
   case tagRes of
     Left err -> pure (Left ("rusty-v8 release lookup failed: " <> err))

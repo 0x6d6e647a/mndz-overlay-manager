@@ -3,21 +3,47 @@
 -- | Uv lock parsing, pack plan, Python slot lanes, and ebuild rewrites.
 module Test.Uv (tests) where
 
+import Data.Aeson (Value (..), toJSON)
+import Data.Containers.ListUtils (nubOrd)
+import Data.Foldable (for_)
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isPrefixOf)
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Overlay.Version (parseEbuildVersion, samePV)
-import System.Directory (doesFileExist)
+import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.Exit (ExitCode (..))
 import System.FilePath (splitDirectories, takeDirectory, takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory)
-import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
+import Test.Assert (assertEq, assertLeft, assertRight, assertTrue, orFail)
 import Test.FakeTools (fixture)
+import Test.Support (fromJson, pythonSlots, referenceRows)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
+import Test.Tasty.QuickCheck
+  ( Arbitrary (..),
+    Gen,
+    Property,
+    checkCoverage,
+    choose,
+    chooseInt,
+    conjoin,
+    counterexample,
+    cover,
+    elements,
+    forAll,
+    frequency,
+    listOf,
+    listOf1,
+    resize,
+    shrinkList,
+    suchThat,
+    testProperty,
+    vectorOf,
+    (===),
+  )
 import Update.EbuildEdit (ensurePythonSlot, ensureUvArchiveTag)
 import Update.Go.Lanes
   ( GapLine (..),
@@ -29,6 +55,7 @@ import Update.Go.Lanes
     buildGapLines,
     lookupUvRawTag,
   )
+import Update.PlanReport (newSkippedEbuildReport)
 import Update.Process
   ( ProcessMode (..),
     ProcessRequest (..),
@@ -62,15 +89,21 @@ import Update.Uv.Python
     PythonSlotInventory,
     UvCandidate (..),
     classifyPythonFind,
+    discoverPythonSlotInventory,
     inventoryFromRows,
+    parseFinalPyVer,
     parseRequiresPython,
+    pdmRecordedSync,
     plainCeilingSlot,
     planUvFromCandidates,
     probeOrdered,
+    pyVer,
     pythonEbuildRows,
     pythonEbuildSlot,
+    slotPythonVersion,
     slotsInProbeOrder,
     tildeCeilingSlot,
+    versionSatisfies,
   )
 
 tests :: TestTree
@@ -88,6 +121,11 @@ tests =
       testCase "python slot ceilings" testSlotCeilings,
       testCase "python PYVER slot" testPythonPyverSlot,
       testCase "requires-python chooses one slot" testRequiresPython,
+      testCase "requires-python is compared with whole versions" testWholeVersions,
+      testCase "packaging gives the same answers" testRequiresReference,
+      testCase "tomllib finds the same build requirements" testPyprojectReference,
+      testCase "stable and testing versions of a slot differ" testSlotTiers,
+      testCase "Gentoo ebuilds that cannot be read are left out" testSkippedPython,
       testCase "sync filter splits and drops plain" testSyncFilter,
       testCase "specifier excludes the newer stable slot" testSpecifierCeiling,
       testCase "probe order and missing interpreter" testProbeOrder,
@@ -95,7 +133,16 @@ tests =
       testCase "raw archive tag rewrite" testArchiveTag,
       testCase "python slot donor rewrite" testDonorSlot,
       testCase "build-backend sdist closure" testBuildBackends,
-      testCase "backend scratch stays in the work dir" testBackendScratch
+      testCase "backend scratch stays in the work dir" testBackendScratch,
+      testGroup
+        "Properties"
+        [ testProperty "a specifier holds when each clause holds" propClauses,
+          testProperty "!= is the opposite of ==" propOpposite,
+          testProperty "~=X.Y is >=X.Y,==X.*" propCompatible,
+          testProperty "a build-system table is always found" propNoFallback,
+          testProperty "each freeze line is one entry or an error" propFreeze,
+          testProperty "separators and case do not matter in a name" propNormalizeName
+        ]
     ]
 
 fullArches :: [T.Text]
@@ -127,20 +174,20 @@ plainKeywords = T.unwords (map ("~" <>) plainArches)
 
 fixtureInv :: PythonSlotInventory
 fixtureInv =
-  inventoryFromRows
-    [ ("3.14", plainArches),
-      ("3.14", map ("~" <>) fullArches),
-      ("3.15", map ("~" <>) fullArches)
+  pythonSlots
+    [ ("3.14", "3.14.10_p1", plainArches),
+      ("3.14", "3.14.11", map ("~" <>) fullArches),
+      ("3.15", "3.15.3", map ("~" <>) fullArches)
     ]
 
 richInv :: PythonSlotInventory
 richInv =
-  inventoryFromRows
-    [ ("3.13", plainArches),
-      ("3.13", map ("~" <>) fullArches),
-      ("3.14", plainArches),
-      ("3.14", map ("~" <>) fullArches),
-      ("3.15", map ("~" <>) fullArches)
+  pythonSlots
+    [ ("3.13", "3.13.18_p1", plainArches),
+      ("3.13", "3.13.18_p1", map ("~" <>) fullArches),
+      ("3.14", "3.14.10_p1", plainArches),
+      ("3.14", "3.14.11", map ("~" <>) fullArches),
+      ("3.15", "3.15.3", map ("~" <>) fullArches)
     ]
 
 parseFixture :: FilePath -> IO UvLock
@@ -263,6 +310,54 @@ testFreeze = do
     "another form is an error"
     [Left "could not read uv pip freeze line: plain", Left "could not read uv pip freeze line: ==1.0", Left "could not read uv pip freeze line: plain=="]
     (map parseFreeze ["plain", "==1.0", "plain=="])
+  assertEq
+    "more text around a name or a version"
+    [Left ("could not read uv pip freeze line: " <> line) | line <- noisy]
+    (map parseFreeze noisy)
+  where
+    noisy = ["a==1 # note", "a==1; python_version > '3'", "note a==1", "a===1", "a b @ https://example.org/a.whl"]
+
+-- | One line of @uv pip freeze@ with its entry, or a line that is not one.
+freezeLine :: Gen (T.Text, Maybe FrozenEntry)
+freezeLine = do
+  name <- elements ["plain", "Dotty.Name", "a_b-c", "x2"]
+  version <- elements ["1", "1.0.0", "2.0rc1", "1!2.0", "1.0+cu12", "0.1.dev3"]
+  reference <- elements ["file:///work/a", "git+https://example.org/a@4b8652e", "https://example.org/a==1.whl"]
+  padding <- elements ["", " ", "\t"]
+  (line, entry) <-
+    elements
+      [ (name <> "==" <> version, Just (FrozenPin name version)),
+        (name <> " @ " <> reference, Just (FrozenDirect name reference)),
+        ("-e " <> reference, Just (FrozenEditable reference)),
+        (name <> " " <> version, Nothing),
+        (name <> "==" <> version <> " # note", Nothing),
+        ("# " <> name <> "==" <> version, Nothing),
+        (name <> "==" <> version <> " @ " <> reference, Nothing)
+      ]
+  pure (padding <> line <> padding, entry)
+
+propFreeze :: Property
+propFreeze =
+  checkCoverage . forAll (resize 5 (listOf (frequency [(9, freezeLine `suchThat` (isJust . snd)), (1, freezeLine)]))) $ \picks ->
+    let body = T.intercalate "\n\n" (map fst picks)
+        refused = any (isNothing . snd) picks
+     in cover 10 refused "a line that is not an entry"
+          . cover 20 (not (refused || null picks)) "entries only"
+          . counterexample (T.unpack body)
+          $ case [T.strip line | (line, Nothing) <- picks] of
+            [] -> parseFreeze body === Right (mapMaybe snd picks)
+            bad : _ -> parseFreeze body === Left ("could not read uv pip freeze line: " <> bad)
+
+propNormalizeName :: Property
+propNormalizeName =
+  forAll (resize 4 (listOf1 (elements ["a", "B2", "Foo", "9"]))) $ \parts ->
+    forAll (vectorOf (length parts) (elements ["-", "_", ".", "--", "-._"])) $ \separators ->
+      let name = T.concat (concat (zipWith (\part separator -> [part, separator]) parts separators))
+          normal = normalizeName name
+       in conjoin
+            [ normal === T.intercalate "-" (map T.toLower parts),
+              normalizeName normal === normal
+            ]
 
 testNormalizeName :: IO ()
 testNormalizeName = do
@@ -271,6 +366,69 @@ testNormalizeName = do
     ["plain", "dotty-name", "dotty-name", "dotty-name", "a-b-c", "a-b"]
     (map normalizeName ["Plain", "dotty-name", "Dotty_Name", "dotty.name", "A__b.-C", "a-_.b"])
   assertEq "requirement" "ruamel-yaml" (requirementName "ruamel.yaml[jinja2] >=0.18")
+
+-- | Documents that all require only @flit_core@.
+buildForms :: [(String, T.Text)]
+buildForms =
+  [ ("header with spaces", "[ build-system ]\nrequires = [\"flit_core\"]\n"),
+    ("dotted key", "build-system.requires = [\"flit_core\"]\n"),
+    ("inline table", "build-system = { requires = [\"flit_core\"] }\n"),
+    ("quoted keys", "['build-system']\n\"requires\" = [\"flit_core\"]\n"),
+    ( "table name inside a text",
+      "[project]\ndescription = \"\"\"\n[build-system]\nrequires = [\"wrong\"]\n\"\"\"\n[build-system]\nrequires = [\"flit_core\"]\n"
+    )
+  ]
+
+testPyprojectReference :: IO ()
+testPyprojectReference = do
+  rows <- referenceRows "pyproject.tsv"
+  assertTrue "has rows" (length rows > 30)
+  for_ rows $ \case
+    [document, answer] ->
+      assertEq (T.unpack document) (fromJson answer) $
+        case classifyPyprojectBuild (fromJson document) of
+          Left _ -> String "error"
+          Right NoBuildSystem -> Null
+          Right (BuildRequires requires) -> toJSON requires
+    row -> assertEq "two columns" 2 (length row)
+
+-- | A document with a build-system table, with the form of the table and what
+-- it requires.
+data Pyproject = Pyproject String [T.Text] T.Text
+  deriving (Show)
+
+instance Arbitrary Pyproject where
+  arbitrary = do
+    requires <- resize 4 (listOf (elements ["setuptools>=61.2", "hatchling", "a # b", "flit_core <4,>=3", "x[toml]", "[build-system]"]))
+    before <- resize 3 (listOf (elements ["# [build-system]", "", "title = 'x'", "note = \"\"\"\n[build-system]\nrequires = []\n\"\"\"", "requires = ['wrong']"]))
+    quote <- elements ["\"", "'"]
+    separator <- elements [", ", ",\n  ", " , # why, [\"\n"]
+    ending <- elements ["", ",", ",\n"]
+    let array = "[" <> T.intercalate separator [quote <> r <> quote | r <- requires] <> (if null requires then "" else ending) <> "]"
+    header <- elements ["[build-system]", "[ build-system ]", "\t[build-system] # note", "[\"build-system\"]", "['build-system']"]
+    key <- elements ["requires", "\"requires\"", "'requires'"]
+    equals <- elements ["=", " = ", "\t=  "]
+    (form, table) <-
+      elements
+        [ ("header", [header, key <> equals <> array]),
+          ("header", [header, "build-backend = \"x\"", key <> equals <> array]),
+          ("dotted key", ["build-system." <> key <> equals <> array]),
+          ("inline table", ["build-system = { " <> key <> equals <> inline requires quote <> " }"])
+        ]
+    after <- elements [[], ["[project]", "requires = ['wrong']"], ["[tool.build-system]", "requires = ['wrong']"], ["[[tool.x]]", "requires = 1"]]
+    newline <- elements ["\n", "\r\n"]
+    pure (Pyproject form requires (T.replace "\n" newline (T.unlines (nubOrd before <> table <> after))))
+    where
+      inline requires quote = "[" <> T.intercalate "," [quote <> r <> quote | r <- requires] <> "]"
+
+propNoFallback :: Property
+propNoFallback =
+  checkCoverage $ \(Pyproject form requires document) ->
+    cover 20 (form == "header") "header"
+      . cover 10 (form == "dotted key") "dotted key"
+      . cover 10 (form == "inline table") "inline table"
+      . cover 5 ("[ build-system ]" `T.isInfixOf` document) "header with spaces"
+      $ classifyPyprojectBuild document === Right (BuildRequires requires)
 
 testBuildBackends :: IO ()
 testBuildBackends = do
@@ -306,6 +464,10 @@ testBuildBackends = do
   assertTrue "requires array" ("not an array" `T.isInfixOf` malformed)
   emptyReqs <- assertRight "empty requires" $ classifyPyprojectBuild "[build-system]\nrequires = []\n"
   assertEq "empty list" (BuildRequires []) emptyReqs
+  for_ buildForms $ \(label, document) ->
+    assertEq label (Right (BuildRequires ["flit_core"])) (classifyPyprojectBuild document)
+  assertEq "a document that is not TOML" (Left "unreadable pyproject.toml") (classifyPyprojectBuild "[build-system]\nrequires = [\"flit_core\"\n")
+  assertEq "a table without the key" (Left "build-system table has no requires") (classifyPyprojectBuild "[build-system]\n[tool.x]\nrequires = [\"wrong\"]\n")
   captured <- assertRight "captured dry run" . parseDryRunSdists =<< fixture "uv/backend-dry-run.log"
   assertEq
     "hatchling closure"
@@ -451,19 +613,23 @@ testPythonPyverSlot :: IO ()
 testPythonPyverSlot = do
   assertEq
     "regular slot"
-    (Just "3.14")
+    (Right (Just "3.14"))
     (pythonEbuildSlot "3.14.7" (pyverEbuild "$(ver_cut 1-2)" "amd64 ~arm"))
   assertEq
     "free-threaded slot"
-    Nothing
+    (Right Nothing)
     (pythonEbuildSlot "0.3.14.7" (pyverEbuild "\"$(ver_cut 2-3)t\"" "~amd64"))
   let rows =
-        concat
+        concatMap
+          orFail
           [ pythonEbuildRows "3.14.7" (pyverEbuild "$(ver_cut 1-2)" "amd64 ~arm"),
             pythonEbuildRows "3.14.8" (pyverEbuild "$(ver_cut 1-2)" "~amd64 ~arm"),
             pythonEbuildRows "3.15.0" (pyverEbuild "$(ver_cut 1-2)" "~amd64 ~arm"),
             pythonEbuildRows "0.3.15.0" (pyverEbuild "\"$(ver_cut 2-3)t\"" "~amd64"),
             pythonEbuildRows "3.14.9999" (pyverEbuild "$(ver_cut 1-2)" "~amd64"),
+            pythonEbuildRows "3.16.0_alpha3" (pyverEbuild "$(ver_cut 1-2)" "~amd64"),
+            pythonEbuildRows "3.16.0_beta2" (pyverEbuild "$(ver_cut 1-2)" "~amd64"),
+            pythonEbuildRows "3.16.0_pre1" (pyverEbuild "$(ver_cut 1-2)" "~amd64"),
             pythonEbuildRows "3.16.0_rc1" (pyverEbuild "$(ver_cut 1-2)" "~amd64")
           ]
       inv = inventoryFromRows rows
@@ -523,6 +689,151 @@ testRequiresPython = do
       "same slot"
       [cand "2026.2.2.1" "2026.2.2.1" ">=3.11"]
   assertEq "one pv when slots agree" 1 (length (glpUniquePVs one))
+
+-- | A final version and specifier clauses near it.
+data Specifiers = Specifiers [Integer] [T.Text]
+  deriving (Show)
+
+instance Arbitrary Specifiers where
+  arbitrary = do
+    version <- numbers
+    clauses <- resize 4 (listOf1 (clauseNear version))
+    pure (Specifiers version clauses)
+    where
+      numbers = (\minor patch -> [3, minor, patch]) <$> choose (0, 15) <*> choose (0, 20)
+  shrink (Specifiers version clauses) = [Specifiers version kept | kept@(_ : _) <- shrinkList (const []) clauses]
+
+clauseNear :: [Integer] -> Gen T.Text
+clauseNear version = do
+  size <- chooseInt (1, 3)
+  bound <- traverse (\n -> max 0 . (n +) <$> elements [-1, 0, 0, 0, 1]) (take size version)
+  (operator, ending) <-
+    elements $
+      [(op, "") | op <- ["==", "!=", ">=", "<=", ">", "<"]]
+        <> [("==", ".*"), ("!=", ".*")]
+        <> [("~=", "") | size > 1]
+        <> [(op, suffix) | op <- [">=", "<", "!="], suffix <- ["rc1", ".post1", ".dev0"]]
+  pure (operator <> dotted bound <> ending)
+
+dotted :: [Integer] -> T.Text
+dotted = T.intercalate "." . map (T.pack . show)
+
+admits :: [Integer] -> T.Text -> Either T.Text Bool
+admits version spec = versionSatisfies (pyVer version) <$> parseRequiresPython spec
+
+propClauses :: Property
+propClauses =
+  checkCoverage $ \(Specifiers version clauses) ->
+    let joined = T.intercalate ", " clauses
+        has text = any (text `T.isInfixOf`) clauses
+     in cover 20 (length clauses > 1) "several clauses"
+          . cover 10 (has ".*") "prefix"
+          . cover 5 (has "~=") "compatible release"
+          . cover 5 (any has ["rc", "post", "dev"]) "suffix"
+          $ admits version joined === (and <$> traverse (admits version) clauses)
+
+propOpposite :: Specifiers -> Property
+propOpposite (Specifiers version clauses) =
+  conjoin
+    [ counterexample (T.unpack bound) (admits version ("!=" <> bound) === (not <$> admits version ("==" <> bound)))
+    | clause <- clauses,
+      let bound = T.dropWhile (`elem` ("<>=!~" :: String)) clause
+    ]
+
+propCompatible :: Property
+propCompatible =
+  checkCoverage $
+    forAll (choose (0, 3)) $ \minor -> forAll (choose (0, 4)) $ \patch -> forAll (chooseInt (2, 3)) $ \size ->
+      forAll ((\major m p -> [major, m, p]) <$> choose (2, 4) <*> choose (0, 4) <*> choose (0, 5)) $ \version ->
+        let bound = take size [3, minor, patch]
+            compatible = admits version ("~=" <> dotted bound)
+         in cover 10 (compatible == Right True) "admitted" $
+              compatible === admits version (">=" <> dotted bound <> ",==" <> dotted (init bound) <> ".*")
+
+testWholeVersions :: IO ()
+testWholeVersions = do
+  slots "a patch release is excluded" ">=3.13,!=3.13.4,<4" ["3.14", "3.13"]
+  slots "the upper bound is a minor version" "<=3.13" ["3.12"]
+  slots "compatible release with two components" "~=3.10" ["3.14", "3.13", "3.12"]
+  slots "compatible release with three components" "~=3.13.4" ["3.13"]
+  slots "above a minor version" ">3.12" ["4.0", "3.14", "3.13", "3.12"]
+  slots "exactly a minor version" "==3.13" []
+  slots "every patch release" "==3.13.*" ["3.13"]
+  slots "every minor version" "==3.*" ["3.14", "3.13", "3.12"]
+  slots "no version 3" "!=3.*" ["4.0"]
+  slots "a pre-release as bound" ">=3.14.0rc1" ["4.0", "3.14"]
+  where
+    slots label spec expected = assertEq label (Right expected) (slotsInProbeOrder inventory <$> parseRequiresPython spec)
+    inventory =
+      pythonSlots
+        [ ("3.12", "3.12.12_p3", ["amd64"]),
+          ("3.13", "3.13.18_p1", ["amd64"]),
+          ("3.14", "3.14.10_p1", ["amd64"]),
+          ("4.0", "4.0.1", ["amd64"])
+        ]
+
+testRequiresReference :: IO ()
+testRequiresReference = do
+  rows <- referenceRows "requires-python.tsv"
+  assertTrue "has rows" (length rows > 200)
+  for_ rows $ \case
+    [specifier, version, answer] ->
+      assertEq (T.unpack (specifier <> " with " <> version)) (expected specifier version answer) $
+        case (parseRequiresPython specifier, parseFinalPyVer version) of
+          (Right clauses, Just ver) -> yesNo (versionSatisfies ver clauses)
+          _ -> "invalid"
+    row -> assertEq "three columns" 3 (length row)
+  where
+    yesNo satisfied = if satisfied then "true" else "false"
+    final = parseFinalPyVer
+    expected specifier version answer
+      -- Compares the text, which no slot can answer.
+      | "===" `T.isPrefixOf` specifier = "invalid"
+      -- Not in PEP 440, but uv reads it, and published packages have it.
+      | Just bound <- final =<< T.stripSuffix ".*" =<< T.stripPrefix ">=" specifier = yesNo (final version >= Just bound)
+      | Just bound <- final =<< T.stripSuffix ".*" =<< T.stripPrefix "<" specifier = yesNo (final version < Just bound)
+      | otherwise = answer
+
+testSlotTiers :: IO ()
+testSlotTiers = do
+  let planFor = planUvFromCandidates slots [] [pv]
+      pv = parseEbuildVersion "1.0"
+      spec = ">=3.14.11"
+      target tier arch p = [(ltPackagePV t, ltGoReq t) | t <- glpLanes p, ltLane t == LaneId arch tier]
+  assertEq "a Pdm candidate records the slot" (Set.singleton "3.14") (pdmRecordedSync slots (Just spec))
+  plan <- assertRight "plan" (planFor [UvCandidate pv "v1.0" (Just spec) (Set.singleton "3.14")])
+  assertEq "tilde lane" [(Just pv, Just "3.14")] (target Tilde "amd64" plan)
+  assertEq "plain lane" [(Nothing, Nothing)] (target Plain "amd64" plan)
+  assertEq "arch without the testing version" [(Nothing, Nothing)] (target Tilde "arm64" plan)
+  clauses <- assertRight "clauses" (parseRequiresPython spec)
+  older <- assertRight "clauses" (parseRequiresPython ">=3.9")
+  assertEq "packed for the testing version" (parseFinalPyVer "3.14.11") (slotPythonVersion slots clauses "3.14")
+  assertEq "packed for the stable version" (parseFinalPyVer "3.14.10") (slotPythonVersion slots older "3.14")
+  assertEq "packed for a slot without a stable version" (parseFinalPyVer "3.15.3") (slotPythonVersion (pythonSlots [("3.15", "3.15.3", ["~amd64"])]) older "3.15")
+  assertEq "no such slot" Nothing (slotPythonVersion slots older "3.12")
+  where
+    slots =
+      pythonSlots
+        [ ("3.14", "3.14.10_p1", ["amd64", "arm64"]),
+          ("3.14", "3.14.11", ["~amd64"])
+        ]
+
+testSkippedPython :: IO ()
+testSkippedPython = withSystemTempDirectory "om-python-" $ \tree -> do
+  let dir = tree </> "dev-lang" </> "python"
+      write name = TIO.writeFile (dir </> name)
+  createDirectoryIfMissing True dir
+  write "python-3.13.18_p1.ebuild" "SLOT=\"3.13\"\nKEYWORDS=\"amd64\"\n"
+  write "python-3.14.10.ebuild" "SLOT=\"3.14\"\nKEYWORDS=\"~amd64\"${EXTRA}\n"
+  write "python-3.15.0_alpha1.ebuild" "SLOT=\"3.15\"\nKEYWORDS=( ~amd64 )\n"
+  (skipped, found) <- assertRight "slots" =<< discoverPythonSlotInventory tree
+  assertEq "skipped" ["dev-lang/python-3.14.10.ebuild:2: cannot read KEYWORDS: text after the closing quote"] skipped
+  assertEq "the others count" (Just "3.13") (tildeCeilingSlot "amd64" found)
+  -- Every package that reads the tree finds it. The run says it once.
+  warnings <- newIORef []
+  report <- newSkippedEbuildReport (\w -> modifyIORef' warnings (<> [w]))
+  report skipped >> report skipped
+  assertEq "one warning" ["skipped a Gentoo ebuild: dev-lang/python-3.14.10.ebuild:2: cannot read KEYWORDS: text after the closing quote"] =<< readIORef warnings
 
 testSyncFilter :: IO ()
 testSyncFilter = do
@@ -758,8 +1069,8 @@ donor =
 
 testDonorSlot :: IO ()
 testDonorSlot = do
-  let slot314 = ensurePythonSlot "3.14" donor
-      slot315 = ensurePythonSlot "3.15" slot314
+  let slot314 = orFail (ensurePythonSlot "3.14" donor)
+      slot315 = orFail (ensurePythonSlot "3.15" slot314)
   assertDonorPieces slot314 "3.14" "python3_14"
   assertDonorPieces slot315 "3.15" "python3_15"
   assertTrue "3.14 token replaced" (not ("python3_14" `T.isInfixOf` slot315))

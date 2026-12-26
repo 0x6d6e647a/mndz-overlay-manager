@@ -36,9 +36,10 @@ import Update.Pdm.Lock
   )
 import Update.Uv.Pack (normalizeName, requirementName)
 import Update.Uv.Python
-  ( PyVer (..),
+  ( PyVer,
     parseRequiresPython,
-    slotSatisfies,
+    renderPyVer,
+    versionSatisfies,
   )
 
 -- | One file staged at @dists/\<file\>@.
@@ -86,7 +87,7 @@ parsePdmDryRun body =
   where
     go _ acc [] = acc
     go section acc (raw : rest) =
-      let line = T.strip (stripRich raw)
+      let line = T.strip (stripMarkup (stripEscapes raw))
        in case sectionOf line of
             Just next -> go (Just next) acc rest
             Nothing ->
@@ -111,32 +112,62 @@ sectionOf line
 parseItem :: SummaryKind -> Text -> Maybe (Text, Text)
 parseItem Remove _ = Nothing
 parseItem Add line =
-  case T.words (T.dropWhile isBullet line) of
-    (name : ver : _)
-      | name /= "->" ->
-          Just (cleanName name, ver)
+  case T.words rest of
+    (ver : _) | not (T.null name) -> Just (name, ver)
     _ -> Nothing
+  where
+    (name, rest) = splitName line
 parseItem Update line =
-  case break (== "->") (T.words (T.dropWhile isBullet line)) of
-    (name : _, "->" : ver : _) -> Just (cleanName name, ver)
+  case dropWhile (/= "->") (T.words rest) of
+    ("->" : ver : _) | not (T.null name) -> Just (name, ver)
     _ -> Nothing
+  where
+    (name, rest) = splitName line
 
 isBullet :: Char -> Bool
 isBullet c = isSpace c || c == '-'
 
-cleanName :: Text -> Text
-cleanName = T.takeWhile (\c -> c /= '[' && c /= ',')
+-- | The name of a listed distribution, without its extras, and the text after
+-- them.
+splitName :: Text -> (Text, Text)
+splitName line =
+  case T.stripPrefix "[" rest of
+    Just extras -> (name, T.drop 1 (T.dropWhile (/= ']') extras))
+    Nothing -> (name, rest)
+  where
+    (name, rest) = T.break (\c -> isSpace c || c == '[') (T.dropWhile isBullet line)
 
-stripRich :: Text -> Text
-stripRich t =
+-- | Drop terminal escape sequences: colours and other control sequences,
+-- links, and short ones such as the choice of a character set.
+stripEscapes :: Text -> Text
+stripEscapes t =
+  case T.breakOn "\ESC" t of
+    (_, "") -> t
+    (before, rest) -> before <> stripEscapes (afterSequence (T.drop 1 rest))
+  where
+    afterSequence rest =
+      case T.uncons rest of
+        Just ('[', body) -> T.drop 1 (T.dropWhile (\c -> c < '@' || c > '~') body)
+        Just (']', body) ->
+          case T.span (`notElem` ("\a\ESC" :: String)) body of
+            (_, end)
+              | "\a" `T.isPrefixOf` end -> T.drop 1 end
+              | otherwise -> T.drop 2 end
+        _ -> T.drop 1 (T.dropWhile (\c -> c >= ' ' && c <= '/') rest)
+
+-- | Drop the markup that pdm writes: the styles of its theme, @bold@, and
+-- closing tags. Other text in brackets stays, such as the extras of a name.
+stripMarkup :: Text -> Text
+stripMarkup t =
   case T.breakOn "[" t of
+    (_, "") -> t
     (before, rest)
-      | T.null rest -> t
-      | otherwise ->
-          case T.breakOn "]" (T.drop 1 rest) of
-            (_, more)
-              | T.null more -> t
-              | otherwise -> before <> stripRich (T.drop 1 more)
+      | not (T.null more), isTag tag -> before <> stripMarkup (T.drop 1 more)
+      | otherwise -> before <> "[" <> stripMarkup (T.drop 1 rest)
+      where
+        (tag, more) = T.breakOn "]" (T.drop 1 rest)
+  where
+    isTag tag = "/" `T.isPrefixOf` tag || tag `elem` ["bold", "primary", "success", "warning", "error", "info", "req"]
 
 -- | Pure wheel when the lock has one, otherwise the sdist and no wheel.
 -- A @pp*@ wheel is not a pure wheel.
@@ -171,8 +202,9 @@ finalizePack ::
   Text ->
   -- | @(name, version)@ from 'parsePdmDryRun'.
   [(Text, Text)] ->
-  -- | Chosen slot, used to filter unpinned backend releases.
-  Text ->
+  -- | The version that stands for the chosen slot. It filters the releases of
+  -- unpinned backends.
+  PyVer ->
   -- | Direct build requires of a packed sdist, keyed by 'normalizeName'.
   Map Text [Text] ->
   -- | Project @build-system.requires@.
@@ -180,7 +212,7 @@ finalizePack ::
   -- | Unpinned backends absent from the lock, keyed by 'normalizeName'.
   Map Text [BackendOffer] ->
   Either Text [PackedFile]
-finalizePack lock project selected slot sdistRequires projectRequires catalog = do
+finalizePack lock project selected python sdistRequires projectRequires catalog = do
   locked <-
     mapM
       (selectLocked lock)
@@ -192,7 +224,7 @@ finalizePack lock project selected slot sdistRequires projectRequires catalog = 
           req <- Map.findWithDefault [] (normalizeName (pkName pk)) sdistRequires
         ]
           ++ map requirementName projectRequires
-  extras <- walkBackends lock slot sdistRequires catalog (packedNames locked) seeds []
+  extras <- walkBackends lock python sdistRequires catalog (packedNames locked) seeds []
   pure (locked ++ reverse extras)
 
 selectLocked :: PdmLock -> (Text, Text) -> Either Text PackedFile
@@ -221,7 +253,7 @@ preferBase pkgs =
 -- | Resolve the queued backends, whose names are already normalized.
 walkBackends ::
   PdmLock ->
-  Text ->
+  PyVer ->
   Map Text [Text] ->
   Map Text [BackendOffer] ->
   Set Text ->
@@ -229,25 +261,25 @@ walkBackends ::
   [PackedFile] ->
   Either Text [PackedFile]
 walkBackends _ _ _ _ _ [] acc = Right acc
-walkBackends lock slot sdistRequires catalog seen (name : rest) acc
+walkBackends lock python sdistRequires catalog seen (name : rest) acc
   | name `Set.member` seen =
-      walkBackends lock slot sdistRequires catalog seen rest acc
+      walkBackends lock python sdistRequires catalog seen rest acc
   | otherwise = do
-      file <- resolveBackend lock slot catalog name
+      file <- resolveBackend lock python catalog name
       let seen' = Set.insert name seen
           more =
             if ".tar.gz" `T.isSuffixOf` T.toLower (pkFile file)
               then map requirementName (Map.findWithDefault [] name sdistRequires)
               else []
-      walkBackends lock slot sdistRequires catalog seen' (rest ++ more) (file : acc)
+      walkBackends lock python sdistRequires catalog seen' (rest ++ more) (file : acc)
 
 resolveBackend ::
   PdmLock ->
-  Text ->
+  PyVer ->
   Map Text [BackendOffer] ->
   Text ->
   Either Text PackedFile
-resolveBackend lock slot catalog name =
+resolveBackend lock python catalog name =
   case preferBase
     [ pkg
     | pkg <- plPackages lock,
@@ -257,18 +289,18 @@ resolveBackend lock slot catalog name =
       file <- chooseLockedFile pkg
       pure (packed (ppName pkg) file)
     Nothing ->
-      case newestPure slot (Map.findWithDefault [] name catalog) of
+      case newestPure python (Map.findWithDefault [] name catalog) of
         Nothing ->
-          Left ("build backend " <> name <> " has no final release with a pure wheel for python " <> slot)
+          Left ("build backend " <> name <> " has no final release with a pure wheel for python " <> renderPyVer python)
         Just file -> pure (packed name file)
 
--- | Pure wheel of the newest final release that has one for this slot.
-newestPure :: Text -> [BackendOffer] -> Maybe PdmFile
-newestPure slot offers =
+-- | Pure wheel of the newest final release that has one for this Python.
+newestPure :: PyVer -> [BackendOffer] -> Maybe PdmFile
+newestPure python offers =
   listToMaybe
     [ file
     | (_, offer) <- sortOn (Down . fst) [(key, offer) | offer <- offers, Just key <- [finalVersion (boVersion offer)]],
-      offerAllows slot offer,
+      offerAllows python offer,
       Right file <- [pureWheel (boFiles offer)]
     ]
 
@@ -285,26 +317,8 @@ finalVersion version =
       | T.all isDigit digits = readInt digits
       | otherwise = Nothing
 
-offerAllows :: Text -> BackendOffer -> Bool
-offerAllows slot offer =
-  case boRequiresPython offer of
-    Nothing -> True
-    Just spec -> slotAllows slot spec
-
-slotAllows :: Text -> Text -> Bool
-slotAllows slot spec =
-  case (parseSlot slot, parseRequiresPython spec) of
-    (Just ver, Right clauses) -> slotSatisfies ver clauses
-    _ -> False
-
-parseSlot :: Text -> Maybe PyVer
-parseSlot slot =
-  case T.splitOn "." slot of
-    [maj, mn]
-      | Just major <- readInt maj,
-        Just minor <- readInt mn ->
-          Just (PyVer major minor)
-    _ -> Nothing
+offerAllows :: PyVer -> BackendOffer -> Bool
+offerAllows python = maybe True (either (const False) (versionSatisfies python) . parseRequiresPython) . boRequiresPython
 
 readInt :: Text -> Maybe Int
 readInt t =

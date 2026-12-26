@@ -125,6 +125,7 @@ unitTests =
           testCase "Cargo parse failure fails package" testPlanCargoParseFails,
           testCase "Go wrong source" testPlanGoWrongSource,
           testCase "Npm wrong source" testPlanNpmWrongSource,
+          testCase "an unreadable bun-bin ebuild in the overlay fails Bun packages" testPlanBunUnreadableOverlay,
           testCase "Bun missing overlay" testPlanBunMissingOverlay,
           testCase "Cargo wrong source" testPlanCargoWrongSource,
           testCase "empty local PVs" testPlanNoNonLiveLocal,
@@ -262,6 +263,7 @@ mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
         dpoReleases = fullyReleased,
         dpoOnUpstreamTags = \_ _ _ -> pure (),
         dpoOnUnreadable = \_ _ _ -> pure (),
+        dpoOnSkippedEbuilds = \_ -> pure (),
         dpoUnreadableLocalFails = True,
         dpoFetchGoMod = fetchGo,
         dpoFetchNpmEngines = fetchNpm,
@@ -816,6 +818,27 @@ testPlanBunMissingOverlay = do
     "overlay required"
     ("overlay path required" `T.isInfixOf` planErrorMessage err)
 
+-- | The operator can repair an ebuild in the overlay, so it is not left out.
+testPlanBunUnreadableOverlay :: IO ()
+testPlanBunUnreadableOverlay = withSystemTempDirectory "om-bun-unreadable-" $ \overlay -> do
+  let pkgDir = overlay </> "dev-lang" </> "bun-bin"
+  createDirectoryIfMissing True pkgDir
+  TIO.writeFile (pkgDir </> "bun-bin-1.2.0.ebuild") "EAPI=8\nSLOT=\"0\"\nKEYWORDS=\"~amd64\"${EXTRA}\n"
+  ops <-
+    mkDepsPlanOps (listFixed ["1.0.0"]) unusedGoMod unusedNpm unusedBun unusedCargo (Just overlay)
+  noCeilings <- newMVar Nothing
+  err <-
+    assertLeftPlan
+      =<< planDepsPackageWithProgress
+        ops {dpoBunCeilingsCache = noCeilings}
+        noopPlanProgress
+        Bun
+        (GitHub "o" "r" "v")
+        [parseEbuildVersion "0.9.0"]
+  assertTrue
+    (T.unpack (planErrorMessage err))
+    ("dev-lang/bun-bin-1.2.0.ebuild:3: cannot read KEYWORDS: text after the closing quote" `T.isInfixOf` planErrorMessage err)
+
 testPlanCargoWrongSource :: IO ()
 testPlanCargoWrongSource = do
   ops <-
@@ -954,7 +977,7 @@ testPlanNpmAbsentEnginesUsesDonor = do
   assertTrue "planned some lane" (not (null reqs))
   assertTrue "planned node requirement is donor" (all (== "22") reqs)
   fixed <- assertRight "rewrite" (ensureNodejsBdepend "22" donor)
-  assertTrue "atom kept" (nodejsBdependMatches "22" fixed)
+  assertEq "atom kept" (Right True) (nodejsBdependMatches "22" fixed)
   assertEq
     "single [npm]"
     1

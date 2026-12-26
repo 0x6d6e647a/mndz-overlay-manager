@@ -1,0 +1,86 @@
+# question	text	answer
+packages	"a/b"	["a/b"]
+packages	"a/b c/d"	["a/b", "c/d"]
+packages	"a/b\n\tc/d\n"	["a/b", "c/d"]
+packages	">=a/b-1.2"	["a/b"]
+packages	">=a/b-1.2:="	["a/b"]
+packages	"a/b:0="	["a/b"]
+packages	"a/b:0/1.2="	["a/b"]
+packages	">=a/b-1.2:=[x,y]"	["a/b"]
+packages	"a/b[x,-y,z?,w=,!v?]"	["a/b"]
+packages	"a/b[x(+),y(-)]"	["a/b"]
+packages	"x? ( a/b )"	["a/b"]
+packages	"!x? ( a/b ) c/d"	["a/b", "c/d"]
+packages	"x? ( y? ( a/b ) c/d )"	["a/b", "c/d"]
+packages	"|| ( a/b c/d )"	["a/b", "c/d"]
+packages	"|| ( ( a/b c/d ) e/f )"	["a/b", "c/d", "e/f"]
+packages	"( a/b c/d )"	["a/b", "c/d"]
+packages	"!a/b"	["a/b"]
+packages	"!!<a/b-2"	["a/b"]
+packages	"a/b-c"	["a/b-c"]
+packages	"a/b-c1"	["a/b-c1"]
+packages	"a/b-1cd"	["a/b-1cd"]
+packages	"a/b_c+d"	["a/b_c+d"]
+packages	"a-b/c-d-2ef"	["a-b/c-d-2ef"]
+packages	">=a/b-c-1.2.3-r1"	["a/b-c"]
+packages	"~a/b-1.2"	["a/b"]
+packages	"=a/b-1.2*"	["a/b"]
+packages	"=a/b-1.2-r3"	["a/b"]
+packages	"<a/b-1.2_beta3"	["a/b"]
+packages	"a/b::gentoo"	["a/b"]
+matches 1	"a/b"	true
+matches 1.1	"a/b"	true
+matches 1.2	"a/b"	true
+matches 1.2-r1	"a/b"	true
+matches 1.2.0	"a/b"	true
+matches 1.2.1	"a/b"	true
+matches 1.10	"a/b"	true
+matches 2	"a/b"	true
+matches 1	">=a/b-1.2"	false
+matches 1.1	">=a/b-1.2"	false
+matches 1.2	">=a/b-1.2"	true
+matches 1.2-r1	">=a/b-1.2"	true
+matches 1.2.0	">=a/b-1.2"	true
+matches 1.2.1	">=a/b-1.2"	true
+matches 1.10	">=a/b-1.2"	true
+matches 2	">=a/b-1.2"	true
+matches 1	"<=a/b-1.2"	true
+matches 1.1	"<=a/b-1.2"	true
+matches 1.2	"<=a/b-1.2"	true
+matches 1.2-r1	"<=a/b-1.2"	false
+matches 1.2.0	"<=a/b-1.2"	false
+matches 1.2.1	"<=a/b-1.2"	false
+matches 1.10	"<=a/b-1.2"	false
+matches 2	"<=a/b-1.2"	false
+matches 1	">a/b-1.2"	false
+matches 1.1	">a/b-1.2"	false
+matches 1.2	">a/b-1.2"	false
+matches 1.2-r1	">a/b-1.2"	true
+matches 1.2.0	">a/b-1.2"	true
+matches 1.2.1	">a/b-1.2"	true
+matches 1.10	">a/b-1.2"	true
+matches 2	">a/b-1.2"	true
+matches 1	"<a/b-1.2"	true
+matches 1.1	"<a/b-1.2"	true
+matches 1.2	"<a/b-1.2"	false
+matches 1.2-r1	"<a/b-1.2"	false
+matches 1.2.0	"<a/b-1.2"	false
+matches 1.2.1	"<a/b-1.2"	false
+matches 1.10	"<a/b-1.2"	false
+matches 2	"<a/b-1.2"	false
+matches 1	"=a/b-1.2"	false
+matches 1.1	"=a/b-1.2"	false
+matches 1.2	"=a/b-1.2"	true
+matches 1.2-r1	"=a/b-1.2"	false
+matches 1.2.0	"=a/b-1.2"	false
+matches 1.2.1	"=a/b-1.2"	false
+matches 1.10	"=a/b-1.2"	false
+matches 2	"=a/b-1.2"	false
+matches 1	"~a/b-1.2"	false
+matches 1.1	"~a/b-1.2"	false
+matches 1.2	"~a/b-1.2"	true
+matches 1.2-r1	"~a/b-1.2"	true
+matches 1.2.0	"~a/b-1.2"	false
+matches 1.2.1	"~a/b-1.2"	false
+matches 1.10	"~a/b-1.2"	false
+matches 2	"~a/b-1.2"	false

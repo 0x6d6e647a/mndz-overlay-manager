@@ -751,7 +751,7 @@ testPruneKeywordSkip =
 
 testPruneFloorFails :: IO ()
 testPruneFloorFails =
-  withGoPackage [("1", "~amd64", ">=dev-lang/go-1.99")] $ \tmp repo -> do
+  withGoPackage [("1", "~amd64", "BDEPEND=\">=dev-lang/go-1.99:=\"")] $ \tmp repo -> do
     seen <- newIORef []
     let ceilings = HostCeilings [] (Just (parseEbuildVersion "1.26.11")) (Just (parseEbuildVersion "1.27.4"))
     got <- runUnitGate (goPruneCfg tmp repo ceilings seen) noOps CacheOff beadsReq

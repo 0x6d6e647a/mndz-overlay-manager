@@ -45,6 +45,8 @@ tests =
       testCase "backend lookup without a hash" testLookupWithoutHash,
       testCase "Rust sdist that ships vendor/" testRustWithVendor,
       testCase "no build-system table falls back to setuptools" testSetuptoolsFallback,
+      testCase "build requirements are read as TOML" testBuildForms,
+      testCase "an sdist whose pyproject.toml is broken" testBrokenPyproject,
       testCase "a backend that is already staged is not fetched again" testBackendAlreadyStaged,
       testCase "several top-level pyproject.toml files" testSeveralPyprojects,
       testCase "backend rounds are limited" testRoundLimit,
@@ -468,6 +470,31 @@ testSetuptoolsFallback = do
       "setuptools and wheel are packed"
       ["sdists/packaging-26.3.tar.gz", "sdists/plain-3.2.1.tar.gz", "sdists/setuptools-84.0.0.tar.gz", "sdists/wheel-0.48.0.tar.gz"]
       (Map.keys files)
+
+testBuildForms :: IO ()
+testBuildForms = do
+  flitCore <- fixture "uv/backend-dry-run-flit-core.log"
+  for_
+    [ ("header with spaces", "[ build-system ]\nrequires = [\"flit_core>=3.3\"]\n"),
+      ( "table name inside a text",
+        "[project]\ndescription = \"\"\"\n[build-system]\nrequires = [\"wrong\"]\n\"\"\"\n[build-system]\nrequires = [\"flit_core>=3.3\"]\n"
+      )
+    ]
+    $ \(label, pyproject) -> do
+      world <-
+        plainWorld
+          (sdist "plain-3.2.1" Nothing [("pyproject.toml", pyproject)])
+          [("flit_core-4.1.0.tar.gz", sdist "flit_core-4.1.0" (Just []) [])]
+          [(["flit_core>=3.3"], flitCore)]
+      files <- assertRight label . ocResult =<< build world
+      assertEq label ["sdists/flit_core-4.1.0.tar.gz", "sdists/plain-3.2.1.tar.gz"] (Map.keys files)
+
+testBrokenPyproject :: IO ()
+testBrokenPyproject = do
+  outcome <- build =<< plainWorld (sdist "plain-3.2.1" Nothing [("pyproject.toml", "[build-system]\nrequires = [\n")]) [] []
+  err <- assertLeft "broken" (ocResult outcome)
+  assertEq "names the distribution" "plain-3.2.1.tar.gz: unreadable pyproject.toml" err
+  assertEq "nothing runs afterwards" "tar -xOf WORK/stage/sdists/plain-3.2.1.tar.gz plain-3.2.1/pyproject.toml" (last (ocLog outcome))
 
 testBackendAlreadyStaged :: IO ()
 testBackendAlreadyStaged = do

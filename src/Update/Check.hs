@@ -34,6 +34,8 @@ where
 
 import CLI.Jobs (mapConcurrentlyKind)
 import CLI.Progress (MultiHandle (..), mhStatus)
+import Data.Bifunctor (first)
+import Data.Functor ((<&>))
 import Data.List (sortBy, sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust, isNothing)
@@ -56,7 +58,6 @@ import Update.Adequacy
   )
 import Update.Assets.Layout (AssetsPlan, localAssets)
 import Update.AtomClosure (committedKeepPVs, keepPVsForProvider)
-import Update.Cargo.Msrv (parseRustMinVerFromEbuild)
 import Update.Channels
   ( ChannelPlan (..),
     ChannelTarget (..),
@@ -93,6 +94,7 @@ import Update.EbuildSelection
     selectCanonicalSamePV,
     selectHighestNonLive,
   )
+import Update.EbuildText (ebuildRustMinVer, inEbuild)
 import Update.Git (isGitWorkTree)
 import Update.GitHub
   ( GitHubLatch,
@@ -913,32 +915,39 @@ assessOverlayContent tree eco key pn locals plan = do
             if manExists
               then Just <$> TIO.readFile manPath -- allow-non-ebuild: Manifest
               else pure Nothing
-          mFallbackFloor <- templateFloor mFallback
-          facts <-
-            mapM
-              (mkFacts mMan mFallbackFloor)
-              (zip (glpEbuilds plan) sameSels)
+          fallbackFloor <- templateFloor mFallback
+          facts <- case fallbackFloor of
+            Left err -> pure (Left err)
+            Right mFloor -> sequence <$> mapM (mkFacts mMan mFloor) (zip (glpEbuilds plan) sameSels)
           let samePaths =
                 [ (pePV pe, invPath f)
                 | (pe, Just f) <- zip (glpEbuilds plan) sameSels
                 ]
-          case assessPlannedFacts key eco pn facts of
+          case facts >>= assessPlannedFacts key eco pn of
             Left err -> pure (Left err)
             Right ca ->
               pure (Right (ca, samePaths, invPath <$> mFallback))
   where
-    templateFloor Nothing = pure Nothing
+    templateFloor Nothing = pure (Right Nothing)
     templateFloor (Just f) = do
       exists <- doesFileExist (invPath f)
       if not exists
-        then pure Nothing
-        else parseRustMinVerFromEbuild <$> readEbuild tree (invPath f)
+        then pure (Right Nothing)
+        else writtenFloor (invPath f) <$> readEbuild tree (invPath f)
+    writtenFloor path body = case eco of
+      Cargo {} -> first (inEbuild path) (ebuildRustMinVer body)
+      Go _ -> Right Nothing
+      NpmEco -> Right Nothing
+      Bun -> Right Nothing
+      Sbcl -> Right Nothing
+      Uv _ -> Right Nothing
+      Pdm _ -> Right Nothing
     mkFacts mMan mFallbackFloor (pe, mSame) = do
-      mContent <- case mSame of
+      mPresent <- case mSame of
         Nothing -> pure Nothing
         Just f -> do
           exists <- doesFileExist (invPath f)
-          if exists then Just <$> readEbuild tree (invPath f) else pure Nothing
+          if exists then Just . (invPath f,) <$> readEbuild tree (invPath f) else pure Nothing
       let mTag =
             case eco of
               Cargo {} -> fromMaybe Nothing (lookupDirectTagFloor plan (pePV pe))
@@ -957,19 +966,19 @@ assessOverlayContent tree eco key pn locals plan = do
               Bun -> Nothing
               Cargo {} -> Nothing
               Sbcl -> Nothing
-          mTemplate = maybe mFallbackFloor parseRustMinVerFromEbuild mContent
-      pure
-        PlannedPvFacts
-          { ppfPV = pePV pe,
-            ppfKeywords = peKeywords pe,
-            ppfPresentContent = mContent,
-            ppfManifest = mMan,
-            ppfTagFloor = mTag,
-            ppfRuntimeReq = plannedRuntimeReq plan (pePV pe),
-            ppfTemplateFloor = mTemplate,
-            ppfAssetsHost = defaultAssetsHost,
-            ppfUvTag = mUvTag
-          }
+      pure $
+        maybe (Right mFallbackFloor) (uncurry writtenFloor) mPresent <&> \mTemplate ->
+          PlannedPvFacts
+            { ppfPV = pePV pe,
+              ppfKeywords = peKeywords pe,
+              ppfPresent = mPresent,
+              ppfManifest = mMan,
+              ppfTagFloor = mTag,
+              ppfRuntimeReq = plannedRuntimeReq plan (pePV pe),
+              ppfTemplateFloor = mTemplate,
+              ppfAssetsHost = defaultAssetsHost,
+              ppfUvTag = mUvTag
+            }
 
 statusFromCompare :: EbuildVersion -> EbuildVersion -> UpdateStatus
 statusFromCompare local remote =

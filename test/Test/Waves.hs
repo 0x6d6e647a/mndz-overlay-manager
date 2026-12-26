@@ -193,6 +193,7 @@ integrationTests =
       testCase
         "a moved tag is reported once and the newer version still lands"
         testMovedTagStillUpdated,
+      testCase "an unreadable ebuild fails only its own package" testUnreadableEbuildFailsAlone,
       testCase
         "GitMv-only never calls image ensure"
         testGitMvOnlyNeverEnsure,
@@ -443,6 +444,7 @@ mkWavePlanOps listVers fetchBun overlay = do
         dpoReleases = fullyReleased,
         dpoOnUpstreamTags = \_ _ _ -> pure (),
         dpoOnUnreadable = \_ _ _ -> pure (),
+        dpoOnSkippedEbuilds = \_ -> pure (),
         dpoUnreadableLocalFails = True,
         dpoFetchGoMod = \_ -> pure (FileFailed "go.mod unused"),
         dpoFetchNpmEngines = \_ _ -> pure (Left "npm unused"),
@@ -1007,6 +1009,41 @@ testSameRunBunThenRalph =
         assertTrue "ralph 1.5.0 ebuild written" exists
 
 -- | ralph-tui 1.0.0 records a commit its tag has left; 1.5.0 is new.
+testUnreadableEbuildFailsAlone :: IO ()
+testUnreadableEbuildFailsAlone =
+  withSystemTempDirectory "om-wave-unreadable" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        assets = tmp </> "assets"
+        dist = tmp </> "dist"
+        body = T.replace "KEYWORDS=\"~amd64 ~arm64\"" "KEYWORDS=\"~amd64\"${EXTRA}" ralphEbuildBody
+        fetch src = case src of
+          GitHub "oven-sh" "bun" _ -> pure (Right (parseEbuildVersion "1.2.0"))
+          Http {} -> pure (Right (parseEbuildVersion "0.2.101"))
+          _ -> pure (Left "unexpected fetch")
+    bunPath <- seedBunBin overlay "1.2.0"
+    grokPath <- seedGrok overlay "0.2.99"
+    ralphPath <- seedRalph overlay
+    TIO.writeFile ralphPath body
+    writeMatchingCachesForPackage overlay "dev-util" "ralph-tui" (takeDirectory ralphPath)
+    initGitDir assets
+    createDirectoryIfMissing True dist
+    let ebuilds =
+          [ Ebuild "dev-lang" "bun-bin" "1.2.0" bunPath,
+            Ebuild "dev-util" "ralph-tui" "1.0.0" ralphPath,
+            Ebuild "dev-util" "grok-build-bin" "0.2.99" grokPath
+          ]
+        entries = groupNewest ebuilds
+    deps <- baseSpine overlay assets dist cleanGit releaseRalphReuse 2 preflightOk
+    result <- runUpdatePhases deps {usdFetcher = fetch, usdEbuildRunner = const fakeEbuildRun} entries ebuilds entries
+    outs <- either (assertFailure . ("spine failed: " <>) . T.unpack) (pure . usrOutcomes) result
+    case [(k, err) | ApplyHardFail k err _ _ <- outs] of
+      [(k, err)] -> do
+        assertEq "the package" (mkPackageKey "dev-util" "ralph-tui") k
+        assertTrue (T.unpack err) ("dev-util/ralph-tui-1.0.0.ebuild:2: cannot read KEYWORDS: text after the closing quote" `T.isInfixOf` err)
+      _ -> assertFailure ("expected one failure, got " <> show outs)
+    assertEq "the other package is updated" [mkPackageKey "dev-util" "grok-build-bin"] [k | ApplySuccess k _ _ <- outs]
+    assertEq "unchanged" body =<< TIO.readFile ralphPath
+
 testMovedTagStillUpdated :: IO ()
 testMovedTagStillUpdated =
   withSystemTempDirectory "om-wave-moved" $ \tmp -> do

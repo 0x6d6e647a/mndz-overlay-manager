@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE PatternSynonyms #-}
 
 -- | Pure pack plan for a Uv deps tarball.
 --
@@ -29,11 +30,14 @@ import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import System.FilePath (takeFileName, (</>))
+import Toml (forgetTableAnns, parse)
+import Toml.Semantics.Types (pattern List, pattern Table, pattern Text)
 import Update.Uv.Lock
   ( UvFile (..),
     UvLock (..),
     UvPackage (..),
     UvSource (..),
+    tableLookup,
   )
 
 -- | One sdist inside the deps tarball (@sdists/\<file\>@).
@@ -72,21 +76,24 @@ data FrozenEntry
   deriving (Eq, Show)
 
 -- | Every line that is not blank is one entry. A line of any other form is an
--- error: skipping it would leave an installed distribution out of the pack.
+-- error, also when it only has more text around a name or a version: skipping
+-- it would leave an installed distribution out of the pack.
 parseFreeze :: Text -> Either Text [FrozenEntry]
 parseFreeze body =
   mapM entry [line | raw <- T.lines body, let line = T.strip raw, not (T.null line)]
   where
     entry line
       | Just path <- T.stripPrefix "-e " line = Right (FrozenEditable (T.strip path))
-      | Just (name, reference) <- splitAtText " @ " line = Right (FrozenDirect name reference)
-      | Just (name, version) <- splitAtText "==" line = Right (FrozenPin name version)
+      | Just (name, reference) <- splitAtText " @ " line, isName name = Right (FrozenDirect name reference)
+      | Just (name, version) <- splitAtText "==" line, isName name, isVersion version = Right (FrozenPin name version)
       | otherwise = Left ("could not read uv pip freeze line: " <> line)
     splitAtText sep line =
       case T.breakOn sep line of
         (before, rest)
           | not (T.null before), after <- T.drop (T.length sep) rest, not (T.null after) -> Just (before, after)
         _ -> Nothing
+    isName = T.all isReqName
+    isVersion = T.all (\c -> isAlphaNum c || c `elem` (".+!-_" :: String))
 
 -- | The locked sdist of every installed distribution. Wheels are not packed.
 --
@@ -194,15 +201,26 @@ buildRequiresOf :: PyprojectBuild -> [Text]
 buildRequiresOf NoBuildSystem = setuptoolsFallbackRequires
 buildRequiresOf (BuildRequires reqs) = reqs
 
--- | Read @[build-system] requires@. A missing table is 'NoBuildSystem'.
+-- | Read @build-system.requires@. A document without that table is
+-- 'NoBuildSystem', and one that is not TOML is an error, as for every
+-- PEP 517 frontend.
 classifyPyprojectBuild :: Text -> Either Text PyprojectBuild
 classifyPyprojectBuild body =
-  case buildSystemSection body of
-    Nothing -> Right NoBuildSystem
-    Just section ->
-      case sectionRequires section of
-        Left err -> Left err
-        Right reqs -> Right (BuildRequires reqs)
+  case parse body of
+    Left _ -> Left "unreadable pyproject.toml"
+    Right document ->
+      case tableLookup "build-system" (forgetTableAnns document) of
+        Nothing -> Right NoBuildSystem
+        Just (Table table) ->
+          case tableLookup "requires" table of
+            Nothing -> Left "build-system table has no requires"
+            Just (List items) -> BuildRequires <$> traverse requirement items
+            Just _ -> Left "build-system requires is not an array"
+        Just _ -> Left "build-system is not a table"
+  where
+    requirement = \case
+      Text text -> Right text
+      _ -> Left "build-system requires array has a non-string"
 
 -- | Distribution name at the start of a PEP 508 requirement.
 requirementName :: Text -> Text
@@ -260,84 +278,6 @@ wantedFile files (name, version) =
     Just filename -> Right (name, version, filename)
     Nothing ->
       Left ("build backend resolved to a non-sdist: " <> name <> "==" <> version)
-
-buildSystemSection :: Text -> Maybe Text
-buildSystemSection body =
-  case dropWhile (not . isBuildSystemHeader) (T.lines body) of
-    [] -> Nothing
-    (_header : rest) ->
-      Just (T.unlines (takeWhile (not . isTableHeader) rest))
-
-isBuildSystemHeader :: Text -> Bool
-isBuildSystemHeader line = T.strip (stripComment line) == "[build-system]"
-
-isTableHeader :: Text -> Bool
-isTableHeader line =
-  let stripped = T.strip (stripComment line)
-   in T.isPrefixOf "[" stripped && T.isSuffixOf "]" stripped
-
-sectionRequires :: Text -> Either Text [Text]
-sectionRequires section =
-  let flat = T.unwords (map (T.strip . stripComment) (T.lines section))
-   in case T.breakOn "requires" flat of
-        (_, rest)
-          | T.null rest -> Left "build-system table has no requires"
-          | otherwise ->
-              let afterKey = T.stripStart (T.drop (T.length "requires") rest)
-               in case T.uncons afterKey of
-                    Just ('=', value) -> parseStringArray (T.stripStart value)
-                    _ -> Left "build-system requires is not an array"
-
-parseStringArray :: Text -> Either Text [Text]
-parseStringArray text =
-  case T.uncons (T.stripStart text) of
-    Just ('[', rest) -> parseItems (T.stripStart rest)
-    _ -> Left "build-system requires is not an array"
-
-parseItems :: Text -> Either Text [Text]
-parseItems text =
-  case T.uncons text of
-    Nothing -> Left "build-system requires array is not closed"
-    Just (']', _) -> Right []
-    Just (',', rest) -> parseItems (T.stripStart rest)
-    Just ('"', rest) -> parseOne '"' rest
-    Just ('\'', rest) -> parseOne '\'' rest
-    _ -> Left "build-system requires array has a non-string"
-
-parseOne :: Char -> Text -> Either Text [Text]
-parseOne quote rest =
-  case takeString quote rest of
-    Left err -> Left err
-    Right (item, more) ->
-      case parseItems (T.stripStart more) of
-        Left err -> Left err
-        Right items -> Right (item : items)
-
-takeString :: Char -> Text -> Either Text (Text, Text)
-takeString quote = go []
-  where
-    go acc input =
-      case T.uncons input of
-        Nothing -> Left "unterminated build requirement string"
-        Just ('\\', more) ->
-          case T.uncons more of
-            Nothing -> Left "unterminated build requirement string"
-            Just (ch, rest) -> go (ch : acc) rest
-        Just (ch, rest)
-          | ch == quote -> Right (T.pack (reverse acc), rest)
-          | otherwise -> go (ch : acc) rest
-
-stripComment :: Text -> Text
-stripComment = T.pack . go False False . T.unpack
-  where
-    go _ _ [] = []
-    go False False ('#' : _) = []
-    go inDouble inSingle ('\\' : ch : rest) = '\\' : ch : go inDouble inSingle rest
-    go False inSingle ('"' : rest) = '"' : go True inSingle rest
-    go True inSingle ('"' : rest) = '"' : go False inSingle rest
-    go inDouble False ('\'' : rest) = '\'' : go inDouble True rest
-    go inDouble True ('\'' : rest) = '\'' : go inDouble False rest
-    go inDouble inSingle (ch : rest) = ch : go inDouble inSingle rest
 
 isReqName :: Char -> Bool
 isReqName ch = isAlphaNum ch || ch == '_' || ch == '-' || ch == '.'

@@ -13,6 +13,7 @@ module Update.Deps.Plan
     readNpmDonorBody,
     listUpstreamVersions,
     toGoPlanOps,
+    discoverPythonSlots,
     withListVersionsSuccessCache,
     withBunEnginesSuccessCache,
   )
@@ -102,6 +103,7 @@ import Update.Process (productionCommandRunner)
 import Update.Requirement (Requirement (..), UnreadableVersion)
 import Update.Runtime.Ceilings
   ( RuntimeCeilings (..),
+    Skipping,
     discoverBunBinCeilings,
     discoverGoCeilingsWith,
     discoverNodejsCeilingsWith,
@@ -148,6 +150,10 @@ data DepsPlanOps = DepsPlanOps
     -- | The same for the versions that planning passed over because their
     -- requirement cannot be read.
     dpoOnUnreadable :: PackageKey -> Bool -> [UnreadableVersion] -> IO (),
+    -- | Told of the ebuilds in the managed Gentoo tree that ceiling discovery
+    -- left out because an assignment cannot be read. One file can come up more
+    -- than once in a run.
+    dpoOnSkippedEbuilds :: [Text] -> IO (),
     -- | Whether an unreadable version in the overlay fails the plan. Off only
     -- for @rebuild@, which plans nothing else and explains each version itself.
     dpoUnreadableLocalFails :: Bool,
@@ -191,6 +197,7 @@ toGoPlanOps d =
       poFetchGoMod = dpoFetchGoMod d,
       poWorkBudget = dpoWorkBudget d,
       poUnreadableLocalFails = dpoUnreadableLocalFails d,
+      poOnSkippedEbuilds = dpoOnSkippedEbuilds d,
       poCeilingsCache = dpoGoCeilingsCache d
     }
 
@@ -265,6 +272,7 @@ productionDepsPlanOpsWithLatch m http latch gentooTree mToken netJobs mOverlay =
         dpoListVersions = cachedList,
         dpoOnUpstreamTags = \_ _ _ -> pure (),
         dpoOnUnreadable = \_ _ _ -> pure (),
+        dpoOnSkippedEbuilds = \_ -> pure (),
         dpoUnreadableLocalFails = True,
         dpoReleases = slottedReleases budget (githubReleaseLookup latch http mToken),
         dpoFetchGoMod = cachedMod,
@@ -385,7 +393,7 @@ planGo ops progress src mSub locals allowlist =
         src
         locals
         allowlist
-        (discoverCeilingsCached (dpoGoCeilingsCache ops) (discoverGoCeilingsWith (dpoGentooTree ops)))
+        (discoverCeilingsCached (dpoGoCeilingsCache ops) (gentooCeilings ops discoverGoCeilingsWith))
         ( \pv -> do
             let tag = versionTag prefix (renderPVNoRev pv)
                 key =
@@ -423,7 +431,7 @@ planNpm ops progress src locals allowlist mDonor =
         allowlist
         ( discoverCeilingsCached
             (dpoNodeCeilingsCache ops)
-            (discoverNodejsCeilingsWith (dpoGentooTree ops))
+            (gentooCeilings ops discoverNodejsCeilingsWith)
         )
         ( \pv -> do
             eres <- dpoFetchNpmEngines ops npmPkg (renderPVNoRev pv)
@@ -544,7 +552,7 @@ planCargo ops progress src mLockSub mPkgSub locals allowlist =
           allowlist
           ( discoverCeilingsCached
               (dpoRustCeilingsCache ops)
-              (discoverRustUnionCeilingsWith (dpoGentooTree ops))
+              (gentooCeilings ops discoverRustUnionCeilingsWith)
           )
           ( \pv -> do
               let pvText = renderPVNoRev pv
@@ -654,7 +662,7 @@ planSbcl ops progress src locals allowlist =
         allowlist
         ( discoverCeilingsCached
             (dpoSbclCeilingsCache ops)
-            (discoverSbclCeilingsWith (dpoGentooTree ops))
+            (gentooCeilings ops discoverSbclCeilingsWith)
         )
         ( \pv -> do
             fetched <-
@@ -721,7 +729,7 @@ planPythonTags ops progress src ecoName probeOne locals allowlist =
   case src of
     GitHub owner repo _prefix -> do
       ppOnCeilingsStart progress
-      invE <- discoverPythonSlotInventory (dpoGentooTree ops)
+      invE <- discoverPythonSlots ops
       case invE of
         Left err -> pure (Left (PlanCeilingFailed err))
         Right inv -> do
@@ -916,6 +924,16 @@ planWith ops progress src locals allowlist discoverCeilings fetchReq = do
                 if null (glpUniquePVs plan)
                   then Left PlanZeroPlannedPVs
                   else Right plan
+
+-- | Discover something in the managed Gentoo tree and tell which ebuilds were
+-- left out.
+-- | The Python slots of the managed Gentoo tree.
+discoverPythonSlots :: DepsPlanOps -> IO (Either Text PythonSlotInventory)
+discoverPythonSlots ops = gentooCeilings ops discoverPythonSlotInventory
+
+gentooCeilings :: DepsPlanOps -> (FilePath -> IO (Either Text (Skipping a))) -> IO (Either Text a)
+gentooCeilings ops discover =
+  discover (dpoGentooTree ops) >>= traverse (\(skipped, found) -> found <$ dpoOnSkippedEbuilds ops skipped)
 
 discoverCeilingsCached ::
   MVar (Maybe RuntimeCeilings) ->

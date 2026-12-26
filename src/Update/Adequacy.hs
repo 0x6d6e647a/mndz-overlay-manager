@@ -16,10 +16,12 @@ module Update.Adequacy
   )
 where
 
+import Data.Bifunctor (first)
 import Data.Either (fromRight)
+import Data.Functor ((<&>))
 import Data.Text (Text)
 import Data.Text qualified as T
-import Overlay.Version (EbuildVersion, renderPV, samePV)
+import Overlay.Version (EbuildVersion, samePV)
 import Update.Assets.Layout
   ( assetVersion,
     distfileKindForEcosystem,
@@ -28,15 +30,15 @@ import Update.Assets.Layout
   )
 import Update.Cargo.Msrv
   ( maxMaybeRustVersions,
-    parseRustMinVerFromEbuild,
     rustMinVerTooLow,
   )
+import Update.DependText (dependsOnSlot)
 import Update.EbuildEdit
   ( AssetsHost (..),
+    anyNeeded,
     assetsOwnedTagCollisionFor,
     assetsSrcUriParameterizedFor,
     bunBdependAtomFor,
-    ebuildAssetsRev,
     ebuildNeedsCargoBodyFixFor,
     ebuildNeedsContentFixAtomFor,
     ebuildNeedsContentFixFor,
@@ -45,6 +47,7 @@ import Update.EbuildEdit
     pythonCompatToken,
     sbclBdependAtom,
   )
+import Update.EbuildText (ebuildAssetsRev, ebuildRustMinVer, inEbuild)
 import Update.Go.Lanes
   ( CargoTagFloorSnapshot (..),
     LaneTarget (..),
@@ -69,12 +72,12 @@ data PresentPvOutcome
   | NeedsFull
   deriving (Eq, Show)
 
--- | Pure facts for one planned PV. Missing PV has 'ppfPresentContent' = Nothing.
+-- | Pure facts for one planned PV. Missing PV has 'ppfPresent' = Nothing.
 data PlannedPvFacts = PlannedPvFacts
   { ppfPV :: EbuildVersion,
     ppfKeywords :: [Text],
-    -- | Canonical same-PV ebuild body when the PV is present.
-    ppfPresentContent :: Maybe Text,
+    -- | Path and body of the canonical same-PV ebuild when the PV is present.
+    ppfPresent :: Maybe (FilePath, Text),
     ppfManifest :: Maybe Text,
     -- | Planned direct tag floor (Cargo). 'Nothing' is explicit absence.
     ppfTagFloor :: Maybe Text,
@@ -143,18 +146,16 @@ assessPresentFacts ::
   PlannedPvFacts ->
   Either Text PresentPvOutcome
 assessPresentFacts key eco pn facts =
-  case ppfPresentContent facts of
+  case ppfPresent facts of
     Nothing -> Right (assessMissing eco facts)
-    Just content ->
+    Just (path, content) ->
       case assetsOwnedTagCollisionFor (ppfAssetsHost facts) pn content of
         Just err -> Left err
-        Nothing -> case ebuildAssetsRev content of
-          Left err -> Left (pn <> "-" <> renderPV (ppfPV facts) <> ": " <> err)
-          Right _ -> Right (assessPresent key eco pn facts content)
+        Nothing -> first (inEbuild path) (ebuildAssetsRev content >> assessPresent key eco pn facts content)
 
 -- | A malformed revision fails the assessment, so it counts as none here.
 factsAssetsRev :: PlannedPvFacts -> Maybe Text
-factsAssetsRev facts = ppfPresentContent facts >>= fromRight Nothing . ebuildAssetsRev
+factsAssetsRev facts = ppfPresent facts >>= fromRight Nothing . ebuildAssetsRev . snd
 
 assessMissing :: EcosystemSpec -> PlannedPvFacts -> PresentPvOutcome
 assessMissing eco facts =
@@ -176,37 +177,33 @@ assessPresent ::
   Text ->
   PlannedPvFacts ->
   Text ->
-  PresentPvOutcome
-assessPresent key eco pn facts content =
-  let manBad = manifestNeedsWork key eco pn facts
-      bodyBad = ebuildBodyNeedsWork key eco pn facts content
-      plain = if manBad || bodyBad then NeedsRewrite else Adequate
-   in case eco of
-        Cargo {} ->
-          case cargoFloorOutcome (ppfTagFloor facts) content of
-            NeedsFull -> NeedsFull
-            NeedsRewrite -> NeedsRewrite
-            Adequate
-              | manBad || bodyBad -> NeedsRewrite
-              | otherwise -> Adequate
-        Go _ -> plain
-        NpmEco -> plain
-        Bun -> plain
-        Sbcl -> plain
-        Uv _ -> plain
-        Pdm _ -> plain
+  Either Text PresentPvOutcome
+assessPresent key eco pn facts content = do
+  bodyBad <- ebuildBodyNeedsWork key eco pn facts content
+  let plain = if manifestNeedsWork key eco pn facts || bodyBad then NeedsRewrite else Adequate
+      withFloor = \case
+        Adequate -> plain
+        outcome -> outcome
+  case eco of
+    Cargo {} -> withFloor . cargoFloorOutcome (ppfTagFloor facts) <$> ebuildRustMinVer content
+    Go _ -> pure plain
+    NpmEco -> pure plain
+    Bun -> pure plain
+    Sbcl -> pure plain
+    Uv _ -> pure plain
+    Pdm _ -> pure plain
 
-cargoFloorOutcome :: Maybe Text -> Text -> PresentPvOutcome
-cargoFloorOutcome mTag content =
-  let mWritten = parseRustMinVerFromEbuild content
-   in case (mTag, mWritten) of
-        (Nothing, Nothing) -> NeedsFull
-        (_, Nothing) -> NeedsRewrite
-        (Nothing, Just _) -> Adequate
-        (Just tag, Just written) ->
-          if rustMinVerTooLow written tag then NeedsRewrite else Adequate
+-- | Compare the tag's floor with the written one.
+cargoFloorOutcome :: Maybe Text -> Maybe Text -> PresentPvOutcome
+cargoFloorOutcome mTag mWritten =
+  case (mTag, mWritten) of
+    (Nothing, Nothing) -> NeedsFull
+    (_, Nothing) -> NeedsRewrite
+    (Nothing, Just _) -> Adequate
+    (Just tag, Just written) ->
+      if rustMinVerTooLow written tag then NeedsRewrite else Adequate
 
-ebuildBodyNeedsWork :: PackageKey -> EcosystemSpec -> Text -> PlannedPvFacts -> Text -> Bool
+ebuildBodyNeedsWork :: PackageKey -> EcosystemSpec -> Text -> PlannedPvFacts -> Text -> Either Text Bool
 ebuildBodyNeedsWork key eco pn facts content =
   let kws = ppfKeywords facts
       host = ppfAssetsHost facts
@@ -233,20 +230,20 @@ ebuildNeedsUvBody ::
   Text ->
   Maybe Text ->
   Maybe Text ->
-  Bool
+  Either Text Bool
 ebuildNeedsUvBody host pn keywords content mSlot mTag =
-  not (assetsSrcUriParameterizedFor host pn content)
-    || not (keywordsMatch keywords content)
-    || slotBad
-    || tagBad
+  anyNeeded
+    [ pure (not (assetsSrcUriParameterizedFor host pn content)),
+      not <$> keywordsMatch keywords content,
+      slotBad,
+      pure tagBad
+    ]
   where
     slotBad = case mSlot of
-      Nothing -> True
+      Nothing -> pure True
       Just slot ->
-        not (("dev-lang/python:" <> slot) `T.isInfixOf` content)
-          || case pythonCompatToken slot of
-            Nothing -> True
-            Just token -> not (token `T.isInfixOf` content)
+        dependsOnSlot "dev-lang/python" slot content <&> \named ->
+          not named || maybe True (not . (`T.isInfixOf` content)) (pythonCompatToken slot)
     tagBad = case mTag of
       Nothing -> True
       Just tag ->

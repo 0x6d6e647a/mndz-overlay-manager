@@ -14,10 +14,13 @@ import Test.CheckCache qualified as CheckCache
 import Test.CheckPlan qualified as CheckPlan
 import Test.Config qualified as Config
 import Test.CoverageGate qualified as CoverageGate
+import Test.DependText qualified as DependText
 import Test.DiskSpace qualified as DiskSpace
 import Test.Distfiles qualified as Distfiles
 import Test.EbuildEdit qualified as EbuildEdit
+import Test.EbuildText qualified as EbuildText
 import Test.Ecosystems qualified as Ecosystems
+import Test.Engines qualified as Engines
 import Test.Ensure qualified as Ensure
 import Test.FailedFetch qualified as FailedFetch
 import Test.Gastown qualified as Gastown
@@ -47,7 +50,6 @@ import Test.Policy qualified as Policy
 import Test.Preflight qualified as Preflight
 import Test.Priority qualified as Priority
 import Test.Progress qualified as Progress
-import Test.Properties qualified as Properties
 import Test.PythonPackages qualified as PythonPackages
 import Test.Rebuild qualified as Rebuild
 import Test.ReleaseRecovery qualified as ReleaseRecovery
@@ -63,6 +65,8 @@ import Test.SmokeRun qualified as SmokeRun
 import Test.Ssh qualified as Ssh
 import Test.Targets qualified as Targets
 import Test.Tasty (DependencyType (AllFinish), TestTree, Timeout (..), adjustOption, after, defaultMain, inOrderTestGroup, mkTimeout, testGroup)
+import Test.Tasty.Options (IsOption (defaultValue))
+import Test.Tasty.QuickCheck (QuickCheckReplay (..), QuickCheckTests (..))
 import Test.TempWorkspace qualified as TempWorkspace
 import Test.ToolsContainer qualified as ToolsContainer
 import Test.UpstreamTag qualified as UpstreamTag
@@ -77,7 +81,8 @@ import Update.SshAgent (takeSshSessionSupervisor)
 -- Unit: single library concern; no multi-step product pipeline
 -- (apply/plan/commit spine); I/O limited to reading small committed fixtures
 -- or pure in-memory behavior. Property tests (QuickCheck) are a technique
--- under Unit, not a separate isolation level.
+-- under Unit, not a separate isolation level. They sit in a group named
+-- "Properties" in the module of the examples, which `just properties` selects.
 --
 -- Integration: multi-module workflow; temporary overlay mutation;
 -- ApplyEnv / PlanOps / runners / multi-phase apply-plan behavior.
@@ -97,6 +102,24 @@ defaultTestTimeoutSeconds = 60
 withDefaultTimeout :: Timeout -> Timeout
 withDefaultTimeout NoTimeout = mkTimeout (defaultTestTimeoutSeconds * 1000000)
 withDefaultTimeout explicit = explicit
+
+-- Property tests repeat: the same seed and number of cases in every run, so
+-- that two runs on the same sources test the same inputs and give the same
+-- coverage. `just properties` runs them with a random seed. Like the timeout,
+-- each default replaces only tasty's own, so an explicit value wins. The one
+-- exception is an explicit 100 cases, which looks the same as tasty's default.
+defaultPropertySeed, defaultPropertyCases :: Int
+defaultPropertySeed = 20261226
+defaultPropertyCases = 1000
+
+withDefaultSeed :: QuickCheckReplay -> QuickCheckReplay
+withDefaultSeed QuickCheckReplayNone = QuickCheckReplayLegacy defaultPropertySeed
+withDefaultSeed explicit = explicit
+
+withDefaultCases :: QuickCheckTests -> QuickCheckTests
+withDefaultCases cases
+  | cases == defaultValue = QuickCheckTests defaultPropertyCases
+  | otherwise = cases
 
 -- Tests that change the whole process: its environment variables, or its
 -- arguments and standard error. They run one at a time and before every other
@@ -129,7 +152,7 @@ main = do
     withSystemTempDirectory "omt" $ \procTmp -> do
       setEnv "TMPDIR" procTmp
       defaultMain $
-        adjustOption withDefaultTimeout $
+        adjustOption withDefaultTimeout . adjustOption withDefaultSeed . adjustOption withDefaultCases $
           testGroup
             "mndz-overlay-manager"
             [ testGroup "Unit" . (environmentGroup :) . map afterEnvironment $
@@ -160,6 +183,8 @@ main = do
                   Priority.tests,
                   Assets.tests,
                   EbuildEdit.tests,
+                  EbuildText.tests,
+                  DependText.tests,
                   GitVendor.tests,
                   LanguageData.tests,
                   Gastown.tests,
@@ -189,7 +214,7 @@ main = do
                   SmokeDefinitions.tests,
                   SmokePrefix.tests,
                   CoverageGate.tests,
-                  Properties.tests
+                  Engines.tests
                 ],
               afterEnvironment . testGroup "Integration" $
                 [ Lanes.integrationTests,

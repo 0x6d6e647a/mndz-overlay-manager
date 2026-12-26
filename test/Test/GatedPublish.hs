@@ -241,6 +241,7 @@ gatedEnv ev overlayRoot assetsRoot ebuildRun releaseOps vendorOps gateFn = do
             poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
             poWorkBudget = budget,
             poUnreadableLocalFails = True,
+            poOnSkippedEbuilds = \_ -> pure (),
             poCeilingsCache = ceilings
           }
   env0 <-

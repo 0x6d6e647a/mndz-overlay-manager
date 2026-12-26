@@ -46,6 +46,7 @@ import Data.Containers.ListUtils (nubOrd)
 import Data.Either (fromRight)
 import Data.Foldable (for_)
 import Data.IORef (newIORef)
+import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as T
@@ -108,7 +109,7 @@ import Smoke.Image
     ensureSmokeImage,
     smokeImageTag,
   )
-import Smoke.Plan (PackageInput (..), PlannedItem (..), SmokeRun (..), expandTypes, laneRuntimeFor, planSmokeRuns, runAtom, smokeTechnique)
+import Smoke.Plan (HostCeilings, LaneRuntime, PackageInput (..), PlannedItem (..), SmokeRun (..), expandTypes, laneRuntimeFor, planSmokeRuns, runAtom, smokeTechnique)
 import Smoke.Prefix.Image (PrefixImageConfig (..), ensurePrefixImage, githubUpstreamBootstrapHead, prefixArchFor, prefixImageTag, readPrefixToolchain)
 import Smoke.Preflight (gatePrerequisites, smokePreflight)
 import Smoke.Run
@@ -157,7 +158,7 @@ import Update.CheckCache
     recordCacheCounters,
     withCheckCacheTreeCommit,
   )
-import Update.Deps.Plan (productionDepsPlanOpsWithLatch)
+import Update.Deps.Plan (DepsPlanOps (..), productionDepsPlanOpsWithLatch)
 import Update.DiskSpace (productionDiskSpaceProbe)
 import Update.Distfiles
   ( cleanManagerDistfiles,
@@ -204,7 +205,7 @@ import Update.Md5Cache
     productionEgencacheRunner,
   )
 import Update.OverlayTree (newTreeLock, readEbuildEither, withNewTreeLock)
-import Update.PlanReport (newPlanNotes, observePlans, reportPlans)
+import Update.PlanReport (newPlanNotes, newSkippedEbuildReport, observePlans, reportPlans)
 import Update.Preflight
   ( AssetsPreflight (..),
     preflightUpdateTools,
@@ -261,7 +262,10 @@ data Runtime c = Runtime
     -- | This run's metrics directory, when the run is recorded.
     rtRunDir :: Maybe FilePath,
     -- | Every HTTP request of the run goes through this client.
-    rtHttpClient :: HttpClient
+    rtHttpClient :: HttpClient,
+    -- | Warns about ebuilds of the managed Gentoo tree that cannot be read,
+    -- each file once in a run.
+    rtOnSkippedEbuilds :: [T.Text] -> IO ()
   }
 
 -- | Before the config load: no counts yet.
@@ -306,7 +310,7 @@ runProgram = do
           runId
       let -- Warnings about the recording itself keep the plain logger.
           recorded m = recordLogEvents m <> logger
-          rtFor runDir m client =
+          rtFor runDir m client onSkipped =
             Runtime
               { rtOptions = opts,
                 rtCommand = cmd,
@@ -319,12 +323,14 @@ runProgram = do
                 rtTreeSync = Cmd.commandTreeSync cmd,
                 rtPriority = cliPriority,
                 rtRunDir = runDir,
-                rtHttpClient = client
+                rtHttpClient = client,
+                rtOnSkippedEbuilds = onSkipped
               }
           dispatch runDir m = do
             registerEnvSecrets m
             client <- newHttpClient m
-            usingLoggerT (recorded m) (runCommand (rtFor runDir m client) cmd)
+            onSkipped <- newSkippedEbuildReport (usingLoggerT (recorded m) . logWarning)
+            usingLoggerT (recorded m) (runCommand (rtFor runDir m client onSkipped) cmd)
       -- A failing exit, already logged and by now recorded.
       handle (\(RunFailure _) -> exitWith (ExitFailure 1)) $ case gate of
         Left err -> do
@@ -480,7 +486,7 @@ runOutdated rt0 refresh pkgArgs excludeArgs = do
             (rtNetJobs rt)
             mh
             fetch
-            (observePlans planNotes depsOps)
+            (observePlans planNotes depsOps {dpoOnSkippedEbuilds = rtOnSkippedEbuilds rt})
             cache
             filteredEbuilds
     liftIO (flushCheckCache cache)
@@ -676,7 +682,7 @@ runSpineCommand rt0 refresh pkgArgs excludeArgs noCompileCache phasesFor = do
                           usdFetcher = fetch,
                           usdFetchCargoLock = fetchCommittedCargoLock latch (rtHttp rt) token,
                           usdHasRepoFile = fetchHasRepoFile latch (rtHttp rt) token,
-                          usdDepsPlanOps = depsOps,
+                          usdDepsPlanOps = depsOps {dpoOnSkippedEbuilds = rtOnSkippedEbuilds rt},
                           usdReleaseOps = dummyReleaseOps,
                           usdDiskProbe = productionDiskSpaceProbe,
                           usdGitOps = productionGitOps (rtMetrics rt) gpg,
@@ -755,6 +761,13 @@ runSpineCommand rt0 refresh pkgArgs excludeArgs noCompileCache phasesFor = do
         mapM_ logInfo (usrCacheSummary res)
         reportOutcomes T.putStrLn (hostWarnings (rtHttpClient rt)) (usrOutcomes res) >>= mapM_ failRun
 
+-- | Host ceilings for smoke planning, with a warning for each Gentoo ebuild
+-- that was left out.
+hostCeilings :: Runtime c -> T.Text -> GentooTree -> FilePath -> [LaneRuntime] -> IO (Either T.Text (Map.Map LaneRuntime HostCeilings))
+hostCeilings rt arch tree overlay runtimes =
+  loadHostCeilings arch (gentooTreePath tree) overlay runtimes
+    >>= traverse (\(skipped, ceilings) -> ceilings <$ rtOnSkippedEbuilds rt skipped)
+
 -- | Default-tag ensure configuration for this run.
 productionEnsureConfig :: Runtime c -> OverlayConfig -> CommandRunner -> FilePath -> GentooTree -> IO EnsureConfig
 productionEnsureConfig rt cfg run overlayPath tree = do
@@ -780,6 +793,7 @@ productionEnsureConfig rt cfg run overlayPath tree = do
         ecStage3Digest = stage3DigestWith (rtHttp rt),
         ecBaseCheckInterval = materializeBaseCheckInterval cfg,
         ecWarn = usingLoggerT (rtLogger rt) . logWarning,
+        ecOnSkippedEbuilds = rtOnSkippedEbuilds rt,
         ecBuildLock = buildLock,
         ecProgress = Nothing
       }
@@ -888,7 +902,7 @@ runSmokeCommand rt0 pkgArgs excludeArgs noCompileCache resetCompileCache types r
       (Right bodies, Just technique) ->
         pure [PackageInput {piKey = key, piTechnique = technique, piEbuilds = zip pkgEbuilds bodies}]
   let runtimes = nubOrd [r | i <- inputs, Just r <- [laneRuntimeFor (piTechnique i)]]
-  eCeilings <- liftIO (loadHostCeilings arch (gentooTreePath tree) overlay runtimes)
+  eCeilings <- liftIO (hostCeilings rt arch tree overlay runtimes)
   ceilings <- either (dieError . T.unpack) pure eCeilings
   let items = planSmokeRuns arch ceilings inputs
   when (Prefix `elem` types) $ do
@@ -1191,7 +1205,7 @@ productionGateSession shutdown rt senv run overlay tree arch noCompileCache setu
             ugOverlay = overlay,
             ugWorkDir = workDir,
             ugArch = arch,
-            ugCeilings = loadHostCeilings arch (gentooTreePath tree),
+            ugCeilings = hostCeilings rt arch tree,
             ugTechnique = fmap policyTechnique . lookupPolicy,
             ugDefinition = lookupSmokeDef,
             ugLogsDir = seLogsDir senv,

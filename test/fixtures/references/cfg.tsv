@@ -1,0 +1,71 @@
+# condition	linux macos bsd windows wasm
+cfg(unix)	true true true false false
+cfg(windows)	false false false true false
+cfg(true)	true true true true true
+cfg(false)	false false false false false
+cfg(target_os = "linux")	true false false false false
+cfg(target_os = "macos")	false true false false false
+cfg(target_os = "freebsd")	false false true false false
+cfg(target_os = "windows")	false false false true false
+cfg(target_os = "android")	false false false false false
+cfg(target_family = "unix")	true true true false false
+cfg(target_family = "windows")	false false false true false
+cfg(target_family = "wasm")	false false false false true
+cfg(target_env = "gnu")	true false false false false
+cfg(target_env = "msvc")	false false false true false
+cfg(target_env = "musl")	false false false false false
+cfg(target_arch = "x86_64")	true true true true false
+cfg(target_arch = "wasm32")	false false false false true
+cfg(not(unix))	false false false true true
+cfg(not(windows))	true true true false true
+cfg(not(true))	false false false false false
+cfg(not(false))	true true true true true
+cfg(not(target_os = "linux"))	false true true true true
+cfg(not(target_os = "macos"))	true false true true true
+cfg(not(target_os = "freebsd"))	true true false true true
+cfg(not(target_os = "windows"))	true true true false true
+cfg(not(target_os = "android"))	true true true true true
+cfg(not(target_family = "unix"))	false false false true true
+cfg(not(target_family = "windows"))	true true true false true
+cfg(not(target_family = "wasm"))	true true true true false
+cfg(not(target_env = "gnu"))	false true true true true
+cfg(not(target_env = "msvc"))	true true true false true
+cfg(not(target_env = "musl"))	true true true true true
+cfg(not(target_arch = "x86_64"))	false false false false true
+cfg(not(target_arch = "wasm32"))	true true true true false
+cfg(any())	false false false false false
+cfg(all())	true true true true true
+cfg(not(any()))	true true true true true
+cfg(not(all()))	false false false false false
+cfg(any(unix))	true true true false false
+cfg(all(unix))	true true true false false
+cfg(any(unix,))	true true true false false
+cfg(all(unix,))	true true true false false
+cfg(not(unix,))	false false false true true
+cfg(any(unix, ))	true true true false false
+cfg(any(unix,windows))	true true true true false
+cfg(any(unix, windows,))	true true true true false
+cfg(all(unix, windows))	false false false false false
+cfg(any(true, windows))	true true true true true
+cfg(any(false, windows))	false false false true false
+cfg(all(true, windows))	false false false true false
+cfg(all(false, windows))	false false false false false
+cfg(any(not(unix), not(windows)))	true true true true true
+cfg(all(not(unix), not(windows)))	false false false false true
+cfg(not(any(unix, windows)))	false false false false true
+cfg(not(all(unix, windows)))	true true true true true
+cfg(not(not(unix)))	true true true false false
+cfg(all(unix, not(target_os = "macos")))	true false true false false
+cfg(all(unix, not(any(target_os = "macos", target_os = "freebsd"))))	true false false false false
+cfg(any(target_os = "linux", all(windows, target_env = "msvc")))	true false false true false
+cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos",),))	true true false false false
+cfg(all(target_arch="x86_64",target_os="linux"))	true false false false false
+cfg( unix )	true true true false false
+cfg(any( unix , windows ))	true true true true false
+cfg(any(,))	invalid invalid invalid invalid invalid
+cfg(any(unix,,))	invalid invalid invalid invalid invalid
+cfg(any(unix windows))	invalid invalid invalid invalid invalid
+cfg(not())	invalid invalid invalid invalid invalid
+cfg(not(unix, windows))	invalid invalid invalid invalid invalid
+cfg(any(unix)	invalid invalid invalid invalid invalid
+cfg()	invalid invalid invalid invalid invalid

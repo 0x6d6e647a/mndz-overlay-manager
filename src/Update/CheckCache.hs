@@ -361,6 +361,12 @@ data CacheEntry = CacheEntry
   }
   deriving (Eq, Show)
 
+-- | Version of the stored document. Raise it when plans made by the old rules
+-- must not be used: 2 compares whole Python versions and reads three more
+-- forms of Cargo conditions.
+checkCacheVersion :: Int
+checkCacheVersion = 2
+
 data CheckCacheDoc = CheckCacheDoc
   { ccdVersion :: Int,
     ccdOverlay :: FilePath,
@@ -465,7 +471,7 @@ encodeCheckCacheDoc = encode
 decodeCheckCacheDoc :: BS.ByteString -> Either String CheckCacheDoc
 decodeCheckCacheDoc bs = do
   doc <- eitherDecodeStrict' bs
-  if ccdVersion doc /= 1
+  if ccdVersion doc /= checkCacheVersion
     then Left $ "unsupported check-cache version: " <> show (ccdVersion doc)
     else Right doc
 
@@ -1053,7 +1059,7 @@ flushCheckCache h
           let merged = Map.union (hsTouched st') diskPkgs
               doc =
                 CheckCacheDoc
-                  { ccdVersion = 1,
+                  { ccdVersion = checkCacheVersion,
                     ccdOverlay = cchOverlayAbs h,
                     ccdPackages = merged
                   }

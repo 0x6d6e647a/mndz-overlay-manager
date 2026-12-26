@@ -166,6 +166,7 @@ testNoWrite = withSystemTempDirectory "gastown-nowrite" $ \root -> do
             poFetchGoMod = \_ -> pure (FileFailed "unused"),
             poWorkBudget = budget,
             poUnreadableLocalFails = True,
+            poOnSkippedEbuilds = \_ -> pure (),
             poCeilingsCache = ceilings
           }
   env <-

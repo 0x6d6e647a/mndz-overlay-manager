@@ -5,7 +5,6 @@ module Update.Cargo.Msrv
   ( normalizeRustVersion,
     parseDirectRustVersion,
     parseRustVersionField,
-    parseRustMinVerFromEbuild,
     maxRustVersion,
     maxMaybeRustVersions,
     combineMsrv,
@@ -26,6 +25,7 @@ where
 
 import Control.Applicative ((<|>))
 import Control.Monad (foldM)
+import Data.Bifunctor (first)
 import Data.Char (isAlpha, isAlphaNum)
 import Data.Containers.ListUtils (nubOrd)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
@@ -60,7 +60,6 @@ import Toml.Semantics.Types
     pattern Text,
   )
 import Update.Go.Version (compareGoVersions, parseGoVersionToken)
-import Update.TextUtil (stripSurroundingQuotes)
 import Update.UpstreamFile (UpstreamFile (..))
 
 -- | Floor-policy/parser version stored with Cargo deps-plan snapshots.
@@ -166,20 +165,6 @@ tableLookup key (MkTable m) = snd <$> Map.lookup key m
 
 tableAssoc :: Table -> [(Text, Value)]
 tableAssoc (MkTable m) = [(k, snd av) | (k, av) <- Map.toList m]
-
--- | Parse @RUST_MIN_VER="…"@ from ebuild content.
-parseRustMinVerFromEbuild :: Text -> Maybe Text
-parseRustMinVerFromEbuild content =
-  case [v | ln <- T.lines content, Just v <- [lineMin (T.stripStart ln)]] of
-    (v : _) -> normalizeRustVersion v
-    [] -> Nothing
-  where
-    lineMin ln
-      | "RUST_MIN_VER=" `T.isPrefixOf` ln =
-          let raw = T.drop (T.length ("RUST_MIN_VER=" :: Text)) ln
-              unquoted = stripSurroundingQuotes (T.strip raw)
-           in if T.null unquoted then Nothing else Just unquoted
-      | otherwise = Nothing
 
 -- | Ordered, deduplicated probe locations: effective package path
 -- (@package \<|\> lock@), lock path, repository root.
@@ -1169,12 +1154,12 @@ parseCfgExpr t0 =
    in case parseIdent t of
         Just (name, t1)
           | name == "not" -> do
-              t2 <- expectTok "(" t1
-              (inner, t3) <- parseCfgExpr t2
-              t4 <- expectTok ")" t3
-              Just (CfgNot inner, t4)
-          | name == "all" -> parseCfgList CfgAll t1
-          | name == "any" -> parseCfgList CfgAny t1
+              (xs, t2) <- parseCfgList t1
+              case xs of
+                [inner] -> Just (CfgNot inner, t2)
+                _ -> Nothing
+          | name == "all" -> first CfgAll <$> parseCfgList t1
+          | name == "any" -> first CfgAny <$> parseCfgList t1
           | otherwise ->
               let t2 = skipSp t1
                in case T.uncons t2 of
@@ -1184,13 +1169,15 @@ parseCfgExpr t0 =
                     _ -> Just (CfgAtom name Nothing, t2)
         Nothing -> Nothing
 
-parseCfgList :: ([CfgAst] -> CfgAst) -> Text -> Maybe (CfgAst, Text)
-parseCfgList ctor t1 = do
+parseCfgList :: Text -> Maybe ([CfgAst], Text)
+parseCfgList t1 = do
   t2 <- expectTok "(" t1
   (xs, t3) <- parseCommaSep t2
   t4 <- expectTok ")" t3
-  Just (ctor xs, t4)
+  Just (xs, t4)
 
+-- | Conditions up to the closing parenthesis, which stays in the rest. A comma
+-- may follow the last one.
 parseCommaSep :: Text -> Maybe ([CfgAst], Text)
 parseCommaSep t0 =
   let t = skipSp t0
@@ -1203,6 +1190,8 @@ parseCommaSep t0 =
     go acc t1 =
       let t = skipSp t1
        in case T.uncons t of
+            Just (',', t2)
+              | ")" `T.isPrefixOf` skipSp t2 -> Just (acc, skipSp t2)
             Just (',', t2) -> do
               (x, t3) <- parseCfgExpr t2
               go (acc <> [x]) t3
@@ -1256,6 +1245,8 @@ cfgHolds ast fam =
 atomHolds :: Text -> Maybe Text -> Fam -> Maybe Bool
 atomHolds name mVal fam =
   case (name, fmap T.toLower mVal) of
+    ("true", Nothing) -> Just True
+    ("false", Nothing) -> Just False
     ("windows", Nothing) -> Just (fam == FamWindows)
     ("unix", Nothing) ->
       Just (fam `elem` [FamLinux, FamMacos, FamBsd])

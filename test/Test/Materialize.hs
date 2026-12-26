@@ -240,6 +240,7 @@ mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
         dpoReleases = fullyReleased,
         dpoOnUpstreamTags = \_ _ _ -> pure (),
         dpoOnUnreadable = \_ _ _ -> pure (),
+        dpoOnSkippedEbuilds = \_ -> pure (),
         dpoUnreadableLocalFails = True,
         dpoFetchGoMod = fetchGo,
         dpoFetchNpmEngines = fetchNpm,
@@ -490,6 +491,7 @@ mkMatEnv gitOps assetsRoot _overlayRoot ebuildRun releaseOps depsOps npmOps bunO
             poFetchGoMod = dpoFetchGoMod depsOps,
             poWorkBudget = budget,
             poUnreadableLocalFails = True,
+            poOnSkippedEbuilds = \_ -> pure (),
             poCeilingsCache = ceilingsCache
           }
   env0 <-
@@ -1606,7 +1608,7 @@ testAssetsRevAdequate = do
 testAssetsRevMalformed :: IO ()
 testAssetsRevMalformed = do
   (outcomes, tags, ebuilds) <- updateRevisedOpencode "opencode-2.0.0-r1.ebuild" "_p1" kwTilde ["opencode-2.0.0_p1"]
-  expectHardFail "malformed" "opencode-2.0.0: ASSETS_REV=\"_p1\" is not a Gentoo revision suffix" outcomes
+  expectHardFail "malformed" "dev-util/opencode-2.0.0-r1.ebuild: ASSETS_REV=\"_p1\" is not a Gentoo revision suffix" outcomes
   assertEq "no release lookup" [] tags
   assertEq "nothing written" ["opencode-2.0.0-r1.ebuild"] (Map.keys ebuilds)
 

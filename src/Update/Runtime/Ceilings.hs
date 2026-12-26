@@ -14,12 +14,13 @@ module Update.Runtime.Ceilings
     bunBinPackageDir,
     qlotPackageDir,
     nodeGypPackageDir,
-    parseKeywordsField,
     normalizeArchToken,
     keywordsHasBare,
     keywordsHasTildeOrBare,
     isLiveRuntimeVersion,
     parseRuntimeEbuildMeta,
+    Skipping,
+    readGentooEbuilds,
     discoverArches,
     runtimeOrder,
     discoverRustProviders,
@@ -54,12 +55,14 @@ module Update.Runtime.Ceilings
   )
 where
 
+import Data.Bifunctor (bimap, first)
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Containers.ListUtils (nubOrd)
+import Data.Either (partitionEithers)
 import Data.List (sort)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, mapMaybe)
+import Data.Maybe (catMaybes, maybeToList)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -67,14 +70,13 @@ import Overlay.Discovery (parseEbuildFileName)
 import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion)
 import System.Directory (doesDirectoryExist, listDirectory)
 import System.FilePath (takeFileName, (</>))
-import Update.EbuildEdit (parseEbuildSlot)
+import Update.EbuildText (ebuildKeywords, inEbuild, parseEbuildSlot)
 import Update.OverlayTree
   ( InTree,
     listEbuildNames,
     readEbuildEither,
     tryEbuild,
   )
-import Update.TextUtil (stripSurroundingQuotes)
 
 -- | Architecture token without leading @~@ (e.g. @"amd64"@, @"loong"@).
 type Arch = Text
@@ -194,39 +196,6 @@ uvBinPackageDir gentooRoot = gentooRoot </> "dev-python" </> "uv-bin"
 pdmPackageDir :: FilePath -> FilePath
 pdmPackageDir gentooRoot = gentooRoot </> "dev-python" </> "pdm"
 
--- | Parse KEYWORDS=... from ebuild body into token list.
--- Shell comments after the assignment (@# …@) are stripped so rust-bin lines like
--- @KEYWORDS=\"…\" # \"~mips ~sparc\"@ do not pollute arch discovery.
-parseKeywordsField :: Text -> [Text]
-parseKeywordsField content =
-  case mapMaybe lineKeywords (T.lines content) of
-    (toks : _) -> toks
-    [] -> []
-  where
-    lineKeywords ln =
-      let stripped = T.stripStart ln
-       in if "KEYWORDS=" `T.isPrefixOf` stripped
-            then Just (tokenizeKeywordsValue (T.drop (T.length ("KEYWORDS=" :: Text)) stripped))
-            else Nothing
-
-    tokenizeKeywordsValue raw =
-      let noComment = stripShellComment (T.strip raw)
-          unquoted = stripSurroundingQuotes noComment
-       in mapMaybe cleanKeywordToken (T.words unquoted)
-
-    -- Drop @#…@ only when @#@ is outside a still-open quote (best-effort for one line).
-    stripShellComment t =
-      let go inQ i
-            | i >= T.length t = t
-            | T.index t i == '"' = go (not inQ) (i + 1)
-            | T.index t i == '#' && not inQ = T.take i t
-            | otherwise = go inQ (i + 1)
-       in T.strip (go False 0)
-
-    cleanKeywordToken t =
-      let t1 = T.dropWhile (== '"') (T.dropWhileEnd (== '"') (T.strip t))
-       in if T.null t1 then Nothing else Just t1
-
 -- | True when KEYWORDS contain the bare arch token (exact word, not @~arch@).
 keywordsHasBare :: Arch -> [Text] -> Bool
 keywordsHasBare arch toks = arch `elem` toks
@@ -280,21 +249,15 @@ validArchName a
         || c == '-'
         || c == '_'
 
--- | Parse PV + KEYWORDS from a runtime ebuild path and content.
-parseRuntimeEbuildMeta :: FilePath -> Text -> Maybe RuntimeEbuildMeta
+-- | PV and KEYWORDS of a runtime ebuild. 'Nothing' for a live one.
+parseRuntimeEbuildMeta :: FilePath -> Text -> Either Text (Maybe RuntimeEbuildMeta)
 parseRuntimeEbuildMeta path content =
   case parseEbuildFileName (takeFileName path) of
-    Nothing -> Nothing
-    Just (_pn, verStr) ->
-      let pv = parseEbuildVersion (T.pack verStr)
-       in if isLiveRuntimeVersion pv
-            then Nothing
-            else
-              Just
-                RuntimeEbuildMeta
-                  { remPV = pv,
-                    remKeywords = parseKeywordsField content
-                  }
+    Just (_pn, verStr)
+      | pv <- parseEbuildVersion (T.pack verStr),
+        not (isLiveRuntimeVersion pv) ->
+          bimap (inEbuild path) (Just . RuntimeEbuildMeta pv) (ebuildKeywords content)
+    _ -> Right Nothing
 
 -- | Compute ceilings from already-parsed runtime ebuild metadata.
 computeCeilings :: Text -> [RuntimeEbuildMeta] -> RuntimeCeilings
@@ -334,41 +297,40 @@ maxPV :: [EbuildVersion] -> Maybe EbuildVersion
 maxPV [] = Nothing
 maxPV (x : xs) = Just (foldl' higherCeiling x xs)
 
+-- | What was found in the managed Gentoo tree, after an error for each ebuild
+-- that was left out because an assignment in it cannot be read.
+type Skipping a = ([Text], a)
+
 -- | Scan a package directory of @*.ebuild@ files for parsed non-live metadata.
 discoverRuntimeMetasInDir ::
   FilePath ->
   -- | Optional filename prefix filter (e.g. @"go-"@); Nothing = all ebuilds.
   Maybe Text ->
-  IO (Either Text [RuntimeEbuildMeta])
-discoverRuntimeMetasInDir pkgDir mPrefix = do
+  IO (Either Text (Skipping [RuntimeEbuildMeta]))
+discoverRuntimeMetasInDir pkgDir mPrefix =
+  fmap (fmap catMaybes) <$> readGentooEbuilds pkgDir mPrefix parseRuntimeEbuildMeta
+
+-- | Read the ebuilds of a Gentoo package, and leave out those that the
+-- function cannot read.
+readGentooEbuilds ::
+  FilePath ->
+  Maybe Text ->
+  (FilePath -> Text -> Either Text a) ->
+  IO (Either Text (Skipping [a]))
+readGentooEbuilds pkgDir mPrefix parse = do
   exists <- doesDirectoryExist pkgDir
   if not exists
-    then
-      pure $
-        Left
-          ("directory not found: " <> T.pack pkgDir)
+    then pure (Left ("directory not found: " <> T.pack pkgDir))
     else do
-      names <- listDirectory pkgDir
-      let ebuildNames =
-            [ n
-            | n <- names,
-              ".ebuild" `T.isSuffixOf` T.pack n,
-              case mPrefix of
-                Nothing -> True
-                Just p -> p `T.isPrefixOf` T.pack n
-            ]
-      metas <- mapM (readMeta pkgDir Nothing) ebuildNames
-      pure $ Right (catMaybes metas)
-
-readMeta :: FilePath -> Maybe (Text -> Bool) -> FilePath -> IO (Maybe RuntimeEbuildMeta)
-readMeta dir mPred name = do
-  let path = dir </> name
-  content <- TIO.readFile path -- allow-non-ebuild: gentoo-repo
-  let ok = maybe True ($ content) mPred
-  pure $
-    if ok
-      then parseRuntimeEbuildMeta path content
-      else Nothing
+      names <- filter wanted <$> listDirectory pkgDir
+      Right . partitionEithers <$> mapM readOne names
+  where
+    wanted n =
+      ".ebuild" `T.isSuffixOf` T.pack n
+        && maybe True (`T.isPrefixOf` T.pack n) mPrefix
+    readOne name = do
+      let path = pkgDir </> name
+      parse path <$> TIO.readFile path -- allow-non-ebuild: gentoo-repo
 
 -- | Overlay bun-bin non-live @SLOT=0@ ebuild metadata (pin slots are ignored).
 discoverBunBinMetas :: InTree -> FilePath -> IO (Either Text [RuntimeEbuildMeta])
@@ -377,7 +339,7 @@ discoverBunBinMetas tree overlayRoot =
     tree
     (bunBinPackageDir overlayRoot)
     (Just "bun-bin-")
-    (Just (\c -> parseEbuildSlot c == "0"))
+    (Just (fmap (== "0") . parseEbuildSlot))
 
 -- | Overlay qlot non-live ebuild metadata.
 discoverQlotMetas :: InTree -> FilePath -> IO (Either Text [RuntimeEbuildMeta])
@@ -393,7 +355,7 @@ readOverlayMetas ::
   InTree ->
   FilePath ->
   Maybe Text ->
-  Maybe (Text -> Bool) ->
+  Maybe (Text -> Either Text Bool) ->
   IO (Either Text [RuntimeEbuildMeta])
 readOverlayMetas tree pkgDir mPrefix mPred = do
   exists <- doesDirectoryExist pkgDir
@@ -417,7 +379,7 @@ readOverlayMetas tree pkgDir mPrefix mPred = do
 foldOverlayMetas ::
   InTree ->
   FilePath ->
-  Maybe (Text -> Bool) ->
+  Maybe (Text -> Either Text Bool) ->
   [RuntimeEbuildMeta] ->
   [FilePath] ->
   IO (Either Text [RuntimeEbuildMeta])
@@ -428,12 +390,13 @@ foldOverlayMetas tree pkgDir mPred acc (name : rest) = do
   case eContent of
     Left err -> pure (Left err)
     Right content ->
-      let ok = maybe True ($ content) mPred
-          acc' =
-            case (ok, parseRuntimeEbuildMeta path content) of
-              (True, Just meta) -> meta : acc
-              _ -> acc
-       in foldOverlayMetas tree pkgDir mPred acc' rest
+      case wantedMeta path content of
+        Left err -> pure (Left err)
+        Right mMeta -> foldOverlayMetas tree pkgDir mPred (maybeToList mMeta <> acc) rest
+  where
+    wantedMeta path content = do
+      ok <- maybe (Right True) (first (inEbuild path) . ($ content)) mPred
+      if ok then parseRuntimeEbuildMeta path content else Right Nothing
 
 -- | Scan a package directory of @*.ebuild@ files for ceilings.
 discoverRuntimeCeilingsInDir ::
@@ -441,25 +404,17 @@ discoverRuntimeCeilingsInDir ::
   FilePath ->
   -- | Optional filename prefix filter (e.g. @"go-"@); Nothing = all ebuilds.
   Maybe Text ->
-  IO (Either Text RuntimeCeilings)
-discoverRuntimeCeilingsInDir atom pkgDir mPrefix = do
-  result <- discoverRuntimeMetasInDir pkgDir mPrefix
-  pure $ case result of
-    Left err ->
-      Left
-        ( atom
-            <> " "
-            <> err
-        )
-    Right metas -> Right (computeCeilings atom metas)
+  IO (Either Text (Skipping RuntimeCeilings))
+discoverRuntimeCeilingsInDir atom pkgDir mPrefix =
+  bimap ((atom <> " ") <>) (fmap (computeCeilings atom)) <$> discoverRuntimeMetasInDir pkgDir mPrefix
 
 -- | Discover Go ceilings from the managed tree root; scans @dev-lang/go@.
-discoverGoCeilingsWith :: FilePath -> IO (Either Text RuntimeCeilings)
+discoverGoCeilingsWith :: FilePath -> IO (Either Text (Skipping RuntimeCeilings))
 discoverGoCeilingsWith gentooRoot =
   discoverRuntimeCeilingsInDir goRuntimeAtom (goPackageDir gentooRoot) (Just "go-")
 
 -- | Discover nodejs ceilings from gentoo @net-libs/nodejs@.
-discoverNodejsCeilingsWith :: FilePath -> IO (Either Text RuntimeCeilings)
+discoverNodejsCeilingsWith :: FilePath -> IO (Either Text (Skipping RuntimeCeilings))
 discoverNodejsCeilingsWith gentooRoot =
   discoverRuntimeCeilingsInDir
     nodejsRuntimeAtom
@@ -476,7 +431,7 @@ discoverBunBinCeilings tree overlayRoot = do
     Right metas -> Right (computeCeilings bunBinRuntimeAtom metas)
 
 -- | Discover SBCL ceilings from gentoo @dev-lisp/sbcl@.
-discoverSbclCeilingsWith :: FilePath -> IO (Either Text RuntimeCeilings)
+discoverSbclCeilingsWith :: FilePath -> IO (Either Text (Skipping RuntimeCeilings))
 discoverSbclCeilingsWith gentooRoot =
   discoverRuntimeCeilingsInDir
     sbclRuntimeAtom
@@ -485,11 +440,11 @@ discoverSbclCeilingsWith gentooRoot =
 
 -- | Discover cargo ceilings: U1 max of gentoo @dev-lang/rust@ ∪ @dev-lang/rust-bin@.
 -- Missing side is ignored; both missing is an error.
-discoverRustUnionCeilingsWith :: FilePath -> IO (Either Text RuntimeCeilings)
+discoverRustUnionCeilingsWith :: FilePath -> IO (Either Text (Skipping RuntimeCeilings))
 discoverRustUnionCeilingsWith root =
-  fmap (fmap (uncurry (mergeCeilingsMax rustUnionRuntimeAtom))) (discoverRustProviders root)
+  fmap (fmap (uncurry (mergeCeilingsMax rustUnionRuntimeAtom))) <$> discoverRustProviders root
 
-discoverRustProviders :: FilePath -> IO (Either Text (RuntimeCeilings, RuntimeCeilings))
+discoverRustProviders :: FilePath -> IO (Either Text (Skipping (RuntimeCeilings, RuntimeCeilings)))
 discoverRustProviders gentooRoot = do
   rustExists <- doesDirectoryExist (rustPackageDir gentooRoot)
   binExists <- doesDirectoryExist (rustBinPackageDir gentooRoot)
@@ -512,7 +467,7 @@ discoverRustProviders gentooRoot = do
               "dev-lang/rust"
               (rustPackageDir gentooRoot)
               (Just "rust-")
-          else pure (Right (emptyCeilings "dev-lang/rust"))
+          else pure (Right ([], emptyCeilings "dev-lang/rust"))
       binC <-
         if binExists
           then
@@ -520,12 +475,8 @@ discoverRustProviders gentooRoot = do
               "dev-lang/rust-bin"
               (rustBinPackageDir gentooRoot)
               (Just "rust-bin-")
-          else pure (Right (emptyCeilings "dev-lang/rust-bin"))
-      pure $ case (rustC, binC) of
-        (Left err, _) -> Left err
-        (_, Left err) -> Left err
-        (Right a, Right b) ->
-          Right (a, b)
+          else pure (Right ([], emptyCeilings "dev-lang/rust-bin"))
+      pure (liftA2 (liftA2 (,)) rustC binC)
 
 -- | Per arch×tier ceiling = max of the two inputs (U1).
 mergeCeilingsMax :: Text -> RuntimeCeilings -> RuntimeCeilings -> RuntimeCeilings

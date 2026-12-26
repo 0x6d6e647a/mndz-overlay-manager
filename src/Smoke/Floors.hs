@@ -3,8 +3,8 @@
 -- | Runtime floors read back from ebuild text, for smoke run planning.
 --
 -- Each reader is the inverse of the atom the manager writes for that
--- ecosystem. All readers are pure; an ebuild that states no floor yields
--- 'Nothing'.
+-- ecosystem. All readers are pure. An ebuild that states no floor yields
+-- 'Nothing', and one whose floor cannot be read an error.
 module Smoke.Floors
   ( goFloor,
     nodejsFloor,
@@ -23,38 +23,31 @@ import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion)
-import Update.Cargo.Msrv (parseRustMinVerFromEbuild)
-import Update.EbuildEdit (bunAtomVersion)
+import Update.DependText (AtomParts (..), packageAtoms)
+import Update.EbuildText (ebuildRustMinVer)
 import Update.Types (EcosystemSpec (..))
 
 -- | Highest @>=dev-lang/go-\<v\>@ floor (inverse of @goBdependAtom@).
-goFloor :: Text -> Maybe EbuildVersion
+goFloor :: Text -> Either Text (Maybe EbuildVersion)
 goFloor = atomFloor "dev-lang/go"
 
 -- | Highest @>=net-libs/nodejs-\<v\>@ floor. A bare major (@22@) compares as
 -- @22@.
-nodejsFloor :: Text -> Maybe EbuildVersion
+nodejsFloor :: Text -> Either Text (Maybe EbuildVersion)
 nodejsFloor = atomFloor "net-libs/nodejs"
 
 -- | Highest @>=dev-lisp/sbcl-\<v\>@ floor (inverse of @sbclBdependAtom@).
-sbclFloor :: Text -> Maybe EbuildVersion
+sbclFloor :: Text -> Either Text (Maybe EbuildVersion)
 sbclFloor = atomFloor "dev-lisp/sbcl"
 
 -- | @dev-lang/bun-bin@ floor. A compile pin (@~dev-lang/bun-bin-\<v\>@) is its
 -- exact version.
-bunFloor :: Text -> Maybe EbuildVersion
-bunFloor content =
-  highest
-    [ v
-    | (before, after) <- atomOccurrences "dev-lang/bun-bin" content,
-      lowerBoundOperator before,
-      Just raw <- [bunAtomVersion ("dev-lang/bun-bin-" <> after)],
-      Just v <- [numeric raw]
-    ]
+bunFloor :: Text -> Either Text (Maybe EbuildVersion)
+bunFloor = atomFloor "dev-lang/bun-bin"
 
 -- | @RUST_MIN_VER@.
-cargoFloor :: Text -> Maybe EbuildVersion
-cargoFloor content = parseRustMinVerFromEbuild content >>= numeric
+cargoFloor :: Text -> Either Text (Maybe EbuildVersion)
+cargoFloor content = (>>= numeric) <$> ebuildRustMinVer content
 
 -- | Python slot named by a single-implementation @PYTHON_COMPAT=( python3_NN )@
 -- (inverse of @pythonCompatToken@): @python3_13@ is @3.13@.
@@ -80,46 +73,24 @@ pythonSlot content =
 
 -- | Floor reader for a lane-gated DepsAndAssets ecosystem. Uv and Pdm name a
 -- Python slot instead of a floor and have none here.
-ecosystemFloor :: EcosystemSpec -> Text -> Maybe EbuildVersion
+ecosystemFloor :: EcosystemSpec -> Text -> Either Text (Maybe EbuildVersion)
 ecosystemFloor = \case
   Go _ -> goFloor
   NpmEco -> nodejsFloor
   Bun -> bunFloor
   Cargo {} -> cargoFloor
   Sbcl -> sbclFloor
-  Uv _ -> const Nothing
-  Pdm _ -> const Nothing
+  Uv _ -> const (Right Nothing)
+  Pdm _ -> const (Right Nothing)
 
--- | Highest version among @>=\<atom\>-\<v\>@ (or @~@ / @=@) occurrences in
--- non-comment lines. Upper bounds (@<@, @<=@) are not floors.
-atomFloor :: Text -> Text -> Maybe EbuildVersion
-atomFloor atom content =
-  highest
-    [ v
-    | (before, after) <- atomOccurrences atom content,
-      lowerBoundOperator before,
-      Just v <- [numeric (versionPrefix after)]
-    ]
-
--- | For each occurrence of @\<atom\>-\<digit\>@: the text before the atom on
--- its line and the text after @\<atom\>-@.
-atomOccurrences :: Text -> Text -> [(Text, Text)]
-atomOccurrences atom content =
-  [ (before, after)
-  | ln <- codeLines content,
-    (before, match) <- T.breakOnAll needle ln,
-    let after = T.drop (T.length needle) match,
-    Just (c, _) <- [T.uncons after],
-    isDigit c
-  ]
+-- | Highest version among the @>=@, @~@ and @=@ atoms of the package in
+-- dependency variables. Upper bounds (@<@, @<=@) are not floors.
+atomFloor :: Text -> Text -> Either Text (Maybe EbuildVersion)
+atomFloor package content = highest . mapMaybe lowerBound <$> packageAtoms package content
   where
-    needle = atom <> "-"
-
-lowerBoundOperator :: Text -> Bool
-lowerBoundOperator before
-  | ">=" `T.isSuffixOf` before = True
-  | "<=" `T.isSuffixOf` before = False
-  | otherwise = any (`T.isSuffixOf` before) ["~", "="]
+    lowerBound p
+      | T.null (apBlocker p), apOperator p `elem` [">=", "~", "="] = apVersion p >>= numeric . versionPrefix
+      | otherwise = Nothing
 
 versionPrefix :: Text -> Text
 versionPrefix = T.dropWhileEnd (== '.') . T.takeWhile (\c -> isDigit c || c == '.')

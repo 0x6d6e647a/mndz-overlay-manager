@@ -96,7 +96,10 @@ unitTests =
       testCase "fake GitHub and root go.mod contract" testFakeHttp,
       testCase "probe failures stay package-scoped" testProbeFailures,
       testCase "policy regressions fail closed" testPolicyRegressions,
-      testProperty "keyword membership follows the allowlist" propKeywords
+      testGroup
+        "Properties"
+        [ testProperty "keyword membership follows the allowlist" propKeywords
+        ]
     ]
 
 integrationTests :: TestTree
@@ -612,6 +615,7 @@ publish overlayRoot assetsRoot ent probe releaseOps vendorOps dockerArmed manife
             poFetchGoMod = \_ -> pure (FileFailed "unused"),
             poWorkBudget = budget,
             poUnreadableLocalFails = True,
+            poOnSkippedEbuilds = \_ -> pure (),
             poCeilingsCache = ceilings
           }
       gitOps =

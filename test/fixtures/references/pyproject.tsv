@@ -1,0 +1,41 @@
+# document	requires
+""	null
+"[project]\nname = \"a\"\n"	null
+"[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n"	["hatchling"]
+"[build-system]\nrequires = [\n  \"hatchling>=1.27\", # why\n  'hatch-vcs',\n]\n"	["hatchling>=1.27", "hatch-vcs"]
+"[ build-system ]\nrequires = [\"hatchling\"]\n"	["hatchling"]
+"[build-system] # note\nrequires = [\"hatchling\"]\n"	["hatchling"]
+"\t[build-system]\n\trequires = [\"hatchling\"]\n"	["hatchling"]
+"[\"build-system\"]\nrequires = [\"hatchling\"]\n"	["hatchling"]
+"['build-system']\nrequires = ['hatchling']\n"	["hatchling"]
+"[build-system]\n\"requires\" = [\"hatchling\"]\n"	["hatchling"]
+"[build-system]\n'requires' = ['hatchling']\n"	["hatchling"]
+"[build-system]\nrequires=[\"hatchling\"]\n"	["hatchling"]
+"[build-system]\r\nrequires = [\"hatchling\"]\r\n"	["hatchling"]
+"build-system.requires = [\"hatchling\"]\n"	["hatchling"]
+"build-system . requires = [\"hatchling\"]\n"	["hatchling"]
+"build-system = { requires = [\"flit_core\"] }\n"	["flit_core"]
+"build-system = { requires = [\"flit_core\"], build-backend = \"flit_core.buildapi\" }\n"	["flit_core"]
+"[build-system]\nrequires = [\"a # b\", \"c\\u0064\"]\n"	["a # b", "cd"]
+"[build-system]\nrequires = [\"\"\"\nmulti\"\"\"]\n"	["multi"]
+"[build-system]\nrequires = []\n"	[]
+"[project]\ndescription = \"\"\"\n[build-system]\nrequires = [\"wrong\"]\n\"\"\"\n\n[build-system]\nrequires = [\"flit_core\"]\n"	["flit_core"]
+"[project]\ndescription = '''\n[build-system]\nrequires = [\"wrong\"]\n'''\n"	null
+"# [build-system]\n# requires = [\"wrong\"]\n[project]\nname = \"a\"\n"	null
+"[tool.build-system]\nrequires = [\"wrong\"]\n"	null
+"[build-system]\nbuild-backend = \"b\"\n\n[tool.x]\nrequires = [\"wrong\"]\n"	"error"
+"[build-system.extra]\na = 1\n"	"error"
+"[build-system]\n"	"error"
+"[build-system]\nrequires = \"hatchling\"\n"	"error"
+"[build-system]\nrequires = [1]\n"	"error"
+"[build-system]\nrequires = [\"a\", 1]\n"	"error"
+"[build-system]\nrequires = { a = \"b\" }\n"	"error"
+"build-system = 1\n"	"error"
+"[[build-system]]\nrequires = [\"hatchling\"]\n"	"error"
+"[build-system]\nrequires = [\"hatchling\"\n"	"error"
+"[build-system\nrequires = [\"hatchling\"]\n"	"error"
+"[build-system]\nrequires = [\"a\"]\nrequires = [\"b\"]\n"	"error"
+"[build-system]\nrequires = [\"a\"]\n[build-system]\nbuild-backend = \"b\"\n"	"error"
+"[build-system]\nrequires = [\"a\" \"b\"]\n"	"error"
+"[project]\nname = \"a\n"	"error"
+"this is not TOML\n"	"error"

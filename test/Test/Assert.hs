@@ -5,9 +5,13 @@ module Test.Assert
     assertTrue,
     assertLeft,
     assertRight,
+    orFail,
   )
 where
 
+import Data.Text (Text)
+import Data.Text qualified as T
+import GHC.Stack (HasCallStack)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure)
 
 assertEq :: (Eq a, Show a) => String -> a -> a -> IO ()
@@ -25,3 +29,7 @@ assertRight :: (Show e) => String -> Either e a -> IO a
 assertRight label = \case
   Right a -> pure a
   Left e -> assertFailure $ label <> ": expected Right, got Left " <> show e
+
+-- | The result of a pure function that has to succeed for the test to go on.
+orFail :: (HasCallStack) => Either Text a -> a
+orFail = either (error . T.unpack) id

@@ -8,6 +8,7 @@ module Smoke.Ceilings
   )
 where
 
+import Data.Functor ((<&>))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
@@ -17,6 +18,7 @@ import Update.OverlayTree (withNewTreeLock)
 import Update.Runtime.Ceilings
   ( ArchCeilings (..),
     RuntimeCeilings (..),
+    Skipping,
     discoverBunBinCeilings,
     discoverGoCeilingsWith,
     discoverNodejsCeilingsWith,
@@ -36,28 +38,28 @@ loadHostCeilings ::
   -- | Overlay root.
   FilePath ->
   [LaneRuntime] ->
-  IO (Either Text (Map LaneRuntime HostCeilings))
+  -- | With an error for each Gentoo ebuild that cannot be read.
+  IO (Either Text (Skipping (Map LaneRuntime HostCeilings)))
 loadHostCeilings arch gentoo overlay runtimes = do
   results <- traverse one runtimes
-  pure (Map.fromList <$> sequence results)
+  pure (fmap Map.fromList . sequenceA <$> sequence results)
   where
     one rt = do
       res <- discover rt
       pure $ case res of
-        Right c -> Right (rt, c)
+        Right c -> Right ((rt,) <$> c)
         Left err
-          | missingDir err -> Right (rt, HostCeilings [] Nothing Nothing)
+          | missingDir err -> Right ([], (rt, HostCeilings [] Nothing Nothing))
           | otherwise -> Left ("could not read " <> runtimeLabelAtom rt <> " ceilings: " <> err)
     discover RuntimeGo = single (discoverGoCeilingsWith gentoo)
     discover RuntimeNodejs = single (discoverNodejsCeilingsWith gentoo)
-    discover RuntimeBun = single (withNewTreeLock (`discoverBunBinCeilings` overlay))
+    discover RuntimeBun = single (fmap ([],) <$> withNewTreeLock (`discoverBunBinCeilings` overlay))
     discover RuntimeSbcl = single (discoverSbclCeilingsWith gentoo)
     discover RuntimeRust = do
       pair <- discoverRustProviders gentoo
-      pure $ do
-        (src, bin) <- pair
-        pure (forHost (mergeCeilingsMax rustUnionRuntimeAtom src bin)) {hcProviders = [(rcAtom c, ac) | c <- [bin, src], Just ac <- [Map.lookup arch (rcByArch c)]]}
-    single = fmap (fmap forHost)
+      pure $
+        pair <&> fmap (\(src, bin) -> (forHost (mergeCeilingsMax rustUnionRuntimeAtom src bin)) {hcProviders = [(rcAtom c, ac) | c <- [bin, src], Just ac <- [Map.lookup arch (rcByArch c)]]})
+    single = fmap (fmap (fmap forHost))
     forHost c = case Map.lookup arch (rcByArch c) of
       Nothing -> HostCeilings [] Nothing Nothing
       Just ac -> HostCeilings [] (acPlain ac) (acTilde ac)

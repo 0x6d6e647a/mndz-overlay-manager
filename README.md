@@ -313,6 +313,16 @@ dev-util/codex: skipped 0.180.0 and 26 more: cannot evaluate cfg(target_vendor =
 
 `outdated -v PACKAGE` lists every skipped version with its own reason. The warning does not change the exit status, and it comes back on each run until newer versions fill every lane.
 
+**Which Python version decides.** `requires-python` is compared by the rules of PEP 440 with the version of a `dev-lang/python` ebuild in the managed Gentoo tree, without its `_p` level and revision. In each slot, a plain lane uses the newest version that is stable on its arch, and a tilde lane the newest version with any keyword on it. With `3.14.10_p1` stable and `3.14.11` testing, `>=3.14.11` gets slot `3.14` in the tilde lane and nothing in the plain lane. `<=3.13` does not admit `3.13.18`, so it gets slot `3.12`. Alphas, betas and release candidates of Python are left out. `===` and versions with an epoch or a local part count as a requirement that cannot be read.
+
+**Gentoo ebuilds that cannot be read.** When the `SLOT` or `KEYWORDS` of a runtime ebuild in the managed Gentoo tree cannot be read, that ebuild is left out, and each run that reads it logs one warning. The exit status does not change:
+
+```text
+skipped a Gentoo ebuild: dev-lang/python-3.12.16.ebuild:31: cannot read KEYWORDS: text after the closing quote
+```
+
+You cannot repair that file, but you can repair one in your overlay: an overlay `dev-lang/bun-bin` ebuild that cannot be read fails the packages that need Bun.
+
 When planning reads such a version that is already in the overlay, the package fails instead, and `update` changes nothing in it:
 
 ```text
@@ -361,6 +371,20 @@ A GitMv package with **release channels** (`dev-util/claude-code-bin`) gets one 
 **Flags:** `--refresh` forces live latest fetch / deps plan (ignores the check cache for reads) and a managed Gentoo tree sync. After a successful apply, the package’s cache entry is rewritten with the post-apply fingerprint when caching is enabled. `--exclude 'PACKAGE ...'` accepts a whitespace-separated list of package tokens (`category/package` or an unambiguous package name), subtracted from the positional targets, or from the whole inventory when none are given. A non-empty removal logs one warning. An empty selection is an error. `update` does not pull an excluded package back into the selection. `--exclude dev-lang/bun-bin` leaves bun-bin an unselected ceiling provider and does not add bun-bin back. A dirty ensure-emerge atom is still checked when the materialize recipe will emerge it.
 
 `update` logs the same messages as [`outdated`](#outdated) for upstream tags without a full release, for versions whose requirement cannot be read, and for moved or missing tags. It writes the `# Upstream commit:` line into every ebuild that downloads a GitHub tag archive, and checks that the archive in the Manifest was made from that commit. A cached archive from another commit is downloaded again; if the tag moves during the run, the version fails before its smoke gate. A newer version of a package with a moved tag is applied as usual. A new revision of the version whose tag moved is refused, because it would publish the new source without your approval: the version fails before any write, and the message names the [`rebuild`](#rebuild) command.
+
+`update` reads and sets variables in ebuilds in every form that the shell allows: with double quotes, with single quotes or without quotes, on one line or on several, and with a comment after the value. It changes only the value that it sets. Everything else in the ebuild stays as it is, including the comment. When it cannot tell where a value that it needs ends, or the value is joined from several parts such as `"~amd64"${EXTRA}`, the package fails, its ebuild is not written, and the other packages go on:
+
+```text
+dev-util/ralph-tui-1.0.0.ebuild:2: cannot read KEYWORDS: text after the closing quote
+```
+
+Write such a value as one quoted text to repair it. A dependency variable (`DEPEND`, `RDEPEND`, `BDEPEND`, `PDEPEND` or `IDEPEND`) that cannot be read stops the commits of every package, because the check of the whole overlay before each commit needs it.
+
+When `update` aligns the runtime that a package needs, such as `>=dev-lang/go-1.26.5:=`, it changes only the atoms of exactly that package in dependency variables, and in variables that those refer to. It keeps further USE flags. It refuses a blocker and a version pattern on the runtime, because it cannot tell what they should become:
+
+```text
+dev-util/crush-0.99.0.ebuild:12: cannot align !<dev-lang/go-1.2 in BDEPEND: it blocks the package
+```
 
 Storytold craft apps (the `storytold` Cargo GitTag packages such as `app-text/pdfcraft`) do not use `GIT_CRATES`. Full-path materialize vendors every git package in the app's `Cargo.lock` into its crates tarball, one directory per locked revision under `cargo_home/git/`, plus a `cargo_home/git/sources.toml` of Cargo source replacements. The written ebuild calls `mndz-cargo_git_sources` from `src_prepare`. Because each revision is vendored separately, a lock that pins one crate name at several revisions works. A vendor failure hard-fails the unit with a message that begins `cargo git vendor failed:` and names the git URL and reference, or the duplicate package, its version and both sources. `harfbuzz-subset-sys` compiles files from the root of its repository, so it keeps its repository path (`cargo_home/git/harfbuzz-<commit8>/rust/harfbuzz-subset-sys`) and the tarball also has that repository's `src/` and `COPYING`. A commit without one of those paths fails with the same `cargo git vendor failed:` prefix, the git source and the missing path. So does any vendored package whose build script has a string literal beginning with `../` that the tarball lacks; that message names the package, its git source and the path. After packing, an offline locked `cargo metadata` checks the vendored set, and a failure there begins `cargo offline resolve of vendored git sources failed:` and carries Cargo's error. Reusing a craft app's crates release that was packed before vendored git sources hard-fails before any mutation; remove that release so the full path can republish it.
 

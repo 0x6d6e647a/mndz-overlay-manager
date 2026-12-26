@@ -4,6 +4,7 @@
 module Test.PdmBuilder (tests, wheelTools) where
 
 import CLI.Jobs (newPackSlot)
+import Control.Monad (void)
 import Data.Aeson (Value (..), eitherDecodeStrict, encode, object, (.=))
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KM
@@ -21,11 +22,12 @@ import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.FakeTools
-import Test.Support (nearlyFull, plentyOfSpace)
+import Test.Support (nearlyFull, plentyOfSpace, pythonSlots)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Pdm.Deps
 import Update.Process (ProcessRequest (..))
+import Update.Uv.Python (PythonSlotInventory)
 
 tests :: TestTree
 tests =
@@ -39,9 +41,12 @@ tests =
       testCase "a direct dependency with Windows-only edges is packed" testWindowsOnlyEdges,
       testCase "a yanked file that the lock names is packed" testYankedLockedFile,
       testCase "choice of an unlocked backend" testBackendChoice,
+      testCase "the slot's version decides on an unlocked backend" testBackendPython,
       testCase "a dotted backend name finds the lock entry" testDottedBackend,
       testCase "locked sdist backends are followed, up to a limit" testRoundLimit,
       testCase "an sdist without a build-system table" testSetuptoolsFallback,
+      testCase "an sdist with an inline build-system table" testInlineTable,
+      testCase "an sdist whose pyproject.toml is broken" testBrokenPyproject,
       testCase "the second sdist is not unpacked after the first fails" testFirstUnpackFails,
       testCase "file with a wrong hash" testHashMismatch,
       testCase "file missing from the package index" testFileNotOnPypi,
@@ -79,7 +84,10 @@ build :: World -> IO Outcome
 build = buildWith id
 
 buildWith :: (PdmDepsOps -> PdmDepsOps) -> World -> IO Outcome
-buildWith change world =
+buildWith = buildOn (pythonSlots [("3.13", "3.13.18_p1", ["amd64"]), ("3.13", "3.13.19", ["~amd64"])])
+
+buildOn :: PythonSlotInventory -> (PdmDepsOps -> PdmDepsOps) -> World -> IO Outcome
+buildOn slots change world =
   withSystemTempDirectory "pdm-builder" $ \tmp -> do
     slot <- newPackSlot
     let work = tmp </> "work"
@@ -98,7 +106,7 @@ buildWith change world =
             }
         ops = change ((mkPdmDepsOps 1 slot (fkRun fake)) {pdoFreeBytes = plentyOfSpace})
     result <-
-      buildPdmDepsTarball ops progress "regen100" "cmake-language-server" "v0.1.11" (wdSub world) "3.13" work out "cmake-language-server-0.1.11-deps.tar.xz"
+      buildPdmDepsTarball ops slots progress "regen100" "cmake-language-server" "v0.1.11" (wdSub world) "3.13" work out "cmake-language-server-0.1.11-deps.tar.xz"
     files <- case result of
       Left err -> do
         assertEq "no archive is left behind" [] =<< listDirectory out
@@ -398,7 +406,7 @@ testBackendChoice = do
   world <- backendReleases ["2.0.0a4"] =<< base
   outcome <- build world
   err <- assertLeft "only a pre-release" (ocResult outcome)
-  assertEq "names the backend" "build backend pdm-backend has no final release with a pure wheel for python 3.13" err
+  assertEq "names the backend" "build backend pdm-backend has no final release with a pure wheel for python 3.13.18" err
   assertEq "nothing is packed" "wget -O WORK/pypi-last.json https://pypi.org/pypi/pdm-backend/json" (lastCommand outcome)
   where
     base = selecting ["pdm-backend"] [("six", "1.16.0", "six-1.16.0-py2.py3-none-any.whl", "six")]
@@ -408,6 +416,34 @@ testBackendChoice = do
         label
         ["dists/pdm_backend-" <> expected <> "-py3-none-any.whl", "dists/six-1.16.0-py2.py3-none-any.whl"]
         (Map.keys files)
+
+testBackendPython :: IO ()
+testBackendPython = do
+  packs "a patch release is excluded" ">=3.8" [("2.4.10", ">=3.8"), ("2.5.0", ">=3.9,!=3.13.4")] "2.5.0"
+  packs "the previous minor version is the limit" ">=3.8" [("2.4.10", ">=3.8"), ("2.5.0", "<=3.13")] "2.4.10"
+  packs "the project needs the testing version" ">=3.13.19" [("2.4.10", ">=3.8"), ("2.5.0", ">=3.13.19")] "2.5.0"
+  world <- selecting ["pdm-backend"] []
+  outcome <- buildOn (pythonSlots [("3.12", "3.12.12_p3", ["amd64"])]) id world
+  assertEq "no such slot" (Left "no dev-lang/python ebuild of slot 3.13 in the Gentoo tree") (void (ocResult outcome))
+  where
+    packs label project' releases expected = do
+      world <- selecting ["pdm-backend"] [("six", "1.16.0", "six-1.16.0-py2.py3-none-any.whl", "six")]
+      entry <- capturedFile
+      let file version = "pdm_backend-" <> version <> "-py3-none-any.whl"
+          files = [(file version, wheel (file version)) | (version, _) <- releases]
+          requiring spec = \case
+            Object fields -> Object (KM.insert "requires_python" (String spec) fields)
+            other -> other
+          response = toText (object ["releases" .= object [Key.fromText version .= [requiring spec (entry (file version) (sha256 (wheel (file version))))] | (version, spec) <- releases]])
+      outcome <-
+        build
+          world
+            { wdLock = T.replace "[metadata]\n" ("[metadata]\nrequires_python = \"" <> project' <> "\"\n") (wdLock world),
+              wdPypi = ("pdm-backend", response) : wdPypi world,
+              wdFiles = files <> wdFiles world
+            }
+      packed <- assertRight label (ocResult outcome)
+      assertEq label ["dists/" <> T.unpack (file expected), "dists/six-1.16.0-py2.py3-none-any.whl"] (Map.keys packed)
 
 testDottedBackend :: IO ()
 testDottedBackend = do
@@ -458,6 +494,23 @@ testSetuptoolsFallback = do
     "setuptools and wheel are packed"
     ["dists/coverage-7.4.4.tar.gz", "dists/setuptools-84.2.0-py3-none-any.whl", "dists/wheel-0.48.0-py3-none-any.whl"]
     (Map.keys files)
+
+testInlineTable :: IO ()
+testInlineTable = do
+  let body = sdist "coverage-7.4.4" Nothing [("pyproject.toml", "build-system = { requires = [\"flit_core\"] }\n")]
+      backendFile = "flit_core-4.1.0-py3-none-any.whl"
+  world <- selecting [] [("coverage", "7.4.4", "coverage-7.4.4.tar.gz", body)]
+  response <- projectJson [("4.1.0", [(backendFile, sha256 (wheel backendFile))])]
+  files <- assertRight "build" . ocResult =<< build world {wdPypi = ("flit-core", response) : wdPypi world, wdFiles = (backendFile, wheel backendFile) : wdFiles world}
+  assertEq "flit_core is packed" ["dists/coverage-7.4.4.tar.gz", "dists/flit_core-4.1.0-py3-none-any.whl"] (Map.keys files)
+
+testBrokenPyproject :: IO ()
+testBrokenPyproject = do
+  let body = sdist "coverage-7.4.4" Nothing [("pyproject.toml", "[build-system]\nrequires = [\n")]
+  outcome <- build =<< selecting [] [("coverage", "7.4.4", "coverage-7.4.4.tar.gz", body)]
+  err <- assertLeft "broken" (ocResult outcome)
+  assertEq "names the distribution" "coverage-7.4.4.tar.gz: unreadable pyproject.toml" err
+  assertEq "nothing runs afterwards" "tar -xzf WORK/stage/dists/coverage-7.4.4.tar.gz -C WORK/unpack/coverage_7_4_4_tar_gz" (lastCommand outcome)
 
 testFirstUnpackFails :: IO ()
 testFirstUnpackFails = do
@@ -518,7 +571,7 @@ testProjectFile = do
     $ \(body, expected) -> do
       outcome <- build world {wdProject = body}
       err <- assertLeft "unusable" (ocResult outcome)
-      assertEq "error" expected err
+      assertEq "error" ("cmake-language-server: " <> expected) err
       assertTrue "pdm does not run" ("git clone " `T.isPrefixOf` lastCommand outcome)
 
 testNothingToDo :: IO ()
