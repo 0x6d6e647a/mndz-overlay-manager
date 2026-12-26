@@ -1,0 +1,35 @@
+version = 1
+revision = 5
+requires-python = ">=3.11"
+
+[[package]]
+name = "demo"
+version = "1.0.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "flatdep" },
+    { name = "urldep" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "flatdep" },
+    { name = "urldep", url = "http://127.0.0.1:8765/urldep-2.0.1-py3-none-any.whl" },
+]
+
+[[package]]
+name = "flatdep"
+version = "1.4.0"
+source = { registry = "../flat" }
+sdist = { path = "flatdep-1.4.0.tar.gz" }
+wheels = [
+    { path = "flatdep-1.4.0-py3-none-any.whl" },
+]
+
+[[package]]
+name = "urldep"
+version = "2.0.1"
+source = { url = "http://127.0.0.1:8765/urldep-2.0.1-py3-none-any.whl" }
+wheels = [
+    { url = "http://127.0.0.1:8765/urldep-2.0.1-py3-none-any.whl", hash = "sha256:c9f3448e69a704dfc98a4269472ee68fdba3751244cf58683dd7122b68b5c28c" },
+]

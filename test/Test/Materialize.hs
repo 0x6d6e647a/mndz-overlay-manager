@@ -2,7 +2,25 @@
 
 -- | Integration (and light Unit) coverage for Update.Apply.Materialize /
 -- applyDepsAndAssets across npm, bun, and cargo — injectable Ops only.
-module Test.Materialize (unitTests, integrationTests) where
+module Test.Materialize
+  ( unitTests,
+    integrationTests,
+    mkDepsPlanOps,
+    mkMatEnv,
+    cleanGitOps,
+    releaseMissing,
+    recordingMulti,
+    expectHardFail,
+    expectSuccess,
+    unusedGoMod,
+    unusedNpm,
+    unusedBun,
+    unusedCargo,
+    fakeNpmSuccessOps,
+    fakeBunSuccessOps,
+    fakeCargoSuccessOps,
+  )
+where
 
 import CLI.Jobs (newWorkBudget)
 import CLI.Progress (MultiHandle (..), noopMultiHandle)
@@ -33,6 +51,8 @@ import Test.Support
     fullyReleased,
     listTagged,
     mkTestApplyEnv,
+    nearlyFull,
+    plentyOfSpace,
     sidecarsDirty,
     unusedReleaseOps,
     unusedVendorOps,
@@ -111,6 +131,7 @@ unitTests =
       testCase "bun soft-skip when plan already matches" testBunSoftSkip,
       testCase "cargo soft-skip when plan already matches" testCargoSoftSkip,
       testCase "npm builder failure hard-fails materialize" testNpmBuilderHardFail,
+      testCase "too little free space at admission runs nothing" testNoSpaceAtAdmission,
       testCase "orderNeedPlannedUnits missing before content-fix" testOrderNeedMissingBeforeContentFix,
       testCase "orderNeedPlannedUnits content-fix-only ascending PV" testOrderNeedContentFixOnlyAscending,
       testCase "missing template path hard-fails without IOException" testMissingTemplateHardFail
@@ -304,7 +325,8 @@ fakeBunSuccessOps =
         pure (Right ()),
       bcoTarXz = \_work _entries outPath -> do
         BS.writeFile outPath bunAssetBytes
-        pure (Right ())
+        pure (Right ()),
+      bcoFreeBytes = plentyOfSpace
     }
 
 fakeCargoSuccessOps :: CargoOps
@@ -335,7 +357,8 @@ fakeCargoSuccessOps =
       coPackTree = \_ _ ->
         pure (Left "rusty_v8 pack should not run"),
       coVendorGit = \_ _ -> pure (Right ()),
-      coCheckVendored = \_ _ -> pure (Right ())
+      coCheckVendored = \_ _ -> pure (Right ()),
+      coFreeBytes = plentyOfSpace
     }
 
 ------------------------------------------------------------------------
@@ -931,6 +954,54 @@ testNpmBuilderHardFail =
         Nothing
     outcomes <- applyPackagePhase1 env overlayRoot entry
     expectHardFail "npm pack fail" "boom" outcomes
+
+testNoSpaceAtAdmission :: IO ()
+testNoSpaceAtAdmission =
+  withSystemTempDirectory "mndz-mat-npm-space-" $ \tmp -> do
+    let overlayRoot = tmp </> "overlay"
+        assetsRoot = tmp </> "assets"
+        pkgDir = overlayRoot </> "dev-util" </> "openspec"
+        entry =
+          PackageEntry
+            { peKey = mkPackageKey "dev-util" "openspec",
+              pePN = "openspec",
+              peLocal = parseEbuildVersion "1.0.0",
+              pePath = pkgDir </> "openspec-1.0.0.ebuild"
+            }
+    ran <- newIORef ([] :: [T.Text])
+    let record name = modifyIORef' ran (name :)
+    createDirectoryIfMissing True assetsRoot
+    seedNpmLocalOk overlayRoot pkgDir "openspec"
+    before <- listDirectory pkgDir
+    depsOps <-
+      mkDepsPlanOps
+        (listFixed ["2.0.0", "1.0.0"])
+        unusedGoMod
+        npmEngines
+        unusedBun
+        unusedCargo
+        (Just overlayRoot)
+    env <-
+      mkMatEnv
+        cleanGitOps
+        assetsRoot
+        overlayRoot
+        (\_ _ -> Right () <$ record "manifest")
+        releaseMissing
+        depsOps
+        fakeNpmSuccessOps
+          { ncoHostNodeVersion = record "node" >> ncoHostNodeVersion fakeNpmSuccessOps,
+            ncoNpmPack = \pkg pv work -> record "npm pack" >> ncoNpmPack fakeNpmSuccessOps pkg pv work
+          }
+        fakeBunSuccessOps
+        fakeCargoSuccessOps
+        unusedVendorOps
+        Nothing
+    outcomes <- applyPackagePhase1 env {aeFreeBytes = nearlyFull} overlayRoot entry
+    expectHardFail "too little space" "insufficient free space at full-path admit for temp root " outcomes
+    assertEq "nothing runs" [] =<< readIORef ran
+    assertEq "no new ebuild" before =<< listDirectory pkgDir
+    assertEq "no asset" [] =<< listDirectory assetsRoot
 
 testNpmFullPathProgressSequence :: IO ()
 testNpmFullPathProgressSequence =
@@ -2180,7 +2251,8 @@ testGoResidualApplyDepsAndAssets =
               voGoModDownload = \_ -> pure (Right ()),
               voTarXz = \_ _ outPath -> do
                 BS.writeFile outPath goAssetBytes
-                pure (Right ())
+                pure (Right ()),
+              voFreeBytes = plentyOfSpace
             }
     env <-
       mkMatEnv

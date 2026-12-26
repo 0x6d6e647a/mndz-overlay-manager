@@ -3,14 +3,14 @@
 -- | PDM lock parsing, slot planning, pack plan, and ebuild rewrites.
 module Test.Pdm (tests) where
 
+import Data.Foldable (for_)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Overlay.Version (parseEbuildVersion, samePV)
-import System.FilePath ((</>))
-import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
+import Test.FakeTools (fixture)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.EbuildEdit (ensurePythonSlot, ensureUvArchiveTag)
@@ -29,7 +29,6 @@ import Update.Pdm.Lock
     PdmLock (..),
     PdmPackage (..),
     parsePdmLock,
-    parsePdmLockFile,
     pdmLockRequiresPython,
   )
 import Update.Pdm.Pack
@@ -41,7 +40,6 @@ import Update.Pdm.Pack
     pdmArgsAvoidFetch,
     pdmDryRunArgs,
     pdmUseArgs,
-    verifyFileHash,
   )
 import Update.Runtime.Ceilings (KeywordTier (..))
 import Update.Uv.Lock (parsePyprojectRequiresPython)
@@ -58,7 +56,7 @@ tests =
   testGroup
     "Pdm"
     [ testCase "lock entry without a url" testLockEntry,
-      testCase "missing lock file" testMissingLock,
+      testCase "unreadable lock" testUnreadableLock,
       testCase "requires-python sources" testRequiresSources,
       testCase "recorded slot ignores a missing interpreter" testRecordedSlot,
       testCase "excluded stable slot stays a plain lane" testExcludedCeiling,
@@ -69,48 +67,66 @@ tests =
       testCase "archive tag and slot rewrite" testRewrite,
       testCase "slot rewrite keeps BROOT and EPREFIX" testRewritePrefixed,
       testCase "dry-run is the closure authority" testDryRunArgs,
-      testCase "twelve wheels plus coverage sdist" testPackPlan,
-      testCase "hash mismatch fails" testHashMismatch
+      testCase "dry-run with updates and removals" testDryRunSections,
+      testCase "pack plan" testPackPlan,
+      testCase "a dotted backend name finds the lock entry" testBackendName,
+      testCase "order of backend releases" testBackendOrder
     ]
+
+cmakeLock :: IO PdmLock
+cmakeLock = assertRight "lock" . parsePdmLock =<< fixture "pdm/cmake-language-server.pdm.lock"
 
 testLockEntry :: IO ()
 testLockEntry = do
-  lock <- assertRight "lock" (parsePdmLock sampleLock)
-  let pkgs = [p | p <- plPackages lock, ppName p == "attrs"]
-  pkg <- case pkgs of
-    [p] -> pure p
-    other -> fail ("attrs count " <> show (length other))
-  assertEq "version" "23.2.0" (ppVersion pkg)
-  assertEq "no groups" [] (ppGroups pkg)
-  assertEq "no extras" [] (ppExtras pkg)
-  host <- case [p | p <- plPackages lock, ppName p == "click-host"] of
-    [p] -> pure p
-    other -> fail ("click-host count " <> show (length other))
-  assertEq "dependency string" ["click"] (ppDependencies host)
-  file <- assertRight "file" (chooseLockedFile pkg)
-  assertEq "filename" "attrs-23.2.0-py3-none-any.whl" (pfFile file)
-  assertEq "hash" "sha256:abc" (pfHash file)
-  assertEq "no url" Nothing (pfUrl file)
-  cov <- case [p | p <- plPackages lock, ppName p == "coverage", null (ppExtras p)] of
-    [p] -> pure p
-    other -> fail ("coverage count " <> show (length other))
-  chosen <- assertRight "coverage file" (chooseLockedFile cov)
-  assertTrue "coverage sdist" (".tar.gz" `T.isSuffixOf` pfFile chosen)
-  assertTrue "not the pp wheel" (not ("pp38" `T.isInfixOf` pfFile chosen))
+  lock <- cmakeLock
+  let entries name = [p | p <- plPackages lock, ppName p == name]
+  assertEq
+    "attrs"
+    [ PdmPackage
+        { ppName = "attrs",
+          ppVersion = "23.2.0",
+          ppRequiresPython = Just ">=3.7",
+          ppExtras = [],
+          ppGroups = [],
+          ppFiles =
+            [ PdmFile "attrs-23.2.0-py3-none-any.whl" "sha256:99b87a485a5820b23b879f04c2305b44b951b502fd64be915879d77a7e8fc6f1" Nothing,
+              PdmFile "attrs-23.2.0.tar.gz" "sha256:935dc3b529c262f6cf76e50877d35a4bd3c1de194fd41f47a2b7ae8f19971f30" Nothing
+            ]
+        }
+    ]
+    (entries "attrs")
+  assertEq "one entry with an extra" [[], ["toml"]] (map ppExtras (entries "coverage"))
+  assertEq
+    "a pure wheel, or the sdist when every wheel is for one platform"
+    [Right "attrs-23.2.0-py3-none-any.whl", Right "coverage-7.4.4.tar.gz", Right "coverage-7.4.4.tar.gz", Right "six-1.16.0-py2.py3-none-any.whl"]
+    (map (fmap pfFile . chooseLockedFile) (concatMap entries ["attrs", "coverage", "six"]))
+  grouped <- assertRight "lock" . parsePdmLock =<< fixture "pdm/windows-marker.pdm.lock"
+  assertEq "groups" (replicate 4 ["default"]) (map ppGroups (plPackages grouped))
 
-testMissingLock :: IO ()
-testMissingLock =
-  withSystemTempDirectory "pdm-lock" $ \dir -> do
-    err <- assertLeft "missing" =<< parsePdmLockFile (dir </> "pdm.lock")
-    assertTrue "names the path" ("pdm.lock is missing" `T.isInfixOf` err)
-    bad <- assertLeft "unreadable" (parsePdmLock "this is not [ a lock")
-    assertTrue "unreadable" ("unreadable pdm.lock" `T.isInfixOf` bad)
+-- | Broken documents, which no tool writes.
+testUnreadableLock :: IO ()
+testUnreadableLock = do
+  rejected "this is not [ a lock" "unreadable pdm.lock"
+  rejected "package = 3" "unreadable pdm.lock"
+  rejected "package = [3]" "unreadable pdm.lock"
+  rejected "[[package]]\nversion = \"1\"" "unreadable pdm.lock: missing package name"
+  rejected "[[package]]\nname = \"a\"" "unreadable pdm.lock: missing package version"
+  rejected (entry <> "files = 3") "unreadable pdm.lock"
+  rejected (entry <> "files = [3]") "unreadable pdm.lock"
+  rejected (entry <> "files = [{hash = \"sha256:0\"}]") "unreadable pdm.lock: missing distribution filename"
+  rejected (entry <> "files = [{file = \"a-1.tar.gz\"}]") "unreadable pdm.lock: missing distribution hash"
+  rejected (entry <> "extras = 3") "unreadable pdm.lock"
+  rejected (entry <> "groups = [3]") "unreadable pdm.lock"
+  where
+    entry = "[[package]]\nname = \"a\"\nversion = \"1\"\n"
+    rejected doc expected =
+      assertEq (T.unpack doc) (Left expected) (parsePdmLock doc)
 
 testRequiresSources :: IO ()
 testRequiresSources = do
   withMeta <- assertRight "meta" (parsePdmLock metaLock)
   assertEq "lock specifier" (Just ">=3.8,<3.14") (pdmLockRequiresPython withMeta)
-  omitted <- assertRight "omitted" (parsePdmLock sampleLock)
+  omitted <- cmakeLock
   assertEq "lock omits specifier" Nothing (pdmLockRequiresPython omitted)
   py <- assertRight "pyproject" (parsePyprojectRequiresPython pyproject)
   assertEq "pyproject specifier" (Just ">=3.8.0,<3.13") py
@@ -252,104 +268,101 @@ testDryRunArgs = do
   assertEq "dry-run" ["sync", "-G", "dev", "--dry-run"] pdmDryRunArgs
   assertTrue "use does not fetch" (pdmArgsAvoidFetch (pdmUseArgs "3.12"))
   assertTrue "dry-run does not fetch" (pdmArgsAvoidFetch pdmDryRunArgs)
-  names <- assertRight "summary" (parsePdmDryRun dryRun)
-  assertEq "dev set" (devPins ++ [("ignored", "0.2")]) names
-  empty <- assertLeft "empty" (parsePdmDryRun "All packages are synced.\n")
-  assertTrue "dev set missing" ("did not list" `T.isInfixOf` empty)
+  names <- assertRight "summary" . parsePdmDryRun =<< fixture "pdm/cmake-language-server.dry-run"
+  assertEq "dev set" devPins names
+  synced <- parsePdmDryRun <$> fixture "pdm/nothing-to-do.dry-run"
+  assertEq "dev set missing" (Left "pdm sync -G dev did not list the dev set") synced
+
+testDryRunSections :: IO ()
+testDryRunSections =
+  assertEq
+    "an update keeps the new version, and a removal is ignored"
+    (Right [("added", "1.0"), ("changed", "0.2")])
+    ( parsePdmDryRun $
+        T.unlines
+          [ "Packages to add:",
+            "  - added[extra] 1.0",
+            "Packages to update:",
+            "  - changed 0.1 -> 0.2",
+            "Packages to remove:",
+            "  - stale 1.0"
+          ]
+    )
 
 testPackPlan :: IO ()
 testPackPlan = do
-  let summary =
-        T.unlines $
-          "Packages to add:"
-            : [ "  - " <> name <> " " <> ver
-              | (name, ver) <- devPins ++ [("colorama", "0.4.6")]
-              ]
-  names <- assertRight "summary" (parsePdmDryRun summary)
+  lock <- cmakeLock
+  names <- assertRight "summary" . parsePdmDryRun =<< fixture "pdm/cmake-language-server.dry-run"
   files <-
     assertRight "pack" $
       finalizePack
-        packLock
+        lock
         "cmake-language-server"
-        (("cmake-language-server", "0.1.10") : names)
-        "3.12"
+        (("cmake-language-server", "0.1.11") : names)
+        "3.13"
         ( Map.fromList
             [ ("coverage", ["setuptools"]),
               ("setuptools", ["wheel"])
             ]
         )
         ["pdm-backend"]
-        catalog
-  let bases = map (T.pack . pkPath) files
-  assertEq "file count" 15 (length files)
-  mapM_ (assertHasWheel files) devWheels
-  cov <- case [f | f <- files, pkName f == "coverage"] of
-    [f] -> pure f
-    other -> fail ("coverage files " <> show (length other))
-  assertEq "coverage sdist" "dists/coverage-7.4.4.tar.gz" (pkPath cov)
-  assertTrue "no coverage wheel" (not (any isCoverageWheel files))
-  assertTrue "no lint" (not (any isLint files))
-  assertTrue "setuptools" (any (("setuptools-70.1.0" `T.isInfixOf`) . pkFile) files)
-  assertTrue "not the too-new setuptools" (not (any (("setuptools-71" `T.isInfixOf`) . pkFile) files))
-  assertTrue "pdm-backend" (any (("pdm_backend-2.4.3" `T.isInfixOf`) . pkFile) files)
-  assertTrue "wheel stops the walk" (not (any (("/wheel-" `T.isInfixOf`) . T.pack . pkPath) files))
-  assertTrue "no colorama" (all ((/= "colorama") . pkName) files)
-  assertTrue "dists layout" (all (\p -> "dists/" `T.isPrefixOf` p) bases)
-  where
-    isCoverageWheel f =
-      pkName f == "coverage" && ".whl" `T.isSuffixOf` pkFile f
-    isLint f = pkName f `elem` ["mypy", "black", "flake8", "isort"]
-
-testHashMismatch :: IO ()
-testHashMismatch = do
-  ok <- assertRight "match" (verifyFileHash "sha256:AbC" "abc")
-  assertEq "unit" () ok
-  err <- assertLeft "mismatch" (verifyFileHash "sha256:abc" "def")
-  assertTrue "mismatch text" ("hash mismatch" `T.isInfixOf` err)
-
-sampleLock :: T.Text
-sampleLock =
-  T.unlines
-    [ "[metadata]",
-      "groups = [\"default\", \"dev\", \"lint\"]",
-      "lock_version = \"4.4.1\"",
-      "",
-      "[[package]]",
-      "name = \"attrs\"",
-      "version = \"23.2.0\"",
-      "requires_python = \">=3.7\"",
-      "files = [",
-      "    {file = \"attrs-23.2.0-py3-none-any.whl\", hash = \"sha256:abc\"},",
-      "    {file = \"attrs-23.2.0.tar.gz\", hash = \"sha256:def\"},",
-      "]",
-      "",
-      "[[package]]",
-      "name = \"click-host\"",
-      "version = \"8.1.7\"",
-      "dependencies = [",
-      "    \"click\",",
-      "]",
-      "files = [",
-      "    {file = \"click-8.1.7-py3-none-any.whl\", hash = \"sha256:c\"},",
-      "]",
-      "",
-      "[[package]]",
-      "name = \"coverage\"",
-      "version = \"7.4.4\"",
-      "files = [",
-      "    {file = \"coverage-7.4.4-cp312-cp312-manylinux.whl\", hash = \"sha256:w\"},",
-      "    {file = \"coverage-7.4.4-pp38.pp39.pp310-none-any.whl\", hash = \"sha256:p\"},",
-      "    {file = \"coverage-7.4.4.tar.gz\", hash = \"sha256:s\"},",
-      "]",
-      "",
-      "[[package]]",
-      "name = \"coverage\"",
-      "version = \"7.4.4\"",
-      "extras = [\"toml\"]",
-      "files = [",
-      "    {file = \"coverage-7.4.4.tar.gz\", hash = \"sha256:s\"},",
-      "]"
+        ( Map.fromList
+            [ ("pdm-backend", [backend "pdm_backend" "2.4.3" ">=3.7"]),
+              ("setuptools", [backend "setuptools" "69.0.0" ">=3.8", backend "setuptools" "71.0.0" ">=3.14", backend "setuptools" "70.1.0" ">=3.8"]),
+              ("wheel", [backend "wheel" "0.43.0" ">=3.8"])
+            ]
+        )
+  assertEq
+    "the dev set, then one file for each backend. A wheel adds no backend"
+    [ "dists/attrs-23.2.0-py3-none-any.whl",
+      "dists/cattrs-23.2.3-py3-none-any.whl",
+      "dists/cmakelang-0.6.13-py3-none-any.whl",
+      "dists/coverage-7.4.4.tar.gz",
+      "dists/iniconfig-2.0.0-py3-none-any.whl",
+      "dists/lsprotocol-2023.0.1-py3-none-any.whl",
+      "dists/packaging-24.0-py3-none-any.whl",
+      "dists/pluggy-1.4.0-py3-none-any.whl",
+      "dists/pygls-1.3.1-py3-none-any.whl",
+      "dists/pytest-8.1.1-py3-none-any.whl",
+      "dists/pytest_cov-5.0.0-py3-none-any.whl",
+      "dists/pytest_datadir-1.5.0-py3-none-any.whl",
+      "dists/six-1.16.0-py2.py3-none-any.whl",
+      "dists/setuptools-70.1.0-py3-none-any.whl",
+      "dists/pdm_backend-2.4.3-py3-none-any.whl"
     ]
+    (map pkPath files)
+
+testBackendName :: IO ()
+testBackendName = do
+  lock <- assertRight "lock" . parsePdmLock =<< fixture "pdm/windows-marker.pdm.lock"
+  for_ ["dotty.name", "Dotty_Name>=1", "dotty-_name[x]"] $ \requirement ->
+    assertEq
+      (T.unpack requirement)
+      (Right ["dotty.name-1.1.0-py3-none-any.whl"])
+      (map pkFile <$> finalizePack lock "demo" [] "3.13" Map.empty [requirement] Map.empty)
+
+testBackendOrder :: IO ()
+testBackendOrder = do
+  picks "numbers" ["1.9", "1.10", "1.2.3"] "1.10"
+  picks "post releases" ["1.0.post2", "1.0.post10", "1.0"] "1.0.post10"
+  picks "a post release belongs to its version" ["1.0.post3", "1.1"] "1.1"
+  picks "a missing part is zero" ["2", "2.0.1"] "2.0.1"
+  picks "only final releases" ["1.0", "2.0a1", "2.0rc1", "2.0.dev1", "2.0.post1.dev2", "2.0+local"] "1.0"
+  assertEq
+    "only pre-releases"
+    (Left "build backend tool has no final release with a pure wheel for python 3.13")
+    (choose ["2.0a1", "2.0rc1"])
+  where
+    picks label versions expected =
+      assertEq label (Right ["tool-" <> expected <> "-py3-none-any.whl"]) (choose versions)
+    choose versions =
+      map pkFile
+        <$> finalizePack (PdmLock Nothing []) "demo" [] "3.13" Map.empty ["tool"] (Map.singleton "tool" [backend "tool" version ">=3.8" | version <- versions])
+
+-- | A release with one pure wheel.
+backend :: T.Text -> T.Text -> T.Text -> BackendOffer
+backend file version requires =
+  BackendOffer version (Just requires) [PdmFile (file <> "-" <> version <> "-py3-none-any.whl") "sha256:b" Nothing]
 
 metaLock :: T.Text
 metaLock =
@@ -377,117 +390,22 @@ pyproject =
       "build-backend = \"pdm.backend\""
     ]
 
-devWheels :: [(T.Text, T.Text)]
-devWheels =
-  [ ("pygls", "1.3.1"),
-    ("lsprotocol", "2023.0.1"),
-    ("cattrs", "23.2.3"),
-    ("attrs", "23.2.0"),
-    ("pytest", "8.1.1"),
-    ("pytest-datadir", "1.5.0"),
-    ("pytest-cov", "5.0.0"),
-    ("cmakelang", "0.6.13"),
-    ("six", "1.16.0"),
-    ("iniconfig", "2.0.0"),
-    ("packaging", "24.0"),
-    ("pluggy", "1.4.0")
-  ]
-
 devPins :: [(T.Text, T.Text)]
-devPins = devWheels ++ [("coverage", "7.4.4")]
-
-dryRun :: T.Text
-dryRun =
-  T.unlines $
-    "Packages to add:"
-      : [ "  - " <> name <> " " <> ver
-        | (name, ver) <- devPins
-        ]
-      ++ [ "Packages to update:",
-           "  - ignored 0.1 -> 0.2",
-           "Packages to remove:",
-           "  - stale 1.0"
-         ]
-
-packLock :: PdmLock
-packLock =
-  PdmLock
-    { plRequiresPython = Nothing,
-      plPackages =
-        [ wheelPkg name ver [] []
-        | (name, ver) <- devWheels,
-          name /= "six"
-        ]
-          ++ [ withFiles
-                 (wheelPkg "six" "1.16.0" [] [])
-                 [ PdmFile "six-1.16.0-py2.py3-none-any.whl" "sha256:six" Nothing,
-                   PdmFile "six-1.16.0.tar.gz" "sha256:sixs" Nothing
-                 ],
-               wheelPkg "click" "8.1.7" ["colorama; platform_system == \"Windows\""] [],
-               wheelPkg "colorama" "0.4.6" [] [],
-               withFiles
-                 (wheelPkg "coverage" "7.4.4" [] [])
-                 [ PdmFile "coverage-7.4.4-cp312-cp312-manylinux.whl" "sha256:w" Nothing,
-                   PdmFile "coverage-7.4.4-pp38.pp39.pp310-none-any.whl" "sha256:p" Nothing,
-                   PdmFile "coverage-7.4.4.tar.gz" "sha256:s" Nothing
-                 ],
-               withFiles
-                 (wheelPkg "coverage" "7.4.4" [] ["toml"])
-                 [PdmFile "coverage-7.4.4.tar.gz" "sha256:s" Nothing],
-               wheelPkg "mypy" "1.9.0" [] [],
-               wheelPkg "black" "24.3.0" [] [],
-               wheelPkg "flake8" "5.0.4" [] [],
-               wheelPkg "isort" "5.13.2" [] []
-             ]
-    }
-
-withFiles :: PdmPackage -> [PdmFile] -> PdmPackage
-withFiles pkg files = pkg {ppFiles = files}
-
-wheelPkg :: T.Text -> T.Text -> [T.Text] -> [T.Text] -> PdmPackage
-wheelPkg name ver deps extras =
-  PdmPackage
-    { ppName = name,
-      ppVersion = ver,
-      ppRequiresPython = Nothing,
-      ppExtras = extras,
-      ppGroups = [],
-      ppDependencies = deps,
-      ppFiles =
-        [ PdmFile (name <> "-" <> ver <> "-py3-none-any.whl") "sha256:w" Nothing,
-          PdmFile (name <> "-" <> ver <> ".tar.gz") "sha256:s" Nothing
-        ]
-    }
-
-catalog :: Map.Map T.Text [BackendOffer]
-catalog =
-  Map.fromList
-    [ ( "setuptools",
-        [ BackendOffer "69.0.0" (Just ">=3.8") [offer "setuptools-69.0.0-py3-none-any.whl"],
-          BackendOffer "71.0.0" (Just ">=3.14") [offer "setuptools-71.0.0-py3-none-any.whl"],
-          BackendOffer "70.1.0" (Just ">=3.8") [offer "setuptools-70.1.0-py3-none-any.whl"]
-        ]
-      ),
-      ( "pdm-backend",
-        [BackendOffer "2.4.3" (Just ">=3.7") [offer "pdm_backend-2.4.3-py3-none-any.whl"]]
-      ),
-      ( "wheel",
-        [BackendOffer "0.43.0" (Just ">=3.8") [offer "wheel-0.43.0-py3-none-any.whl"]]
-      )
-    ]
-  where
-    offer file = PdmFile file "sha256:b" Nothing
-
-assertHasWheel :: [PackedFile] -> (T.Text, T.Text) -> IO ()
-assertHasWheel files (name, ver) =
-  assertTrue (T.unpack name) $
-    any
-      ( \f ->
-          pkName f == name
-            && (name <> "-" <> ver) `T.isInfixOf` pkFile f
-            && ".whl" `T.isSuffixOf` pkFile f
-      )
-      files
+devPins =
+  [ ("attrs", "23.2.0"),
+    ("cattrs", "23.2.3"),
+    ("cmakelang", "0.6.13"),
+    ("coverage", "7.4.4"),
+    ("iniconfig", "2.0.0"),
+    ("lsprotocol", "2023.0.1"),
+    ("packaging", "24.0"),
+    ("pluggy", "1.4.0"),
+    ("pygls", "1.3.1"),
+    ("pytest", "8.1.1"),
+    ("pytest-cov", "5.0.0"),
+    ("pytest-datadir", "1.5.0"),
+    ("six", "1.16.0")
+  ]
 
 seedUri :: T.Text
 seedUri =

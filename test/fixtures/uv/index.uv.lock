@@ -1,0 +1,68 @@
+version = 1
+revision = 5
+requires-python = ">=3.11"
+resolution-markers = [
+    "python_full_version >= '3.13'",
+    "python_full_version < '3.13'",
+]
+
+[[package]]
+name = "demo"
+version = "1.0.0"
+source = { editable = "." }
+dependencies = [
+    { name = "dotty-name" },
+    { name = "forked", version = "1.0.0", source = { registry = "http://127.0.0.1:8765/simple" }, marker = "python_full_version < '3.13'" },
+    { name = "forked", version = "2.0.0", source = { registry = "http://127.0.0.1:8765/simple" }, marker = "python_full_version >= '3.13'" },
+    { name = "plain" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "dotty-name" },
+    { name = "forked", marker = "python_full_version < '3.13'", specifier = "==1.0.0" },
+    { name = "forked", marker = "python_full_version >= '3.13'", specifier = "==2.0.0" },
+    { name = "plain" },
+]
+
+[[package]]
+name = "dotty-name"
+version = "1.1.0"
+source = { registry = "http://127.0.0.1:8765/simple" }
+sdist = { url = "http://127.0.0.1:8765/simple/dotty-name/dotty_name-1.1.0.tar.gz", hash = "sha256:271dd425d9be1819abe831ea4a9041fd23e077eee721a215e8c4ab19f9282d9a" }
+wheels = [
+    { url = "http://127.0.0.1:8765/simple/dotty-name/dotty_name-1.1.0-py3-none-any.whl", hash = "sha256:734982e1fc8f7751ae9c105b8eda1a7c3f6c2f2e8a17bbfff9386a413cc49fd5" },
+]
+
+[[package]]
+name = "forked"
+version = "1.0.0"
+source = { registry = "http://127.0.0.1:8765/simple" }
+resolution-markers = [
+    "python_full_version < '3.13'",
+]
+sdist = { url = "http://127.0.0.1:8765/simple/forked/forked-1.0.0.tar.gz", hash = "sha256:3dbbad15622aab51292cec1c177e1d1a7ce04283ba981472ccc645f3487fc331" }
+wheels = [
+    { url = "http://127.0.0.1:8765/simple/forked/forked-1.0.0-py3-none-any.whl", hash = "sha256:a2c3d9f447239718f216fba9f2ff1673782ff5b2f63971b0f97c17e191260475" },
+]
+
+[[package]]
+name = "forked"
+version = "2.0.0"
+source = { registry = "http://127.0.0.1:8765/simple" }
+resolution-markers = [
+    "python_full_version >= '3.13'",
+]
+sdist = { url = "http://127.0.0.1:8765/simple/forked/forked-2.0.0.tar.gz", hash = "sha256:e4710d3523e858b54eb796099ee0980aaf3afc619bc26ad753631d4b4289f4a6" }
+wheels = [
+    { url = "http://127.0.0.1:8765/simple/forked/forked-2.0.0-py3-none-any.whl", hash = "sha256:627f06580575c94a664e9e20e72a7d70f072933733429c797d1722585f3b60c9" },
+]
+
+[[package]]
+name = "plain"
+version = "3.2.1"
+source = { registry = "http://127.0.0.1:8765/simple" }
+sdist = { url = "http://127.0.0.1:8765/simple/plain/plain-3.2.1.tar.gz", hash = "sha256:2609aef08bbce5319cc1d227f6351b50b61545b741a81d8ae3ba7f94e5dd2342" }
+wheels = [
+    { url = "http://127.0.0.1:8765/simple/plain/plain-3.2.1-py3-none-any.whl", hash = "sha256:ede7cb29b9e0c288476918876257775ed9cf890cc223c56c11a8ed285c6515e7" },
+]

@@ -277,6 +277,10 @@ just coverage              # gate coverage: coverage-dev tests + Overall/Unit/In
 just coverage-release      # optimized coverage reports; does not replace coverage-dev products
 ```
 
+**Captured tool output.** A fixture that stands for the output of uv or pdm, or for a response of the PyPI API, is captured from that source, not written by hand. These files are in `test/fixtures/uv/`, `test/fixtures/pdm/`, and `test/fixtures/pypi/`. `test/fixtures/README-tool-output.md` names the tool version, the command or address, and what was trimmed for each file. To add one, run the same kind of command, trim the result if it is large, replace local paths with `/work`, and add a row to that table in the same change. Do not change a captured file by hand. A document written in a test is fine for input that no tool produces, such as a broken lock.
+
+**Free disk space.** A test result must not depend on how much space is free on the temp filesystem. Tests that build or materialize use `plentyOfSpace` from `Test.Support` as the measurement, and tests of a free-space refusal use `nearlyFull`.
+
 Smoke tests (`Test.SmokePlan`, `Test.SmokeImage`, `Test.SmokeContainer`, `Test.SmokeCheck`, and `Test.SmokeDefinitions` under **Unit**; `Test.SmokeRun` under **Integration**) drive the smoke planner, image ensure, tree snapshot, container adapter, check interpreter, and command pipeline through injected command fakes; they need no Docker daemon. `just test Smoke` runs them all.
 
 Tasty’s `-p` / `--pattern` accepts a pattern over test names (see [tasty’s pattern syntax](https://github.com/UnkindPartition/tasty#patterns)). `just test <pattern>` passes that pattern through. Prefer `just coverage` or full `just check` before shipping; uninstrumented filters are for local iteration.

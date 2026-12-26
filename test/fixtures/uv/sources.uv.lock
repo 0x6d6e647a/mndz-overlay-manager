@@ -1,0 +1,60 @@
+version = 1
+revision = 5
+requires-python = ">=3.11"
+
+[manifest]
+members = [
+    "demo",
+    "member",
+]
+
+[[package]]
+name = "archdep"
+version = "0.3.0"
+source = { path = "../arch/archdep-0.3.0.tar.gz" }
+sdist = { hash = "sha256:a895aaec725d21e7ea12971999be3632d5dc67037d11ea387d2ce4a12751d827" }
+
+[[package]]
+name = "demo"
+version = "1.0.0"
+source = { editable = "." }
+dependencies = [
+    { name = "archdep" },
+    { name = "localdep" },
+    { name = "member" },
+    { name = "plain" },
+    { name = "tool" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "archdep", path = "../arch/archdep-0.3.0.tar.gz" },
+    { name = "localdep", directory = "../local" },
+    { name = "member", editable = "libs/member" },
+    { name = "plain" },
+    { name = "tool", git = "file:///work/gitsrc?branch=main" },
+]
+
+[[package]]
+name = "localdep"
+version = "0.0.1"
+source = { directory = "../local" }
+
+[[package]]
+name = "member"
+version = "1.0"
+source = { editable = "libs/member" }
+
+[[package]]
+name = "plain"
+version = "3.2.1"
+source = { registry = "http://127.0.0.1:8765/simple" }
+sdist = { url = "http://127.0.0.1:8765/simple/plain/plain-3.2.1.tar.gz", hash = "sha256:2609aef08bbce5319cc1d227f6351b50b61545b741a81d8ae3ba7f94e5dd2342" }
+wheels = [
+    { url = "http://127.0.0.1:8765/simple/plain/plain-3.2.1-py3-none-any.whl", hash = "sha256:ede7cb29b9e0c288476918876257775ed9cf890cc223c56c11a8ed285c6515e7" },
+]
+
+[[package]]
+name = "tool"
+version = "0.1.0"
+source = { git = "file:///work/gitsrc?branch=main#4b8652e25cd9aa6dd6f4810b7d0d4b83f068c674" }

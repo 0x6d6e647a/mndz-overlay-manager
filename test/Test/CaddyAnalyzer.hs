@@ -24,7 +24,7 @@ import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse)
-import Test.Support (fullyReleased, listTagged, mkTestApplyEnv, taggedVersions, writeMatchingCachesForPackage)
+import Test.Support (fullyReleased, listTagged, mkTestApplyEnv, plentyOfSpace, taggedVersions, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Test.Tasty.QuickCheck (Property, forAll, sublistOf, testProperty)
@@ -732,7 +732,8 @@ fullVendor probe host =
       voTarXz = \_dir entryName outPath -> do
         modifyIORef' (prTar probe) (entryName :)
         BS.writeFile outPath assetBytes
-        pure (Right ())
+        pure (Right ()),
+      voFreeBytes = plentyOfSpace
     }
 
 absentRelease :: Probe -> ReleaseOps

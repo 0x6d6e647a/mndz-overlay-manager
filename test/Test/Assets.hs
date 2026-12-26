@@ -7,6 +7,7 @@ import Config.TokenEnvelope
   ( decodeEnvelope,
     isMndz1Envelope,
     testEnvelopeParams,
+    unwrapToken,
     wrapTokenWith,
   )
 import Config.Types (OverlayConfig (..), defaultCheckCacheTtl, defaultGentooTreeMaxAge, defaultMaterializeBaseCheckInterval, defaultSmokeCompileCacheMaxSize, defaultSmokeImageRefreshInterval, noCountSettings)
@@ -17,10 +18,14 @@ import Data.Aeson.Types (parseMaybe)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy.Char8 qualified as L8
-import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import Data.Foldable (for_)
+import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
+import Data.List (partition)
+import Data.Maybe (isJust)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
-import Network.HTTP.Client (method, path)
+import Data.Text.IO qualified as TIO
+import Network.HTTP.Client (method, path, requestHeaders)
 import Process.Priority (noPriorityRequest)
 import System.Directory (doesFileExist)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
@@ -28,11 +33,13 @@ import System.Exit (exitFailure)
 import System.FilePath ((</>))
 import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
+import System.Posix.Files (accessModes, fileMode, getFileStatus, intersectFileModes, setFileMode)
+import System.Posix.Types (FileMode)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (testCase)
-import Update.Assets.Hash (FileDigests (..), digestSHA512, hashBytes, sidecarLine)
+import Test.Tasty.HUnit (assertFailure, testCase)
+import Update.Assets.Hash (FileDigests (..), digestSHA512, hashBytes, sidecarLine, verifyFileHash)
 import Update.Assets.Layout
   ( DistfileKind (..),
     SidecarPaths (..),
@@ -97,8 +104,12 @@ tests =
       testCase "github-token probe fakes" testGitHubTokenProbe,
       testCase "github-token splice" testGitHubTokenSplice,
       testCase "github-token existing key requires force" testGitHubTokenExistingKey,
+      testCase "github-token first store" (testGitHubTokenStored False),
+      testCase "github-token replaced with force" (testGitHubTokenStored True),
+      testCase "github-token failures leave the file alone" testGitHubTokenFailures,
       testCase "decrypt envelope fake prompt" testDecryptFakePrompt,
       testCase "Hash Bytes" testHashBytes,
+      testCase "Recorded File Hash" testVerifyFileHash,
       testCase "Sidecar Line" testSidecarLine,
       testCase "Deps Distfile Names" testDepsDistfileNames,
       testCase "Pin-keyed rusty-v8 layout" testRustyV8Layout,
@@ -229,6 +240,19 @@ withEnvVar key mVal action = do
         Nothing -> unsetEnv key
         Just v -> setEnv key v
   bracket_ install restore action
+
+testVerifyFileHash :: IO ()
+testVerifyFileHash =
+  withSystemTempDirectory "file-hash" $ \tmp -> do
+    let path = tmp </> "plain-1.0.tar.gz"
+        hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        other = T.replicate 64 "0"
+    BS.writeFile path "abc"
+    results <- traverse (verifyFileHash path) [hex, "sha256:" <> hex, "SHA256:" <> T.toUpper hex]
+    assertEq "with and without a prefix, in either case" (replicate 3 (Right ())) results
+    assertEq "mismatch names the file and both hashes" (Left ("hash mismatch for plain-1.0.tar.gz: expected " <> other <> ", got " <> hex)) =<< verifyFileHash path ("sha256:" <> other)
+    missing <- traverse (verifyFileHash path) ["", "sha256:"]
+    assertEq "no hash" (replicate 2 (Left "no recorded hash for plain-1.0.tar.gz")) missing
 
 testHashBytes :: IO ()
 testHashBytes = do
@@ -672,23 +696,142 @@ testGitHubTokenSplice = do
     "appended key"
     ("github-token = \"mndz1.xyz\"" `T.isInfixOf` appended)
 
+tokenConfig :: Maybe T.Text -> OverlayConfig
+tokenConfig existing =
+  OverlayConfig
+    { overlayPath = "/tmp/ov",
+      assetsPath = Just "/tmp/assets",
+      githubToken = existing,
+      distfilesPath = Nothing,
+      checkCacheTtl = defaultCheckCacheTtl,
+      sshIdentity = Nothing,
+      gentooTreeMaxAge = defaultGentooTreeMaxAge,
+      materializeBaseCheckInterval = defaultMaterializeBaseCheckInterval,
+      smokeCompileCacheMaxSize = defaultSmokeCompileCacheMaxSize,
+      smokeImageRefreshInterval = defaultSmokeImageRefreshInterval,
+      configPriority = noPriorityRequest,
+      configCounts = noCountSettings
+    }
+
+patToken, wrapPassword :: T.Text
+patToken = "github_pat_11SECRET"
+wrapPassword = "wrap horse battery"
+
+-- | One run of the setter on a real config file.
+data TokenRun = TokenRun
+  { trResult :: Either T.Text FilePath,
+    trConfigPath :: FilePath,
+    trBefore :: T.Text,
+    trAfter :: T.Text,
+    trMode :: FileMode,
+    trPrompts :: [T.Text],
+    -- | Method, path and authorization of each request.
+    trRequests :: [(BSC.ByteString, BSC.ByteString, Maybe BSC.ByteString)]
+  }
+
+-- | Run with the given answers to the prompts, against an assets repository
+-- that accepts the token.
+runTokenSetter :: Maybe T.Text -> [Either T.Text T.Text] -> (GitHubTokenOps -> GitHubTokenOps) -> IO TokenRun
+runTokenSetter existing answers change =
+  withSystemTempDirectory "github-token" $ \tmp -> do
+    let configPath = tmp </> "config.toml"
+        before =
+          T.unlines $
+            ["# keep me", "overlay-path = \"/tmp/ov\"", "assets-path = \"/tmp/assets\" # and me"]
+              <> ["github-token = \"" <> old <> "\"" | Just old <- [existing]]
+              <> ["distfiles-path = \"/tmp/df\""]
+    TIO.writeFile configPath before
+    setFileMode configPath 0o644
+    remaining <- newIORef answers
+    prompts <- newIORef []
+    requests <- newIORef []
+    let answer _ prompt = do
+          modifyIORef' prompts (<> [prompt])
+          readIORef remaining >>= \case
+            next : rest -> next <$ writeIORef remaining rest
+            [] -> assertFailure ("no answer to " <> show prompt)
+        http request = do
+          modifyIORef' requests (<> [(method request, path request, lookup "Authorization" (requestHeaders request))])
+          pure (Right (fakeResponse (if method request == "POST" then 422 else 200) "{}"))
+        ops =
+          GitHubTokenOps
+            { gtoHttp = http,
+              gtoPrompt =
+                SecretPrompt
+                  { spControllingTty = pure (Just "/dev/tty"),
+                    spReadSecret = answer,
+                    spPauseUi = pure (),
+                    spResumeUi = pure ()
+                  },
+              gtoWrap = wrapTokenWith testEnvelopeParams,
+              gtoOriginUrl = \_ -> pure (Right "git@github.com:alice/overlay-assets.git")
+            }
+    result <- runGitHubTokenCommand (change ops) configPath (tokenConfig existing) (isJust existing)
+    TokenRun result configPath before
+      <$> TIO.readFile configPath
+      <*> (intersectFileModes accessModes . fileMode <$> getFileStatus configPath)
+      <*> readIORef prompts
+      <*> readIORef requests
+
+-- | Nothing that a caller can print or read back holds a secret.
+assertNoSecret :: TokenRun -> IO ()
+assertNoSecret run =
+  for_ [T.pack (show (trResult run)), trAfter run] $ \text ->
+    for_ [patToken, wrapPassword] $ \secret ->
+      assertTrue "no token and no password" (not (secret `T.isInfixOf` text))
+
+testGitHubTokenStored :: Bool -> IO ()
+testGitHubTokenStored replaces = do
+  run <- runTokenSetter (if replaces then Just "mndz1.old" else Nothing) [Right (" " <> patToken <> "\n"), Right wrapPassword, Right wrapPassword] id
+  assertEq "config path" (Right (trConfigPath run)) (trResult run)
+  assertNoSecret run
+  assertEq "only its owner can read it" 0o600 (trMode run)
+  let (stored, others) = partition ("github-token = " `T.isPrefixOf`) (T.lines (trAfter run))
+  assertEq "every other line stays" (filter (not . ("github-token" `T.isPrefixOf`)) (T.lines (trBefore run))) others
+  envelope <- case stored of
+    [line] -> pure (T.dropAround (== '"') (T.drop (T.length "github-token = ") line))
+    other -> assertFailure ("token lines: " <> show (length other))
+  assertEq "the password opens the token" (Right patToken) (unwrapToken wrapPassword envelope)
+  assertEq "prompts" ["GitHub fine-grained PAT (github_pat_): ", "Wrap password: ", "Confirm wrap password: "] (trPrompts run)
+  assertEq
+    "the assets repository is asked with the token"
+    [("GET", "/repos/alice/overlay-assets", bearer), ("POST", "/repos/alice/overlay-assets/releases", bearer)]
+    (trRequests run)
+  where
+    bearer = Just "Bearer github_pat_11SECRET"
+
+testGitHubTokenFailures :: IO ()
+testGitHubTokenFailures =
+  for_ cases $ \(label, answers, change, expected, asked) -> do
+    run <- runTokenSetter Nothing answers change
+    assertEq label (Left expected) (trResult run)
+    assertNoSecret run
+    assertEq (label <> ": file") (trBefore run) (trAfter run)
+    assertEq (label <> ": mode") 0o644 (trMode run)
+    assertEq (label <> ": prompts") asked (length (trPrompts run))
+  where
+    pat = Right patToken
+    password = Right wrapPassword
+    responding onGet onPost ops = ops {gtoHttp = \request -> pure (if method request == "POST" then onPost else onGet)}
+    status code = Right (fakeResponse code "{}")
+    cases =
+      [ ("classic token", [Right "ghp_classic"], id, "a fine-grained PAT (github_pat_) is required; classic tokens (ghp_ and others) are refused", 1),
+        ("no answer for the token", [Left "interrupted"], id, "interrupted", 1),
+        ("no such repository", [pat], responding (status 404) (status 422), "GET /repos/alice/overlay-assets failed with HTTP 404", 1),
+        ("no connection", [pat], responding (Left "connection refused") (status 422), "connection refused", 1),
+        ("no write access", [pat], responding (status 200) (status 403), "POST /releases returned HTTP 403; Contents: write is required on the assets repository", 1),
+        ("unexpected status", [pat], responding (status 200) (status 201), "empty POST /releases expected HTTP 422, got HTTP 201", 1),
+        ("connection lost", [pat], responding (status 200) (Left "timeout"), "timeout", 1),
+        ("no password", [pat, Left "interrupted"], id, "interrupted", 2),
+        ("no confirmation", [pat, password, Left "interrupted"], id, "interrupted", 3),
+        ("passwords differ", [pat, password, Right "wrap horse"], id, "wrap passwords do not match", 3),
+        ("wrap fails", [pat, password, password], \ops -> ops {gtoWrap = \_ _ -> pure (Left "no entropy")}, "no entropy", 3),
+        ("no origin", [], \ops -> ops {gtoOriginUrl = \_ -> pure (Left "no such remote")}, "no such remote", 0)
+      ]
+
 testGitHubTokenExistingKey :: IO ()
 testGitHubTokenExistingKey = do
-  let cfg =
-        OverlayConfig
-          { overlayPath = "/tmp/ov",
-            assetsPath = Just "/tmp/assets",
-            githubToken = Just "mndz1.existing",
-            distfilesPath = Nothing,
-            checkCacheTtl = defaultCheckCacheTtl,
-            sshIdentity = Nothing,
-            gentooTreeMaxAge = defaultGentooTreeMaxAge,
-            materializeBaseCheckInterval = defaultMaterializeBaseCheckInterval,
-            smokeCompileCacheMaxSize = defaultSmokeCompileCacheMaxSize,
-            smokeImageRefreshInterval = defaultSmokeImageRefreshInterval,
-            configPriority = noPriorityRequest,
-            configCounts = noCountSettings
-          }
+  let cfg = tokenConfig (Just "mndz1.existing")
       boom = error "github-token should not prompt or probe without --force"
       ops =
         GitHubTokenOps

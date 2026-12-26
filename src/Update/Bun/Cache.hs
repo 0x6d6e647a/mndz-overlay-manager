@@ -61,7 +61,9 @@ import System.FilePath
   )
 import Update.DiskSpace
   ( MaterializeClass (FullNpmBun),
+    ReadFreeBytes,
     checkPostCloneForClass,
+    getFreeBytes,
   )
 import Update.Go.Vendor (githubCloneUrl, versionTag)
 import Update.Go.Version
@@ -118,7 +120,9 @@ data BunCacheOps = BunCacheOps
     -- | Packaging mode, clone directory, cache directory.
     bcoBunInstall :: BunPackagingMode -> FilePath -> FilePath -> IO (Either Text ()),
     -- | @workDir@, relative entry paths, output tarball path.
-    bcoTarXz :: FilePath -> [FilePath] -> FilePath -> IO (Either Text ())
+    bcoTarXz :: FilePath -> [FilePath] -> FilePath -> IO (Either Text ()),
+    -- | Free space on the temp filesystem, read after the clone.
+    bcoFreeBytes :: ReadFreeBytes
   }
 
 data BunCacheProgress = BunCacheProgress
@@ -141,7 +145,8 @@ mkBunCacheOps threads slot run =
     { bcoClone = gitCloneTag run,
       bcoHostBunVersion = hostBunVersion run,
       bcoBunInstall = bunInstallCache run,
-      bcoTarXz = tarXzEntries threads slot run
+      bcoTarXz = tarXzEntries threads slot run,
+      bcoFreeBytes = getFreeBytes
     }
 
 -- | Fallback ops. An update passes the resolved @--jobs@ count and its slot.
@@ -340,7 +345,7 @@ buildBunDepsTarball ops progress mode owner repo prefix pv bunReq workDir outDir
             Left err -> pure (Left err)
             Right () -> do
               bcpOnCloneDone progress
-              spaceOk <- checkPostCloneForClass FullNpmBun cloneDir
+              spaceOk <- checkPostCloneForClass (bcoFreeBytes ops) FullNpmBun cloneDir
               case spaceOk of
                 Left err -> pure (Left err)
                 Right () -> do

@@ -5,6 +5,7 @@ module Update.Assets.Hash
   ( FileDigests (..),
     hashFile,
     hashBytes,
+    verifyFileHash,
     sidecarLine,
     writeSidecars,
   )
@@ -15,6 +16,7 @@ import Crypto.Hash (Context, Digest, SHA256 (..), SHA512 (..), hash, hashFinaliz
 import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8)
@@ -52,6 +54,23 @@ hashFile path =
             (hashUpdate c256 chunk)
             (hashUpdate c512 chunk)
             (B3.update b3 [chunk])
+
+-- | Check a downloaded file against its recorded SHA-256, written as
+-- @sha256:\<hex\>@ or as the hex digits alone. The error names the file.
+verifyFileHash :: FilePath -> Text -> IO (Either Text ())
+verifyFileHash path recorded
+  | T.null expected = pure (Left ("no recorded hash for " <> name))
+  | otherwise = do
+      actual <- digestSHA256 <$> hashFile path
+      pure $
+        if actual == expected
+          then Right ()
+          else Left ("hash mismatch for " <> name <> ": expected " <> expected <> ", got " <> actual)
+  where
+    name = T.pack (takeFileName path)
+    expected =
+      let hex = T.toLower (T.strip recorded)
+       in T.strip (fromMaybe hex (T.stripPrefix "sha256:" hex))
 
 -- | Hash an in-memory buffer (tests / small fixtures).
 hashBytes :: ByteString -> FileDigests

@@ -1,0 +1,37 @@
+DEBUG uv 0.13.9 (x86_64-unknown-linux-gnu)
+DEBUG Checking for Python interpreter at path `venv/bin/python`
+Using Python 3.13.18 environment at: venv
+DEBUG At least one requirement is not satisfied: wheel
+DEBUG Using request connect timeout of 10s and read timeout of 30s
+DEBUG Found 91 packages in `--find-links` entry: file:///work/sdists
+DEBUG Solving with installed Python version: 3.13.18
+DEBUG Solving with target Python version: >=3.13.18
+DEBUG Adding direct dependency: setuptools*
+DEBUG Adding direct dependency: wheel*
+DEBUG Searching for a compatible version of setuptools (*)
+DEBUG Selecting: setuptools==84.0.0 [compatible] (setuptools-84.0.0.tar.gz)
+DEBUG Unpacking source distribution: wheel==0.48.0
+DEBUG Unpacking for build: /work/sdists/wheel-0.48.0.tar.gz
+DEBUG Unpacking source distribution: setuptools==84.0.0
+DEBUG Unpacking for build: /work/sdists/setuptools-84.0.0.tar.gz
+DEBUG Found static `pyproject.toml` for: wheel==0.48.0
+DEBUG Found static `pyproject.toml` for: setuptools==84.0.0
+DEBUG Searching for a compatible version of wheel (*)
+DEBUG Selecting: wheel==0.48.0 [compatible] (wheel-0.48.0.tar.gz)
+DEBUG Adding transitive dependency for wheel==0.48.0: packaging>=24.0
+DEBUG Searching for a compatible version of packaging (>=24.0)
+DEBUG Selecting: packaging==26.3 [compatible] (packaging-26.3.tar.gz)
+DEBUG Unpacking source distribution: packaging==26.3
+DEBUG Unpacking for build: /work/sdists/packaging-26.3.tar.gz
+DEBUG Found static `pyproject.toml` for: packaging==26.3
+DEBUG Tried 3 versions: packaging 1, setuptools 1, wheel 1
+DEBUG marker environment resolution took 0.026s
+Resolved 3 packages in 25ms
+DEBUG Identified uncached distribution: wheel==0.48.0
+DEBUG Identified uncached distribution: packaging==26.3
+DEBUG Identified uncached distribution: setuptools==84.0.0
+Would download 3 packages
+Would install 3 packages
+ + packaging==26.3
+ + setuptools==84.0.0
+ + wheel==0.48.0

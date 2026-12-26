@@ -36,13 +36,13 @@ import Smoke.Plan (HostCeilings (..), LaneRuntime (..), RunLanguages (..), Smoke
 import Smoke.Run (SmokeOps (..))
 import Smoke.Tree (SnapshotCfg (..), withSnapshot)
 import Smoke.Type (SmokeType (..))
-import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory, renameFile)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, renameFile)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
 import System.Timeout (timeout)
-import Test.Assert (assertEq, assertRight, assertTrue)
+import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.Metrics (evKind, field, firstId, spanStarts, withRecorded)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
@@ -60,7 +60,7 @@ import Update.Gate
   )
 import Update.Gate.Session (GateSessionCfg (..), UnitGateCfg (..), candidateDependencies, runUnitGate, withGateSession)
 import Update.Gate.Snapshot (buildCandidateSnapshot, isCacheEntryOf)
-import Update.Gate.Staging (buildStagingDir, copyStagingFile)
+import Update.Gate.Staging (buildStagingDir, buildStagingDirWith, copyStagingFile)
 import Update.Git (OverlayCandidate (..), captureOverlayCandidate, gitRevParseHead, rebaseOverlayCandidate)
 import Update.Held (GateRunRecord (..), HeldInput (..), HeldMeta (..), HeldReason (..), captureHeld)
 import Update.Process (ProcessMode (..), ProcessRequest (..), ProcessResult (..), plainTeardown, productionCommandRunner)
@@ -78,7 +78,9 @@ tests =
         ],
       testGroup
         "staging"
-        [ testCase "exactly the unit's distfiles; DISTDIR never mounted" testStaging
+        [ testCase "exactly the unit's distfiles; DISTDIR never mounted" testStaging,
+          testCase "a file that cannot be linked is copied" testStagingCopies,
+          testCase "staging failures name the file or the directory" testStagingFailures
         ],
       testGroup
         "scheduler"
@@ -212,6 +214,40 @@ testCacheEntryOf = do
   assertTrue "revision" (isCacheEntryOf "codex" "codex-0.164.0-r1")
   assertTrue "not codex-acp" (not (isCacheEntryOf "codex" "codex-acp-2.7.0"))
   assertTrue "codex-acp's own" (isCacheEntryOf "codex-acp" "codex-acp-2.7.0")
+
+-- | Linking a source that does not exist always fails, so the copy runs.
+testStagingCopies :: IO ()
+testStagingCopies =
+  withSystemTempDirectory "om-gate-staging" $ \tmp -> do
+    let staging = tmp </> "staged"
+        linked = tmp </> "linked.tar.xz"
+        elsewhere = tmp </> "missing" </> "copied.tar.xz"
+        copy src dst = do
+          assertEq "only the file that cannot be linked" elsewhere src
+          TIO.writeFile dst "copied bytes"
+          pure (Right ())
+    TIO.writeFile linked "linked bytes"
+    createDirectoryIfMissing True staging
+    TIO.writeFile (staging </> "copied.tar.xz") "from an earlier run"
+    assertEq "staged" (Right ()) =<< buildStagingDirWith copy staging [linked, elsewhere]
+    assertEq "names" ["copied.tar.xz", "linked.tar.xz"] . sort =<< listDirectory staging
+    assertEq "contents" ["copied bytes", "linked bytes"] =<< traverse (TIO.readFile . (staging </>)) ["copied.tar.xz", "linked.tar.xz"]
+
+testStagingFailures :: IO ()
+testStagingFailures =
+  withSystemTempDirectory "om-gate-staging" $ \tmp -> do
+    let staging = tmp </> "staged"
+        missing = tmp </> "missing.tar.xz"
+        file = tmp </> "file.tar.xz"
+    TIO.writeFile file "bytes"
+    same <- assertLeft "same name" =<< buildStagingDir staging [file, tmp </> "other" </> "file.tar.xz"]
+    assertEq "both paths" ("distfiles with the same name cannot be staged together: " <> T.pack file <> ", " <> T.pack (tmp </> "other" </> "file.tar.xz")) same
+    assertEq "nothing is created" False =<< doesDirectoryExist staging
+    copied <- assertLeft "copy" =<< buildStagingDir staging [missing, file]
+    assertTrue (show copied) (("could not stage " <> T.pack missing <> ": ") `T.isPrefixOf` copied)
+    assertEq "no partial file" ["file.tar.xz"] =<< listDirectory staging
+    blocked <- assertLeft "directory" =<< buildStagingDir (file </> "staged") [file]
+    assertTrue (show blocked) (("could not create the staging directory " <> T.pack (file </> "staged") <> ": ") `T.isPrefixOf` blocked)
 
 testStaging :: IO ()
 testStaging =

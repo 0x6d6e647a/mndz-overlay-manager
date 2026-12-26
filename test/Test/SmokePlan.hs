@@ -42,7 +42,7 @@ import Smoke.Type (SmokeType (..))
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
-import Test.Assert (assertEq, assertRight, assertTrue)
+import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Runtime.Ceilings qualified as C
@@ -131,7 +131,9 @@ tests =
         ],
       testGroup
         "ceilings"
-        [ testCase "loader reads host-arch ceilings from local trees only" testLoaderLocal
+        [ testCase "loader reads host-arch ceilings from local trees only" testLoaderLocal,
+          testCase "loader joins both Rust providers" testLoaderRust,
+          testCase "loader names the runtime it cannot read" testLoaderUnreadable
         ]
     ]
 
@@ -456,10 +458,53 @@ testLoaderLocal =
       (Just (HostCeilings [] Nothing Nothing))
       (Map.lookup RuntimeSbcl m)
     assertEq "only requested runtimes" Nothing (Map.lookup RuntimeNodejs m)
-  where
-    writeEbuild dir name body = do
-      createDirectoryIfMissing True dir
-      TIO.writeFile (dir </> name) body
+
+-- | The merged ceiling is the higher one of each tier. Each provider that has
+-- one for the host keeps its own, with the binary package first.
+testLoaderRust :: IO ()
+testLoaderRust =
+  withSystemTempDirectory "om-smoke-ceilings" $ \tmp -> do
+    let gentoo = tmp </> "gentoo"
+        load arch = loadHostCeilings arch gentoo (tmp </> "ov")
+        rustDir = gentoo </> "dev-lang" </> "rust"
+        rustBinDir = gentoo </> "dev-lang" </> "rust-bin"
+        none = HostCeilings [] Nothing Nothing
+    assertEq "neither provider" (Right (Map.singleton RuntimeRust none)) =<< load "amd64" [RuntimeRust]
+    writeEbuild rustBinDir "rust-bin-1.96.0.ebuild" "KEYWORDS=\"amd64 arm64\"\n"
+    let bin = ("dev-lang/rust-bin", C.ArchCeilings (Just (v "1.96.0")) (Just (v "1.96.0")))
+    assertEq "one provider" (Right (Map.singleton RuntimeRust (HostCeilings [bin] (Just (v "1.96.0")) (Just (v "1.96.0"))))) =<< load "amd64" [RuntimeRust]
+    writeEbuild rustDir "rust-1.95.0.ebuild" "KEYWORDS=\"amd64\"\n"
+    writeEbuild rustDir "rust-1.97.0.ebuild" "KEYWORDS=\"~amd64\"\n"
+    writeEbuild (gentoo </> "net-libs" </> "nodejs") "nodejs-22.22.2.ebuild" "KEYWORDS=\"amd64 ~arm64\"\n"
+    writeEbuild (gentoo </> "dev-lisp" </> "sbcl") "sbcl-2.6.6.ebuild" "KEYWORDS=\"~amd64\"\n"
+    let src = ("dev-lang/rust", C.ArchCeilings (Just (v "1.95.0")) (Just (v "1.97.0")))
+    assertEq
+      "both providers, Node.js and SBCL"
+      ( Right
+          ( Map.fromList
+              [ (RuntimeRust, HostCeilings [bin, src] (Just (v "1.96.0")) (Just (v "1.97.0"))),
+                (RuntimeNodejs, HostCeilings [] (Just (v "22.22.2")) (Just (v "22.22.2"))),
+                (RuntimeSbcl, HostCeilings [] Nothing (Just (v "2.6.6")))
+              ]
+          )
+      )
+      =<< load "amd64" [RuntimeRust, RuntimeNodejs, RuntimeSbcl]
+    assertEq "no provider for this arch" (Right (Map.singleton RuntimeRust none)) =<< load "riscv" [RuntimeRust]
+
+-- | A directory in place of an ebuild cannot be read. That is not the same as
+-- a runtime that the tree does not have.
+testLoaderUnreadable :: IO ()
+testLoaderUnreadable =
+  withSystemTempDirectory "om-smoke-ceilings" $ \tmp -> do
+    createDirectoryIfMissing True (tmp </> "dev-lang" </> "bun-bin" </> "bun-bin-1.4.4.ebuild")
+    err <- assertLeft "unreadable" =<< loadHostCeilings "amd64" (tmp </> "gentoo") tmp [RuntimeGo, RuntimeBun]
+    assertTrue (show err) (("could not read dev-lang/bun-bin ceilings: dev-lang/bun-bin " <> T.pack tmp) `T.isPrefixOf` err)
+    assertTrue (show err) ("bun-bin-1.4.4.ebuild" `T.isInfixOf` err)
+
+writeEbuild :: FilePath -> FilePath -> Text -> IO ()
+writeEbuild dir name body = do
+  createDirectoryIfMissing True dir
+  TIO.writeFile (dir </> name) body
 
 ------------------------------------------------------------------------
 -- Fixture texts copied from the overlay's ebuilds (relevant lines).

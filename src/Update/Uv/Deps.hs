@@ -3,7 +3,8 @@
 -- | Uv deps tarball materialize inside the full-path container.
 --
 -- Closure authority is @uv sync --frozen@. The packer does not run @uv lock@.
--- Sdists land at @sdists/\<file\>@. A Rust sdist with no @vendor/@ is vendored
+-- Sdists land at @sdists/\<file\>@, and each is checked against its recorded
+-- SHA-256 before anything reads it. A Rust sdist with no @vendor/@ is vendored
 -- and the generated @.cargo/config.toml@ is repacked into that sdist.
 module Update.Uv.Deps
   ( UvDepsOps (..),
@@ -13,20 +14,21 @@ module Update.Uv.Deps
     buildUvDepsTarball,
     productionProbeUvSync,
     planBackendSdists,
-    backendSdistUrl,
+    lookupBackendSdist,
   )
 where
 
 import CLI.Jobs (PackSlot)
 import Control.Exception (IOException, try)
-import Data.List (find, sort)
+import Control.Monad.Trans.Except (ExceptT (..), runExceptT)
+import Data.Char (isHexDigit)
+import Data.Foldable (traverse_)
+import Data.List (sort)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
-import Metrics.Core (Metrics)
-import Metrics.Process (timedRunner)
 import System.Directory
   ( createDirectoryIfMissing,
     doesDirectoryExist,
@@ -38,9 +40,12 @@ import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory, withTempDirectory)
+import Update.Assets.Hash (verifyFileHash)
 import Update.DiskSpace
   ( MaterializeClass (FullUv),
+    ReadFreeBytes,
     checkPostCloneForClass,
+    getFreeBytes,
   )
 import Update.Go.Vendor (githubCloneUrl)
 import Update.Pack.XzTar (packTarXz)
@@ -54,19 +59,19 @@ import Update.Process
   )
 import Update.Process.Docker (secretMaterializeEnvKeys)
 import Update.Uv.Lock
-  ( UvLock (..),
-    UvPackage (..),
-    UvSource (..),
+  ( UvLock,
     parseUvLock,
   )
 import Update.Uv.Pack
-  ( SdistPack (..),
+  ( FrozenEntry,
+    SdistPack (..),
     buildRequiresOf,
     classifyPyprojectBuild,
     frozenUvSyncArgs,
     frozenUvSyncEnv,
     packSdists,
     parseDryRunSdists,
+    parseFreeze,
     setuptoolsFallbackRequires,
   )
 import Update.Uv.Python (ProbeStep (..), classifyPythonFind, probeOrdered)
@@ -75,7 +80,7 @@ import Update.Uv.Python (ProbeStep (..), classifyPythonFind, probeOrdered)
 data UvDepsOps = UvDepsOps
   { udoClone :: Text -> Text -> FilePath -> IO (Either Text ()),
     udoSync :: FilePath -> Text -> IO (Either Text ()),
-    udoFreeze :: FilePath -> IO (Either Text [Text]),
+    udoFreeze :: FilePath -> IO (Either Text [FrozenEntry]),
     udoReadFile :: FilePath -> IO (Either Text Text),
     udoDownload :: Text -> FilePath -> IO (Either Text ()),
     udoUnpack :: FilePath -> FilePath -> IO (Either Text ()),
@@ -91,16 +96,18 @@ data UvDepsOps = UvDepsOps
       [Text] ->
       FilePath ->
       IO (Either Text [(Text, Text, Text)]),
-    -- | PyPI sdist URL for @name==version@, using the slot interpreter.
-    -- The script is written under the unit work directory.
-    udoBackendSdistUrl ::
+    -- | URL and SHA-256 of the PyPI sdist of @name==version@, using the slot
+    -- interpreter. The script is written under the unit work directory.
+    udoLookupBackendSdist ::
       Text ->
       Text ->
       Text ->
       FilePath ->
-      IO (Either Text Text),
+      IO (Either Text (Text, Text)),
     -- | Top-level @pyproject.toml@, or @Nothing@ when the sdist has none.
-    udoReadSdistPyproject :: FilePath -> IO (Either Text (Maybe Text))
+    udoReadSdistPyproject :: FilePath -> IO (Either Text (Maybe Text)),
+    -- | Free space on the temp filesystem, read after the clone.
+    udoFreeBytes :: ReadFreeBytes
   }
 
 -- | Clone and pack mark the shared materialize counter. Sync stays inside
@@ -130,8 +137,9 @@ mkUvDepsOps threads slot run =
       udoHasVendor = \dir -> doesDirectoryExist (dir </> "vendor"),
       udoHasCargoToml = \dir -> doesFileExist (dir </> "Cargo.toml"),
       udoPlanBackendSdists = planBackendSdists run,
-      udoBackendSdistUrl = backendSdistUrl run,
-      udoReadSdistPyproject = readSdistPyproject run
+      udoLookupBackendSdist = lookupBackendSdist run,
+      udoReadSdistPyproject = readSdistPyproject run,
+      udoFreeBytes = getFreeBytes
     }
 
 -- | Fallback ops. An update passes the resolved @--jobs@ count and its slot.
@@ -170,7 +178,7 @@ buildUvDepsTarball ops progress owner repo tag mSub slot workDir outDir tarballN
     Left err -> pure (Left err)
     Right () -> do
       udpOnCloneDone progress
-      spaceOk <- checkPostCloneForClass FullUv cloneDir
+      spaceOk <- checkPostCloneForClass (udoFreeBytes ops) FullUv cloneDir
       case spaceOk of
         Left err -> pure (Left err)
         Right () -> do
@@ -185,12 +193,12 @@ buildUvDepsTarball ops progress owner repo tag mSub slot workDir outDir tarballN
                   case synced of
                     Left err -> pure (Left err)
                     Right () -> do
-                      namesE <- udoFreeze ops projectDir
-                      case namesE of
+                      installedE <- udoFreeze ops projectDir
+                      case installedE of
                         Left err -> pure (Left err)
-                        Right names -> do
+                        Right installed -> do
                           udpOnPackStart progress
-                          packed <- packResolved ops slot lock names stageDir workDir
+                          packed <- packInstalled ops slot lock installed stageDir workDir
                           case packed of
                             Left err -> pure (Left err)
                             Right () -> do
@@ -209,80 +217,54 @@ buildUvDepsTarball ops progress owner repo tag mSub slot workDir outDir tarballN
                                               <> T.pack outPath
                                           )
 
-packResolved ::
+packInstalled ::
   UvDepsOps ->
   Text ->
   UvLock ->
-  [Text] ->
+  [FrozenEntry] ->
   FilePath ->
   FilePath ->
   IO (Either Text ())
-packResolved ops slot lock names stageDir workDir = do
-  let resolved = Set.fromList (map normalizeName names)
-      editable = namesOf isEditable lock
-      gitNames =
-        namesOf isGit lock
-          `Set.intersection` resolved
-          `Set.difference` namesWithSdist lock
-      pathNames =
-        namesOf isPath lock
-          `Set.intersection` resolved
-          `Set.difference` namesWithSdist lock
-      sdistNames =
-        resolved
-          `Set.difference` editable
-          `Set.difference` gitNames
-          `Set.difference` pathNames
-  if not (Set.null pathNames)
-    then
-      pure
-        ( Left
-            ( "selected path dependency has no sdist: "
-                <> T.intercalate ", " (Set.toList pathNames)
-            )
-        )
-    else case packSdists lock sdistNames Set.empty of
-      Left err -> pure (Left err)
-      Right planned -> do
-        createDirectoryIfMissing True (stageDir </> "sdists")
-        sdistOk <- packEach ops planned stageDir workDir
-        case sdistOk of
-          Left err -> pure (Left err)
-          Right () -> do
-            expanded <- expandBuildBackends ops slot stageDir workDir
-            case expanded of
-              Left err -> pure (Left err)
-              Right () -> packGit ops lock gitNames stageDir
-
-packEach :: UvDepsOps -> [SdistPack] -> FilePath -> FilePath -> IO (Either Text ())
-packEach ops planned stageDir workDir = go planned
-  where
-    go [] = pure (Right ())
-    go (item : rest) = do
-      let dest = stageDir </> spRelativePath item
-          unpackDir = workDir </> ("unpack-" <> T.unpack (spName item))
-      createDirectoryIfMissing True (takeDirectory dest)
-      got <- udoDownload ops (spUrl item) dest
-      case got of
+packInstalled ops slot lock installed stageDir workDir =
+  case packSdists lock installed of
+    Left err -> pure (Left err)
+    Right planned -> do
+      createDirectoryIfMissing True (stageDir </> "sdists")
+      staged <- runExceptT (traverse_ (ExceptT . stageLocked) planned)
+      case staged of
         Left err -> pure (Left err)
-        Right () -> do
-          removePathForcibly unpackDir
-          createDirectoryIfMissing True unpackDir
-          unpacked <- udoUnpack ops dest unpackDir
-          case unpacked of
-            Left err -> pure (Left err)
-            Right () -> do
-              top <- unpackTop unpackDir
-              hasCargo <- udoHasCargoToml ops top
-              hasVendor <- udoHasVendor ops top
-              vendored <-
-                if hasCargo && not hasVendor
-                  then vendorOne ops top dest
-                  else pure (Right ())
-              removePathForcibly unpackDir
-              case vendored of
-                Left err -> pure (Left err)
-                Right () -> go rest
+        Right () -> expandBuildBackends ops slot stageDir workDir
+  where
+    stageLocked item =
+      stageSdist ops workDir (spUrl item) (spHash item) (stageDir </> spRelativePath item)
+
+-- | Download one sdist to @dest@, check its hash, and vendor it when it is a
+-- Rust sdist with no @vendor/@. The hash comes first, because vendoring
+-- changes the file.
+stageSdist :: UvDepsOps -> FilePath -> Text -> Text -> FilePath -> IO (Either Text ())
+stageSdist ops workDir url hash dest = runExceptT $ do
+  ExceptT (udoDownload ops url dest)
+  ExceptT (verifyFileHash dest hash)
+  ExceptT (vendorIfRust ops workDir dest)
+
+vendorIfRust :: UvDepsOps -> FilePath -> FilePath -> IO (Either Text ())
+vendorIfRust ops workDir dest = do
+  let unpackDir = workDir </> ("unpack-" <> takeFileName dest)
+  removePathForcibly unpackDir
+  createDirectoryIfMissing True unpackDir
+  unpacked <- udoUnpack ops dest unpackDir
+  case unpacked of
+    Left err -> pure (Left err)
+    Right () -> do
+      top <- unpackTop unpackDir
+      hasCargo <- udoHasCargoToml ops top
+      hasVendor <- udoHasVendor ops top
+      vendored <-
+        if hasCargo && not hasVendor
+          then vendorOne ops top dest
+          else pure (Right ())
+      removePathForcibly unpackDir
+      pure vendored
 
 vendorOne :: UvDepsOps -> FilePath -> FilePath -> IO (Either Text ())
 vendorOne ops top dest = do
@@ -335,15 +317,10 @@ requirementSets ::
   [FilePath] ->
   IO (Either Text [[Text]])
 requirementSets ops dir files = do
-  listsE <- mapM (requirementList ops dir) files
-  pure $
-    case sequence listsE of
-      Left err -> Left err
-      Right lists ->
-        Right
-          ( Set.toList
-              (Set.fromList [sort reqs | reqs <- lists, not (null reqs)])
-          )
+  listsE <- runExceptT (traverse (ExceptT . requirementList ops dir) files)
+  pure (distinct <$> listsE)
+  where
+    distinct lists = Set.toList (Set.fromList [sort reqs | reqs <- lists, not (null reqs)])
 
 requirementList :: UvDepsOps -> FilePath -> FilePath -> IO (Either Text [Text])
 requirementList ops dir file = do
@@ -370,10 +347,10 @@ fetchSets ops slot dir work (reqs : rest) = do
   case plannedE of
     Left err -> pure (Left err)
     Right planned -> do
-      results <- mapM (fetchBackend ops slot dir work) planned
-      case sequence results of
+      fetched <- runExceptT (traverse_ (ExceptT . fetchBackend ops slot dir work) planned)
+      case fetched of
         Left err -> pure (Left err)
-        Right _ -> fetchSets ops slot dir work rest
+        Right () -> fetchSets ops slot dir work rest
 
 fetchBackend ::
   UvDepsOps ->
@@ -388,33 +365,10 @@ fetchBackend ops slot dir work (distName, version, filename) = do
   if exists
     then pure (Right ())
     else do
-      urlE <- udoBackendSdistUrl ops slot distName version work
-      case urlE of
-        Left err -> pure (Left err)
-        Right url -> do
-          got <- udoDownload ops url dest
-          case got of
-            Left err -> pure (Left err)
-            Right () -> vendorFetched ops dest work
-
-vendorFetched :: UvDepsOps -> FilePath -> FilePath -> IO (Either Text ())
-vendorFetched ops dest workDir = do
-  let unpackDir = workDir </> ("unpack-" <> takeFileName dest)
-  removePathForcibly unpackDir
-  createDirectoryIfMissing True unpackDir
-  unpacked <- udoUnpack ops dest unpackDir
-  case unpacked of
-    Left err -> pure (Left err)
-    Right () -> do
-      top <- unpackTop unpackDir
-      hasCargo <- udoHasCargoToml ops top
-      hasVendor <- udoHasVendor ops top
-      vendored <-
-        if hasCargo && not hasVendor
-          then vendorOne ops top dest
-          else pure (Right ())
-      removePathForcibly unpackDir
-      pure vendored
+      found <- udoLookupBackendSdist ops slot distName version work
+      case found of
+        Left err -> pure (Left (filename <> ": " <> err))
+        Right (url, hash) -> stageSdist ops work url hash dest
 
 -- | Dry-run one requirement list inside @workDir@.
 --
@@ -478,20 +432,20 @@ planBackendSdists run slot reqs workDir =
             then Left ("uv backend dry-run failed: " <> T.strip (T.pack (prStderr res)))
             else parseDryRunSdists logged
 
--- | Look up one sdist URL. The helper script is written under @workDir@ so
--- the materialize container can read it.
-backendSdistUrl ::
+-- | Look up the URL and the SHA-256 of one sdist. The helper script is written
+-- under @workDir@ so the materialize container can read it.
+lookupBackendSdist ::
   CommandRunner ->
   Text ->
   Text ->
   Text ->
   FilePath ->
-  IO (Either Text Text)
-backendSdistUrl run slot name version workDir =
+  IO (Either Text (Text, Text))
+lookupBackendSdist run slot name version workDir =
   withTempDirectory workDir "uv-sdist-url-" $ \tmp -> do
     let script = tmp </> "sdist_url.py"
         python = "/usr/bin/python" <> T.unpack slot
-    TIO.writeFile script pypiSdistUrlPy
+    TIO.writeFile script pypiSdistPy
     env <- plannerEnv
     res <-
       run
@@ -506,11 +460,17 @@ backendSdistUrl run slot name version workDir =
       if prExitCode res /= ExitSuccess
         then Left ("pypi sdist lookup failed: " <> T.strip (T.pack (prStderr res)))
         else case T.lines (T.strip (T.pack (prStdout res))) of
-          [url] | "https://" `T.isPrefixOf` url -> Right url
-          _ -> Left "pypi sdist lookup did not print a URL"
+          [url, hash]
+            | "https://" `T.isPrefixOf` url,
+              T.length hash == 64,
+              T.all isHexDigit hash ->
+                Right (url, hash)
+          _ -> Left "pypi sdist lookup did not print a URL and a SHA-256"
 
-pypiSdistUrlPy :: Text
-pypiSdistUrlPy =
+-- | Prints the URL and the SHA-256 on one line each. A response without
+-- either ends the script with an error.
+pypiSdistPy :: Text
+pypiSdistPy =
   T.unlines
     [ "import json, urllib.request, sys",
       "name, version = sys.argv[1], sys.argv[2]",
@@ -520,6 +480,7 @@ pypiSdistUrlPy =
       "for item in meta[\"urls\"]:",
       "    if item[\"packagetype\"] == \"sdist\":",
       "        print(item[\"url\"])",
+      "        print(item[\"digests\"][\"sha256\"])",
       "        raise SystemExit(0)",
       "sys.stderr.write(\"no sdist on PyPI for %s==%s\\n\" % (name, version))",
       "raise SystemExit(1)"
@@ -582,56 +543,6 @@ runCapture run prefix cmd args = do
       then Right (T.pack (prStdout res))
       else Left (prefix <> ": " <> T.strip (T.pack (prStderr res)))
 
-packGit :: UvDepsOps -> UvLock -> Set Text -> FilePath -> IO (Either Text ())
-packGit _ _ gitNames _
-  | Set.null gitNames = pure (Right ())
-packGit ops lock gitNames stageDir = go (Set.toList gitNames)
-  where
-    go [] = pure (Right ())
-    go (name : rest) =
-      case find (\pkg -> normalizeName (upName pkg) == name) (ulPackages lock) of
-        Nothing -> pure (Left ("uv.lock has no distribution named " <> name))
-        Just pkg ->
-          case upSource pkg of
-            UvGit url rev -> do
-              let dest = stageDir </> "git" </> T.unpack name
-              createDirectoryIfMissing True (takeDirectory dest)
-              cloned <- udoClone ops url rev dest
-              case cloned of
-                Left err -> pure (Left err)
-                Right () -> go rest
-            _ -> pure (Left ("selected git dependency has no git source: " <> name))
-
-namesOf :: (UvPackage -> Bool) -> UvLock -> Set Text
-namesOf keep lock =
-  Set.fromList [normalizeName (upName pkg) | pkg <- ulPackages lock, keep pkg]
-
-namesWithSdist :: UvLock -> Set Text
-namesWithSdist lock =
-  Set.fromList
-    [ normalizeName (upName pkg)
-    | pkg <- ulPackages lock,
-      Just _ <- [upSdist pkg]
-    ]
-
-isEditable :: UvPackage -> Bool
-isEditable pkg = case upSource pkg of
-  UvEditable _ -> True
-  _ -> False
-
-isGit :: UvPackage -> Bool
-isGit pkg = case upSource pkg of
-  UvGit _ _ -> True
-  _ -> False
-
-isPath :: UvPackage -> Bool
-isPath pkg = case upSource pkg of
-  UvPath _ -> True
-  _ -> False
-
-normalizeName :: Text -> Text
-normalizeName = T.toLower . T.replace "_" "-"
-
 unpackTop :: FilePath -> IO FilePath
 unpackTop dest = do
   kids <- listDirectory dest
@@ -683,7 +594,7 @@ uvSync run projectDir slot = do
         prMeasure = Timed
       }
 
-uvFreeze :: CommandRunner -> FilePath -> IO (Either Text [Text])
+uvFreeze :: CommandRunner -> FilePath -> IO (Either Text [FrozenEntry])
 uvFreeze run projectDir = do
   res <-
     run
@@ -697,18 +608,7 @@ uvFreeze run projectDir = do
   pure $
     if prExitCode res /= ExitSuccess
       then Left ("uv pip freeze failed: " <> T.pack (prStderr res))
-      else Right (freezeNames (T.pack (prStdout res)))
-
-freezeNames :: Text -> [Text]
-freezeNames body =
-  [ name
-  | line <- T.lines body,
-    let stripped = T.strip line,
-    not (T.null stripped),
-    not (T.isPrefixOf "-e " stripped),
-    let name = T.takeWhile (/= '=') stripped,
-    not (T.null name)
-  ]
+      else parseFreeze (T.pack (prStdout res))
 
 readLockFile :: FilePath -> IO (Either Text Text)
 readLockFile path = do
@@ -781,26 +681,23 @@ repackSdist run srcDir dest =
       }
 
 packStage :: Int -> PackSlot -> CommandRunner -> FilePath -> FilePath -> IO (Either Text ())
-packStage threads slot run stageDir outPath = do
-  hasGit <- doesDirectoryExist (stageDir </> "git")
-  let entries = "sdists" : ["git" | hasGit]
-  packTarXz run slot threads "tar pack failed" Nothing (Just stageDir) entries outPath
+packStage threads slot run stageDir =
+  packTarXz run slot threads "tar pack failed" Nothing (Just stageDir) ["sdists"]
 
 -- | Clone one tag and sync slots in probe order. Stops at the first success.
 -- A missing interpreter is 'Left'. A non-zero sync rejects that slot.
 productionProbeUvSync ::
-  Metrics ->
+  CommandRunner ->
   Text ->
   Text ->
   Text ->
   Maybe FilePath ->
   [Text] ->
   IO (Either Text (Set Text))
-productionProbeUvSync m owner repo tag mSub slots
+productionProbeUvSync run owner repo tag mSub slots
   | null slots = pure (Right Set.empty)
   | otherwise =
       withSystemTempDirectory "uv-probe-" $ \tmp -> do
-        let run = timedRunner m productionCommandRunner
         let dest = tmp </> "src"
             url = githubCloneUrl owner repo
         cloned <- gitCloneTag run url tag dest

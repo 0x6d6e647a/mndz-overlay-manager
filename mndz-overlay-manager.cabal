@@ -357,9 +357,11 @@ test-suite mndz-overlay-manager-test
         Test.GentooTree
         Test.Gpg
         Test.FailedFetch
+        Test.FakeTools
         Test.HttpClient
         Test.HttpFake
         Test.Lanes
+        Test.ManifestDist
         Test.Materialize
         Test.Md5Cache
         Test.Metrics
@@ -368,11 +370,13 @@ test-suite mndz-overlay-manager-test
         Test.OverlayTree
         Test.OverlayWaves
         Test.Pdm
+        Test.PdmBuilder
         Test.Policy
         Test.Preflight
         Test.Priority
         Test.Progress
         Test.Properties
+        Test.PythonPackages
         Test.Rebuild
         Test.ReleaseRecovery
         Test.SmokeCheck
@@ -391,6 +395,7 @@ test-suite mndz-overlay-manager-test
         Test.ToolsContainer
         Test.UpstreamTag
         Test.Uv
+        Test.UvBuilder
         Test.Waves
 
     -- LANGUAGE extensions used by modules in this package.

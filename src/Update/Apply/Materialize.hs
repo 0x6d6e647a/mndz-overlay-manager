@@ -97,7 +97,7 @@ import Update.Assets.Release
     lookupNamedAssets,
   )
 import Update.Assets.Verify (assetsDownloadPrefix)
-import Update.Bun.Cache (BunCacheProgress (..), BunProbe (..), buildBunDepsTarball, bunPackagingModeFor, isBunCompilePinPackage, mkBunCacheOps)
+import Update.Bun.Cache (BunCacheOps (..), BunCacheProgress (..), BunProbe (..), buildBunDepsTarball, bunPackagingModeFor, isBunCompilePinPackage, mkBunCacheOps)
 import Update.Cargo.Crates
   ( CargoOps (..),
     CargoProgress (..),
@@ -141,7 +141,6 @@ import Update.Deps.Plan
 import Update.DiskSpace
   ( checkTempNeedAtAdmit,
     estimateNeedBytes,
-    getFreeBytes,
     materializeClassFullFor,
     resolveTempRoot,
   )
@@ -204,7 +203,8 @@ import Update.OverlayWaves
     overlayProviderPvMismatchMessage,
   )
 import Update.Pdm.Deps
-  ( PdmDepsProgress (..),
+  ( PdmDepsOps (..),
+    PdmDepsProgress (..),
     buildPdmDepsTarball,
     mkPdmDepsOps,
   )
@@ -215,7 +215,8 @@ import Update.Process.Docker
 import Update.Requirement (Requirement (..))
 import Update.Runtime.Ceilings (discoverBunBinMetas)
 import Update.Sbcl.Deps
-  ( SbclDepsProgress (..),
+  ( SbclDepsOps (..),
+    SbclDepsProgress (..),
     buildSbclDepsTarball,
     mkSbclDepsOps,
     sbclRequirement,
@@ -241,7 +242,8 @@ import Update.Types
   )
 import Update.UpstreamTag (UpstreamTags)
 import Update.Uv.Deps
-  ( UvDepsProgress (..),
+  ( UvDepsOps (..),
+    UvDepsProgress (..),
     buildUvDepsTarball,
     mkUvDepsOps,
   )
@@ -1213,7 +1215,7 @@ fullDepsPublishAndOverlay
   stepsDoneRef = do
     tempRoot <- resolveTempRoot
     let admitNeed = estimateNeedBytes (materializeClassFullFor key eco) Nothing
-    admitOk <- checkTempNeedAtAdmit getFreeBytes tempRoot admitNeed
+    admitOk <- checkTempNeedAtAdmit (aeFreeBytes env) tempRoot admitNeed
     case admitOk of
       Left err -> pure $ ApplyHardFail key err False False
       Right () -> do
@@ -1887,13 +1889,13 @@ withFullPathMaterializeSession env unit category pn pv action =
         ( \runner ->
             action
               ( env
-                  { aeVendorOps = mkVendorOps (aeXzThreads env) (aePackSlot env) runner,
+                  { aeVendorOps = (mkVendorOps (aeXzThreads env) (aePackSlot env) runner) {voFreeBytes = aeFreeBytes env},
                     aeNpmCacheOps = mkNpmCacheOps (aeXzThreads env) (aePackSlot env) runner,
-                    aeBunCacheOps = mkBunCacheOps (aeXzThreads env) (aePackSlot env) runner,
-                    aeCargoOps = mkCargoOps (aeJobs env) (aeXzThreads env) (aePackSlot env) runner,
-                    aeSbclDepsOps = mkSbclDepsOps (aeXzThreads env) (aePackSlot env) runner,
-                    aeUvDepsOps = mkUvDepsOps (aeXzThreads env) (aePackSlot env) runner,
-                    aePdmDepsOps = mkPdmDepsOps (aeXzThreads env) (aePackSlot env) runner
+                    aeBunCacheOps = (mkBunCacheOps (aeXzThreads env) (aePackSlot env) runner) {bcoFreeBytes = aeFreeBytes env},
+                    aeCargoOps = (mkCargoOps (aeJobs env) (aeXzThreads env) (aePackSlot env) runner) {coFreeBytes = aeFreeBytes env},
+                    aeSbclDepsOps = (mkSbclDepsOps (aeXzThreads env) (aePackSlot env) runner) {sdoFreeBytes = aeFreeBytes env},
+                    aeUvDepsOps = (mkUvDepsOps (aeXzThreads env) (aePackSlot env) runner) {udoFreeBytes = aeFreeBytes env},
+                    aePdmDepsOps = (mkPdmDepsOps (aeXzThreads env) (aePackSlot env) runner) {pdoFreeBytes = aeFreeBytes env}
                   }
               )
         )

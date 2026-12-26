@@ -69,6 +69,7 @@ import Test.HttpFake (fakeResponse)
 import Test.Support
   ( fullyReleased,
     mkTestApplyEnv,
+    plentyOfSpace,
     unusedReleaseOps,
     unusedVendorOps,
     writeMatchingCachesForPackage,
@@ -531,7 +532,8 @@ testReuseVsFullPublish =
                 pure (Left "vendor should not run on reuse"),
               voHostGoVersion = pure (Right "1.26.5"),
               voGoModDownload = \_ -> pure (Left "vendor should not run on reuse"),
-              voTarXz = \_ _ _ -> pure (Left "vendor should not run on reuse")
+              voTarXz = \_ _ _ -> pure (Left "vendor should not run on reuse"),
+              voFreeBytes = plentyOfSpace
             }
         -- Partially applied: locks supplied at call sites.
         mkEnv releaseOps ebuildRun =
@@ -670,7 +672,8 @@ testReuseVsFullPublish =
               voGoModDownload = \_ -> pure (Right ()),
               voTarXz = \_goDir _entry outPath -> do
                 BS.writeFile outPath assetBytes
-                pure (Right ())
+                pure (Right ()),
+              voFreeBytes = plentyOfSpace
             }
     writeIORef vendorCallRef 0
     stepsDoneFull <- newIORef (0 :: Int)
@@ -1721,7 +1724,8 @@ testVendorProgressEventOrder =
               voGoModDownload = \_ -> pure (Right ()),
               voTarXz = \_goDir _entry outPath -> do
                 writeFile outPath "fake-tarball"
-                pure (Right ())
+                pure (Right ()),
+              voFreeBytes = plentyOfSpace
             }
     result <-
       buildVendorTarball
@@ -1873,7 +1877,8 @@ testFullPathApplyProgressSequence =
               voGoModDownload = \_ -> pure (Right ()),
               voTarXz = \_goDir _entry outPath -> do
                 BS.writeFile outPath assetBytes
-                pure (Right ())
+                pure (Right ()),
+              voFreeBytes = plentyOfSpace
             }
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()

@@ -15,6 +15,7 @@ import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (readProcess)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
+import Test.Support (plentyOfSpace)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.Cargo.Crates
@@ -106,7 +107,7 @@ buildWordcraft mPin i18n =
                   <> [("craft-i18n.rev", body) | Just body <- [mPin]]
               pure (Right ())
         ops =
-          (mkCargoOps 1 1 slot productionCommandRunner)
+          ((mkCargoOps 1 1 slot productionCommandRunner) {coFreeBytes = plentyOfSpace})
             { coClone = clone,
               coPycargoebuild = \_ _ _ _ -> pure (Right ()),
               coCheckVendored = \_ _ -> pure (Right ())

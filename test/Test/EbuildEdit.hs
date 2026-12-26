@@ -22,6 +22,7 @@ import System.FilePath ((</>))
 import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
+import Test.Support (plentyOfSpace)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.EbuildEdit
@@ -614,7 +615,8 @@ testVendorGoVersionGate = do
               pure (Right ()),
             voTarXz = \_goDir _entry outPath -> do
               writeFile outPath "fake-tarball"
-              pure (Right ())
+              pure (Right ()),
+            voFreeBytes = plentyOfSpace
           }
   -- Older host: fail before download
   atomicModifyIORef' downloadCalls (const (0, ()))

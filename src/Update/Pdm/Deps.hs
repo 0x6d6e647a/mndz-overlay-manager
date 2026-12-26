@@ -18,6 +18,7 @@ where
 import CLI.Jobs (PackSlot)
 import Control.Applicative ((<|>))
 import Control.Exception (IOException, try)
+import Control.Monad.Trans.Except (ExceptT (..), runExceptT)
 import Data.Aeson (Value, eitherDecodeStrict, withObject, (.:), (.:?))
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KM
@@ -46,10 +47,12 @@ import System.FilePath (takeDirectory, (</>))
 import Toml (forgetTableAnns, parse)
 import Toml qualified
 import Toml.Semantics.Types (Table' (MkTable), pattern Table, pattern Text)
-import Update.Assets.Hash (FileDigests (..), hashFile)
+import Update.Assets.Hash (verifyFileHash)
 import Update.DiskSpace
   ( MaterializeClass (FullPdm),
+    ReadFreeBytes,
     checkPostCloneForClass,
+    getFreeBytes,
   )
 import Update.Go.Vendor (githubCloneUrl)
 import Update.Pack.XzTar (packTarXz)
@@ -67,7 +70,6 @@ import Update.Pdm.Pack
     pdmArgsAvoidFetch,
     pdmDryRunArgs,
     pdmUseArgs,
-    verifyFileHash,
   )
 import Update.Process
   ( CommandRunner,
@@ -81,6 +83,7 @@ import Update.Uv.Pack
   ( PyprojectBuild (NoBuildSystem),
     buildRequiresOf,
     classifyPyprojectBuild,
+    normalizeName,
     requirementName,
   )
 
@@ -91,7 +94,9 @@ data PdmDepsOps = PdmDepsOps
     pdoReadFile :: FilePath -> IO (Either Text Text),
     pdoDownload :: Text -> FilePath -> IO (Either Text ()),
     pdoUnpack :: FilePath -> FilePath -> IO (Either Text ()),
-    pdoPack :: FilePath -> FilePath -> IO (Either Text ())
+    pdoPack :: FilePath -> FilePath -> IO (Either Text ()),
+    -- | Free space on the temp filesystem, read after the clone.
+    pdoFreeBytes :: ReadFreeBytes
   }
 
 -- | Clone and pack mark the shared materialize counter. Sync stays inside
@@ -114,7 +119,8 @@ mkPdmDepsOps threads slot run =
       pdoReadFile = readTextFile,
       pdoDownload = downloadFile run,
       pdoUnpack = unpackArchive run,
-      pdoPack = packStage threads slot run
+      pdoPack = packStage threads slot run,
+      pdoFreeBytes = getFreeBytes
     }
 
 -- | Fallback ops. An update passes the resolved @--jobs@ count and its slot.
@@ -152,7 +158,7 @@ buildPdmDepsTarball ops progress owner repo tag mSub slot workDir outDir tarball
     Left err -> pure (Left err)
     Right () -> do
       pdpOnCloneDone progress
-      spaceOk <- checkPostCloneForClass FullPdm cloneDir
+      spaceOk <- checkPostCloneForClass (pdoFreeBytes ops) FullPdm cloneDir
       case spaceOk of
         Left err -> pure (Left err)
         Right () -> do
@@ -293,8 +299,8 @@ fetchMissing ops workDir stageDir lock catalog =
           case got of
             Left err -> pure (Left err)
             Right () -> do
-              digests <- hashFile dest
-              case verifyFileHash (pkHash pk) (digestSHA256 digests) of
+              verified <- verifyFileHash dest (pkHash pk)
+              case verified of
                 Left err -> pure (Left err)
                 Right () -> go cache' rest
 
@@ -308,8 +314,10 @@ growRequires ::
   [PackedFile] ->
   IO (Either Text (Map Text [Text], Map Text [BackendOffer]))
 growRequires ops workDir stageDir lock catalog sdistRequires missing = do
-  discovered <- mapM (sdistBuildRequires ops workDir stageDir) [pk | pk <- missing, isSdist pk]
-  case sequence discovered of
+  discovered <-
+    runExceptT $
+      traverse (ExceptT . sdistBuildRequires ops workDir stageDir) (filter isSdist missing)
+  case discovered of
     Left err -> pure (Left err)
     Right pairs -> do
       let sdistRequires' = Map.union (Map.fromList pairs) sdistRequires
@@ -322,6 +330,7 @@ growRequires ops workDir stageDir lock catalog sdistRequires missing = do
       catalogE <- fetchCatalogs ops workDir lock catalog fresh
       pure $ (sdistRequires',) <$> catalogE
 
+-- | Build requires of one staged sdist, keyed by its normalized name.
 sdistBuildRequires ::
   PdmDepsOps ->
   FilePath ->
@@ -331,6 +340,7 @@ sdistBuildRequires ::
 sdistBuildRequires ops workDir stageDir pk = do
   let dest = stageDir </> pkPath pk
       unpackDir = workDir </> "unpack" </> fileKey (pkFile pk)
+      key = normalizeName (pkName pk)
   createDirectoryIfMissing True unpackDir
   unpacked <- pdoUnpack ops dest unpackDir
   case unpacked of
@@ -338,7 +348,7 @@ sdistBuildRequires ops workDir stageDir pk = do
     Right () -> do
       found <- findNamed "pyproject.toml" unpackDir 2
       case found of
-        Nothing -> pure (Right (pkName pk, buildRequiresOf NoBuildSystem))
+        Nothing -> pure (Right (key, buildRequiresOf NoBuildSystem))
         Just path -> do
           bodyE <- pdoReadFile ops path
           pure $ case bodyE of
@@ -346,13 +356,13 @@ sdistBuildRequires ops workDir stageDir pk = do
             Right body ->
               case classifyPyprojectBuild body of
                 Left err -> Left err
-                Right build -> Right (pkName pk, buildRequiresOf build)
+                Right build -> Right (key, buildRequiresOf build)
 
 needsCatalog :: PdmLock -> Map Text [BackendOffer] -> Text -> Bool
 needsCatalog lock catalog req =
   let key = requirementName req
    in not (Map.member key catalog)
-        && not (any (\pkg -> normName (ppName pkg) == key) (plPackages lock))
+        && not (any (\pkg -> normalizeName (ppName pkg) == key) (plPackages lock))
 
 fetchCatalogs ::
   PdmDepsOps ->
@@ -471,12 +481,15 @@ pypiVersionUrl :: Text -> Text -> Text
 pypiVersionUrl name ver =
   "https://pypi.org/pypi/" <> name <> "/" <> ver <> "/json"
 
+-- | Every file of one release, yanked or not. This is asked only for a file
+-- that is already chosen, and a lock may name a release that was yanked later.
 parseVersionFiles :: Text -> Either Text [PdmFile]
 parseVersionFiles body = do
   value <- decodeJson body
-  pairs <- first T.pack $ parseEither (withObject "version" (\o -> o .: "urls" >>= mapM parseOne)) value
-  pure [file | (yanked, _, file) <- pairs, not yanked]
+  files <- first T.pack $ parseEither (withObject "version" (\o -> o .: "urls" >>= mapM parseOne)) value
+  pure [file | (_, _, file) <- files]
 
+-- | The releases a build backend may be chosen from, without yanked files.
 parseProjectOffers :: Text -> Either Text [BackendOffer]
 parseProjectOffers body = do
   value <- decodeJson body
@@ -556,9 +569,6 @@ fileKey name =
     T.map
       (\c -> if isAlphaNum c then c else '_')
       (T.take 80 name)
-
-normName :: Text -> Text
-normName = T.toLower . T.replace "_" "-"
 
 findNamed :: FilePath -> FilePath -> Int -> IO (Maybe FilePath)
 findNamed name dir depth

@@ -30,6 +30,7 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Metrics.Core (Metrics, noopMetrics)
+import Metrics.Process (timedRunner)
 import Overlay.Types (Ebuild)
 import Overlay.Version (EbuildVersion (..), renderPV, renderPVNoRev, samePV)
 import System.Directory (doesFileExist)
@@ -97,6 +98,7 @@ import Update.Npm.Cache
   )
 import Update.OverlayTree (withNewTreeLock)
 import Update.Pdm.Lock (parsePdmLock, pdmLockRequiresPython)
+import Update.Process (productionCommandRunner)
 import Update.Requirement (Requirement (..), UnreadableVersion)
 import Update.Runtime.Ceilings
   ( RuntimeCeilings (..),
@@ -279,7 +281,7 @@ productionDepsPlanOpsWithLatch m http latch gentooTree mToken netJobs mOverlay =
         dpoSbclCeilingsCache = sbclCache,
         dpoOverlayRoot = mOverlay,
         dpoFetchUvFile = fetchFileAtTag http mToken,
-        dpoProbeUvSync = productionProbeUvSync m
+        dpoProbeUvSync = productionProbeUvSync (timedRunner m productionCommandRunner)
       }
 
 -- | Every version a deps source offers, newest first.

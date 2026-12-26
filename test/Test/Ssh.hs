@@ -4,10 +4,11 @@ module Test.Ssh (tests) where
 
 import Control.Exception (SomeException, finally, try)
 import Control.Monad (void)
+import Data.Foldable (for_)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text qualified as T
 import System.Directory (createDirectoryIfMissing)
 import System.Environment (getEnvironment, getExecutablePath)
@@ -52,6 +53,7 @@ tests =
     "Ssh"
     [ testCase "Resolve ssh-identity" testResolveSshIdentity,
       testCase "Prepare missing ssh-identity file" testPrepareMissingFile,
+      testCase "Prepare an existing ssh-identity file" testPrepareExistingFile,
       testCase "Ssh reuse when the token is present" testSshReuseToken,
       testCase "Ssh other tokens start an owned agent" testSshOtherTokensOwned,
       testCase "Ssh empty agent is not the add target" testSshEmptyAgentOwned,
@@ -68,6 +70,7 @@ tests =
       testCase "Go missing among assets tools" testGoMissingAmongAssetsTools,
       testCase "Ssh mk CommandRunner success lifecycle" testSshMkCommandRunnerSuccess,
       testCase "Ssh mk CommandRunner failure edges" testSshMkCommandRunnerFailures,
+      testCase "Ssh runner operations read their output" testSshRunnerOperations,
       classifyAssetsPushUrlTests,
       guardSshIdentityOfferedTests
     ]
@@ -126,6 +129,14 @@ testPrepareMissingFile = do
   err <-
     assertLeft "missing file" =<< prepareSshIdentity ops (Just "/no/such/key")
   assertTrue "includes the path" ("/no/such/key" `T.isInfixOf` err)
+
+testPrepareExistingFile :: IO ()
+testPrepareExistingFile = do
+  asked <- newIORef ([] :: [FilePath])
+  let ops = baseSshOps {saoFileExists = \path -> True <$ modifyIORef' asked (<> [path])}
+  assertEq "expanded" (Right "/home/u/.ssh/key") =<< prepareSshIdentity ops (Just "~/.ssh/key")
+  assertEq "the expanded path is looked up" ["/home/u/.ssh/key"] =<< readIORef asked
+  noQuotedPath =<< assertLeft "omitted" =<< prepareSshIdentity ops Nothing
 
 testSshReuseToken :: IO ()
 testSshReuseToken = do
@@ -658,6 +669,49 @@ testSshMkCommandRunnerFailures = do
   errKeygen <- assertLeft "keygen runner" =<< ensureSshAgent opsKeygen configuredKey
   assertTrue "keygen stderr" ("not a private key" `T.isInfixOf` errKeygen)
 
+-- | Each operation with good, failing and unreadable output of its program.
+testSshRunnerOperations :: IO ()
+testSshRunnerOperations = do
+  let answering result req = result <$ assertEq "program" True (isJust (execCmd req))
+      with result = mkSshAgentOps (answering result)
+      exited code out err = ProcessResult {prExitCode = code, prStdout = out, prStderr = err}
+      fingerprints = traverse (\result -> saoFingerprint (with result) configuredKey)
+      lists = traverse (saoListTokens . with)
+  assertEq
+    "ssh-keygen"
+    [ Right token,
+      Left "not a key file",
+      Left "only on standard output",
+      Left "ssh-keygen did not report a SHA256 fingerprint: 256 MD5:aa comment (ED25519)",
+      Left "ssh-keygen did not report a SHA256 fingerprint: (no output)"
+    ]
+    =<< fingerprints
+      [ okResult keygenOut,
+        failResult 255 "not a key file",
+        exited (ExitFailure 255) "only on standard output" "",
+        okResult "256 MD5:aa comment (ED25519)",
+        okResult ""
+      ]
+  assertEq
+    "ssh-add -l"
+    [ Right ["SHA256:abc", "SHA256:def"],
+      Right [],
+      Right [],
+      Left "ssh-add -l exit 2: Cannot connect to agent",
+      Left "ssh-add -l exit 2: (no output)"
+    ]
+    =<< lists
+      [ okResult (listOut <> "3072 SHA256:def SHA-comment (RSA)\n"),
+        exited (ExitFailure 1) "The agent has no identities.\n" "",
+        okResult "unreadable\n",
+        failResult 2 "Cannot connect to agent",
+        failResult 2 ""
+      ]
+  killed <- newIORef []
+  let killing req = failResult 1 "no such process" <$ modifyIORef' killed (<> [execCmd req])
+  saoKillAgent (mkSshAgentOps killing) "4242"
+  assertEq "a failed kill is not an error" [Just ("kill", ["4242"])] =<< readIORef killed
+
 ------------------------------------------------------------------------
 -- Push URL class and offer guard
 ------------------------------------------------------------------------
@@ -719,6 +773,10 @@ guardSshIdentityOfferedTests =
       testCase "non-github host" testOfferNonGithub,
       testCase "ssh -G failure" testOfferSshGFails,
       testCase "unreadable offered path" testOfferUnreadable,
+      testCase "unreadable git config" testOfferGitConfigFails,
+      testCase "unreadable configured key" testOfferConfiguredUnreadable,
+      testCase "offered paths that cannot be resolved" testOfferUnresolvable,
+      testCase "ssh -G without the restriction" testOfferSshGUnreadable,
       testCase "overlay push URL is named as overlay" testOfferOverlayLabel
     ]
 
@@ -1000,6 +1058,54 @@ testOfferUnreadable = do
   err <- assertLeft "unreadable" result
   assertTrue "offered path" (T.pack offered `T.isInfixOf` err)
   assertTrue "fingerprint failure" ("No such file or directory" `T.isInfixOf` err)
+
+testOfferGitConfigFails :: IO ()
+testOfferGitConfigFails =
+  for_
+    [ (okResult "", "git config --get core.sshCommand failed: (no output)"),
+      (failResult 128 "not in a git directory", "git config --get core.sshCommand failed (exit 128): not in a git directory"),
+      ((failResult 1 "") {prStdout = "odd"}, "git config --get core.sshCommand failed (exit 1): odd")
+    ]
+    $ \(answer, expected) -> do
+      (result, sshs, gits, _) <- runOffer "git@github.com:alice/overlay-assets.git" configuredKey defaultOfferScript {osGit = answer}
+      assertEq "error" (Left expected) result
+      assertGitConfig gits
+      assertEq "no ssh" [] sshs
+
+testOfferConfiguredUnreadable :: IO ()
+testOfferConfiguredUnreadable = do
+  let script =
+        defaultOfferScript
+          { osSsh = sshGOut "identitiesonly yes\nidentityfile /keys/a\n",
+            osFingerprint = \_ -> pure (Left "is not a key file")
+          }
+  (result, _, _, fingers) <- runOffer "git@github.com:alice/overlay-assets.git" configuredKey script
+  assertEq "error" (Left ("cannot fingerprint ssh-identity " <> T.pack configuredKey <> ": is not a key file")) result
+  assertEq "no offered key is read" [configuredKey] fingers
+
+testOfferUnresolvable :: IO ()
+testOfferUnresolvable = do
+  let run body = do
+        (result, _, _, fingers) <-
+          runOffer "git@github.com:alice/overlay-assets.git" configuredKey defaultOfferScript {osSsh = sshGOut body, osFingerprint = \path -> pure (Right (if path == configuredKey then "SHA256:configured" else "SHA256:other"))}
+        (,fingers) <$> assertLeft "not offered" result
+      header = "IdentitiesOnly is set and ssh-identity " <> T.pack configuredKey <> " does not match an offered identity file"
+  assertEq
+    "each path has its reason, and the rest is still tried"
+    ( header <> ": keys/relative, ~other/key, /keys/c\noffered identity path is not absolute: keys/relative\noffered identity path does not expand ~user: ~other/key",
+      [configuredKey, "/keys/c"]
+    )
+    =<< run "identitiesonly yes\nidentityfile keys/relative\nidentityfile ~other/key\nidentityfile /keys/c\n"
+  assertEq "nothing is offered" (header, [configuredKey]) =<< run "\nidentitiesonly yes\nidentityfile none\n"
+
+-- | Output that says nothing about @IdentitiesOnly@ is not a restriction.
+testOfferSshGUnreadable :: IO ()
+testOfferSshGUnreadable = do
+  (result, _, _, fingers) <- runOffer "git@github.com:alice/overlay-assets.git" configuredKey defaultOfferScript {osSsh = sshGOut "unreadable\n"}
+  assertEq "pass" (Right ()) result
+  assertEq "no fingerprint" [] fingers
+  (failed, _, _, _) <- runOffer "git@github.com:alice/overlay-assets.git" configuredKey defaultOfferScript {osSsh = failResult 255 ""}
+  assertEq "failure without output" (Left "ssh -G failed: (no output)") failed
 
 testOfferOverlayLabel :: IO ()
 testOfferOverlayLabel = do

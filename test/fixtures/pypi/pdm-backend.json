@@ -1,0 +1,174 @@
+{
+ "releases": {
+  "0.0.0": [
+   {
+    "filename": "pdm_backend-0.0.0-py3-none-any.whl",
+    "packagetype": "bdist_wheel",
+    "url": "https://files.pythonhosted.org/packages/83/d3/fed42deab22a5c86f9c715b8460708c954f4a1e5bb77859345c465b23af4/pdm_backend-0.0.0-py3-none-any.whl",
+    "yanked": false,
+    "yanked_reason": null,
+    "requires_python": ">=3.7",
+    "digests": {
+     "blake2b_256": "83d3fed42deab22a5c86f9c715b8460708c954f4a1e5bb77859345c465b23af4",
+     "md5": "5f508e76099a54826341c4d8ebe8815a",
+     "sha256": "dd30d757e62075a8c2d2b2b9aeda8ed0ca5014275ea9e437cc22ac6b23280606"
+    }
+   }
+  ],
+  "2.0.0a4": [
+   {
+    "filename": "pdm_backend-2.0.0a4-py3-none-any.whl",
+    "packagetype": "bdist_wheel",
+    "url": "https://files.pythonhosted.org/packages/df/2e/f934c2778a915261fd0f70f3bf22c0772c0c7e678c57b019d730962a6cca/pdm_backend-2.0.0a4-py3-none-any.whl",
+    "yanked": false,
+    "yanked_reason": null,
+    "requires_python": ">=3.7",
+    "digests": {
+     "blake2b_256": "df2ef934c2778a915261fd0f70f3bf22c0772c0c7e678c57b019d730962a6cca",
+     "md5": "cd20267bfc1d715b3966a37da1aaa105",
+     "sha256": "5762d207a1841db2867164981f36093d9dc63996b83851136c286703dc4e03f5"
+    }
+   },
+   {
+    "filename": "pdm-backend-2.0.0a4.tar.gz",
+    "packagetype": "sdist",
+    "url": "https://files.pythonhosted.org/packages/fa/3c/3fa6d3c786bf5fd76df878c57247fecaf2c51c45b038c60a905e5c16ecbf/pdm-backend-2.0.0a4.tar.gz",
+    "yanked": false,
+    "yanked_reason": null,
+    "requires_python": ">=3.7",
+    "digests": {
+     "blake2b_256": "fa3c3fa6d3c786bf5fd76df878c57247fecaf2c51c45b038c60a905e5c16ecbf",
+     "md5": "860182d4e84fca839f47cb37f195eac6",
+     "sha256": "61cdc5eebf2262959f16e72e6a0960328512656b541cb6ed219ff24fff807424"
+    }
+   }
+  ],
+  "2.0.3": [
+   {
+    "filename": "pdm_backend-2.0.3.tar.gz",
+    "packagetype": "sdist",
+    "url": "https://files.pythonhosted.org/packages/73/52/d4e58bdb2389bfd58c697131ebb5377bcbd29fc2378fc10c0a332d1328c6/pdm_backend-2.0.3.tar.gz",
+    "yanked": true,
+    "yanked_reason": "Incomplete release",
+    "requires_python": ">=3.7",
+    "digests": {
+     "blake2b_256": "7352d4e58bdb2389bfd58c697131ebb5377bcbd29fc2378fc10c0a332d1328c6",
+     "md5": "f548e20271daf6201c5c56582a232560",
+     "sha256": "2675a2a0f33690f0039f6f27d7d79df860c0624f4de97359ce1c2add5c0ca42e"
+    }
+   }
+  ],
+  "2.4.0": [
+   {
+    "filename": "pdm_backend-2.4.0-py3-none-any.whl",
+    "packagetype": "bdist_wheel",
+    "url": "https://files.pythonhosted.org/packages/f5/c2/4c2a2a9ba0418c5b376ff4778d93486f6a1c87841f965522c4c0f0fbe619/pdm_backend-2.4.0-py3-none-any.whl",
+    "yanked": true,
+    "yanked_reason": "Breaking setuptools integration",
+    "requires_python": ">=3.8",
+    "digests": {
+     "blake2b_256": "f5c24c2a2a9ba0418c5b376ff4778d93486f6a1c87841f965522c4c0f0fbe619",
+     "md5": "180c6b66ec94543e5c3e89edc5f680fa",
+     "sha256": "803ab10d2160c58097d89eb358ae1ecbb202ca7344682e1d5a11efdcc7cd3236"
+    }
+   },
+   {
+    "filename": "pdm_backend-2.4.0.tar.gz",
+    "packagetype": "sdist",
+    "url": "https://files.pythonhosted.org/packages/28/16/4b48f6a293d72e96b8795bda77a36b1c26b9a820b00c9d2a391243322413/pdm_backend-2.4.0.tar.gz",
+    "yanked": true,
+    "yanked_reason": "Breaking setuptools integration",
+    "requires_python": ">=3.8",
+    "digests": {
+     "blake2b_256": "28164b48f6a293d72e96b8795bda77a36b1c26b9a820b00c9d2a391243322413",
+     "md5": "4d2429bd698c23e0770fdc24ce3dcbda",
+     "sha256": "36fda448b7f62db050ebb4153bddfc19ea5c3b70db973f4c9f4970fd46a3e0d5"
+    }
+   }
+  ],
+  "2.4.10": [
+   {
+    "filename": "pdm_backend-2.4.10-py3-none-any.whl",
+    "packagetype": "bdist_wheel",
+    "url": "https://files.pythonhosted.org/packages/3c/c3/dfb85c0632c402a2a0752ca8796407c9a9d2d972d6a781ac35bdf3794179/pdm_backend-2.4.10-py3-none-any.whl",
+    "yanked": false,
+    "yanked_reason": null,
+    "requires_python": ">=3.9",
+    "digests": {
+     "blake2b_256": "3cc3dfb85c0632c402a2a0752ca8796407c9a9d2d972d6a781ac35bdf3794179",
+     "md5": "8700de2ed94728b1b60aa62e34699069",
+     "sha256": "4f9dd32bc540b13b3e3932a46ccf3f8e7a0ed47de1feb2c2c7e18b31590d5388"
+    }
+   },
+   {
+    "filename": "pdm_backend-2.4.10.tar.gz",
+    "packagetype": "sdist",
+    "url": "https://files.pythonhosted.org/packages/4e/d3/e0cd7f4922aca7ea0d9a9c0d5dfe6452e3e966ca0bf4dc962f9aa6bb2a54/pdm_backend-2.4.10.tar.gz",
+    "yanked": false,
+    "yanked_reason": null,
+    "requires_python": ">=3.9",
+    "digests": {
+     "blake2b_256": "4ed3e0cd7f4922aca7ea0d9a9c0d5dfe6452e3e966ca0bf4dc962f9aa6bb2a54",
+     "md5": "2e524063334eb3137295c030c7f52ee1",
+     "sha256": "551b049379d4f270cba18f5bf73031cc229a4f883e085265465d326d4a636861"
+    }
+   }
+  ],
+  "2.4.9": [
+   {
+    "filename": "pdm_backend-2.4.9-py3-none-any.whl",
+    "packagetype": "bdist_wheel",
+    "url": "https://files.pythonhosted.org/packages/55/30/c8bd9fab1f3811462451e4a41a36e2d85b361560416ec874131611cc7982/pdm_backend-2.4.9-py3-none-any.whl",
+    "yanked": false,
+    "yanked_reason": null,
+    "requires_python": ">=3.9",
+    "digests": {
+     "blake2b_256": "5530c8bd9fab1f3811462451e4a41a36e2d85b361560416ec874131611cc7982",
+     "md5": "186a1f931abcd1a5ea1a5897a1daf846",
+     "sha256": "8d1064751dadb0c40b1026b46826a448d85c8228a564985c62fb53d4aba538a1"
+    }
+   },
+   {
+    "filename": "pdm_backend-2.4.9.tar.gz",
+    "packagetype": "sdist",
+    "url": "https://files.pythonhosted.org/packages/f1/b2/73898a92113f532fe9cecaae97f070a12ec4c786d66af377a6f81d38e208/pdm_backend-2.4.9.tar.gz",
+    "yanked": false,
+    "yanked_reason": null,
+    "requires_python": ">=3.9",
+    "digests": {
+     "blake2b_256": "f1b273898a92113f532fe9cecaae97f070a12ec4c786d66af377a6f81d38e208",
+     "md5": "45d71960b9a058cd9aaf20972ad7a25d",
+     "sha256": "c41a852ccbf4b567b033db9b2ae78660d7a4ea49307719959ab88a01f0aabb2e"
+    }
+   }
+  ],
+  "2.5.0": [
+   {
+    "filename": "pdm_backend-2.5.0-py3-none-any.whl",
+    "packagetype": "bdist_wheel",
+    "url": "https://files.pythonhosted.org/packages/5e/a6/c743c589188f9e45e1a7c8f3e2e725f9b5df5decd72779fbfc1695b45866/pdm_backend-2.5.0-py3-none-any.whl",
+    "yanked": false,
+    "yanked_reason": null,
+    "requires_python": ">=3.9",
+    "digests": {
+     "blake2b_256": "5ea6c743c589188f9e45e1a7c8f3e2e725f9b5df5decd72779fbfc1695b45866",
+     "md5": "869c24e954ab84fac1fa5d28d38bb441",
+     "sha256": "5b8746b567a16a1fd506ce66ee28e89d46374526f52238aa1b96cc2c08245c63"
+    }
+   },
+   {
+    "filename": "pdm_backend-2.5.0.tar.gz",
+    "packagetype": "sdist",
+    "url": "https://files.pythonhosted.org/packages/fc/d5/a82f533ed51f91a2183faf67a1fcb3b759615ffeca95d05b3e7648bf84bf/pdm_backend-2.5.0.tar.gz",
+    "yanked": false,
+    "yanked_reason": null,
+    "requires_python": ">=3.9",
+    "digests": {
+     "blake2b_256": "fcd5a82f533ed51f91a2183faf67a1fcb3b759615ffeca95d05b3e7648bf84bf",
+     "md5": "eb962f59a1ef0c62310b42c081154b01",
+     "sha256": "7953b994563d3151755e3364b9d0cfe817ed0eaecdf27c8f777f412d26bcd98a"
+    }
+   }
+  ]
+ }
+}

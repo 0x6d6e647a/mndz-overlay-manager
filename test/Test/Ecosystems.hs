@@ -4,7 +4,7 @@
 -- builders via injectable Ops — no live registry or GitHub network.
 module Test.Ecosystems (unitTests, integrationTests) where
 
-import CLI.Jobs (newPackSlot)
+import CLI.Jobs (PackSlot, newPackSlot)
 import Control.Concurrent.Async (async, cancel, wait)
 import Control.Concurrent.MVar
   ( newEmptyMVar,
@@ -35,6 +35,7 @@ import System.Directory
     doesFileExist,
     emptyPermissions,
     getSymbolicLinkTarget,
+    listDirectory,
     makeAbsolute,
     pathIsSymbolicLink,
     removePathForcibly,
@@ -45,10 +46,13 @@ import System.FilePath (isAbsolute, takeDirectory, takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
+import Test.FakeTools (Fake (..), exec, gitClone, newFake, ok)
 import Test.Owner (goneOwner, sampleLabelFlags, withForeignProcess)
 import Test.Support
   ( fullyReleased,
     mkTestApplyEnv,
+    nearlyFull,
+    plentyOfSpace,
     unusedReleaseOps,
     unusedVendorOps,
   )
@@ -100,7 +104,8 @@ import Update.Cargo.Crates
 import Update.Git (GitOps (..))
 import Update.Go.Plan (PlanOps (..))
 import Update.Go.Vendor
-  ( VendorResult (..),
+  ( VendorOps (..),
+    VendorResult (..),
     buildVendorTarball,
     mkVendorOps,
     noopVendorProgress,
@@ -128,7 +133,8 @@ import Update.Pack.XzTar
     xzOptValue,
   )
 import Update.Process
-  ( Measure (..),
+  ( CommandRunner,
+    Measure (..),
     ProcessMode (..),
     ProcessRequest (..),
     ProcessResult (..),
@@ -158,6 +164,7 @@ import Update.Sbcl.Deps
     buildSbclDepsTarball,
     materializeFff,
     materializeHome,
+    mkSbclDepsOps,
     parseSbclVersionFloor,
     qlotInstall,
     sanitizeQlotConfs,
@@ -210,6 +217,17 @@ unitTests =
           testCase "materializeFff smokes fff-c and strips unused" testMaterializeFffStripAndSmoke,
           testCase "materializeFff cargo smoke failure hard-fails" testMaterializeFffSmokeFail,
           testCase "qlotInstall argv is qlot on PATH" testQlotInstallArgv
+        ],
+      testGroup
+        "too little free space after the clone"
+        [ testCase "go" $ testNoSpace [] $ \slot run work out ->
+            buildVendorTarball (mkVendorOps 1 slot run) {voFreeBytes = nearlyFull} noopVendorProgress "owner" "repo" "v" "1.0.0" Nothing work out "deps.tar.xz",
+          testCase "bun" $ testNoSpace ["bun --version"] $ \slot run work out ->
+            buildBunDepsTarball (mkBunCacheOps 1 slot run) {bcoFreeBytes = nearlyFull} noopBunProgress BunCache "owner" "repo" "v" "1.0.0" "1.2.0" work out "deps.tar.xz",
+          testCase "cargo" $ testNoSpace [] $ \slot run work out ->
+            buildCargoCratesTarball (mkCargoOps 1 1 slot run) {coFreeBytes = nearlyFull} noopCargoProgress "owner" "repo" "v" "1.0.0" Nothing Nothing CargoGitTag "" Nothing False (PackageKey "test/pkg") Nothing "pkg" work out "deps.tar.xz",
+          testCase "sbcl" $ testNoSpace [] $ \slot run work out ->
+            buildSbclDepsTarball (mkSbclDepsOps 1 slot run) {sdoFreeBytes = nearlyFull} noopSbclProgress "owner" "repo" "v" "1.0.0" work out "deps.tar.xz"
         ],
       testGroup
         "npm builder"
@@ -450,6 +468,25 @@ testParseSbclVersionFloor = do
   assertEq "garbage" Nothing (parseSbclVersionFloor "not-a-version")
   assertEq "v prefix rejected" Nothing (parseSbclVersionFloor "v2.6.4")
 
+-- | The builder runs these commands and the clone, and then refuses. The uv
+-- and pdm builders have the same test next to their other tests.
+testNoSpace :: [T.Text] -> (PackSlot -> CommandRunner -> FilePath -> FilePath -> IO (Either T.Text a)) -> IO ()
+testNoSpace before build =
+  withSystemTempDirectory "no-space" $ \tmp -> do
+    slot <- newPackSlot
+    let work = tmp </> "work"
+        out = tmp </> "out"
+        bun req = case exec req of
+          Just ("bun", ["--version"]) -> Just (pure (ok "1.2.0\n"))
+          _ -> Nothing
+    fake <- newFake [(work, "WORK")] Nothing [gitClone [("README.md", "text")], bun]
+    result <- build slot (fkRun fake) work out
+    case result of
+      Right _ -> assertFailure "expected a refusal"
+      Left err -> assertTrue (show err) ("work tree after clone exceeds free temp space: " `T.isPrefixOf` err)
+    assertEq "nothing after the clone" (before <> ["git clone --depth 1 --branch v1.0.0 https://github.com/owner/repo.git WORK/src"]) =<< fkLog fake
+    assertEq "no archive" [] =<< listDirectory out
+
 noopSbclProgress :: SbclDepsProgress
 noopSbclProgress =
   SbclDepsProgress
@@ -483,7 +520,8 @@ fakeSbclSuccessOps _tarballPath =
         pure (Right ()),
       sdoPackTarball = \_ outPath -> do
         TIO.writeFile outPath "fake-deps-tarball\n"
-        pure (Right ())
+        pure (Right ()),
+      sdoFreeBytes = plentyOfSpace
     }
 
 testSbclBuilderSuccess :: IO ()
@@ -1061,7 +1099,8 @@ fakeBunSuccessOps =
       bcoBunInstall = \_mode _clone _cache -> pure (Right ()),
       bcoTarXz = \_work _entries outPath -> do
         writeFile outPath "bun-cache-tarball"
-        pure (Right ())
+        pure (Right ()),
+      bcoFreeBytes = plentyOfSpace
     }
 
 -- | Clone + install that materializes a minimal install tree for InstallTree tests.
@@ -1082,7 +1121,8 @@ fakeBunInstallTreeOps tarCalls =
       bcoTarXz = \work entries outPath -> do
         atomicModifyIORef' tarCalls (\cs -> ((work, entries) : cs, ()))
         writeFile outPath "install-tree-tarball"
-        pure (Right ())
+        pure (Right ()),
+      bcoFreeBytes = plentyOfSpace
     }
 
 testBunBuilderSuccess :: IO ()
@@ -1351,7 +1391,8 @@ fakeCargoSuccessOps =
       coPackTree = \_ _ ->
         pure (Left "rusty_v8 pack should not run"),
       coVendorGit = \_ _ -> pure (Right ()),
-      coCheckVendored = \_ _ -> pure (Right ())
+      coCheckVendored = \_ _ -> pure (Right ()),
+      coFreeBytes = plentyOfSpace
     }
 
 testCargoBuilderSuccess :: IO ()
@@ -1633,7 +1674,8 @@ testCargoBuilderCloneFail = withSystemTempDirectory "mndz-eco-tmp-" $ \tmp -> do
             coCloneRecursiveSubmodules = \_ _ _ -> pure (Left "should not harvest"),
             coPackTree = \_ _ -> pure (Left "should not pack tree"),
             coVendorGit = \_ _ -> pure (Left "should not vendor"),
-            coCheckVendored = \_ _ -> pure (Left "should not check")
+            coCheckVendored = \_ _ -> pure (Left "should not check"),
+            coFreeBytes = plentyOfSpace
           }
   result <-
     buildCargoCratesTarball
@@ -1676,7 +1718,8 @@ testCargoBuilderMissingLock = withSystemTempDirectory "mndz-eco-tmp-" $ \tmp -> 
             coCloneRecursiveSubmodules = \_ _ _ -> pure (Left "should not harvest"),
             coPackTree = \_ _ -> pure (Left "should not pack tree"),
             coVendorGit = \_ _ -> pure (Left "should not vendor"),
-            coCheckVendored = \_ _ -> pure (Left "should not check")
+            coCheckVendored = \_ _ -> pure (Left "should not check"),
+            coFreeBytes = plentyOfSpace
           }
   result <-
     buildCargoCratesTarball
@@ -1899,7 +1942,7 @@ testGenerateLockfileCommand =
     res <-
       assertRight "command generate"
         =<< buildCargoCratesTarball
-          (mkCargoOps 1 1 slot run)
+          ((mkCargoOps 1 1 slot run) {coFreeBytes = plentyOfSpace})
           noopCargoProgress
           "taiki-e"
           "cargo-llvm-cov"
@@ -3894,7 +3937,7 @@ testBunMkCommandRunner =
     path <-
       assertRight "bun mk success"
         =<< buildBunDepsTarball
-          (mkBunCacheOps 1 slot successRun)
+          ((mkBunCacheOps 1 slot successRun) {bcoFreeBytes = plentyOfSpace})
           noopBunProgress
           BunCache
           "owner"
@@ -3910,7 +3953,7 @@ testBunMkCommandRunner =
     err <-
       assertLeft "bun mk clone fail"
         =<< buildBunDepsTarball
-          (mkBunCacheOps 1 slot failRun)
+          ((mkBunCacheOps 1 slot failRun) {bcoFreeBytes = plentyOfSpace})
           noopBunProgress
           BunCache
           "o"
@@ -3949,7 +3992,7 @@ testBunInstallPlatforms = do
             _ -> pure (failResult ("unexpected: " <> show (prMode req)))
       _ <-
         assertRight "build"
-          =<< buildBunDepsTarball (mkBunCacheOps 1 slot run) noopBunProgress mode "owner" "repo" "v" "0.1.0" "1.0.0" outDir outDir "x.tar.xz"
+          =<< buildBunDepsTarball ((mkBunCacheOps 1 slot run) {bcoFreeBytes = plentyOfSpace}) noopBunProgress mode "owner" "repo" "v" "0.1.0" "1.0.0" outDir outDir "x.tar.xz"
       calls <- readIORef installs
       case calls of
         [args] -> pure args
@@ -3983,7 +4026,7 @@ testVendorMkCommandRunner =
     res <-
       assertRight "vendor mk success"
         =<< buildVendorTarball
-          (mkVendorOps 1 slot successRun)
+          ((mkVendorOps 1 slot successRun) {voFreeBytes = plentyOfSpace})
           noopVendorProgress
           "owner"
           "repo"
@@ -3998,7 +4041,7 @@ testVendorMkCommandRunner =
     assertTrue "vendor tarball" exists
     vendorFail <-
       buildVendorTarball
-        (mkVendorOps 1 slot failRun)
+        ((mkVendorOps 1 slot failRun) {voFreeBytes = plentyOfSpace})
         noopVendorProgress
         "o"
         "r"
@@ -4037,7 +4080,7 @@ pycargoFailureSummary =
       createDirectoryIfMissing True distDir
       result <-
         coPycargoebuild
-          (mkCargoOps 1 1 slot (scripted code out err))
+          ((mkCargoOps 1 1 slot (scripted code out err)) {coFreeBytes = plentyOfSpace})
           (work </> "pkg.ebuild")
           (work </> "src")
           (unit </> "out" </> "pkg-crates.tar.xz")
@@ -4242,7 +4285,7 @@ testCargoMkCommandRunner =
     res <-
       assertRight "cargo mk success"
         =<< buildCargoCratesTarball
-          (mkCargoOps 1 1 slot successRun)
+          ((mkCargoOps 1 1 slot successRun) {coFreeBytes = plentyOfSpace})
           noopCargoProgress
           "owner"
           "repo"
@@ -4265,7 +4308,7 @@ testCargoMkCommandRunner =
     assertTrue "crates tarball" exists
     cargoFail <-
       buildCargoCratesTarball
-        (mkCargoOps 1 1 slot failRun)
+        ((mkCargoOps 1 1 slot failRun) {coFreeBytes = plentyOfSpace})
         noopCargoProgress
         "o"
         "r"
@@ -4510,7 +4553,8 @@ testCargoCratesIoLaneOps =
               coPackTree = \_ _ ->
                 pure (Left "rusty_v8 pack should not run"),
               coVendorGit = \_ _ -> pure (Right ()),
-              coCheckVendored = \_ _ -> pure (Right ())
+              coCheckVendored = \_ _ -> pure (Right ()),
+              coFreeBytes = plentyOfSpace
             }
     res <-
       assertRight "cratesio lane"

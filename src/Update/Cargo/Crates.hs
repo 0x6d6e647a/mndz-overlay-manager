@@ -126,7 +126,9 @@ import Update.Cargo.V8Deps
   )
 import Update.DiskSpace
   ( MaterializeClass (FullCargo, FullCargoGitVendor),
+    ReadFreeBytes,
     checkPostCloneForClass,
+    getFreeBytes,
   )
 import Update.EbuildEdit (gitCratesConflict, isStorytoldCraftApp, stripWindowsOnlyGitCrates)
 import Update.Go.Vendor (githubCloneUrl, versionTag)
@@ -208,7 +210,9 @@ data CargoOps = CargoOps
     coVendorGit :: FilePath -> FilePath -> IO (Either Text ()),
     -- | Offline locked resolve of the lock root against the stage dir's
     -- registry crates and git sources, after the archive is written.
-    coCheckVendored :: FilePath -> FilePath -> IO (Either Text ())
+    coCheckVendored :: FilePath -> FilePath -> IO (Either Text ()),
+    -- | Free space on the temp filesystem, read after the clone or unpack.
+    coFreeBytes :: ReadFreeBytes
   }
 
 data CargoProgress = CargoProgress
@@ -243,7 +247,8 @@ mkCargoOps jobs threads slot run =
       coCloneRecursiveSubmodules = gitCloneRecursiveSubmodules run,
       coPackTree = packRustyV8Tree threads slot run,
       coVendorGit = vendorGitSources run,
-      coCheckVendored = checkVendoredOffline run
+      coCheckVendored = checkVendoredOffline run,
+      coFreeBytes = getFreeBytes
     }
 
 -- | Fallback ops. An update passes the resolved @--jobs@ count and its slot.
@@ -339,7 +344,7 @@ buildCargoCratesTarball
       Right () -> do
         -- The source root is the clone (GitTag) or the unpacked crate tree
         -- (CratesIo); the unpack itself lands as srcDir/<p>/ in both cases.
-        spaceOk <- checkPostCloneForClass (if isStorytoldCraftApp pn then FullCargoGitVendor else FullCargo) srcDir
+        spaceOk <- checkPostCloneForClass (coFreeBytes ops) (if isStorytoldCraftApp pn then FullCargoGitVendor else FullCargo) srcDir
         case spaceOk of
           Left err -> pure (Left err)
           Right () -> do

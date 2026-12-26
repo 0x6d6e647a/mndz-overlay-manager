@@ -41,6 +41,7 @@ import Test.Support
   ( fakeTagArchive,
     fullyReleased,
     mkTestApplyEnv,
+    plentyOfSpace,
     sidecarsDirty,
     testOverlayTarget,
     unusedReleaseOps,
@@ -710,7 +711,8 @@ withFullPath k =
                 pure (Right ()),
               voHostGoVersion = pure (Right "1.26.5"),
               voGoModDownload = \_ -> pure (Right ()),
-              voTarXz = \_ _ outPath -> BS.writeFile outPath assetBytes >> pure (Right ())
+              voTarXz = \_ _ outPath -> BS.writeFile outPath assetBytes >> pure (Right ()),
+              voFreeBytes = plentyOfSpace
             }
     createDirectoryIfMissing True pkgDir
     createDirectoryIfMissing True assetsRoot

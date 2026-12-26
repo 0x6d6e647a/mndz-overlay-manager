@@ -1,0 +1,21 @@
+DEBUG uv 0.13.9 (x86_64-unknown-linux-gnu)
+DEBUG Checking for Python interpreter at path `venv/bin/python`
+Using Python 3.13.18 environment at: venv
+DEBUG At least one requirement is not satisfied: flit-core>=3.3
+DEBUG Using request connect timeout of 10s and read timeout of 30s
+DEBUG Found 91 packages in `--find-links` entry: file:///work/sdists
+DEBUG Solving with installed Python version: 3.13.18
+DEBUG Solving with target Python version: >=3.13.18
+DEBUG Adding direct dependency: flit-core>=3.3
+DEBUG Searching for a compatible version of flit-core (>=3.3)
+DEBUG Selecting: flit-core==4.1.0 [compatible] (flit_core-4.1.0.tar.gz)
+DEBUG Unpacking source distribution: flit-core==4.1.0
+DEBUG Unpacking for build: /work/sdists/flit_core-4.1.0.tar.gz
+DEBUG Found static `pyproject.toml` for: flit-core==4.1.0
+DEBUG Tried 1 versions: flit-core 1
+DEBUG marker environment resolution took 0.004s
+Resolved 1 package in 4ms
+DEBUG Identified uncached distribution: flit-core==4.1.0
+Would download 1 package
+Would install 1 package
+ + flit-core==4.1.0

@@ -35,7 +35,9 @@ import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import Update.DiskSpace
   ( MaterializeClass (FullSbcl),
+    ReadFreeBytes,
     checkPostCloneForClass,
+    getFreeBytes,
   )
 import Update.Go.Vendor (githubCloneUrl, versionTag)
 import Update.Pack.XzTar (packTarXz)
@@ -57,7 +59,9 @@ data SbclDepsOps = SbclDepsOps
     -- | Copy @src/.qlot@ into @stage/.qlot@ (dereference symlinks).
     sdoCopyQlot :: FilePath -> FilePath -> IO (Either Text ()),
     sdoMaterializeFff :: FilePath -> FilePath -> IO (Either Text ()),
-    sdoPackTarball :: FilePath -> FilePath -> IO (Either Text ())
+    sdoPackTarball :: FilePath -> FilePath -> IO (Either Text ()),
+    -- | Free space on the temp filesystem, read after the clone.
+    sdoFreeBytes :: ReadFreeBytes
   }
 
 data SbclDepsProgress = SbclDepsProgress
@@ -81,7 +85,8 @@ mkSbclDepsOps threads slot run =
       sdoQlotInstall = qlotInstall run,
       sdoCopyQlot = copyQlotTree run,
       sdoMaterializeFff = materializeFff run,
-      sdoPackTarball = packDepsTarball threads slot run
+      sdoPackTarball = packDepsTarball threads slot run,
+      sdoFreeBytes = getFreeBytes
     }
 
 -- | Fallback ops. An update passes the resolved @--jobs@ count and its slot.
@@ -151,7 +156,7 @@ buildSbclDepsTarball
       Left err -> pure (Left err)
       Right () -> do
         sdpOnCloneDone progress
-        spaceOk <- checkPostCloneForClass FullSbcl cloneDir
+        spaceOk <- checkPostCloneForClass (sdoFreeBytes ops) FullSbcl cloneDir
         case spaceOk of
           Left err -> pure (Left err)
           Right () ->

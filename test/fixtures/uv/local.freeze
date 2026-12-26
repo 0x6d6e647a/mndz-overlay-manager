@@ -1,0 +1,2 @@
+flatdep==1.4.0
+urldep @ http://127.0.0.1:8765/urldep-2.0.1-py3-none-any.whl

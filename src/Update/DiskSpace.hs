@@ -48,6 +48,7 @@ module Update.DiskSpace
 
     -- * Roots and free space
     resolveTempRoot,
+    ReadFreeBytes,
     getFreeBytes,
     getDeviceId,
     directoryTreeBytes,
@@ -404,8 +405,12 @@ resolveTempRoot = do
       if ok then pure p else getTemporaryDirectory
     _ -> getTemporaryDirectory
 
+-- | How a caller measures free space. Production passes 'getFreeBytes'; a
+-- test passes a fixed answer, so its result does not depend on the host.
+type ReadFreeBytes = FilePath -> IO (Either Text Integer)
+
 -- | Free bytes available to non-root on the filesystem backing @path@.
-getFreeBytes :: FilePath -> IO (Either Text Integer)
+getFreeBytes :: ReadFreeBytes
 getFreeBytes path = do
   result <- try @IOError $ getFreeBytesStatvfs path
   pure $ case result of
@@ -1151,7 +1156,7 @@ tryDiskAdmission admission key request =
 
 -- | At full-path admit: re-measure temp free space vs this unit's need.
 checkTempNeedAtAdmit ::
-  (FilePath -> IO (Either Text Integer)) ->
+  ReadFreeBytes ->
   FilePath ->
   Integer ->
   IO (Either Text ())
@@ -1193,19 +1198,19 @@ postCloneRemainingEstimate cls =
     ReusePath -> floorFor cls + safetyMarginBytes
     GitMvFetch -> floorFor cls + safetyMarginBytes
 
--- | Production helper: resolve temp root and recheck after clone for @cls@.
-checkPostCloneForClass :: MaterializeClass -> FilePath -> IO (Either Text ())
-checkPostCloneForClass cls workTree = do
+-- | Resolve the temp root and recheck its free space after clone for @cls@.
+checkPostCloneForClass :: ReadFreeBytes -> MaterializeClass -> FilePath -> IO (Either Text ())
+checkPostCloneForClass freeBytes cls workTree = do
   tempRoot <- resolveTempRoot
   checkPostCloneSpace
-    getFreeBytes
+    freeBytes
     tempRoot
     workTree
     (postCloneRemainingEstimate cls)
 
 -- | After clone: when tree size is known, fail if measured + remaining > free.
 checkPostCloneSpace ::
-  (FilePath -> IO (Either Text Integer)) ->
+  ReadFreeBytes ->
   FilePath ->
   FilePath ->
   -- | remaining phase estimate (bytes)

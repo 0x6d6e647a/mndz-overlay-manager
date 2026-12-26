@@ -22,7 +22,9 @@ import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import Update.DiskSpace
   ( MaterializeClass (FullGo),
+    ReadFreeBytes,
     checkPostCloneForClass,
+    getFreeBytes,
   )
 import Update.Go.Version
   ( enrichGoModDownloadError,
@@ -53,7 +55,9 @@ data VendorOps = VendorOps
     -- | Host Go language version string (e.g. @"1.26.4"@), or error.
     voHostGoVersion :: IO (Either Text Text),
     voGoModDownload :: FilePath -> IO (Either Text ()),
-    voTarXz :: FilePath -> FilePath -> FilePath -> IO (Either Text ())
+    voTarXz :: FilePath -> FilePath -> FilePath -> IO (Either Text ()),
+    -- | Free space on the temp filesystem, read after the clone.
+    voFreeBytes :: ReadFreeBytes
   }
 
 -- | Progress callbacks for long vendor sub-phases (UI-free; mirror @PlanProgress@).
@@ -92,7 +96,8 @@ mkVendorOps threads slot run =
     { voClone = gitCloneTag run,
       voHostGoVersion = probeHostGoVersion run,
       voGoModDownload = goModDownload run,
-      voTarXz = tarXzGoMod threads slot run
+      voTarXz = tarXzGoMod threads slot run,
+      voFreeBytes = getFreeBytes
     }
 
 githubCloneUrl :: Text -> Text -> Text
@@ -132,7 +137,7 @@ buildVendorTarball ops progress owner repo prefix pv mSubdir workDir outDir tarb
     Left err -> pure (Left err)
     Right () -> do
       vpOnCloneDone progress
-      spaceOk <- checkPostCloneForClass FullGo cloneDir
+      spaceOk <- checkPostCloneForClass (voFreeBytes ops) FullGo cloneDir
       case spaceOk of
         Left err -> pure (Left err)
         Right () -> do

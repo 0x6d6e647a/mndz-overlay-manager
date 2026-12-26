@@ -33,6 +33,7 @@ import Test.Held qualified as Held
 import Test.HttpClient qualified as HttpClient
 import Test.Lanes qualified as Lanes
 import Test.LanguageData qualified as LanguageData
+import Test.ManifestDist qualified as ManifestDist
 import Test.Materialize qualified as Materialize
 import Test.Md5Cache qualified as Md5Cache
 import Test.Metrics qualified as Metrics
@@ -41,11 +42,13 @@ import Test.OverlayTree qualified as OverlayTree
 import Test.OverlayWaves qualified as OverlayWaves
 import Test.Owner qualified as Owner
 import Test.Pdm qualified as Pdm
+import Test.PdmBuilder qualified as PdmBuilder
 import Test.Policy qualified as Policy
 import Test.Preflight qualified as Preflight
 import Test.Priority qualified as Priority
 import Test.Progress qualified as Progress
 import Test.Properties qualified as Properties
+import Test.PythonPackages qualified as PythonPackages
 import Test.Rebuild qualified as Rebuild
 import Test.ReleaseRecovery qualified as ReleaseRecovery
 import Test.Shutdown qualified as Shutdown
@@ -64,6 +67,7 @@ import Test.TempWorkspace qualified as TempWorkspace
 import Test.ToolsContainer qualified as ToolsContainer
 import Test.UpstreamTag qualified as UpstreamTag
 import Test.Uv qualified as Uv
+import Test.UvBuilder qualified as UvBuilder
 import Test.Waves qualified as Waves
 import Update.GpgAgent (takeGpgSessionSupervisor)
 import Update.SshAgent (takeSshSessionSupervisor)
@@ -147,7 +151,9 @@ main = do
                   FailedFetch.unitTests,
                   ReleaseRecovery.tests,
                   Pdm.tests,
+                  PdmBuilder.tests,
                   Uv.tests,
+                  UvBuilder.tests,
                   UpstreamTag.unitTests,
                   Targets.tests,
                   Preflight.tests,
@@ -167,6 +173,7 @@ main = do
                   Lanes.unitTests,
                   Progress.unitTests,
                   Apply.unitTests,
+                  ManifestDist.tests,
                   Materialize.unitTests,
                   Ensure.unitTests,
                   Md5Cache.unitTests,
@@ -193,6 +200,7 @@ main = do
                   Md5Cache.integrationTests,
                   Ecosystems.integrationTests,
                   CheckPlan.integrationTests,
+                  PythonPackages.tests,
                   CaddyAnalyzer.integrationTests,
                   UpstreamTag.integrationTests,
                   Rebuild.integrationTests,

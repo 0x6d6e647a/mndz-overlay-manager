@@ -1,0 +1,82 @@
+{
+ "urls": [
+  {
+   "filename": "coverage-7.4.4-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+   "packagetype": "bdist_wheel",
+   "url": "https://files.pythonhosted.org/packages/41/6d/e142c823e5d4b24481f990da4cf9d2d577a6f4e1fb6faf39d9a4e42b1d43/coverage-7.4.4-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+   "yanked": false,
+   "yanked_reason": null,
+   "requires_python": ">=3.8",
+   "digests": {
+    "blake2b_256": "416de142c823e5d4b24481f990da4cf9d2d577a6f4e1fb6faf39d9a4e42b1d43",
+    "md5": "4609b102543e4a6df913ed3305c07e8d",
+    "sha256": "d898fe162d26929b5960e4e138651f7427048e72c853607f2b200909794ed978"
+   }
+  },
+  {
+   "filename": "coverage-7.4.4-cp312-cp312-manylinux_2_5_i686.manylinux1_i686.manylinux_2_17_i686.manylinux2014_i686.whl",
+   "packagetype": "bdist_wheel",
+   "url": "https://files.pythonhosted.org/packages/30/1a/105f0139df6a2adbcaa0c110711a46dbd9f59e93a09ca15a97d59c2564f2/coverage-7.4.4-cp312-cp312-manylinux_2_5_i686.manylinux1_i686.manylinux_2_17_i686.manylinux2014_i686.whl",
+   "yanked": false,
+   "yanked_reason": null,
+   "requires_python": ">=3.8",
+   "digests": {
+    "blake2b_256": "301a105f0139df6a2adbcaa0c110711a46dbd9f59e93a09ca15a97d59c2564f2",
+    "md5": "55106a93137588d8acd83be23866d4f8",
+    "sha256": "3ea79bb50e805cd6ac058dfa3b5c8f6c040cb87fe83de10845857f5535d1db70"
+   }
+  },
+  {
+   "filename": "coverage-7.4.4-cp312-cp312-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+   "packagetype": "bdist_wheel",
+   "url": "https://files.pythonhosted.org/packages/98/79/185cb42910b6a2b2851980407c8445ac0da0750dff65e420e86f973c8396/coverage-7.4.4-cp312-cp312-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+   "yanked": false,
+   "yanked_reason": null,
+   "requires_python": ">=3.8",
+   "digests": {
+    "blake2b_256": "9879185cb42910b6a2b2851980407c8445ac0da0750dff65e420e86f973c8396",
+    "md5": "7a8329e2978d204243282dbbc04e3ae1",
+    "sha256": "ce4b94265ca988c3f8e479e741693d143026632672e3ff924f25fab50518dd51"
+   }
+  },
+  {
+   "filename": "coverage-7.4.4-cp312-cp312-win32.whl",
+   "packagetype": "bdist_wheel",
+   "url": "https://files.pythonhosted.org/packages/af/7f/54dc676e7e63549838a3a7b95a8e11df80441bf7d64c6ce8f1cdbc0d1ff0/coverage-7.4.4-cp312-cp312-win32.whl",
+   "yanked": false,
+   "yanked_reason": null,
+   "requires_python": ">=3.8",
+   "digests": {
+    "blake2b_256": "af7f54dc676e7e63549838a3a7b95a8e11df80441bf7d64c6ce8f1cdbc0d1ff0",
+    "md5": "ccd315295635806df3715682c3ff0767",
+    "sha256": "137eb07173141545e07403cca94ab625cc1cc6bc4c1e97b6e3846270e7e1fea0"
+   }
+  },
+  {
+   "filename": "coverage-7.4.4-cp312-cp312-win_amd64.whl",
+   "packagetype": "bdist_wheel",
+   "url": "https://files.pythonhosted.org/packages/46/c4/1dfe76d96034a347d717a2392b004d42d45934cb94efa362ad41ca871f6e/coverage-7.4.4-cp312-cp312-win_amd64.whl",
+   "yanked": false,
+   "yanked_reason": null,
+   "requires_python": ">=3.8",
+   "digests": {
+    "blake2b_256": "46c41dfe76d96034a347d717a2392b004d42d45934cb94efa362ad41ca871f6e",
+    "md5": "87d0c5072aef7fdde6312ff51d3d713c",
+    "sha256": "d71eec7d83298f1af3326ce0ff1d0ea83c7cb98f72b577097f9083b20bdaf05e"
+   }
+  },
+  {
+   "filename": "coverage-7.4.4.tar.gz",
+   "packagetype": "sdist",
+   "url": "https://files.pythonhosted.org/packages/bf/d5/f809d8b630cf4c11fe490e20037a343d12a74ec2783c6cdb5aee725e7137/coverage-7.4.4.tar.gz",
+   "yanked": false,
+   "yanked_reason": null,
+   "requires_python": ">=3.8",
+   "digests": {
+    "blake2b_256": "bfd5f809d8b630cf4c11fe490e20037a343d12a74ec2783c6cdb5aee725e7137",
+    "md5": "c92f9ee2a721828161d7225b89cb6e9c",
+    "sha256": "c901df83d097649e257e803be22592aedfd5182f07b3cc87d640bbb9afd50f49"
+   }
+  }
+ ]
+}

@@ -11,7 +11,6 @@ module Update.Pdm.Lock
     PdmPackage (..),
     PdmFile (..),
     parsePdmLock,
-    parsePdmLockFile,
     pdmLockRequiresPython,
   )
 where
@@ -20,8 +19,6 @@ import Control.Applicative ((<|>))
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.IO qualified as TIO
-import System.Directory (doesFileExist)
 import Toml (Table, Value, forgetTableAnns, parse)
 import Toml.Semantics.Types
   ( Table' (MkTable),
@@ -47,7 +44,6 @@ data PdmPackage = PdmPackage
     ppRequiresPython :: Maybe Text,
     ppExtras :: [Text],
     ppGroups :: [Text],
-    ppDependencies :: [Text],
     ppFiles :: [PdmFile]
   }
   deriving (Eq, Show)
@@ -60,14 +56,6 @@ data PdmLock = PdmLock
 
 pdmLockRequiresPython :: PdmLock -> Maybe Text
 pdmLockRequiresPython = plRequiresPython
-
--- | Read and parse a lock file. A missing path is a hard error.
-parsePdmLockFile :: FilePath -> IO (Either Text PdmLock)
-parsePdmLockFile path = do
-  exists <- doesFileExist path
-  if not exists
-    then pure (Left ("pdm.lock is missing: " <> T.pack path))
-    else parsePdmLock <$> TIO.readFile path
 
 -- | Parse a lock. Entries may omit a download URL and group membership.
 parsePdmLock :: Text -> Either Text PdmLock
@@ -99,7 +87,6 @@ parsePackage (Table tab) = do
   files <- parseFileList (tableLookup "files" tab)
   extras <- parseTextList (tableLookup "extras" tab)
   groups <- parseTextList (tableLookup "groups" tab)
-  deps <- parseTextList (tableLookup "dependencies" tab)
   pure
     PdmPackage
       { ppName = name,
@@ -107,7 +94,6 @@ parsePackage (Table tab) = do
         ppRequiresPython = textField "requires_python" tab <|> textField "requires-python" tab,
         ppExtras = extras,
         ppGroups = groups,
-        ppDependencies = deps,
         ppFiles = files
       }
 parsePackage _ = Left "unreadable pdm.lock"

@@ -83,7 +83,7 @@ import Update.CheckCache
 import Update.Deps.Plan (DepsPlanOps (..), toGoPlanOps)
 import Update.DiskSpace
   ( DiskGateOk (..),
-    DiskSpaceProbe,
+    DiskSpaceProbe (..),
     extendDiskPlans,
     newDiskAdmission,
     resolveTempRoot,
@@ -922,6 +922,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                                   aeDiskAdmission = Just admission,
                                   aeStageCopy = \_ _ -> copyStagingFile,
                                   aeReserveDistFetch = \_ _ _ -> pure (Right ()),
+                                  aeFreeBytes = dspFreeBytes (usdDiskProbe deps),
                                   aeWithDiskUnit = \_ _ action -> Right <$> action,
                                   aeInFlight = inFlight,
                                   aeShutdown = usdShutdown deps

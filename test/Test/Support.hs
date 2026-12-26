@@ -14,6 +14,8 @@ module Test.Support
     writeMatchingCachesForPackage,
     mockEgencacheWriteMatching,
     peakFetcher,
+    plentyOfSpace,
+    nearlyFull,
     unusedVendorOps,
     unusedReleaseOps,
     installScript,
@@ -62,10 +64,11 @@ import Update.Assets.Release
   ( ReleaseFailure (..),
     ReleaseOps (..),
   )
-import Update.Bun.Cache (productionBunCacheOps)
-import Update.Cargo.Crates (productionCargoOps)
+import Update.Bun.Cache (BunCacheOps (..), productionBunCacheOps)
+import Update.Cargo.Crates (CargoOps (..), productionCargoOps)
 import Update.CheckCache (openCheckCache)
 import Update.Deps.Plan (DepsPlanOps (..), productionDepsPlanOps)
+import Update.DiskSpace (ReadFreeBytes)
 import Update.Gate (passThroughGate)
 import Update.Gate.Staging (copyStagingFile)
 import Update.Git (GitOps (..), OverlayTarget (..))
@@ -83,12 +86,12 @@ import Update.Md5Cache
   )
 import Update.Npm.Cache (productionNpmCacheOps)
 import Update.OverlayTree (newTreeLock, withNewTreeLock)
-import Update.Pdm.Deps (productionPdmDepsOps)
+import Update.Pdm.Deps (PdmDepsOps (..), productionPdmDepsOps)
 import Update.Runtime.Ceilings
   ( ArchCeilings (..),
     RuntimeCeilings (..),
   )
-import Update.Sbcl.Deps (productionSbclDepsOps)
+import Update.Sbcl.Deps (SbclDepsOps (..), productionSbclDepsOps)
 import Update.Shutdown (newShutdown)
 import Update.SourceArchive (SourceArchiveOps (..))
 import Update.TempWorkspace (newRunId, openRunRootWith)
@@ -100,7 +103,7 @@ import Update.UpstreamTag
     UpstreamVersion (..),
     untaggedVersion,
   )
-import Update.Uv.Deps (productionUvDepsOps)
+import Update.Uv.Deps (UvDepsOps (..), productionUvDepsOps)
 
 -- | Dual-arch Go ceilings helper for tests.
 dualArchGoCeilings :: Maybe T.Text -> Maybe T.Text -> RuntimeCeilings
@@ -212,14 +215,14 @@ mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLo
         aeEgencacheRunner = mockEgencacheWriteMatching,
         aeVendorOps = vendorOps,
         aeNpmCacheOps = productionNpmCacheOps compressSlot,
-        aeBunCacheOps = productionBunCacheOps compressSlot,
-        aeCargoOps = productionCargoOps compressSlot,
+        aeBunCacheOps = (productionBunCacheOps compressSlot) {bcoFreeBytes = plentyOfSpace},
+        aeCargoOps = (productionCargoOps compressSlot) {coFreeBytes = plentyOfSpace},
         aeCargoCommits = mempty,
         aeCargoGitLocks = mempty,
         aeCraftLanguagePins = mempty,
-        aeSbclDepsOps = productionSbclDepsOps compressSlot,
-        aeUvDepsOps = productionUvDepsOps compressSlot,
-        aePdmDepsOps = productionPdmDepsOps compressSlot,
+        aeSbclDepsOps = (productionSbclDepsOps compressSlot) {sdoFreeBytes = plentyOfSpace},
+        aeUvDepsOps = (productionUvDepsOps compressSlot) {udoFreeBytes = plentyOfSpace},
+        aePdmDepsOps = (productionPdmDepsOps compressSlot) {pdoFreeBytes = plentyOfSpace},
         aeSeedDistfiles = \_ _ _ -> pure (Right ()),
         aeSourceArchives = SourceArchiveOps (\_ _ -> pure (Right ())) (\_ -> pure (Right ())) (\_ _ -> pure (Right ())),
         aeReleaseOps = releaseOps,
@@ -248,6 +251,7 @@ mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLo
         aeDiskAdmission = Nothing,
         aeStageCopy = \_ _ -> copyStagingFile,
         aeReserveDistFetch = \_ _ _ -> pure (Right ()),
+        aeFreeBytes = plentyOfSpace,
         aeWithDiskUnit = \_ _ action -> Right <$> action,
         aeInFlight = inFlight,
         aeShutdown = shutdown
@@ -296,13 +300,23 @@ mockEgencacheWriteMatching req = do
         atoms
       pure (Right ())
 
+-- | More free space than any builder or admission check asks for, whatever
+-- the host has. Give it to every test that builds or materializes.
+plentyOfSpace :: ReadFreeBytes
+plentyOfSpace _ = pure (Right (1024 * 1024 * 1024 * 1024))
+
+-- | One MiB, which is too little for every builder and admission check.
+nearlyFull :: ReadFreeBytes
+nearlyFull _ = pure (Right (1024 * 1024))
+
 unusedVendorOps :: VendorOps
 unusedVendorOps =
   VendorOps
     { voClone = \_ _ _ -> pure (Left "unused"),
       voHostGoVersion = pure (Right "1.26.5"),
       voGoModDownload = \_ -> pure (Left "unused"),
-      voTarXz = \_ _ _ -> pure (Left "unused")
+      voTarXz = \_ _ _ -> pure (Left "unused"),
+      voFreeBytes = plentyOfSpace
     }
 
 unusedReleaseOps :: ReleaseOps

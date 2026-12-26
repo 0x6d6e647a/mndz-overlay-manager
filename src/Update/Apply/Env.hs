@@ -31,7 +31,7 @@ import Update.Bun.Cache (BunCacheOps)
 import Update.Cargo.Crates (CargoOps)
 import Update.CheckCache (CheckCacheHandle)
 import Update.Deps.Plan (DepsPlanOps)
-import Update.DiskSpace (DiskAdmission)
+import Update.DiskSpace (DiskAdmission, ReadFreeBytes)
 import Update.Distfiles
   ( ebuildManifestEnv,
     enrichEbuildManifestError,
@@ -169,6 +169,9 @@ data ApplyEnv = ApplyEnv
     aeStageCopy :: PackageKey -> (Text -> IO ()) -> FilePath -> FilePath -> IO (Either Text ()),
     -- | Reserve the manifest run's write of a reuse unit's downloaded assets.
     aeReserveDistFetch :: PackageKey -> (Text -> IO ()) -> [FilePath] -> IO (Either Text ()),
+    -- | Free space on the temp filesystem, read when a full-path unit is
+    -- admitted and by the ops of its container session.
+    aeFreeBytes :: ReadFreeBytes,
     aeWithDiskUnit :: forall a. PackageKey -> (Text -> IO ()) -> IO a -> IO (Either Text a),
     aeInFlight :: IORef (Map PackageKey (IO ApplyOutcome)),
     -- | Stopping state of the run: presses, @hurry@, and shutdown steps.

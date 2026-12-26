@@ -9,21 +9,17 @@ module Update.Uv.Lock
   ( UvLock (..),
     UvPackage (..),
     UvSource (..),
-    UvEdge (..),
     UvFile (..),
     parseUvLock,
-    parseUvLockFile,
     parsePyprojectRequiresPython,
     lockRequiresPython,
   )
 where
 
-import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.IO qualified as TIO
-import System.Directory (doesFileExist)
 import Toml (Table, Value, forgetTableAnns, parse)
 import Toml.Semantics.Types
   ( Table' (MkTable),
@@ -36,34 +32,34 @@ import Toml.Semantics.Types
 -- | One locked distribution.
 data UvPackage = UvPackage
   { upName :: Text,
-    upVersion :: Text,
+    -- | Absent for a project that computes its version at build time.
+    upVersion :: Maybe Text,
     upSource :: UvSource,
-    upDependencies :: [UvEdge],
-    upDevDependencies :: Map Text [UvEdge],
     upSdist :: Maybe UvFile,
     upWheels :: [UvFile]
   }
   deriving (Eq, Show)
 
+-- | Where a locked distribution comes from, as @uv lock@ records it.
 data UvSource
-  = UvRegistry Text
+  = -- | Package index URL, or the path of a local index.
+    UvRegistry Text
+  | -- | Repository URL. uv puts the locked commit after its @#@.
+    UvGit Text
+  | UvDirectory Text
+  | -- | A local source archive or wheel.
+    UvArchive Text
+  | -- | A file at a URL outside any package index.
+    UvUrl Text
   | UvEditable Text
-  | UvGit Text Text
-  | UvPath Text
   | UvSourceOther
   deriving (Eq, Show)
 
--- | A dependency edge. 'Nothing' marker is unconditional.
-data UvEdge = UvEdge
-  { ueName :: Text,
-    ueMarker :: Maybe Text,
-    ueExtra :: Maybe Text
-  }
-  deriving (Eq, Show)
-
+-- | A file of a distribution. A local archive has no URL, and a file may have
+-- no hash. Packing asks for both, and only for the files it selects.
 data UvFile = UvFile
-  { ufUrl :: Text,
-    ufHash :: Text
+  { ufUrl :: Maybe Text,
+    ufHash :: Maybe Text
   }
   deriving (Eq, Show)
 
@@ -78,16 +74,10 @@ data UvLock = UvLock
 lockRequiresPython :: UvLock -> Maybe Text
 lockRequiresPython = ulRequiresPython
 
--- | Read and parse a lock file. A missing path is a hard error.
-parseUvLockFile :: FilePath -> IO (Either Text UvLock)
-parseUvLockFile path = do
-  exists <- doesFileExist path
-  if not exists
-    then pure (Left ("uv.lock is missing: " <> T.pack path))
-    else parseUvLock <$> TIO.readFile path
-
--- | Parse a version-1 lock. Revisions 2 and 3 are accepted, as is any other
--- revision that still uses the package-table shape.
+-- | Parse a version-1 lock of any revision that uses the package-table shape.
+--
+-- Planning parses a lock before anyone knows which entries will be installed.
+-- A form that only matters for a selected entry is therefore not an error here.
 parseUvLock :: Text -> Either Text UvLock
 parseUvLock body =
   case parse body of
@@ -130,12 +120,13 @@ whenLeft False _ = Right ()
 parsePackage :: Value -> Either Text UvPackage
 parsePackage (Table tab) = do
   name <- requireText "package name" (tableLookup "name" tab)
-  ver <- requireText "package version" (tableLookup "version" tab)
   let source = case tableLookup "source" tab of
         Just (Table s) -> parseSource s
         _ -> UvSourceOther
-  deps <- parseEdgeList (tableLookup "dependencies" tab)
-  dev <- parseDevGroups (tableLookup "dev-dependencies" tab)
+  ver <- case (tableLookup "version" tab, source) of
+    (Nothing, UvRegistry _) -> Left ("uv.lock is missing package version for " <> name)
+    (Nothing, _) -> Right Nothing
+    (value, _) -> Just <$> requireText "package version" value
   sdist <- parseMaybeFile (tableLookup "sdist" tab)
   wheels <- parseFileList (tableLookup "wheels" tab)
   pure
@@ -143,8 +134,6 @@ parsePackage (Table tab) = do
       { upName = name,
         upVersion = ver,
         upSource = source,
-        upDependencies = deps,
-        upDevDependencies = dev,
         upSdist = sdist,
         upWheels = wheels
       }
@@ -152,40 +141,21 @@ parsePackage _ = Left "uv.lock package entry is not a table"
 
 parseSource :: Table -> UvSource
 parseSource tab =
-  case (tableLookup "registry" tab, tableLookup "git" tab, tableLookup "path" tab, tableLookup "editable" tab) of
-    (Just (Text url), _, _, _) -> UvRegistry url
-    (_, Just (Text url), _, _) ->
-      case tableLookup "rev" tab of
-        Just (Text rev) -> UvGit url rev
-        _ -> UvGit url ""
-    (_, _, Just (Text p), _) -> UvPath p
-    (_, _, _, Just (Text p)) -> UvEditable p
-    _ -> UvSourceOther
-
-parseDevGroups :: Maybe Value -> Either Text (Map Text [UvEdge])
-parseDevGroups Nothing = Right Map.empty
-parseDevGroups (Just (Table tab)) =
-  Map.traverseWithKey (\_ v -> parseEdgeList (Just v)) (tableMap tab)
-parseDevGroups (Just _) = Left "uv.lock dev-dependencies is unreadable"
-
-parseEdgeList :: Maybe Value -> Either Text [UvEdge]
-parseEdgeList Nothing = Right []
-parseEdgeList (Just (List vs)) = mapM parseEdge vs
-parseEdgeList (Just _) = Left "uv.lock dependency list is unreadable"
-
-parseEdge :: Value -> Either Text UvEdge
-parseEdge (Text name) =
-  Right UvEdge {ueName = name, ueMarker = Nothing, ueExtra = Nothing}
-parseEdge (Table tab) = do
-  name <- requireText "dependency name" (tableLookup "name" tab)
-  let marker = case tableLookup "marker" tab of
-        Just (Text t) -> Just t
-        _ -> Nothing
-      extra = case tableLookup "extra" tab of
-        Just (Text t) -> Just t
-        _ -> Nothing
-  pure UvEdge {ueName = name, ueMarker = marker, ueExtra = extra}
-parseEdge _ = Left "uv.lock dependency edge is unreadable"
+  case mapMaybe known kinds of
+    (source : _) -> source
+    [] -> UvSourceOther
+  where
+    known (key, source) = case tableLookup key tab of
+      Just (Text value) -> Just (source value)
+      _ -> Nothing
+    kinds =
+      [ ("registry", UvRegistry),
+        ("git", UvGit),
+        ("directory", UvDirectory),
+        ("path", UvArchive),
+        ("url", UvUrl),
+        ("editable", UvEditable)
+      ]
 
 parseMaybeFile :: Maybe Value -> Either Text (Maybe UvFile)
 parseMaybeFile Nothing = Right Nothing
@@ -198,8 +168,8 @@ parseFileList (Just _) = Left "uv.lock file list is unreadable"
 
 parseFile :: Value -> Either Text UvFile
 parseFile (Table tab) = do
-  url <- requireText "distribution url" (tableLookup "url" tab)
-  hash <- requireText "distribution hash" (tableLookup "hash" tab)
+  url <- optionalText "distribution url" (tableLookup "url" tab)
+  hash <- optionalText "distribution hash" (tableLookup "hash" tab)
   pure UvFile {ufUrl = url, ufHash = hash}
 parseFile _ = Left "uv.lock distribution file is unreadable"
 
@@ -207,6 +177,10 @@ requireText :: Text -> Maybe Value -> Either Text Text
 requireText label = \case
   Just (Text t) | not (T.null t) -> Right t
   _ -> Left ("uv.lock is missing " <> label)
+
+optionalText :: Text -> Maybe Value -> Either Text (Maybe Text)
+optionalText _ Nothing = Right Nothing
+optionalText label value = Just <$> requireText label value
 
 -- | @[project].requires-python@ from a pyproject document.
 parsePyprojectRequiresPython :: Text -> Either Text (Maybe Text)
@@ -223,6 +197,3 @@ parsePyprojectRequiresPython body =
 
 tableLookup :: Text -> Table -> Maybe Value
 tableLookup key (MkTable m) = snd <$> Map.lookup key m
-
-tableMap :: Table -> Map Text Value
-tableMap (MkTable m) = fmap snd m

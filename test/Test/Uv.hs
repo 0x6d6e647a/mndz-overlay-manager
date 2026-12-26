@@ -5,7 +5,6 @@ module Test.Uv (tests) where
 
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isPrefixOf)
-import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust)
 import Data.Set qualified as Set
 import Data.Text qualified as T
@@ -16,6 +15,7 @@ import System.Exit (ExitCode (..))
 import System.FilePath (splitDirectories, takeDirectory, takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
+import Test.FakeTools (fixture)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.EbuildEdit (ensurePythonSlot, ensureUvArchiveTag)
@@ -35,31 +35,27 @@ import Update.Process
     ProcessResult (..),
   )
 import Update.Runtime.Ceilings (KeywordTier (..))
-import Update.Uv.Deps (backendSdistUrl, planBackendSdists)
+import Update.Uv.Deps (lookupBackendSdist, planBackendSdists)
 import Update.Uv.Lock
-  ( UvEdge (..),
+  ( UvFile (..),
     UvLock (..),
     UvPackage (..),
     UvSource (..),
+    lockRequiresPython,
     parseUvLock,
-    parseUvLockFile,
   )
 import Update.Uv.Pack
-  ( PyprojectBuild (..),
-    SdistPack (..),
-    acceptFrozenSync,
+  ( FrozenEntry (..),
+    PyprojectBuild (..),
     buildRequiresOf,
     classifyPyprojectBuild,
     frozenUvSyncArgs,
     frozenUvSyncEnv,
-    nameKeptDespiteWindowsMarker,
-    packRunsUvLock,
-    packSdists,
+    normalizeName,
     parseDryRunSdists,
-    parseSelectingSdists,
+    parseFreeze,
     requirementName,
     setuptoolsFallbackRequires,
-    windowsOnlyNames,
   )
 import Update.Uv.Python
   ( ProbeStep (..),
@@ -81,11 +77,14 @@ tests :: TestTree
 tests =
   testGroup
     "Uv"
-    [ testCase "uv.lock revision 3" testLockRevision3,
-      testCase "uv.lock revision 2 git and path" testLockRevision2,
-      testCase "missing uv.lock is a hard failure" testMissingLock,
-      testCase "windows-only names stay parsed and leave the pack" testWindowsPack,
-      testCase "frozen sync pack plan" testFrozenPack,
+    [ testCase "uv.lock from a package index" testLockIndex,
+      testCase "uv.lock of the packed project" testLockCodex,
+      testCase "uv.lock with a dynamic version" testLockDynamic,
+      testCase "uv.lock with every source outside an index" testLockSources,
+      testCase "unreadable uv.lock" testLockUnreadable,
+      testCase "uv pip freeze lines" testFreeze,
+      testCase "distribution names in normalized form" testNormalizeName,
+      testCase "frozen sync arguments" testFrozenSync,
       testCase "python slot ceilings" testSlotCeilings,
       testCase "python PYVER slot" testPythonPyverSlot,
       testCase "requires-python chooses one slot" testRequiresPython,
@@ -144,166 +143,134 @@ richInv =
       ("3.15", map ("~" <>) fullArches)
     ]
 
-rev3Doc :: T.Text
-rev3Doc =
-  T.unlines
-    [ "version = 1",
-      "revision = 3",
-      "requires-python = \">=3.11\"",
-      "",
-      "[[package]]",
-      "name = \"codex-as-mcp\"",
-      "version = \"2026.2.2.1\"",
-      "source = { editable = \".\" }",
-      "dependencies = [",
-      "  { name = \"click\" },",
-      "  { name = \"packaging\" },",
-      "  { name = \"packaging\", marker = \"sys_platform == 'win32'\" },",
-      "  { name = \"colorama\", marker = \"sys_platform == 'win32'\" },",
-      "  { name = \"pywin32-ctypes\", marker = \"os_name == 'nt'\" },",
-      "]",
-      "",
-      "[[package]]",
-      "name = \"click\"",
-      "version = \"8.1.7\"",
-      "source = { registry = \"https://pypi.org/simple\" }",
-      "sdist = { url = \"https://files.example/click-8.1.7.tar.gz\", hash = \"sha256:click\" }",
-      "",
-      "[[package]]",
-      "name = \"packaging\"",
-      "version = \"24.0\"",
-      "source = { registry = \"https://pypi.org/simple\" }",
-      "sdist = { url = \"https://files.example/packaging-24.0.tar.gz\", hash = \"sha256:pack\" }",
-      "",
-      "[[package]]",
-      "name = \"colorama\"",
-      "version = \"0.4.6\"",
-      "source = { registry = \"https://pypi.org/simple\" }",
-      "sdist = { url = \"https://files.example/colorama-0.4.6.tar.gz\", hash = \"sha256:color\" }",
-      "",
-      "[[package]]",
-      "name = \"pywin32\"",
-      "version = \"311\"",
-      "source = { registry = \"https://pypi.org/simple\" }",
-      "wheels = [",
-      "  { url = \"https://files.example/pywin32-311.whl\", hash = \"sha256:win\" },",
-      "]",
-      "",
-      "[[package]]",
-      "name = \"pywin32-ctypes\"",
-      "version = \"0.2.2\"",
-      "source = { registry = \"https://pypi.org/simple\" }",
-      "sdist = { url = \"https://files.example/pywin32-ctypes-0.2.2.tar.gz\", hash = \"sha256:ctypes\" }",
-      ""
+parseFixture :: FilePath -> IO UvLock
+parseFixture path = assertRight path . parseUvLock =<< fixture path
+
+-- | Name, version and source of every entry.
+entries :: UvLock -> [(T.Text, Maybe T.Text, UvSource)]
+entries lock = [(upName p, upVersion p, upSource p) | p <- ulPackages lock]
+
+sdistOf :: UvLock -> T.Text -> [Maybe UvFile]
+sdistOf lock name = [upSdist p | p <- ulPackages lock, upName p == name]
+
+testLockIndex :: IO ()
+testLockIndex = do
+  lock <- parseFixture "uv/index.uv.lock"
+  let index = UvRegistry "http://127.0.0.1:8765/simple"
+      served file hash = UvFile (Just ("http://127.0.0.1:8765/simple/" <> file)) (Just ("sha256:" <> hash))
+  assertEq "version and revision" (1, Just 5) (ulVersion lock, ulRevision lock)
+  assertEq "requires" (Just ">=3.11") (lockRequiresPython lock)
+  assertEq
+    "both versions of the forked name"
+    [ ("demo", Just "1.0.0", UvEditable "."),
+      ("dotty-name", Just "1.1.0", index),
+      ("forked", Just "1.0.0", index),
+      ("forked", Just "2.0.0", index),
+      ("plain", Just "3.2.1", index)
     ]
-
-rev2Doc :: T.Text
-rev2Doc =
-  T.unlines
-    [ "version = 1",
-      "revision = 2",
-      "requires-python = \">=3.11\"",
-      "",
-      "[[package]]",
-      "name = \"demo\"",
-      "version = \"1.0.0\"",
-      "source = { editable = \".\" }",
-      "dependencies = [ { name = \"tool\" } ]",
-      "dev-dependencies = { dev = [ { name = \"pytest\" } ] }",
-      "",
-      "[[package]]",
-      "name = \"tool\"",
-      "version = \"0.1.0\"",
-      "source = { git = \"https://github.com/example/tool.git\", rev = \"abc123\" }",
-      "sdist = { url = \"https://example.invalid/tool-0.1.0.tar.gz\", hash = \"sha256:git\" }",
-      "",
-      "[[package]]",
-      "name = \"localdep\"",
-      "version = \"0.0.1\"",
-      "source = { path = \"../localdep\" }",
-      ""
+    (entries lock)
+  assertEq
+    "sdists with their hashes"
+    [ Just (served "forked/forked-1.0.0.tar.gz" "3dbbad15622aab51292cec1c177e1d1a7ce04283ba981472ccc645f3487fc331"),
+      Just (served "forked/forked-2.0.0.tar.gz" "e4710d3523e858b54eb796099ee0980aaf3afc619bc26ad753631d4b4289f4a6")
     ]
+    (sdistOf lock "forked")
 
-testLockRevision3 :: IO ()
-testLockRevision3 = do
-  lock <- assertRight "rev 3" (parseUvLock rev3Doc)
-  assertEq "version" 1 (ulVersion lock)
-  assertEq "revision" (Just 3) (ulRevision lock)
-  assertEq "requires" (Just ">=3.11") (ulRequiresPython lock)
-  let names = map upName (ulPackages lock)
-  assertTrue "click parsed" ("click" `elem` names)
-  assertTrue "colorama stays in the model" ("colorama" `elem` names)
-  assertTrue "pywin32 stays in the model" ("pywin32" `elem` names)
-  click <- assertRight "click" (findPkg lock "click")
+testLockCodex :: IO ()
+testLockCodex = do
+  lock <- parseFixture "uv/codex-as-mcp.uv.lock"
+  let pypi = UvRegistry "https://pypi.org/simple"
+  assertEq "revision" (Just 2) (ulRevision lock)
   assertEq
-    "registry"
-    (UvRegistry "https://pypi.org/simple")
-    (upSource click)
-  let colorEdge =
-        [ e
-        | p <- ulPackages lock,
-          e <- upDependencies p,
-          ueName e == "colorama"
-        ]
-  assertEq
-    "windows marker"
-    [Just "sys_platform == 'win32'"]
-    (map ueMarker colorEdge)
-  pywin <- assertRight "pywin32" (findPkg lock "pywin32")
-  assertEq "wheel only" Nothing (upSdist pywin)
-  assertTrue "wheel kept on the package" (not (null (upWheels pywin)))
-  err <- assertLeft "unreadable" (parseUvLock "version = [")
-  assertTrue "unreadable document" ("unreadable uv.lock" `T.isInfixOf` err)
+    "a Windows-only distribution stays in the model"
+    [ ("attrs", Just "25.3.0", pypi),
+      ("click", Just "8.2.1", pypi),
+      ("codex-as-mcp", Just "2026.6.29.1", UvEditable "."),
+      ("colorama", Just "0.4.6", pypi),
+      ("rpds-py", Just "0.27.0", pypi)
+    ]
+    (entries lock)
+  assertEq "wheels" [1, 1, 0, 1, 2] (map (length . upWheels) (ulPackages lock))
 
-testLockRevision2 :: IO ()
-testLockRevision2 = do
-  lock <- assertRight "rev 2" (parseUvLock rev2Doc)
-  assertEq "revision 2" (Just 2) (ulRevision lock)
-  tool <- assertRight "tool" (findPkg lock "tool")
-  assertEq
-    "git source"
-    (UvGit "https://github.com/example/tool.git" "abc123")
-    (upSource tool)
-  localdep <- assertRight "path" (findPkg lock "localdep")
-  assertEq "path source" (UvPath "../localdep") (upSource localdep)
-  demo <- assertRight "demo" (findPkg lock "demo")
-  let devNames =
-        [ ueName e
-        | edges <- Map.elems (upDevDependencies demo),
-          e <- edges
-        ]
-  assertEq "dev group" ["pytest"] devNames
+testLockDynamic :: IO ()
+testLockDynamic = do
+  doc <- fixture "uv/dynamic.uv.lock"
+  lock <- assertRight "dynamic" (parseUvLock doc)
+  assertEq "no project version" [Nothing] [upVersion p | p <- ulPackages lock, upName p == "demo"]
+  err <- assertLeft "index entry" (parseUvLock (T.replace "version = \"3.2.1\"\n" "" doc))
+  assertEq "a package index entry needs one" "uv.lock is missing package version for plain" err
 
-testMissingLock :: IO ()
-testMissingLock =
-  withSystemTempDirectory "uv-lock-missing" $ \dir -> do
-    err <- assertLeft "missing" =<< parseUvLockFile (dir </> "uv.lock")
-    assertTrue "missing file" ("uv.lock is missing" `T.isInfixOf` err)
+testLockSources :: IO ()
+testLockSources = do
+  sources <- parseFixture "uv/sources.uv.lock"
+  assertEq
+    "sources"
+    [ ("archdep", Just "0.3.0", UvArchive "../arch/archdep-0.3.0.tar.gz"),
+      ("demo", Just "1.0.0", UvEditable "."),
+      ("localdep", Just "0.0.1", UvDirectory "../local"),
+      ("member", Just "1.0", UvEditable "libs/member"),
+      ("plain", Just "3.2.1", UvRegistry "http://127.0.0.1:8765/simple"),
+      ("tool", Just "0.1.0", UvGit "file:///work/gitsrc?branch=main#4b8652e25cd9aa6dd6f4810b7d0d4b83f068c674")
+    ]
+    (entries sources)
+  assertEq
+    "an archive has a hash and no URL"
+    [Just (UvFile Nothing (Just "sha256:a895aaec725d21e7ea12971999be3632d5dc67037d11ea387d2ce4a12751d827"))]
+    (sdistOf sources "archdep")
+  local <- parseFixture "uv/local.uv.lock"
+  assertEq
+    "local index and direct URL"
+    [ ("demo", Just "1.0.0", UvSourceOther),
+      ("flatdep", Just "1.4.0", UvRegistry "../flat"),
+      ("urldep", Just "2.0.1", UvUrl "http://127.0.0.1:8765/urldep-2.0.1-py3-none-any.whl")
+    ]
+    (entries local)
+  assertEq "a local index records neither" [Just (UvFile Nothing Nothing)] (sdistOf local "flatdep")
 
-testWindowsPack :: IO ()
-testWindowsPack = do
-  lock <- assertRight "lock" (parseUvLock rev3Doc)
+-- | Broken documents, which no tool writes.
+testLockUnreadable :: IO ()
+testLockUnreadable = do
+  rejected "version = [" "unreadable uv.lock"
+  rejected "revision = 3" "uv.lock is missing version"
+  rejected "version = 2" "unsupported uv.lock version"
+  rejected "version = -1" "unsupported uv.lock version"
+  rejected "version = 1\npackage = 3" "uv.lock package array is unreadable"
+  rejected "version = 1\npackage = [3]" "uv.lock package entry is not a table"
+  rejected "version = 1\n[[package]]\nversion = \"1\"" "uv.lock is missing package name"
+  rejected "version = 1\n[[package]]\nname = \"a\"\nsdist = 3" "uv.lock distribution file is unreadable"
+  rejected "version = 1\n[[package]]\nname = \"a\"\nsdist = { url = 3 }" "uv.lock is missing distribution url"
+  rejected "version = 1\n[[package]]\nname = \"a\"\nwheels = 3" "uv.lock file list is unreadable"
+  where
+    rejected doc expected =
+      assertEq (T.unpack doc) (Left expected) (parseUvLock doc)
+
+testFreeze :: IO ()
+testFreeze = do
+  pins <- assertRight "index" . parseFreeze =<< fixture "uv/index.freeze"
+  assertEq "pins" [FrozenPin "dotty-name" "1.1.0", FrozenPin "forked" "2.0.0", FrozenPin "plain" "3.2.1"] pins
+  sources <- assertRight "sources" . parseFreeze =<< fixture "uv/sources.freeze"
   assertEq
-    "windows-only names"
-    (Set.fromList ["colorama", "pywin32-ctypes"])
-    (windowsOnlyNames lock)
-  assertTrue
-    "unconditional and windows marker is kept"
-    (nameKeptDespiteWindowsMarker lock "packaging")
-  assertTrue
-    "windows-only name is not the kept case"
-    (not (nameKeptDespiteWindowsMarker lock "colorama"))
-  let resolved = Set.fromList ["click", "packaging"]
-  packed <- assertRight "pack" (packSdists lock resolved Set.empty)
+    "every line is one entry"
+    [ FrozenDirect "archdep" "file:///work/arch/archdep-0.3.0.tar.gz",
+      FrozenDirect "localdep" "file:///work/local",
+      FrozenEditable "file:///work/sources/libs/member",
+      FrozenPin "plain" "3.2.1",
+      FrozenDirect "tool" "git+file:///work/gitsrc@4b8652e25cd9aa6dd6f4810b7d0d4b83f068c674"
+    ]
+    sources
+  assertEq "blank output" (Right []) (parseFreeze "\n  \n")
   assertEq
-    "linux closure only"
-    ["click", "packaging"]
-    (map spName packed)
-  assertTrue
-    "sdists layout"
-    (all (\p -> "sdists/" `T.isPrefixOf` T.pack (spRelativePath p)) packed)
-  wheelErr <- assertLeft "wheel only" (packSdists lock (Set.singleton "pywin32") Set.empty)
-  assertTrue "no sdist" ("has no sdist" `T.isInfixOf` wheelErr)
+    "another form is an error"
+    [Left "could not read uv pip freeze line: plain", Left "could not read uv pip freeze line: ==1.0", Left "could not read uv pip freeze line: plain=="]
+    (map parseFreeze ["plain", "==1.0", "plain=="])
+
+testNormalizeName :: IO ()
+testNormalizeName = do
+  assertEq
+    "case, separators and runs of them"
+    ["plain", "dotty-name", "dotty-name", "dotty-name", "a-b-c", "a-b"]
+    (map normalizeName ["Plain", "dotty-name", "Dotty_Name", "dotty.name", "A__b.-C", "a-_.b"])
+  assertEq "requirement" "ruamel-yaml" (requirementName "ruamel.yaml[jinja2] >=0.18")
 
 testBuildBackends :: IO ()
 testBuildBackends = do
@@ -339,19 +306,17 @@ testBuildBackends = do
   assertTrue "requires array" ("not an array" `T.isInfixOf` malformed)
   emptyReqs <- assertRight "empty requires" $ classifyPyprojectBuild "[build-system]\nrequires = []\n"
   assertEq "empty list" (BuildRequires []) emptyReqs
-  hatchlingPick <-
-    assertRight "selecting line" $
-      parseSelectingSdists
-        "DEBUG Selecting: hatchling==1.32.4 [compatible] (hatchling-1.32.4.tar.gz)\n"
+  captured <- assertRight "captured dry run" . parseDryRunSdists =<< fixture "uv/backend-dry-run.log"
   assertEq
-    "hatchling sdist"
-    [("hatchling", "1.32.4", "hatchling-1.32.4.tar.gz")]
-    hatchlingPick
-  wheelErr <-
-    assertLeft "wheel filename" $
-      parseSelectingSdists
-        "DEBUG Selecting: poetry-core==2.5.0 [compatible] (poetry_core-2.5.0-py3-none-any.whl)\n"
-  assertTrue "non-sdist" ("non-sdist" `T.isInfixOf` wheelErr)
+    "hatchling closure"
+    [ ("hatchling", "1.32.4", "hatchling-1.32.4.tar.gz"),
+      ("packaging", "26.3", "packaging-26.3.tar.gz"),
+      ("pathspec", "1.1.1", "pathspec-1.1.1.tar.gz"),
+      ("pluggy", "1.7.0", "pluggy-1.7.0.tar.gz"),
+      ("tomlkit", "0.15.2", "tomlkit-0.15.2.tar.gz"),
+      ("trove-classifiers", "2026.9.21.13", "trove_classifiers-2026.9.21.13.tar.gz")
+    ]
+    captured
   chosen <-
     assertRight "would install" $
       parseDryRunSdists $
@@ -435,16 +400,16 @@ testBackendScratch = withSystemTempDirectory "uv-scratch" $ \work -> do
           pure
             ok
               { prStdout =
-                  "https://files.pythonhosted.org/packages/source/s/setuptools/setuptools-84.0.0.tar.gz\n"
+                  "https://files.pythonhosted.org/packages/source/s/setuptools/setuptools-84.0.0.tar.gz\n" <> replicate 64 'a' <> "\n"
               }
         other -> assertFailure ("unexpected url command: " <> show other)
-  url <-
+  found <-
     assertRight "url"
-      =<< backendSdistUrl runUrl "3.13" "setuptools" "84.0.0" work
+      =<< lookupBackendSdist runUrl "3.13" "setuptools" "84.0.0" work
   assertEq
-    "sdist url"
-    "https://files.pythonhosted.org/packages/source/s/setuptools/setuptools-84.0.0.tar.gz"
-    url
+    "sdist url and hash"
+    ("https://files.pythonhosted.org/packages/source/s/setuptools/setuptools-84.0.0.tar.gz", T.replicate 64 "a")
+    found
   script <- readIORef scriptRef
   assertTrue "script under work" (underWork work script)
   assertEq "script name" "sdist_url.py" (takeFileName script)
@@ -467,52 +432,13 @@ testBackendScratch = withSystemTempDirectory "uv-scratch" $ \work -> do
     underWork parent path =
       splitDirectories parent `isPrefixOf` splitDirectories path
 
-testFrozenPack :: IO ()
-testFrozenPack = do
-  assertEq "frozen success" (Right ()) (acceptFrozenSync True True)
-  assertEq "stale lock still packs" (Right ()) (acceptFrozenSync True False)
-  assertEq "sync failure" (Left "uv sync --frozen failed") (acceptFrozenSync False True)
-  assertTrue "does not run uv lock" (not packRunsUvLock)
+testFrozenSync :: IO ()
+testFrozenSync = do
   assertEq
     "frozen args"
-    [ "sync",
-      "--frozen",
-      "--all-groups",
-      "--no-install-project",
-      "--python",
-      "3.14"
-    ]
+    ["sync", "--frozen", "--all-groups", "--no-install-project", "--python", "3.14"]
     (frozenUvSyncArgs "3.14")
-  assertTrue
-    "args do not lock"
-    (not (any (T.isInfixOf "lock") (frozenUvSyncArgs "3.14")))
   assertEq "no python downloads" [("UV_PYTHON_DOWNLOADS", "never")] frozenUvSyncEnv
-  lock <- assertRight "lock" (parseUvLock rustDoc)
-  packed <-
-    assertRight
-      "vendor mark"
-      (packSdists lock (Set.singleton "pydantic-core") (Set.singleton "pydantic-core"))
-  assertEq "one sdist" ["pydantic-core"] (map spName packed)
-  assertEq "marked for cargo vendor" [True] (map spCargoVendor packed)
-  assertEq
-    "relative path"
-    ["sdists/pydantic_core-2.0.0.tar.gz"]
-    (map spRelativePath packed)
-
-rustDoc :: T.Text
-rustDoc =
-  T.unlines
-    [ "version = 1",
-      "revision = 3",
-      "requires-python = \">=3.11\"",
-      "",
-      "[[package]]",
-      "name = \"pydantic-core\"",
-      "version = \"2.0.0\"",
-      "source = { registry = \"https://pypi.org/simple\" }",
-      "sdist = { url = \"https://files.example/pydantic_core-2.0.0.tar.gz\", hash = \"sha256:rust\" }",
-      ""
-    ]
 
 testSlotCeilings :: IO ()
 testSlotCeilings = do
@@ -914,9 +840,3 @@ ebuildFor plan pv =
   case [eb | eb <- glpEbuilds plan, samePV (pePV eb) (parseEbuildVersion pv)] of
     [eb] -> Right eb
     other -> Left ("expected one ebuild for " <> T.unpack pv <> ", got " <> show (length other))
-
-findPkg :: UvLock -> T.Text -> Either String UvPackage
-findPkg lock name =
-  case [p | p <- ulPackages lock, upName p == name] of
-    [p] -> Right p
-    other -> Left (T.unpack name <> " count " <> show (length other))

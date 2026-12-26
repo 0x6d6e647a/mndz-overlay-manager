@@ -1,0 +1,63 @@
+DEBUG uv 0.13.9 (x86_64-unknown-linux-gnu)
+DEBUG Checking for Python interpreter at path `venv/bin/python`
+Using Python 3.13.18 environment at: venv
+DEBUG At least one requirement is not satisfied: hatchling
+DEBUG Using request connect timeout of 10s and read timeout of 30s
+DEBUG Found 91 packages in `--find-links` entry: file:///work/sdists
+DEBUG Solving with installed Python version: 3.13.18
+DEBUG Solving with target Python version: >=3.13.18
+DEBUG Adding direct dependency: hatchling*
+DEBUG Searching for a compatible version of hatchling (*)
+DEBUG Selecting: hatchling==1.32.4 [compatible] (hatchling-1.32.4.tar.gz)
+DEBUG Unpacking source distribution: hatchling==1.32.4
+DEBUG Unpacking for build: /work/sdists/hatchling-1.32.4.tar.gz
+DEBUG Found static `pyproject.toml` for: hatchling==1.32.4
+DEBUG Adding transitive dependency for hatchling==1.32.4: packaging>=24.2
+DEBUG Adding transitive dependency for hatchling==1.32.4: pathspec>=0.10.1
+DEBUG Adding transitive dependency for hatchling==1.32.4: pluggy>=1.0.0
+DEBUG Adding transitive dependency for hatchling==1.32.4: tomlkit>=0.11.1
+DEBUG Adding transitive dependency for hatchling==1.32.4: trove-classifiers*
+DEBUG Searching for a compatible version of packaging (>=24.2)
+DEBUG Selecting: packaging==26.3 [compatible] (packaging-26.3.tar.gz)
+DEBUG Unpacking source distribution: trove-classifiers==2026.9.21.13
+DEBUG Unpacking for build: /work/sdists/trove_classifiers-2026.9.21.13.tar.gz
+DEBUG Unpacking source distribution: tomlkit==0.15.2
+DEBUG Unpacking for build: /work/sdists/tomlkit-0.15.2.tar.gz
+DEBUG Unpacking source distribution: pluggy==1.7.0
+DEBUG Unpacking for build: /work/sdists/pluggy-1.7.0.tar.gz
+DEBUG Unpacking source distribution: pathspec==1.1.1
+DEBUG Unpacking for build: /work/sdists/pathspec-1.1.1.tar.gz
+DEBUG Unpacking source distribution: packaging==26.3
+DEBUG Unpacking for build: /work/sdists/packaging-26.3.tar.gz
+DEBUG No static `pyproject.toml` available for: trove-classifiers==2026.9.21.13 (FieldNotFound("project"))
+DEBUG Found static `PKG-INFO` for: trove-classifiers==2026.9.21.13
+DEBUG Found static `pyproject.toml` for: pathspec==1.1.1
+DEBUG Found static `pyproject.toml` for: packaging==26.3
+DEBUG Searching for a compatible version of pathspec (>=0.10.1)
+DEBUG Selecting: pathspec==1.1.1 [compatible] (pathspec-1.1.1.tar.gz)
+DEBUG Searching for a compatible version of pluggy (>=1.0.0)
+DEBUG Selecting: pluggy==1.7.0 [compatible] (pluggy-1.7.0.tar.gz)
+DEBUG Found static `pyproject.toml` for: pluggy==1.7.0
+DEBUG Searching for a compatible version of tomlkit (>=0.11.1)
+DEBUG Selecting: tomlkit==0.15.2 [compatible] (tomlkit-0.15.2.tar.gz)
+DEBUG No static `pyproject.toml` available for: tomlkit==0.15.2 (PoetrySyntax)
+DEBUG Found static `PKG-INFO` for: tomlkit==0.15.2
+DEBUG Searching for a compatible version of trove-classifiers (*)
+DEBUG Selecting: trove-classifiers==2026.9.21.13 [compatible] (trove_classifiers-2026.9.21.13.tar.gz)
+DEBUG Tried 6 versions: hatchling 1, packaging 1, pathspec 1, pluggy 1, tomlkit 1, trove-classifiers 1
+DEBUG marker environment resolution took 0.018s
+Resolved 6 packages in 18ms
+DEBUG Identified uncached distribution: pluggy==1.7.0
+DEBUG Identified uncached distribution: tomlkit==0.15.2
+DEBUG Identified uncached distribution: packaging==26.3
+DEBUG Identified uncached distribution: trove-classifiers==2026.9.21.13
+DEBUG Identified uncached distribution: pathspec==1.1.1
+DEBUG Identified uncached distribution: hatchling==1.32.4
+Would download 6 packages
+Would install 6 packages
+ + hatchling==1.32.4
+ + packaging==26.3
+ + pathspec==1.1.1
+ + pluggy==1.7.0
+ + tomlkit==0.15.2
+ + trove-classifiers==2026.9.21.13

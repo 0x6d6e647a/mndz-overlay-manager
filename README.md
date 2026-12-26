@@ -368,6 +368,8 @@ A craft app whose tag has a `craft-i18n.rev` also gets the translations and proo
 
 Other Cargo packages that use `GIT_CRATES`, such as `dev-util/codex`, fail when `GIT_CRATES` would need multiple checkouts for one crate name. The diagnostic lists the package, target PV, and conflicting revisions. Lock conflicts fail before container work, and generated or reused ebuilds are also checked before they can be written. Each selection of an affected release reports the failure again.
 
+A uv package, such as `dev-util/codex-as-mcp`, gets its Python dependencies as sdists, each checked against the SHA-256 in `uv.lock`, or in PyPI's answer for a build backend. That works only for dependencies from a package index. A dependency that would be installed from git, a local directory or archive, a direct URL, an editable or workspace path, or a local index has no such download, so the unit fails before the first download with a message that begins `uv dependencies from outside a package index cannot be packed:` and names every such dependency and where it comes from. A lock may still contain one that is not installed on Linux.
+
 ```bash
 # All packages that need work
 just run update

@@ -1,0 +1,5 @@
+archdep @ file:///work/arch/archdep-0.3.0.tar.gz
+localdep @ file:///work/local
+-e file:///work/sources/libs/member
+plain==3.2.1
+tool @ git+file:///work/gitsrc@4b8652e25cd9aa6dd6f4810b7d0d4b83f068c674
