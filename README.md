@@ -315,13 +315,16 @@ dev-util/codex: skipped 0.180.0 and 26 more: cannot evaluate cfg(target_vendor =
 
 **Which Python version decides.** `requires-python` is compared by the rules of PEP 440 with the version of a `dev-lang/python` ebuild in the managed Gentoo tree, without its `_p` level and revision. In each slot, a plain lane uses the newest version that is stable on its arch, and a tilde lane the newest version with any keyword on it. With `3.14.10_p1` stable and `3.14.11` testing, `>=3.14.11` gets slot `3.14` in the tilde lane and nothing in the plain lane. `<=3.13` does not admit `3.13.18`, so it gets slot `3.12`. Alphas, betas and release candidates of Python are left out. `===` and versions with an epoch or a local part count as a requirement that cannot be read.
 
-**Gentoo ebuilds that cannot be read.** When the `SLOT` or `KEYWORDS` of a runtime ebuild in the managed Gentoo tree cannot be read, that ebuild is left out, and each run that reads it logs one warning. The exit status does not change:
+**Gentoo ebuilds that cannot be read.** When a runtime ebuild in the managed Gentoo tree cannot be opened, is not valid UTF-8, or has a `SLOT` or `KEYWORDS` that cannot be read, that ebuild is left out, and each run that reads it logs one warning. The other versions still count, and the exit status does not change:
 
 ```text
 skipped a Gentoo ebuild: dev-lang/python-3.12.16.ebuild:31: cannot read KEYWORDS: text after the closing quote
+skipped a Gentoo ebuild: dev-lang/go-1.27.0.ebuild: withBinaryFile: permission denied (Permission denied)
 ```
 
-You cannot repair that file, but you can repair one in your overlay: an overlay `dev-lang/bun-bin` ebuild that cannot be read fails the packages that need Bun.
+When the directory of a runtime package cannot be listed, the packages that need that runtime fail with `cannot list directory` and the path, and the other packages go on.
+
+You cannot repair a file of the Gentoo tree, but you can repair one in your overlay: an overlay `dev-lang/bun-bin` ebuild that cannot be read fails the packages that need Bun.
 
 When planning reads such a version that is already in the overlay, the package fails instead, and `update` changes nothing in it:
 
@@ -380,10 +383,18 @@ dev-util/ralph-tui-1.0.0.ebuild:2: cannot read KEYWORDS: text after the closing 
 
 Write such a value as one quoted text to repair it. A dependency variable (`DEPEND`, `RDEPEND`, `BDEPEND`, `PDEPEND` or `IDEPEND`) that cannot be read stops the commits of every package, because the check of the whole overlay before each commit needs it.
 
-When `update` aligns the runtime that a package needs, such as `>=dev-lang/go-1.26.5:=`, it changes only the atoms of exactly that package in dependency variables, and in variables that those refer to. It keeps further USE flags. It refuses a blocker and a version pattern on the runtime, because it cannot tell what they should become:
+When `update` aligns the runtime that a package needs, such as `>=dev-lang/go-1.26.5:=`, it changes only the atoms of exactly that package in dependency variables, and in variables that those refer to. It keeps further USE flags. It refuses a blocker, an upper bound and a version pattern on the runtime, because it cannot tell what they should become. An upper bound is refused even when the new version satisfies it:
 
 ```text
 dev-util/crush-0.99.0.ebuild:12: cannot align !<dev-lang/go-1.2 in BDEPEND: it blocks the package
+dev-util/crush-0.99.0.ebuild:12: cannot align <dev-lang/go-1.27 in BDEPEND: it is an upper bound
+```
+
+When `update` moves a Python package to another slot, it changes the `dev-lang/python` atoms, the elements of `PYTHON_COMPAT`, and the `/usr/bin/python3.13` paths in commands. Comments stay, so check whether one still fits. Each element of `PYTHON_COMPAT` must name one slot, such as `python3_13`. A free-threaded one, such as `python3_13t`, stays. With anything else, or without the array, the package fails and its ebuild is not written:
+
+```text
+dev-util/codex-as-mcp-2026.6.29.1.ebuild: cannot set PYTHON_COMPAT: python3_{12..14} is not a single slot
+dev-util/codex-as-mcp-2026.6.29.1.ebuild: cannot set PYTHON_COMPAT: the ebuild has no array that names a slot
 ```
 
 Storytold craft apps (the `storytold` Cargo GitTag packages such as `app-text/pdfcraft`) do not use `GIT_CRATES`. Full-path materialize vendors every git package in the app's `Cargo.lock` into its crates tarball, one directory per locked revision under `cargo_home/git/`, plus a `cargo_home/git/sources.toml` of Cargo source replacements. The written ebuild calls `mndz-cargo_git_sources` from `src_prepare`. Because each revision is vendored separately, a lock that pins one crate name at several revisions works. A vendor failure hard-fails the unit with a message that begins `cargo git vendor failed:` and names the git URL and reference, or the duplicate package, its version and both sources. `harfbuzz-subset-sys` compiles files from the root of its repository, so it keeps its repository path (`cargo_home/git/harfbuzz-<commit8>/rust/harfbuzz-subset-sys`) and the tarball also has that repository's `src/` and `COPYING`. A commit without one of those paths fails with the same `cargo git vendor failed:` prefix, the git source and the missing path. So does any vendored package whose build script has a string literal beginning with `../` that the tarball lacks; that message names the package, its git source and the path. After packing, an offline locked `cargo metadata` checks the vendored set, and a failure there begins `cargo offline resolve of vendored git sources failed:` and carries Cargo's error. Reusing a craft app's crates release that was packed before vendored git sources hard-fails before any mutation; remove that release so the full path can republish it.

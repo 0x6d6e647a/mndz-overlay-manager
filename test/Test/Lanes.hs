@@ -9,19 +9,21 @@ import CLI.Jobs
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (mapConcurrently)
 import Control.Concurrent.MVar (newMVar, readMVar)
+import Data.ByteString qualified as BS
 import Data.Foldable (for_)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (sortBy)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
 import Data.Text qualified as T
+import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
 import Overlay.Version
   ( EbuildVersion (..),
     comparePV,
     parseEbuildVersion,
   )
-import System.Directory (createDirectoryIfMissing)
+import System.Directory (createDirectoryIfMissing, emptyPermissions, setPermissions)
 import System.Exit (exitFailure)
 import System.FilePath ((</>))
 import System.IO (hPutStrLn, stderr)
@@ -107,6 +109,7 @@ import Update.Go.Plan
     planGoPackageWithProgress,
   )
 import Update.OverlayTree (withNewTreeLock)
+import Update.PlanReport (newSkippedEbuildReport)
 import Update.Runtime.Ceilings
   ( ArchCeilings (..),
     RuntimeCeilings (..),
@@ -165,6 +168,10 @@ integrationTests =
   testGroup
     "Lanes"
     [ testCase "Go Plan Integration Mocked" testGoPlanIntegrationMocked,
+      testCase "a Gentoo ebuild that is not UTF-8 is skipped" $
+        testGentooFile (`BS.writeFile` "# \xFF\nKEYWORDS=\"~amd64\"\n") "Cannot decode byte '\\xff': Data.Text.Encoding: Invalid UTF-8 stream: invalid argument",
+      testCase "a Gentoo ebuild that cannot be opened is skipped" $
+        testGentooFile (\path -> BS.writeFile path "KEYWORDS=\"~amd64\"\n" >> setPermissions path emptyPermissions) "withBinaryFile: permission denied (Permission denied)",
       testCase "Go Mod Probe Early Exit Tip Fills All" testGoModProbeEarlyExitTipFillsAll,
       testCase "Go Mod Probe Early Exit Plain Older" testGoModProbeEarlyExitPlainOlder,
       testCase "Go Mod Probe Early Exit Matches Full Probe" testGoModProbeEarlyExitMatchesFullProbe,
@@ -1765,6 +1772,22 @@ testCeilingsIgnoreHostTree =
       "ceilings from the managed tree"
       (Just (Just (parseEbuildVersion "1.26.3")))
       (acPlain . Map.findWithDefault (ArchCeilings Nothing Nothing) "amd64" . rcByArch <$> cached)
+
+-- | Write an ebuild that is left out for the given reason.
+testGentooFile :: (FilePath -> IO ()) -> T.Text -> IO ()
+testGentooFile write reason =
+  withSystemTempDirectory "om-gentoo-file-" $ \gentoo -> do
+    let goDir = gentoo </> "dev-lang" </> "go"
+        only = Just (parseEbuildVersion "1.26.3")
+    createDirectoryIfMissing True goDir
+    BS.writeFile (goDir </> "go-1.26.3.ebuild") (encodeUtf8 "# für alle\nKEYWORDS=\"amd64\"\n")
+    write (goDir </> "go-1.27.0.ebuild")
+    (skipped, ceilings) <- assertRight "ceilings" =<< discoverGoCeilingsWith gentoo
+    assertEq "the other version counts" (Just (ArchCeilings only only)) (Map.lookup "amd64" (rcByArch ceilings))
+    warnings <- newIORef []
+    report <- newSkippedEbuildReport (\w -> modifyIORef' warnings (<> [w]))
+    report skipped >> report skipped
+    assertEq "one warning" ["skipped a Gentoo ebuild: dev-lang/go-1.27.0.ebuild: " <> reason] =<< readIORef warnings
 
 testGoPlanIntegrationMocked :: IO ()
 testGoPlanIntegrationMocked = do

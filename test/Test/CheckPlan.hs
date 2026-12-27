@@ -10,6 +10,7 @@ import CLI.Progress (MultiHandle (..), ProgressConfig (pcMetrics), mkProgressCon
 import Colog (LogAction (..))
 import Config.Types (CheckCacheTtl (..))
 import Control.Concurrent.MVar (modifyMVar_, newMVar)
+import Control.Exception (finally)
 import Control.Monad (void)
 import Data.Aeson (Value (..))
 import Data.Aeson.KeyMap qualified as KM
@@ -24,7 +25,7 @@ import Logging.Bootstrap (mkLogHold)
 import Network.HTTP.Client (path)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (EbuildVersion, parseEbuildVersion)
-import System.Directory (createDirectoryIfMissing)
+import System.Directory (createDirectoryIfMissing, emptyPermissions, setOwnerReadable, setOwnerSearchable, setOwnerWritable, setPermissions)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertRight, assertTrue)
@@ -158,6 +159,7 @@ integrationTests =
     [ testCase
         "checkOverlayWithDepsPlan multi-package"
         testCheckOverlayWithDepsPlanMulti,
+      testCase "a Gentoo directory that cannot be listed fails only its packages" testUnlistableDirectory,
       testCase "net jobs bound concurrent package checks" testNetJobsBoundChecks,
       testCase "check slot waits use kind net" testCheckSlotWaitKindNet,
       testCase "net jobs bound planning independent of jobs" testNetJobsBoundPlan,
@@ -1093,6 +1095,32 @@ testNetJobsBoundPlan = do
 ------------------------------------------------------------------------
 -- Integration: multi-package overlay check
 ------------------------------------------------------------------------
+
+testUnlistableDirectory :: IO ()
+testUnlistableDirectory =
+  withSystemTempDirectory "om-unlistable-" $ \gentoo -> do
+    let goDir = gentoo </> "dev-lang" </> "go"
+    createDirectoryIfMissing True goDir
+    setPermissions goDir (setOwnerSearchable True emptyPermissions)
+    ops <-
+      mkDepsPlanOps
+        (\_ -> pure (Right [parseEbuildVersion "0.2.0", parseEbuildVersion "0.1.0"]))
+        unusedGoMod
+        (\_ pv -> pure (Right (EnginesMinimum (if pv == "0.2.0" then "22.0.0" else "20.0.0"))))
+        unusedBun
+        unusedCargo
+        Nothing
+    noCeilings <- newMVar Nothing
+    cache <- disabledCache
+    let ebuilds = [Ebuild "dev-util" "beads" "0.1.0" "/tmp/beads-0.1.0.ebuild", Ebuild "dev-util" "openspec" "0.1.0" "/tmp/openspec-0.1.0.ebuild"]
+    reports <-
+      checkOverlayWithDepsPlan 2 noopMultiHandle unusedFetch ops {dpoGentooTree = gentoo, dpoGoCeilingsCache = noCeilings} cache ebuilds
+        `finally` setPermissions goDir (setOwnerReadable True (setOwnerWritable True (setOwnerSearchable True emptyPermissions)))
+    case [(reportKey r, reportStatus r) | r <- reports] of
+      [(PackageKey "dev-util/beads", FetchError err), (PackageKey "dev-util/openspec", status)] -> do
+        assertTrue (T.unpack err) (("cannot list directory " <> T.pack goDir <> ": ") `T.isInfixOf` err && "ermission denied" `T.isInfixOf` err)
+        assertTrue (show status) (isOutdated status)
+      other -> assertFailure (show other)
 
 testCheckOverlayWithDepsPlanMulti :: IO ()
 testCheckOverlayWithDepsPlanMulti = do

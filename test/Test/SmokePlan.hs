@@ -79,11 +79,14 @@ tests =
           testCase "ralph-tui Bun floor" $
             assertEq "ralph-tui" (Right (Just (v "1.3.6"))) (bunFloor ralphTuiText),
           testCase "codex-as-mcp Python slot" $
-            assertEq "codex-as-mcp" (Just "3.13") (pythonSlot codexAsMcpText),
+            assertEq "codex-as-mcp" (Right (Just "3.13")) (pythonSlot codexAsMcpText),
+          testCase "Python slot of an array on several lines" $ do
+            assertEq "slot" (Right (Just "3.13")) (pythonSlot "PYTHON_COMPAT=(\n\tpython3_13t # not python3_12\n\tpython3_13\n)\n")
+            assertEq "only in a comment" (Right Nothing) (pythonSlot "# PYTHON_COMPAT=( python3_13 )\n"),
           testCase "ebuild without a floor" $ do
             assertEq "go" (Right Nothing) (goFloor denoBinText)
             assertEq "cargo" (Right Nothing) (cargoFloor denoBinText)
-            assertEq "slot" Nothing (pythonSlot denoBinText),
+            assertEq "slot" (Right Nothing) (pythonSlot denoBinText),
           testCase "upper bounds and comments are not floors" $
             assertEq
               "go"
@@ -99,6 +102,7 @@ tests =
         [ testCase "ebuild not keyworded for the host is skipped" testKeywordSkip,
           testCase "binary package gets one unlabeled run" testBinaryOneRun,
           testCase "Uv package gets one run with its slot" testUvOneRun,
+          testCase "an array that is never closed fails its version" testUnclosedArray,
           testCase "newest version serves both lanes" testNewestServesBoth,
           testCase "split lanes" testSplitLanes,
           testCase "equal ceilings collapse" testEqualCeilingsCollapse,
@@ -286,6 +290,24 @@ testUvOneRun = do
       assertEq "slot" (Just "3.13") (srPythonSlot run)
       assertEq "no cap" Nothing (srCap run)
     other -> assertFailure ("expected one run, got " <> show other)
+
+-- | An array that is never closed fails its version, like other values.
+testUnclosedArray :: IO ()
+testUnclosedArray =
+  assertEq
+    "one failed item"
+    ["dev-util/codex-as-mcp-2026.6.29.1: fail: plan (dev-util/codex-as-mcp-2026.6.29.1.ebuild:2: cannot read PYTHON_COMPAT: its closing parenthesis is missing)"]
+    ( lines' $
+        planSmokeRuns
+          "amd64"
+          Map.empty
+          [ PackageInput
+              { piKey = mkPackageKey "dev-util" "codex-as-mcp",
+                piTechnique = DepsAndAssets (Uv Nothing),
+                piEbuilds = [(eb "dev-util" "codex-as-mcp" "2026.6.29.1", "KEYWORDS=\"~amd64\"\nPYTHON_COMPAT=(\n\tpython3_13\n")]
+              }
+          ]
+    )
 
 testNewestServesBoth :: IO ()
 testNewestServesBoth =

@@ -21,8 +21,10 @@ import Test.Tasty.QuickCheck
     counterexample,
     cover,
     elements,
+    forAllBlind,
     forAllShrink,
     listOf1,
+    oneof,
     resize,
     shrinkList,
     sublistOf,
@@ -34,8 +36,11 @@ import Test.Tasty.QuickCheck
 import Update.EbuildEdit
   ( AssignOp (..),
     Assignment (..),
+    CodeScope (..),
+    arrayWords,
     assignedValue,
     assignmentsTo,
+    codeIn,
     defaultAssetsHost,
     ebuildCrates,
     ebuildKeywords,
@@ -44,6 +49,7 @@ import Update.EbuildEdit
     ensureEmptyCrates,
     ensureRustMinVer,
     inEbuild,
+    mapCode,
     parseEbuildSlot,
     readVariable,
     replaceVariable,
@@ -64,6 +70,15 @@ tests =
           testCase "a value that cannot be read is an error with its line" testUnreadable,
           testCase "an error names category, file and line" testInEbuild,
           testCase "bash gives the same values" testReference
+        ],
+      testGroup
+        "code"
+        [ testCase "only a real function counts" testFunctions,
+          testCase "a function ends at its own brace" testFunctionEnd,
+          testCase "both spellings of a function" testFunctionSpellings,
+          testCase "a comment is found wherever the shell starts one" testComments,
+          testCase "the elements of an array" testArray,
+          testCase "a text that never ends is an error with its line" testCodeUnclosed
         ],
       testGroup
         "setting"
@@ -89,6 +104,7 @@ tests =
           forSetters "reading back gives what was set" propReadBack,
           forSetters "setting the current value changes nothing" propCurrent,
           forSetters "a second run changes nothing" propTwice,
+          testProperty "comments stay whatever changes the code" propComments,
           testGroup
             "a new assignment leaves the other lines alone"
             [testProperty (T.unpack (stVariable setter)) (propAdded setter) | setter <- setters, stAdds setter]
@@ -151,6 +167,80 @@ testReference = do
   where
     joined = ["V=\"a\"${PV}\n", "V='a'\"b\"\n", "V=a\"b\"\n", "V=\"a\"b\n"] :: [Text]
     finalValue = foldl' (\old a -> (if asOp a == AssignSet then "" else old) <> assignedValue a) ""
+
+------------------------------------------------------------------------
+-- Code
+------------------------------------------------------------------------
+
+-- | The code of @src_compile@, with every @x@ in it changed to @y@.
+compiled :: Text -> Either Text Text
+compiled = mapCode (InFunctions ["src_compile"]) (T.replace "x" "y")
+
+testFunctions :: IO ()
+testFunctions =
+  forM_
+    [ ("comment", "# src_compile() { x; }\n"),
+      ("double quotes", "DESCRIPTION=\"\nsrc_compile() { x; }\n\"\n"),
+      ("single quotes", "DESCRIPTION='src_compile() {\nx\n}'\n"),
+      ("here-document", "src_test() {\n\tcat <<-EOF\n\tsrc_compile() { x; }\n\tEOF\n}\n"),
+      ("subshell", "A=$(\nsrc_compile() { x; }\n)\n"),
+      ("another name", "my_src_compile() { x; }\n")
+    ]
+    $ \(label, other) -> do
+      assertEq (label <> " alone") (Right other) (compiled other)
+      assertEq label (Right (other <> "src_compile() {\n\ty\n}\n")) (compiled (other <> "src_compile() {\n\tx\n}\n"))
+
+testFunctionEnd :: IO ()
+testFunctionEnd =
+  forM_ ["${v#v}", "\"}\"", "'}'", "\\}", "${v%\\}}", "$(echo })", "; { a; }", "; if a; then { b; }; fi"] $ \part ->
+    assertEq
+      (T.unpack part)
+      (Right ("src_compile() {\n\ta " <> part <> " && y\n}\nx\n"))
+      (compiled ("src_compile() {\n\ta " <> part <> " && x\n}\nx\n"))
+
+testFunctionSpellings :: IO ()
+testFunctionSpellings = do
+  forM_ ["src_compile() {", "src_compile ( )\n{", "function src_compile {", "function src_compile() {"] $ \start ->
+    assertEq (T.unpack start) (Right ("x\n" <> start <> " y; }\nx\n")) (compiled ("x\n" <> start <> " x; }\nx\n"))
+  assertEq "parentheses" (Right "src_compile() ( y )\nx\n") (compiled "src_compile() ( x )\nx\n")
+  assertEq "in a condition" (Right "if a; then\nsrc_compile() { y; }\nfi\n") (compiled "if a; then\nsrc_compile() { x; }\nfi\n")
+  assertEq "defined twice" (Right "src_compile() { y; }\nsrc_compile() { y; }\n") (compiled "src_compile() { x; }\nsrc_compile() { x; }\n")
+  assertEq
+    "one in the other"
+    (Right "src_compile() { src_test() { yy; }; yy; }\n")
+    (mapCode (InFunctions ["src_compile", "src_test"]) (T.replace "x" "yy") "src_compile() { src_test() { x; }; x; }\n")
+
+testComments :: IO ()
+testComments = do
+  let code = codeIn WholeEbuild
+  assertEq "line" (Right "a \nb\n") (code "a # x\nb\n")
+  assertEq "in $( )" (Right "A=\"$(\n\tb\n)\"\n") (code "A=\"$(# x )\n\tb\n)\"\n")
+  assertEq "in an array" (Right "A=( a \nb )\n") (code "A=( a # x )\nb )\n")
+  assertEq "last line" (Right "a ") (code "a # x")
+  forM_ ["a#b", "${a#b}", "${#a}", "$#", "\"# b\"", "'\n# b\n'", "\\# b", "cat <<EOF\n#!/bin/sh\n# b\nEOF\n"] $ \text ->
+    assertEq (T.unpack text) (Right text) (code text)
+
+testArray :: IO ()
+testArray =
+  forM_
+    [ ("one line", "A=( a b )\n", ["a", "b"]),
+      ("several lines", "A=(\n\ta\n\tb\n)\n", ["a", "b"]),
+      ("comment inside", "A=(\n\ta # c )\n\t# d\n\tb\n)\n", ["a", "b"]),
+      ("comment behind", "A=( a b ) # c\n", ["a", "b"]),
+      ("appended", "A=(a)\nA+=(b)\n", ["a", "b"]),
+      ("empty", "A=( )\n", []),
+      ("not an array", "A=\"a b\"\n", []),
+      ("missing", "# A=( a )\nB=( a )\nf() { A=( a ); }\n", [])
+    ]
+    $ \(label, text, elements') -> assertEq label (Right elements') (arrayWords "A" text)
+
+testCodeUnclosed :: IO ()
+testCodeUnclosed = do
+  let text = "EAPI=8\nsrc_compile() { x; }\nA=( a )\nB=\"b\n"
+  assertEq "function" (Left "4: cannot read the ebuild: a quote is never closed") (compiled text)
+  assertEq "everything" (Left "4: cannot read the ebuild: a quote is never closed") (codeIn WholeEbuild text)
+  assertEq "array" (Left "4: cannot read A: a quote is never closed") (arrayWords "A" text)
+  assertEq "open array" (Left "2: cannot read A: its closing parenthesis is missing") (arrayWords "A" "EAPI=8\nA=( a\n")
 
 ------------------------------------------------------------------------
 -- Setting
@@ -343,6 +433,62 @@ propRead = checkCoverage $ forLayout $ \la value ->
             cover 25 (laComment la /= "") "comment" $
               cover 10 (any (T.any (== '\n')) value) "several lines" $
                 counterexample (T.unpack text) (readVariable "SLOT" text === Right (Just (T.concat value)))
+
+-- | Code, or a comment up to the end of its line.
+data Part = Code Text | Comment Text
+  deriving (Eq, Show)
+
+partText :: Part -> Text
+partText = \case
+  Code t -> t
+  Comment t -> t
+
+-- | Whole commands, with comments at every place that can have one, and with
+-- hash signs that start none.
+genParts :: Gen [Part]
+genParts = concat <$> resize 6 (listOf1 (oneof [commented, elements plain]))
+  where
+    commented = do
+      (before, after) <-
+        elements
+          [ ("", ""),
+            ("EAPI=8 ", ""),
+            ("\t", ""),
+            ("A=(\n\ta ", "\n\tb )"),
+            ("A=\"$(\n\t", "\n\tb)\""),
+            ("src_compile() {\n\ta ", "\n}"),
+            ("if a; then ", "\n\tb\nfi"),
+            ("a && ", "\n\tb"),
+            ("( ", "\n\tb )")
+          ]
+      comment <- elements ["#", "# note", "# it's \"open", "# src_compile() {", "#!/bin/sh", "# a ) } ; # b", "# \\"]
+      pure [Code before, Comment comment, Code (after <> "\n")]
+    plain =
+      map
+        (\t -> [Code t])
+        [ "\n",
+          "a ${v#v} b#c $# ${#v}\n",
+          "DESCRIPTION=\"\n# text\n\"\n",
+          "A='# text'\n",
+          "a \\# text\n",
+          "cat <<-EOF\n\t#!/bin/sh\n\t# text\n\tEOF\n"
+        ]
+
+propComments :: Property
+propComments = checkCoverage $ forAllShrink genParts (shrinkList (const [])) $ \parts ->
+  forAllBlind (elements changes) $ \(name, change) ->
+    let text = T.concat (map partText parts)
+        expected = T.concat (map (\case Code t -> change t; Comment t -> t) (joined parts))
+     in cover 50 (length [() | Comment _ <- parts] > 1) "several comments" . counterexample (name <> "\n" <> T.unpack text) $
+          mapCode WholeEbuild change text === Right expected
+  where
+    changes = [("nothing", const ""), ("upper case", T.toUpper), ("reversed", T.reverse), ("longer", (<> "zz")), ("other text", const "# x")] :: [(String, Text -> Text)]
+    -- The change gets the whole text between two comments.
+    joined = \case
+      Code a : Code b : rest -> joined (Code (a <> b) : rest)
+      Code "" : rest -> joined rest
+      part : rest -> part : joined rest
+      [] -> []
 
 ------------------------------------------------------------------------
 -- Laws for every setter

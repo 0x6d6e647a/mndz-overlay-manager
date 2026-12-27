@@ -4,6 +4,7 @@ module Test.Gastown (tests) where
 
 import CLI.Jobs (newWorkBudget)
 import Control.Concurrent.MVar (newMVar)
+import Data.Foldable (for_)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
@@ -44,11 +45,28 @@ tests =
       testCase "missing MinDoltVersion hard-fails" testMissingDolt,
       testCase "floor newer than the pin hard-fails" testFloorTooNew,
       testCase "ceiling other than 1.0.4 hard-fails" testCeilingOther,
-      testCase "unrecognized gate does not write the ebuild" testNoWrite
+      testCase "only the atom of dev-db/dolt itself moves" testDoltName,
+      testCase "a comment and a message that name Dolt stay" testDoltMentions,
+      testCase "a blocker on Dolt is refused" testDoltBlocker,
+      testCase "Dolt only in a comment is no dependency" testDoltOnlyComment,
+      testGroup
+        "a new window record is above the real RDEPEND"
+        [ testCase "with one in a comment" (testNewWindow "# RDEPEND=\"dev-vcs/git\" was too little"),
+          testCase "with one in a quoted value" (testNewWindow "DESCRIPTION=\"Sets\nRDEPEND= and more\"")
+        ],
+      testGroup
+        "nothing is written"
+        [ testCase "unrecognized gate" (testNoWrite "renamed" seedBody ["unrecognized", "plain update is not sufficient"]),
+          testCase "blocker on Dolt" (testNoWrite "v1.2.1" blockedBody ["dev-util/gastown-1.1.0.ebuild:13: cannot align !<dev-db/dolt-1.0 in RDEPEND"]),
+          testCase "no Dolt atom" (testNoWrite "v1.2.1" commentOnlyBody ["dev-util/gastown-1.1.0.ebuild: ebuild has no dev-db/dolt dependency atom"])
+        ]
     ]
 
 fixture :: FilePath -> FilePath
 fixture name = "test/fixtures/gastown-gates" </> name
+
+ebuildPath :: FilePath
+ebuildPath = "/overlay/dev-util/gastown/gastown-1.1.0.ebuild"
 
 seedBody :: T.Text
 seedBody =
@@ -112,6 +130,43 @@ testV120Notice = do
   assertTrue "second write keeps the ceiling window" ("max=1.0.4" `T.isInfixOf` again)
   assertEq "second apply is silent" Nothing second
 
+testDoltName :: IO ()
+testDoltName = do
+  let body floor' = T.replace "\t>=dev-db/dolt-1.82.4" ("\tdev-db/doltgres\n\t>=dev-db/dolt-" <> floor') seedBody
+  (written, _) <- assertPrepared (fixture "v1.2.1") (body "1.82.4")
+  assertEq "raised" (body "2.0.7") written
+
+testDoltMentions :: IO ()
+testDoltMentions = do
+  let body floor' =
+        T.replace ">=dev-db/dolt-1.82.4" (">=dev-db/dolt-" <> floor') seedBody
+          <> "# >=dev-db/dolt-1.82.4 has the merge fix.\nsrc_test() {\n\tdie \"needs >=dev-db/dolt-1.82.4\"\n}\n"
+  (written, _) <- assertPrepared (fixture "v1.2.1") (body "1.82.4")
+  assertEq "raised" (body "2.0.7") written
+
+blockedBody, commentOnlyBody :: T.Text
+blockedBody = T.replace "\t>=dev-db/dolt-1.82.4" "\t!<dev-db/dolt-1.0\n\t>=dev-db/dolt-1.82.4" seedBody
+commentOnlyBody = "# >=dev-db/dolt-1.82.4 is optional\n" <> T.replace "\t>=dev-db/dolt-1.82.4\n" "" seedBody
+
+testDoltBlocker :: IO ()
+testDoltBlocker =
+  assertEq "names ebuild, line and atom" "dev-util/gastown-1.1.0.ebuild:13: cannot align !<dev-db/dolt-1.0 in RDEPEND: it blocks the package"
+    =<< assertRejected (fixture "v1.2.1") blockedBody
+
+testDoltOnlyComment :: IO ()
+testDoltOnlyComment =
+  assertEq "error" "dev-util/gastown-1.1.0.ebuild: ebuild has no dev-db/dolt dependency atom"
+    =<< assertRejected (fixture "v1.2.1") commentOnlyBody
+
+-- | The given lines are above @RDEPEND@, and the ebuild has no record yet.
+testNewWindow :: T.Text -> IO ()
+testNewWindow above = do
+  let record = "# gastown-beads-window: min=0.57.0 max=none\n"
+      body between = T.replace (record <> "RDEPEND=") (above <> "\n" <> between <> "RDEPEND=") seedBody
+  (written, notice) <- assertPrepared (fixture "v1.1.0") (body "")
+  assertEq "written" (body record) written
+  assertTrue "notice" (maybe False ("min=0.57.0 max=none" `T.isInfixOf`) notice)
+
 testRenamed :: IO ()
 testRenamed = do
   err <- assertRejected (fixture "renamed") seedBody
@@ -145,14 +200,15 @@ testCeilingOther =
     assertTrue "names the ceiling" ("1.2.2" `T.isInfixOf` err)
     assertTrue "no success line" (not ("1.1.0 -> 1.2.1" `T.isInfixOf` err))
 
-testNoWrite :: IO ()
-testNoWrite = withSystemTempDirectory "gastown-nowrite" $ \root -> do
+-- | The checkout and donor body, and what the error says.
+testNoWrite :: FilePath -> T.Text -> [T.Text] -> IO ()
+testNoWrite checkout donorBody expected = withSystemTempDirectory "gastown-nowrite" $ \root -> do
   let pkgDir = root </> "dev-util" </> "gastown"
       donor = pkgDir </> "gastown-1.1.0.ebuild"
       written = pkgDir </> "gastown-1.2.1.ebuild"
       key = mkPackageKey "dev-util" "gastown"
   createDirectoryIfMissing True pkgDir
-  TIO.writeFile donor seedBody
+  TIO.writeFile donor donorBody
   before <- TIO.readFile donor
   budget <- newWorkBudget 1
   ceilings <- newMVar Nothing
@@ -201,14 +257,13 @@ testNoWrite = withSystemTempDirectory "gastown-nowrite" $ \root -> do
       Nothing
       []
       Nothing
-      (Just (fixture "renamed"))
+      (Just (fixture checkout))
       reusedTail
   case outcome of
     ApplyHardFail k msg half _ -> do
       assertEq "key" key k
       assertEq "not half-applied" False half
-      assertTrue "unrecognized" ("unrecognized" `T.isInfixOf` msg)
-      assertTrue "plain update" ("plain update is not sufficient" `T.isInfixOf` msg)
+      for_ expected $ \part -> assertTrue (T.unpack msg) (part `T.isInfixOf` msg)
       assertTrue
         "not a success line"
         ( not
@@ -224,14 +279,14 @@ testNoWrite = withSystemTempDirectory "gastown-nowrite" $ \root -> do
 
 assertPrepared :: FilePath -> T.Text -> IO (T.Text, Maybe T.Text)
 assertPrepared dir body = do
-  result <- prepareGastownEbuild dir body
+  result <- prepareGastownEbuild dir ebuildPath body
   case result of
     Right pair -> pure pair
     Left err -> assertFailure (T.unpack err)
 
 assertRejected :: FilePath -> T.Text -> IO T.Text
 assertRejected dir body = do
-  result <- prepareGastownEbuild dir body
+  result <- prepareGastownEbuild dir ebuildPath body
   case result of
     Left err -> pure err
     Right _ -> assertFailure "expected the gate to hard-fail"

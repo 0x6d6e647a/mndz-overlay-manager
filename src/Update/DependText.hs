@@ -25,6 +25,7 @@ module Update.DependText
     dependsOnSlot,
     dependencyAligned,
     alignDependency,
+    alignExisting,
     alignDependencySlot,
   )
 where
@@ -314,15 +315,18 @@ aligned target old = target {apFlags = apFlags target <> filter ((`notElem` map 
 -- | Replace every atom of the package with the wanted one, or add the wanted
 -- one to @BDEPEND@.
 alignDependency :: Text -> Text -> Either Text Text
-alignDependency wanted content = do
+alignDependency wanted content = alignExisting wanted content >>= maybe (addBuildDependency wanted content) Right
+
+-- | Replace every atom of the package with the wanted one. 'Nothing' when no
+-- dependency variable has an atom of the package.
+alignExisting :: Text -> Text -> Either Text (Maybe Text)
+alignExisting wanted content = do
   target <- wantedAtom wanted
-  rewriteAtoms (apPackage target) (Right . aligned target) content >>= \case
-    Just rewritten -> Right rewritten
-    Nothing -> addBuildDependency wanted content
+  rewriteAtoms (apPackage target) (aligned target) content
 
 -- | Move the atoms of the package that name a slot like @3.13@ to another one.
 alignDependencySlot :: Text -> Text -> Text -> Either Text Text
-alignDependencySlot package slot content = fromMaybe content <$> rewriteAtoms package (Right . moved) content
+alignDependencySlot package slot content = fromMaybe content <$> rewriteAtoms package moved content
   where
     moved p
       | [major, minor] <- T.splitOn "." old, isNumber major, isNumber minor = p {apSlot = ":" <> slot <> rest}
@@ -331,8 +335,9 @@ alignDependencySlot package slot content = fromMaybe content <$> rewriteAtoms pa
         (old, rest) = slotParts p
     isNumber n = not (T.null n) && T.all isDigit n
 
--- | 'Nothing' when no dependency variable has an atom of the package.
-rewriteAtoms :: Text -> (AtomParts -> Either Text AtomParts) -> Text -> Either Text (Maybe Text)
+-- | 'Nothing' when no dependency variable has an atom of the package. An atom
+-- that a person has to change is an error.
+rewriteAtoms :: Text -> (AtomParts -> AtomParts) -> Text -> Either Text (Maybe Text)
 rewriteAtoms package change content = do
   assignments <- filter (not . null . atomsIn package . asRaw) <$> atomAssignments content
   if null assignments
@@ -346,8 +351,9 @@ rewriteAtoms package change content = do
       _ -> Right token
     rewriteWord a w p
       | not (T.null (apBlocker p)) = refuse a w "it blocks the package"
+      | apOperator p `elem` ["<", "<="] = refuse a w "it is an upper bound"
       | isPattern p = refuse a w "it is a version pattern"
-      | otherwise = renderAtomParts <$> change p
+      | otherwise = Right (renderAtomParts (change p))
     refuse a w reason = Left (T.pack (show (asLine a)) <> ": cannot align " <> w <> " in " <> asName a <> ": " <> reason)
 
 -- | Add an atom so that the final @BDEPEND@ has it next to everything else.

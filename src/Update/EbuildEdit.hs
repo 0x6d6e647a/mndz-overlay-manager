@@ -7,8 +7,13 @@ module Update.EbuildEdit
     assignmentsTo,
     assignedValue,
     inEbuild,
+    CodeScope (..),
+    codeIn,
+    mapCode,
+    arrayWords,
     dependTokens,
     renderDependTokens,
+    dependencyAligned,
 
     -- * Rewrites and checks
     AssetsHost (..),
@@ -63,7 +68,7 @@ module Update.EbuildEdit
     ensureSbclAtom,
     ensurePythonSlot,
     ensureUvArchiveTag,
-    pythonCompatToken,
+    hasUvArchiveTag,
     ebuildRustMinVer,
     ensureRustMinVer,
     readVariable,
@@ -95,9 +100,8 @@ where
 
 import Control.Applicative ((<|>))
 import Data.Char (isAlphaNum, isDigit, isSpace)
-import Data.List (dropWhileEnd, findIndex, sort)
-import Data.Maybe (fromMaybe)
-import Data.Maybe qualified as Maybe
+import Data.List (dropWhileEnd, find, findIndex, sort)
+import Data.Maybe (fromMaybe, isJust, listToMaybe, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Overlay.Version (EbuildVersion (..), renderPV, samePV)
@@ -111,6 +115,7 @@ import Update.DependText (alignDependency, alignDependencySlot, dependTokens, de
 import Update.EbuildText
 import Update.Hardcoded (isStorytoldCraftApp, storytoldCraftAppNames)
 import Update.Manifest.Dist (exactDistSHA512, manifestHasExactDist)
+import Update.TextUtil (stripSurroundingQuotes)
 import Update.Types
   ( CargoSource (..),
     PackageKey,
@@ -1037,7 +1042,7 @@ gitCratesEntries body =
             Just ('(', rows) -> arrayEntries rows
             Just (quote, rows)
               | quote == '"' || quote == '\'' ->
-                  Maybe.mapMaybe stringEntry (T.words (T.takeWhile (/= quote) rows))
+                  mapMaybe stringEntry (T.words (T.takeWhile (/= quote) rows))
             _ -> []
   where
     arrayEntries input =
@@ -1206,52 +1211,26 @@ ensureRuntimeAtom label atomFor ver content
       Left ("invalid " <> label <> " version for BDEPEND: " <> ver)
   | otherwise = alignDependency (atomFor ver) content
 
--- | First @cd@ target in @src_compile@, with @${S}/@ stripped.
--- Comment lines are ignored. Does not rewrite the ebuild.
-parseSrcCompileCd :: Text -> Maybe Text
+-- | First @cd@ target in @src_compile@, with @${S}/@ stripped. Does not
+-- rewrite the ebuild.
+parseSrcCompileCd :: Text -> Either Text (Maybe Text)
 parseSrcCompileCd content = do
-  body <- ebuildFunctionBody "src_compile" content
-  cdLine <-
-    firstJust
-      [ T.strip code
-      | ln <- T.lines body,
-        let stripped = T.strip ln,
-        not (T.null stripped),
-        not ("#" `T.isPrefixOf` stripped),
-        let code = T.takeWhile (/= '#') stripped,
-        "cd " `T.isPrefixOf` T.strip code || T.strip code == "cd"
-      ]
-  let afterCd = T.strip (T.drop 2 (T.strip cdLine))
-      token = T.takeWhile (\c -> c /= ' ' && c /= ';' && c /= '&' && c /= '|') afterCd
-      unquoted = T.dropAround (\c -> c == '"' || c == '\'') token
-      strippedS = fromMaybe unquoted (T.stripPrefix "${S}/" unquoted <|> T.stripPrefix "$S/" unquoted)
-  if T.null strippedS then Nothing else Just strippedS
+  code <- codeIn (InFunctions ["src_compile"]) content
+  pure (find isCd (map T.strip (T.lines code)) >>= target)
   where
-    firstJust [] = Nothing
-    firstJust (x : xs)
-      | T.null x = firstJust xs
-      | otherwise = Just x
+    isCd ln = "cd " `T.isPrefixOf` ln || ln == "cd"
+    target cdLine =
+      let token = T.takeWhile (\c -> c /= ' ' && c /= ';' && c /= '&' && c /= '|') (T.strip (T.drop 2 cdLine))
+          unquoted = T.dropAround (\c -> c == '"' || c == '\'') token
+          strippedS = fromMaybe unquoted (T.stripPrefix "${S}/" unquoted <|> T.stripPrefix "$S/" unquoted)
+       in if T.null strippedS then Nothing else Just strippedS
 
 -- | Rewrite versioned @bun-\<X.Y.Z\>@ and unversioned command @bun@ in
--- @src_compile@ / @src_test@ to @bun-\<exact\>. Comment text is left unchanged.
-rewriteBunExactInvocations :: Text -> Text -> Text
+-- @src_compile@ / @src_test@ to @bun-\<exact\>@. Comments stay.
+rewriteBunExactInvocations :: Text -> Text -> Either Text Text
 rewriteBunExactInvocations exact content
-  | T.null (T.strip exact) = content
-  | otherwise =
-      mapEbuildFunctionBody "src_compile" rewritePhase $
-        mapEbuildFunctionBody "src_test" rewritePhase content
-  where
-    rewritePhase =
-      T.intercalate "\n" . map (rewritePhaseLine exact) . T.splitOn "\n"
-
-rewritePhaseLine :: Text -> Text -> Text
-rewritePhaseLine exact ln =
-  let stripped = T.dropWhile (\c -> c == ' ' || c == '\t') ln
-   in if "#" `T.isPrefixOf` stripped
-        then ln
-        else
-          let (code, hashAndComment) = T.break (== '#') ln
-           in rewriteBunCommandTokens exact code <> hashAndComment
+  | T.null (T.strip exact) = Right content
+  | otherwise = mapCode (InFunctions ["src_compile", "src_test"]) (rewriteBunCommandTokens exact) content
 
 -- | A @bun@ after a hyphen is an option such as @--bun@, not a command.
 rewriteBunCommandTokens :: Text -> Text -> Text
@@ -1299,53 +1278,6 @@ parseAfterBun rest =
 isIdentChar :: Char -> Bool
 isIdentChar c = isAlphaNum c || c == '_'
 
-ebuildFunctionBody :: Text -> Text -> Maybe Text
-ebuildFunctionBody name content =
-  case T.breakOn (name <> "()") content of
-    (_, rest)
-      | T.null rest -> Nothing
-      | otherwise ->
-          let afterSig = T.drop (T.length name + 2) rest
-              afterWs = T.dropWhile (`elem` [' ', '\t', '\n', '\r']) afterSig
-           in case T.uncons afterWs of
-                Just ('{', bodyAndRest) -> fst <$> splitMatchingBrace bodyAndRest
-                _ -> Nothing
-
-mapEbuildFunctionBody :: Text -> (Text -> Text) -> Text -> Text
-mapEbuildFunctionBody name f content =
-  case T.breakOn (name <> "()") content of
-    (before, rest)
-      | T.null rest -> content
-      | otherwise ->
-          let sig = name <> "()"
-              afterSig = T.drop (T.length sig) rest
-              (ws, afterWs) =
-                T.span (`elem` [' ', '\t', '\n', '\r']) afterSig
-           in case T.uncons afterWs of
-                Just ('{', bodyAndRest) ->
-                  case splitMatchingBrace bodyAndRest of
-                    Just (body, after) ->
-                      before <> sig <> ws <> "{" <> f body <> "}" <> after
-                    Nothing -> content
-                _ -> content
-
-splitMatchingBrace :: Text -> Maybe (Text, Text)
-splitMatchingBrace = go (1 :: Int) []
-  where
-    go n acc rest
-      | n == 0 = Just (T.concat (reverse acc), rest)
-      | T.null rest = Nothing
-      | otherwise =
-          case T.uncons rest of
-            Nothing -> Nothing
-            Just ('{', xs) -> go (n + 1) (T.singleton '{' : acc) xs
-            Just ('}', xs)
-              | n == 1 -> Just (T.concat (reverse acc), xs)
-              | otherwise -> go (n - 1) (T.singleton '}' : acc) xs
-            Just (c, xs) ->
-              let (chunk, more) = T.break (\x -> x == '{' || x == '}') xs
-               in go n (T.cons c chunk : acc) more
-
 -- | @PYTHON_COMPAT@ token for a major.minor slot (@3.14@ → @python3_14@).
 pythonCompatToken :: Text -> Maybe Text
 pythonCompatToken slot =
@@ -1358,16 +1290,24 @@ pythonCompatToken slot =
           Just ("python" <> maj <> "_" <> mn)
     _ -> Nothing
 
--- | Rewrite the slot of the @dev-lang/python@ atoms, the two-part
--- @PYTHON_COMPAT@ token, and @/usr/bin/python<major>.<minor>@. @python3_14t@
--- stays. The rest of @src_install@ stays.
+-- | Rewrite the slot of the @dev-lang/python@ atoms, the elements of
+-- @PYTHON_COMPAT@, and @/usr/bin/python<major>.<minor>@ outside of comments.
+-- @python3_14t@ stays. An array that cannot be set to one slot is an error.
 ensurePythonSlot :: Text -> Text -> Either Text Text
 ensurePythonSlot slot content =
   case pythonCompatToken slot of
     Nothing -> Right content
-    Just token ->
-      rewritePythonBinPath slot . rewritePythonCompatToken token
-        <$> alignDependencySlot "dev-lang/python" slot content
+    Just token -> do
+      atoms <- alignDependencySlot "dev-lang/python" slot content
+      array <- mapCode (InArray "PYTHON_COMPAT") (rewritePythonCompatToken token) atoms
+      elements <- map stripSurroundingQuotes <$> arrayWords "PYTHON_COMPAT" array
+      case filter (\e -> e /= token && not (isFreeThreaded e)) elements of
+        other : _ -> refuse (other <> " is not a single slot")
+        [] | token `notElem` elements -> refuse "the ebuild has no array that names a slot"
+        [] -> mapCode WholeEbuild (rewritePythonBinPath slot) array
+  where
+    refuse reason = Left ("cannot set PYTHON_COMPAT: " <> reason)
+    isFreeThreaded = maybe False (isJust . pythonCompatSlot) . T.stripSuffix "t"
 
 -- | Point each @/usr/bin/python<major>.<minor>@ at @slot@.
 rewritePythonBinPath :: Text -> Text -> Text
@@ -1398,24 +1338,9 @@ rewritePythonCompatToken token = go
       | otherwise =
           let (pre, rest) = T.span (not . isTokChar) t
               (tok, more) = T.span isTokChar rest
-              replaced = if isPyCompatToken tok then token else tok
+              replaced = if isJust (pythonCompatSlot tok) then token else tok
            in pre <> replaced <> go more
     isTokChar c = isAlphaNum c || c == '_'
-
-isPyCompatToken :: Text -> Bool
-isPyCompatToken tok =
-  case T.stripPrefix "python" tok of
-    Nothing -> False
-    Just rest ->
-      case T.breakOn "_" rest of
-        (maj, mn0) ->
-          case T.uncons mn0 of
-            Just ('_', mn) ->
-              not (T.null maj)
-                && T.all isDigit maj
-                && not (T.null mn)
-                && T.all isDigit mn
-            _ -> False
 
 -- | A GitHub tag archive that an ebuild downloads.
 data TagArchive = TagArchive
@@ -1460,7 +1385,7 @@ upstreamCommitMarker = "# Upstream commit: "
 -- | The commit an ebuild records for its upstream tag archive.
 ebuildUpstreamCommit :: Text -> Maybe Text
 ebuildUpstreamCommit content =
-  Maybe.listToMaybe
+  listToMaybe
     [ commit
     | ln <- T.lines content,
       Just commit <- [T.strip <$> T.stripPrefix upstreamCommitMarker ln],
@@ -1482,19 +1407,28 @@ setUpstreamCommit mCommit content =
       | length kept == length lns = content
       | otherwise = T.unlines kept
 
--- | Point the first GitHub @archive/refs/tags/<old>.tar.gz@ at @tag@.
-ensureUvArchiveTag :: Text -> Text -> Text
-ensureUvArchiveTag tag content =
-  let marker = "archive/refs/tags/"
-   in case T.breakOn marker content of
-        (before, rest)
-          | T.null rest -> content
-          | otherwise ->
-              let after = T.drop (T.length marker) rest
-                  (_old, tail') = T.breakOn ".tar.gz" after
-               in if T.null tail'
-                    then content
-                    else before <> marker <> tag <> tail'
+-- | Point the first GitHub @archive/refs/tags/<old>.tar.gz@ in @SRC_URI@ at
+-- @tag@. An ebuild without one stays as it is.
+ensureUvArchiveTag :: Text -> Text -> Either Text Text
+ensureUvArchiveTag tag content = do
+  uris <- assignmentsTo "SRC_URI" content
+  case find (isJust . retagged . asRaw) uris of
+    Nothing -> Right content
+    Just uri -> mapRawValue (\raw -> Right (fromMaybe raw (retagged raw))) uri content
+  where
+    retagged raw = do
+      let (before, rest) = T.breakOn uvArchivePrefix raw
+          (_old, end) = T.breakOn ".tar.gz" (T.drop (T.length uvArchivePrefix) rest)
+      if T.null end then Nothing else Just (before <> uvArchivePrefix <> tag <> end)
+
+-- | Whether @SRC_URI@ has the GitHub archive of the tag.
+hasUvArchiveTag :: Text -> Text -> Either Text Bool
+hasUvArchiveTag tag content = any ((url `T.isInfixOf`) . asRaw) <$> assignmentsTo "SRC_URI" content
+  where
+    url = uvArchivePrefix <> tag <> ".tar.gz"
+
+uvArchivePrefix :: Text
+uvArchivePrefix = "archive/refs/tags/"
 
 -- | True when KEYWORDS tokens match exactly (order-insensitive multiset).
 keywordsMatch :: [Text] -> Text -> Either Text Bool

@@ -246,13 +246,14 @@ planPackage arch ceilings pkg = concatMap planEbuild ordered
     factsOf eb body = first (inEbuild (ebuildPath eb)) $ do
       keywords <- ebuildKeywords body
       floor' <- floorOf body
+      slot <- if needsSlot then pythonSlot body else Right Nothing
       languageFlags <- hasLanguageFlags body
       pure
         EbuildFacts
           { efKeyworded = keywordsHasTildeOrBare arch keywords,
             efFloor = floor',
             efPin = pins body,
-            efPythonSlot = if needsSlot then pythonSlot body else Nothing,
+            efPythonSlot = slot,
             efLanguageFlags = languageFlags
           }
     ordered =

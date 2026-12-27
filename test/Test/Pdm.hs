@@ -79,6 +79,7 @@ tests =
       testCase "plain and tilde disagreement keeps both pvs" testDisagreement,
       testCase "3.12 keywords and tilde label" testSlot312Keywords,
       testCase "archive tag and slot rewrite" testRewrite,
+      testCase "a source URL and an interpreter in a comment stay" testRewriteComments,
       testCase "slot rewrite keeps BROOT and EPREFIX" testRewritePrefixed,
       testCase "dry-run is the closure authority" testDryRunArgs,
       testCase "dry-run with updates and removals" testDryRunSections,
@@ -248,9 +249,24 @@ testTildeOnlyLabel = do
     "no plain line"
     (all (\l -> not ("3.15 amd64)" `T.isInfixOf` l)) labels)
 
+-- | The old URL and interpreter are in comments too.
+testRewriteComments :: IO ()
+testRewriteComments = do
+  let body tag slot =
+        T.unlines
+          [ "# https://github.com/regen100/cmake-language-server/archive/refs/tags/v0.1.10.tar.gz has no lock",
+            "PYTHON_COMPAT=( python" <> T.replace "." "_" slot <> " )",
+            "SRC_URI=\"https://github.com/regen100/cmake-language-server/archive/refs/tags/" <> tag <> ".tar.gz -> ${P}.tar.gz\"",
+            "src_install() {",
+            "\t# /usr/bin/python3.13 has no pip",
+            "\t/usr/bin/python" <> slot <> " -m venv \"${venv}\" || die",
+            "}"
+          ]
+  assertEq "commands and SRC_URI" (Right (body "v0.1.11" "3.14")) (ensureUvArchiveTag "v0.1.11" (body "v0.1.10" "3.13") >>= ensurePythonSlot "3.14")
+
 testRewrite :: IO ()
 testRewrite = do
-  let body = ensureUvArchiveTag "v0.1.10" seedUri
+  body <- assertRight "raw tag set" (ensureUvArchiveTag "v0.1.10" seedUri)
   assertTrue "raw tag" ("refs/tags/v0.1.10.tar.gz" `T.isInfixOf` body)
   assertTrue "parameterized assets" ("cmake-language-server-${PV}" `T.isInfixOf` body)
   rewritten <- assertRight "rewritten" (ensurePythonSlot "3.13" donor)
@@ -274,7 +290,8 @@ testRewritePrefixed =
   where
     body slot =
       T.unlines
-        [ "\t\"${BROOT}/usr/bin/python" <> slot <> "\" -c 'import sys' || die",
+        [ "PYTHON_COMPAT=( python" <> T.replace "." "_" slot <> " )",
+          "\t\"${BROOT}/usr/bin/python" <> slot <> "\" -c 'import sys' || die",
           "\t\"${EPREFIX}/usr/bin/python" <> slot <> "\" -m venv \"${venv}\" || die"
         ]
 

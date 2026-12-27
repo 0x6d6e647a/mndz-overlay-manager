@@ -216,6 +216,19 @@ HK_CACHE=0 just check          # rerun every step without reading or recording r
 
 `hk cache clear` deletes hk's whole cache directory, so other repositories using hk also lose their stored passes. An `HK_CACHE=0` run records nothing, so the next `just check` or commit runs the full gate again. Use `hk cache clear` when you plan to commit next.
 
+#### Clean tree
+
+The build, coverage, stan and weeder steps don't depend on which files changed. `just check` runs or reuses them on a clean tree too, and so does a commit with nothing staged (`git commit --allow-empty`). After a pull, `just check` therefore tests the new commit unless its content already passed.
+
+ormolu and hlint look only at files that differ from the last commit, so on a clean tree they have nothing to check. To check every Haskell file, use `--all`:
+
+```bash
+hk check --all                 # every step, over all files
+HK_CACHE=0 hk check --all      # the same, without reading or recording results
+```
+
+After `hk check --all`, the next commit runs ormolu and hlint again, because hk records these two for each list of files.
+
 #### Stan baseline
 
 `.config/stan.toml` is the committed include/exclude baseline. Intent (see comments in that file for per-inspection notes):

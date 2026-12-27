@@ -337,13 +337,9 @@ publishPrepared
               (NpmEco, Nothing) ->
                 pure (Left "could not obtain engines.node for BDEPEND alignment")
               (Bun, Just ver) ->
-                pure $
-                  case inTemplate (ensureBunBdependFor key ver withKw) of
-                    Left err -> Left err
-                    Right withBun
-                      | isBunCompilePinPackage key ->
-                          Right (rewriteBunExactInvocations ver withBun)
-                      | otherwise -> Right withBun
+                pure . inTemplate $
+                  ensureBunBdependFor key ver withKw
+                    >>= if isBunCompilePinPackage key then rewriteBunExactInvocations ver else Right
               (Bun, Nothing) ->
                 pure (Left "could not obtain engines.bun for BDEPEND alignment")
               (Cargo {}, Just msrv) ->
@@ -362,7 +358,7 @@ publishPrepared
                   Nothing ->
                     pure (Left "could not obtain the raw git tag for Uv archive alignment")
                   Just tag ->
-                    pure (inTemplate (ensurePythonSlot slot (ensureUvArchiveTag tag withKw)))
+                    pure (inTemplate (ensureUvArchiveTag tag withKw >>= ensurePythonSlot slot))
               (Uv _, Nothing) ->
                 pure (Left "could not obtain dev-lang/python slot for Uv alignment")
               (Pdm _, Just slot) ->
@@ -370,13 +366,13 @@ publishPrepared
                   Nothing ->
                     pure (Left "could not obtain the raw git tag for Pdm archive alignment")
                   Just tag ->
-                    pure (inTemplate (ensurePythonSlot slot (ensureUvArchiveTag tag withKw)))
+                    pure (inTemplate (ensureUvArchiveTag tag withKw >>= ensurePythonSlot slot))
               (Pdm _, Nothing) ->
                 pure (Left "could not obtain dev-lang/python slot for Pdm alignment")
             case contentFixed of
               Left err -> pure $ ApplyHardFail key err False orphan
               Right fixed -> do
-                gated <- applyGastownIfNeeded key mGastownSrc fixed
+                gated <- applyGastownIfNeeded key templatePath mGastownSrc fixed
                 case gated of
                   Left err -> pure $ ApplyHardFail key err False orphan
                   Right (gastownBody, mNotice) ->
@@ -467,10 +463,11 @@ checkedManifestRun archives (Just (commit, name)) run pkgDir ebuildName =
 -- | Rewrite Gas Town's Dolt atom and Beads window before any overlay write.
 applyGastownIfNeeded ::
   PackageKey ->
+  FilePath ->
   Maybe FilePath ->
   Text ->
   IO (Either Text (Text, Maybe Text))
-applyGastownIfNeeded key mSrc body
+applyGastownIfNeeded key path mSrc body
   | not (isGastownKey key) = pure (Right (body, Nothing))
   | otherwise =
       case mSrc of
@@ -479,7 +476,7 @@ applyGastownIfNeeded key mSrc body
             ( Left
                 "dev-util/gastown: tag checkout is required to read MinDoltVersion and the Beads version gate"
             )
-        Just src -> prepareGastownEbuild src body
+        Just src -> prepareGastownEbuild src path body
 
 publishOverlayBody ::
   ApplyEnv ->

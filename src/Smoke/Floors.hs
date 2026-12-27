@@ -24,7 +24,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion)
 import Update.DependText (AtomParts (..), packageAtoms)
-import Update.EbuildText (ebuildRustMinVer)
+import Update.EbuildText (ebuildRustMinVer, pythonCompatSlots)
 import Update.Types (EcosystemSpec (..))
 
 -- | Highest @>=dev-lang/go-\<v\>@ floor (inverse of @goBdependAtom@).
@@ -50,26 +50,9 @@ cargoFloor :: Text -> Either Text (Maybe EbuildVersion)
 cargoFloor content = (>>= numeric) <$> ebuildRustMinVer content
 
 -- | Python slot named by a single-implementation @PYTHON_COMPAT=( python3_NN )@
--- (inverse of @pythonCompatToken@): @python3_13@ is @3.13@.
-pythonSlot :: Text -> Maybe Text
-pythonSlot content =
-  listToMaybe
-    [ slot
-    | ln <- codeLines content,
-      Just rest <- [T.stripPrefix "PYTHON_COMPAT=" (T.stripStart ln)],
-      tok <- T.words (T.filter (`notElem` ("()" :: String)) rest),
-      Just slot <- [compatSlot tok]
-    ]
-  where
-    compatSlot tok = case T.stripPrefix "python" tok of
-      Just digits
-        | [maj, mn] <- T.splitOn "_" digits,
-          not (T.null maj),
-          not (T.null mn),
-          T.all isDigit maj,
-          T.all isDigit mn ->
-            Just (maj <> "." <> mn)
-      _ -> Nothing
+-- (inverse of @ensurePythonSlot@): @python3_13@ is @3.13@.
+pythonSlot :: Text -> Either Text (Maybe Text)
+pythonSlot content = listToMaybe <$> pythonCompatSlots content
 
 -- | Floor reader for a lane-gated DepsAndAssets ecosystem. Uv and Pdm name a
 -- Python slot instead of a floor and have none here.

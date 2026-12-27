@@ -53,6 +53,7 @@ import Update.EbuildEdit
     assignmentsTo,
     bunBdependAtomFor,
     dependTokens,
+    dependencyAligned,
     ebuildHasDevLangGoBdepend,
     ebuildNeedsContentFixAtom,
     ensureBunBdependFor,
@@ -68,6 +69,7 @@ import Update.EbuildEdit
     sbclBdependAtom,
     sbclBdependMatches,
   )
+import Update.Gastown.Gates (alignDolt)
 import Update.Types (PackageKey, mkPackageKey)
 
 tests :: TestTree
@@ -80,6 +82,13 @@ tests =
           testCase "a comment and a message stay" testMessage,
           testCase "further USE flags stay, and the next run finds nothing" testExtraFlag,
           testCase "a blocker is refused" testBlocker,
+          testGroup
+            "an upper bound is refused"
+            [ testCase "exceeded" (testUpperBound (ensureGoBdepend "1.28.0") bounded "2: cannot align <dev-lang/go-1.27 in BDEPEND"),
+              testCase "satisfied" (testUpperBound (ensureGoBdepend "1.26.0") bounded "2: cannot align <dev-lang/go-1.27 in BDEPEND"),
+              testCase "or equal" (testUpperBound (ensureGoBdepend "1.28.0") "BDEPEND=\"<=dev-lang/go-1.27:=\"\n" "1: cannot align <=dev-lang/go-1.27:= in BDEPEND"),
+              testCase "on Python" (testUpperBound (ensurePythonSlot "3.14") "PYTHON_COMPAT=( python3_13 )\nRDEPEND=\"dev-lang/python:3.13 <dev-lang/python-3.15\"\n" "2: cannot align <dev-lang/python-3.15 in RDEPEND")
+            ],
           testCase "a version pattern is refused" testPattern,
           testCase "a variable that the dependencies refer to is aligned" testReferred,
           testCase "text elsewhere is no dependency" testElsewhere,
@@ -100,11 +109,15 @@ tests =
       testGroup
         "Properties"
         [ testProperty "printing tokens gives the same text" propTokens,
-          testGroup "only atoms of the package change" [testProperty (rtName rt) (propOnlyAtoms rt) | rt <- runtimes],
+          testGroup "only atoms of the package change" [testProperty (rtName rt) (propOnlyAtoms rt) | rt <- dolt : runtimes],
+          testGroup "a blocker, an upper bound or a pattern is refused with line and atom" [testProperty (rtName rt) (propRefused rt) | rt <- dolt : runtimes],
           testGroup "the final value has the new atom and all old ones" [testProperty (rtName rt) (propAddedAtom rt) | rt <- runtimes],
+          testProperty "an ebuild without a Dolt atom is refused" propNoDolt,
           testProperty "every overlay package is found or the text is refused" propPackages
         ]
     ]
+  where
+    bounded = "EAPI=8\nBDEPEND=\">=dev-lang/go-1.24:= <dev-lang/go-1.27\"\n"
 
 ------------------------------------------------------------------------
 -- Aligning a runtime
@@ -144,6 +157,11 @@ testBlocker :: IO ()
 testBlocker = do
   err <- assertLeft "blocker" (ensureGoBdepend "1.26.5" "EAPI=8\nBDEPEND=\">=dev-lang/go-1.25:= !<dev-lang/go-1.2\"\n")
   assertEq "names line and atom" "2: cannot align !<dev-lang/go-1.2 in BDEPEND: it blocks the package" err
+
+-- | Whether a bound still fits is for a person to decide, so it is refused
+-- even when the new version satisfies it.
+testUpperBound :: (Text -> Either Text Text) -> Text -> Text -> IO ()
+testUpperBound align text err = assertEq "names line and atom" (Left (err <> ": it is an upper bound")) (align text)
 
 testPattern :: IO ()
 testPattern = do
@@ -212,7 +230,7 @@ testPythonSlot = do
     "flags and operator kept, message kept"
     (Right "RDEPEND=\"dev-lang/python:3.14=[ssl] dev-lang/python-exec\"\nPYTHON_COMPAT=( python3_14 )\n# dev-lang/python:3.13\n")
     (ensurePythonSlot "3.14" "RDEPEND=\"dev-lang/python:3.13=[ssl] dev-lang/python-exec\"\nPYTHON_COMPAT=( python3_13 )\n# dev-lang/python:3.13\n")
-  err <- assertLeft "blocker" (ensurePythonSlot "3.14" "RDEPEND=\"!dev-lang/python:3.12 dev-lang/python:3.13\"\n")
+  err <- assertLeft "blocker" (ensurePythonSlot "3.14" "PYTHON_COMPAT=( python3_13 )\nRDEPEND=\"!dev-lang/python:3.12 dev-lang/python:3.13\"\n")
   assertTrue (T.unpack err) ("!dev-lang/python:3.12" `T.isInfixOf` err)
 
 ------------------------------------------------------------------------
@@ -321,6 +339,12 @@ data Runtime = Runtime
     rtFlags :: [Text]
   }
 
+-- | A missing Dolt atom is an error. The others are added.
+dolt :: Runtime
+dolt = Runtime "dolt" "dev-db/dolt" alignDolt (dependencyAligned . atom) atom []
+  where
+    atom = (">=dev-db/dolt-" <>)
+
 runtimes :: [Runtime]
 runtimes =
   [ Runtime "go" "dev-lang/go" ensureGoBdepend goBdependMatches goBdependAtom [],
@@ -348,7 +372,7 @@ unchanged t = Piece t t
 -- | An atom of the runtime package in any form that can be aligned.
 genAtom :: Runtime -> Text -> Gen Piece
 genAtom rt ver = do
-  versioned <- elements ["", ">=", "~", "=", "<="]
+  versioned <- elements ["", ">=", "~", "="]
   old <- elements ["1", "1.25", "1.26.5_p1-r2", "${MIN}"]
   slot <- elements ["", ":=", ":0", ":0/1.2="]
   extra <- sublistOf ["ssl", "-doc", "icu?", "system-icu(+)"]
@@ -386,9 +410,28 @@ genValue rt ver = do
       open <- elements ["x? ( ", "|| ( a/b ", "( "]
       pure (Piece (open <> old <> " )") (open <> new <> " )"))
 
+-- | An atom that a person has to change, and why.
+genRefused :: Runtime -> Gen (Text, Text)
+genRefused rt = do
+  (operator, version, reason) <-
+    oneof
+      [ (,,"it blocks the package") <$> elements ["!", "!!", "!<", "!!>=", "!="] <*> old,
+        (,,"it is an upper bound") <$> elements ["<", "<="] <*> old,
+        (,,"it is a version pattern") "=" . (<> "*") <$> old
+      ]
+  rest <- elements ["", ":=", ":0", "[ssl,-doc]"]
+  let versioned = if T.all (== '!') operator then "" else "-" <> version
+  pure (operator <> rtPackage rt <> versioned <> rest, reason)
+  where
+    old = elements ["1", "1.27", "99"]
+
 -- | Ebuild text with some atoms of the runtime, before and after aligning.
 genEbuild :: Runtime -> Text -> Gen [Piece]
-genEbuild rt ver = do
+genEbuild rt ver = genEbuildWith rt (genValue rt ver)
+
+-- | Ebuild text with dependency variables of the given values.
+genEbuildWith :: Runtime -> Gen Value -> Gen [Piece]
+genEbuildWith rt value = do
   blocks <- vectorOf 2 (oneof [unchanged <$> noise, assignment])
   required <- assignment
   position <- chooseInt (0, 2)
@@ -406,7 +449,7 @@ genEbuild rt ver = do
     assignment = do
       name <- elements ["BDEPEND", "RDEPEND", "DEPEND", "BDEPEND+", "PDEPEND"]
       quote <- elements ["\"", "'"]
-      Value pieces <- genValue rt ver
+      Value pieces <- value
       let text side = name <> "=" <> quote <> T.concat (map side pieces) <> quote <> " # " <> rtPackage rt <> "\n"
       pure (Piece (text oldText) (text newText))
 
@@ -426,6 +469,28 @@ propOnlyAtoms rt = checkCoverage $ forAllShrink (genEbuild rt ver) (shrinkList (
           else property True
   where
     ver = "1.88.77"
+
+propRefused :: Runtime -> Property
+propRefused rt =
+  forAll (genEbuild rt ver) $ \pieces ->
+    forAll (chooseInt (0, length pieces)) $ \position ->
+      forAll (elements ["BDEPEND", "RDEPEND", "DEPEND", "PDEPEND"]) $ \name ->
+        forAll ((,) <$> resize 3 (listOf (genOther rt)) <*> resize 3 (listOf (genOther rt))) $ \(front, back) ->
+          forAll (genRefused rt) $ \(atom, reason) ->
+            let (before, after) = splitAt position (map oldText pieces)
+                assignment = name <> "+=\" " <> T.unwords (front <> [atom] <> back) <> "\"\n"
+                text = T.concat (before <> [assignment] <> after)
+                line = 1 + T.count "\n" (T.concat before)
+             in counterexample (T.unpack text) $
+                  rtAlign rt ver text === Left (T.pack (show line) <> ": cannot align " <> atom <> " in " <> name <> ": " <> reason)
+  where
+    ver = "1.88.77"
+
+propNoDolt :: Property
+propNoDolt =
+  forAll (genEbuildWith dolt (Value . concatMap (\w -> [unchanged " ", unchanged w]) <$> resize 4 (listOf (genOther dolt)))) $ \pieces ->
+    let text = T.concat (map oldText pieces)
+     in counterexample (T.unpack text) (alignDolt "2.0.7" text === Left "ebuild has no dev-db/dolt dependency atom")
 
 propAddedAtom :: Runtime -> Property
 propAddedAtom rt =

@@ -158,6 +158,11 @@ integrationTests =
       testCase "opencode missing compile cwd hard-fails" testOpencodeMissingCompileCwdHardFails,
       testCase "opencode missing build.ts hard-fails" testOpencodeMissingBuildTsHardFails,
       testCase "opencode donor cd is not rewritten" testOpencodeDonorCdNotRewritten,
+      testGroup
+        "an opencode ebuild that breaks during the run is named"
+        [ testCase "before the layout check" (testOpencodeUnreadable True),
+          testCase "before the write" (testOpencodeUnreadable False)
+        ],
       testCase "cargo full-path applyDepsAndAssets success" testCargoFullPathSuccess,
       testCase "assets target_commitish is sidecar SHA not later HEAD" testTargetCommitishSidecarSha,
       testCase "codex same-pin reuses rusty-v8 and publishes crates" testCodexSamePinReusesRustyV8,
@@ -1707,6 +1712,30 @@ testOpencodeMissingBuildTsHardFails =
     env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseMissing bunOps
     outcomes <- applyPackagePhase1 env overlayRoot (opencodeEntry pkgDir pn)
     expectHardFail "missing build.ts" "script/build.ts" outcomes
+
+-- | The plan reads the ebuild before the clone. Someone edits it then, or
+-- after the layout check.
+testOpencodeUnreadable :: Bool -> IO ()
+testOpencodeUnreadable early =
+  withSystemTempDirectory "mndz-mat-opencode-unreadable-" $ \tmp -> do
+    let overlayRoot = tmp </> "overlay"
+        assetsRoot = tmp </> "assets"
+        pkgDir = overlayRoot </> "dev-util" </> "opencode"
+        pn = "opencode" :: T.Text
+        body = opencodeEbuildBody kwTilde "~dev-lang/bun-bin-1.1.0"
+        broken = "EAPI=8\nDESCRIPTION=\"opencode\n"
+        breakIt = TIO.writeFile (pkgDir </> "opencode-1.0.0.ebuild") broken
+    cloned <- newIORef False
+    let bunOps = fakeBunOpencodeOps {bcoClone = \url tag dest -> bcoClone fakeBunOpencodeOps url tag dest <* writeIORef cloned True <* when early breakIt}
+        -- The write asks git right before it reads the ebuild.
+        gitOps = cleanGitOps {goPathsDirty = \root paths -> goPathsDirty cleanGitOps root paths <* (readIORef cloned >>= flip when breakIt)}
+    createDirectoryIfMissing True assetsRoot
+    seedOpencodeLocal overlayRoot pkgDir pn body
+    env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseMissing bunOps
+    outcomes <- applyPackagePhase1 env {aeGitOps = gitOps} overlayRoot (opencodeEntry pkgDir pn)
+    expectHardFail "names ebuild and line" "dev-util/opencode-1.0.0.ebuild:2: cannot read" outcomes
+    expectHardFail "names the reason" "a quote is never closed" outcomes
+    assertEq "no overlay write" False =<< doesFileExist (pkgDir </> "opencode-2.0.0.ebuild")
 
 testOpencodeDonorCdNotRewritten :: IO ()
 testOpencodeDonorCdNotRewritten =

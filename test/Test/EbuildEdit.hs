@@ -112,6 +112,16 @@ tests =
       testCase "Bun Bdepend floor and compile pin" testBunBdependEdit,
       testCase "Bun exact invocation rewrite" testBunExactInvocationRewrite,
       testCase "src_compile cd parse" testParseSrcCompileCd,
+      testGroup
+        "Bun phases are the functions that the shell defines"
+        [ testCase "a comment names a phase" (testBunPhases "# src_compile() { cd packages/old && bun-1.3.14 build; }"),
+          testCase "a quoted value names a phase" (testBunPhases "DESCRIPTION=\"\nsrc_compile() {\n\tcd packages/old\n\tbun-1.3.14 build\n}\""),
+          testCase "a here-document names a phase" (testBunPhases "pkg_postinst() {\n\tcat <<-EOF\n\t\tsrc_compile() {\n\t\t\tcd packages/old\n\t\t\tbun-1.3.14 build\n\t\t}\n\tEOF\n}"),
+          testCase "a # inside a variable" testBunHash,
+          testCase "a # in the directory" $
+            assertEq "directory" (Right (Just "packages/c#")) (parseSrcCompileCd "src_compile() {\n\tcd packages/c# || die\n}\n"),
+          testCase "an ebuild that cannot be read is refused" testBunUnreadable
+        ],
       testCase "Sbcl Atom Preserve Body" testSbclAtomPreserveBody,
       testCase "Nodejs Bdepend Use Replace" testNodejsBdependUseReplace,
       testCase "Vendor Go Version Gate" testVendorGoVersionGate,
@@ -383,7 +393,7 @@ testBunExactInvocationRewrite = do
           ]
   withBdepend <-
     assertRight "compile pin bdepend" (ensureBunBdependFor opencodeKey "1.4.2" donor)
-  let rewritten = rewriteBunExactInvocations "1.4.2" withBdepend
+  rewritten <- assertRight "rewritten" (rewriteBunExactInvocations "1.4.2" withBdepend)
   assertTrue "exact BDEPEND" (bunCompilePinBdependAtom "1.4.2" `T.isInfixOf` rewritten)
   assertTrue
     "compile bun-exact, options kept"
@@ -393,13 +403,33 @@ testBunExactInvocationRewrite = do
   assertTrue "comment unchanged" ("# keep bun-1.3.14 in this comment" `T.isInfixOf` rewritten)
   assertTrue "old compile token gone" (not ("bun-1.3.14 --bun" `T.isInfixOf` rewritten))
   assertTrue "unversioned bun test gone" (not ("\tbun test" `T.isInfixOf` rewritten))
-  assertEq "cd not rewritten" (Just "packages/cli") (parseSrcCompileCd rewritten)
+  assertEq "cd not rewritten" (Right (Just "packages/cli")) (parseSrcCompileCd rewritten)
+
+-- | The given text above the real function only looks like one.
+testBunPhases :: T.Text -> IO ()
+testBunPhases above = do
+  let body bun = T.unlines [above, "src_compile() {", "\tcd packages/cli || die", "\t" <> bun <> " run build || die # was bun-1.3.14", "}"]
+  assertEq "command" (Right (body "bun-1.4.2")) (rewriteBunExactInvocations "1.4.2" (body "bun-1.3.14"))
+  assertEq "directory" (Right (Just "packages/cli")) (parseSrcCompileCd (body "bun-1.3.14"))
+
+testBunHash :: IO ()
+testBunHash = assertEq "command" (Right (body "bun-1.4.2")) (rewriteBunExactInvocations "1.4.2" (body "bun-1.3.14"))
+  where
+    body bun = "src_compile() {\n\tlocal v=${PV#v} && " <> bun <> " run build\n}\n"
+
+testBunUnreadable :: IO ()
+testBunUnreadable = do
+  assertEq "directory" (Left err) (parseSrcCompileCd unclosed)
+  assertEq "command" (Left err) (rewriteBunExactInvocations "1.4.2" unclosed)
+  where
+    unclosed = "EAPI=8\nsrc_compile() {\n\tcd \"packages/cli || die\n}\n"
+    err = "3: cannot read the ebuild: a quote is never closed"
 
 testParseSrcCompileCd :: IO ()
 testParseSrcCompileCd = do
   assertEq
     "plain cd"
-    (Just "packages/cli")
+    (Right (Just "packages/cli"))
     ( parseSrcCompileCd $
         T.unlines
           [ "src_compile() {",
@@ -410,7 +440,7 @@ testParseSrcCompileCd = do
     )
   assertEq
     "S-prefixed cd"
-    (Just "packages/cli")
+    (Right (Just "packages/cli"))
     ( parseSrcCompileCd $
         T.unlines
           [ "src_compile() {",
@@ -420,7 +450,7 @@ testParseSrcCompileCd = do
     )
   assertEq
     "comment then cd"
-    (Just "packages/opencode")
+    (Right (Just "packages/opencode"))
     ( parseSrcCompileCd $
         T.unlines
           [ "src_compile() {",
@@ -431,7 +461,7 @@ testParseSrcCompileCd = do
     )
   assertEq
     "missing function"
-    Nothing
+    (Right Nothing)
     (parseSrcCompileCd "DESCRIPTION=\"x\"\n")
 
 testGoBdependEdit :: IO ()

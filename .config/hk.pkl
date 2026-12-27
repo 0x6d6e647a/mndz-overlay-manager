@@ -24,6 +24,11 @@ local hlintConfig = ".config/hlint.yaml"
 // with the .cabal file's hs-source-dirs and data/ usage; a source directory
 // missing here can reuse a stale pass. openspec/, top-level Markdown, and the
 // justfile are deliberately left out.
+//
+// These steps must not have a `workspace_indicator` or a `glob`: hk would skip
+// them when no file differs from the last commit, and `just check` would pass
+// on a clean tree without running a test. The result cache alone decides
+// whether they run or are reused.
 local workspaceCacheInputs = List(
   "{app,src,test,data,scripts,.config}/**",
   "*.cabal",
@@ -60,7 +65,6 @@ local linters = new Mapping<String, Step> {
     cache = true
     cache_inputs = workspaceCacheInputs
     exclusive = true
-    workspace_indicator = "mndz-overlay-manager.cabal"
     // Non-coverage release build. scripts/with-flavor collects HIE into
     // dist/release/hie/{lib,exe,test}/ for stan/weeder.
     check = "scripts/with-flavor release -- build all"
@@ -69,7 +73,6 @@ local linters = new Mapping<String, Step> {
     cache = true
     cache_inputs = workspaceCacheInputs
     exclusive = true
-    workspace_indicator = "mndz-overlay-manager.cabal"
     // Blocking test gate: every test in the debug coverage flavor
     // (coverage-dev), the reports, and the floors in .config/coverage.floors.
     check = "./scripts/coverage"
@@ -86,7 +89,6 @@ local linters = new Mapping<String, Step> {
     cache = true
     cache_inputs = workspaceCacheInputs
     exclusive = true
-    workspace_indicator = "mndz-overlay-manager.cabal"
     // Library HIE only (stan analyzes package sources; exe/test are thin Mains).
     check = "\(stan) --config-file=.config/stan.toml --hiedir=dist/release/hie/lib"
   }
@@ -94,7 +96,6 @@ local linters = new Mapping<String, Step> {
     cache = true
     cache_inputs = workspaceCacheInputs
     exclusive = true
-    workspace_indicator = "mndz-overlay-manager.cabal"
     // Separate component dirs so app and test Main.hie do not clobber each other.
     check = "\(weeder) --config=.config/weeder.toml --hie-directory=dist/release/hie/lib --hie-directory=dist/release/hie/exe --hie-directory=dist/release/hie/test"
   }

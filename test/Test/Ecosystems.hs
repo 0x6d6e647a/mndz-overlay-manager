@@ -187,6 +187,8 @@ unitTests =
         "bun pure"
         [ testCase "parseEnginesBunFromPackageJson" testParseEnginesBun,
           testCase "parseBunProbeFromPackageJson min vs exact" testParseBunProbe,
+          testCase "engines.bun has at most three parts" (testBunVersionParts "" (\v -> "{\"engines\":{\"bun\":\"" <> v <> "\"}}") ["", "v", ">="]),
+          testCase "packageManager has at most three parts" (testBunVersionParts "bun@" (\v -> "{\"packageManager\":\"" <> v <> "\"}") ["", "v"]),
           testCase "hostMeetsBunRequirement" testHostMeetsBunRequirement,
           testCase "bunVersionTooOldMessage" testBunVersionTooOldMessage,
           testCase "bunPackagingModeFor opencode vs others" testBunPackagingModeFor,
@@ -389,6 +391,14 @@ testParseEnginesBun = do
     ( parseEnginesBunFromPackageJson
         "{\"engines\":{\"bun\":\"*\"},\"packageManager\":\"bun@1.3.14\"}"
     )
+
+-- | Bun versions have three parts, so four are something else.
+testBunVersionParts :: T.Text -> (T.Text -> T.Text) -> [T.Text] -> IO ()
+testBunVersionParts name file prefixes =
+  for_ prefixes $ \prefix -> do
+    let minimumOf v = parseEnginesBunFromPackageJson (file (name <> prefix <> v))
+    assertEq (T.unpack prefix <> "1.2.3") (Just "1.2.3") (minimumOf "1.2.3")
+    assertEq (T.unpack prefix <> "1.2.3.4") Nothing (minimumOf "1.2.3.4")
 
 testParseBunProbe :: IO ()
 testParseBunProbe = do

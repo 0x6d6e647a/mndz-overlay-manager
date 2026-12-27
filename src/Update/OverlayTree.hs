@@ -19,7 +19,9 @@ module Update.OverlayTree
     renameEbuild,
     removeEbuild,
     listEbuildNames,
+    readGentooEbuild,
     tryEbuild,
+    tryReason,
     ioExceptionMessage,
     ebuildExceptionMessage,
   )
@@ -37,9 +39,11 @@ import Control.Exception
     uninterruptibleMask_,
   )
 import Control.Monad (when)
+import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -102,11 +106,17 @@ withOverlayTreeChecked lock action = do
     Right a -> Right a
 
 readEbuild :: InTree -> FilePath -> IO Text
-readEbuild tree path = do
-  bytes <- readEbuildBytes tree path
-  case TE.decodeUtf8' bytes of
-    Right txt -> pure txt
-    Left err -> ioError (unicodeFailure path err)
+readEbuild tree path = readEbuildBytes tree path >>= decodeEbuild path
+
+decodeEbuild :: FilePath -> ByteString -> IO Text
+decodeEbuild path bytes = case TE.decodeUtf8' bytes of
+  Right txt -> pure txt
+  Left err -> ioError (unicodeFailure path err)
+
+-- | Read an ebuild of the managed Gentoo tree, which needs no lock. The error
+-- is the reason without the path.
+readGentooEbuild :: FilePath -> IO (Either Text Text)
+readGentooEbuild path = tryReason path (BS.readFile path >>= decodeEbuild path)
 
 readEbuildBytes :: InTree -> FilePath -> IO ByteString
 readEbuildBytes InTree = BS.readFile
@@ -133,6 +143,13 @@ tryEbuild path action = do
   pure $ case result of
     Left err -> Left (ebuildExceptionMessage path err)
     Right a -> Right a
+
+-- | Like 'tryEbuild', but the error does not name the path.
+tryReason :: FilePath -> IO a -> IO (Either Text a)
+tryReason path action = first reason <$> try action
+  where
+    reason :: IOException -> Text
+    reason err = let message = T.pack (show err) in fromMaybe message (T.stripPrefix (T.pack path <> ": ") message)
 
 ebuildExceptionMessage :: FilePath -> IOException -> Text
 ebuildExceptionMessage path err =

@@ -151,8 +151,8 @@ data DepsPlanOps = DepsPlanOps
     -- requirement cannot be read.
     dpoOnUnreadable :: PackageKey -> Bool -> [UnreadableVersion] -> IO (),
     -- | Told of the ebuilds in the managed Gentoo tree that ceiling discovery
-    -- left out because an assignment cannot be read. One file can come up more
-    -- than once in a run.
+    -- left out because they cannot be read. One file can come up more than once
+    -- in a run.
     dpoOnSkippedEbuilds :: [Text] -> IO (),
     -- | Whether an unreadable version in the overlay fails the plan. Off only
     -- for @rebuild@, which plans nothing else and explains each version itself.

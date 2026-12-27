@@ -1789,13 +1789,14 @@ guardOpencodeCompileLayout env (PackageKey "dev-util/opencode") entry pvNoRev wo
         Left $
           applyUnitErrorMessage $
             ApplyMissingDonorTemplate (peKey entry) (renderPV plannedPv) donorPath
-    Right (Right (_donorPath, donorContent)) -> do
-      case parseSrcCompileCd donorContent of
-        Nothing ->
+    Right (Right (donorPath, donorContent)) -> do
+      case first (inEbuild donorPath) (parseSrcCompileCd donorContent) of
+        Left err -> pure (Left err)
+        Right Nothing ->
           pure $
             Left $
               "could not parse src_compile cd for opencode-" <> pvNoRev
-        Just rel -> do
+        Right (Just rel) -> do
           let cwd = cloneDir </> T.unpack rel
               buildTs = cwd </> "script" </> "build.ts"
           cwdExists <- doesDirectoryExist cwd

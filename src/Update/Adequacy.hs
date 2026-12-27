@@ -18,9 +18,7 @@ where
 
 import Data.Bifunctor (first)
 import Data.Either (fromRight)
-import Data.Functor ((<&>))
 import Data.Text (Text)
-import Data.Text qualified as T
 import Overlay.Version (EbuildVersion, samePV)
 import Update.Assets.Layout
   ( assetVersion,
@@ -42,12 +40,12 @@ import Update.EbuildEdit
     ebuildNeedsCargoBodyFixFor,
     ebuildNeedsContentFixAtomFor,
     ebuildNeedsContentFixFor,
+    hasUvArchiveTag,
     keywordsMatch,
     nodejsBdependAtom,
-    pythonCompatToken,
     sbclBdependAtom,
   )
-import Update.EbuildText (ebuildAssetsRev, ebuildRustMinVer, inEbuild)
+import Update.EbuildText (ebuildAssetsRev, ebuildRustMinVer, inEbuild, pythonCompatSlots)
 import Update.Go.Lanes
   ( CargoTagFloorSnapshot (..),
     LaneTarget (..),
@@ -235,19 +233,10 @@ ebuildNeedsUvBody host pn keywords content mSlot mTag =
   anyNeeded
     [ pure (not (assetsSrcUriParameterizedFor host pn content)),
       not <$> keywordsMatch keywords content,
-      slotBad,
-      pure tagBad
+      maybe (pure True) (\slot -> not <$> dependsOnSlot "dev-lang/python" slot content) mSlot,
+      maybe (pure True) (\slot -> notElem slot <$> pythonCompatSlots content) mSlot,
+      maybe (pure True) (\tag -> not <$> hasUvArchiveTag tag content) mTag
     ]
-  where
-    slotBad = case mSlot of
-      Nothing -> pure True
-      Just slot ->
-        dependsOnSlot "dev-lang/python" slot content <&> \named ->
-          not named || maybe True (not . (`T.isInfixOf` content)) (pythonCompatToken slot)
-    tagBad = case mTag of
-      Nothing -> True
-      Just tag ->
-        not (("archive/refs/tags/" <> tag <> ".tar.gz") `T.isInfixOf` content)
 
 manifestNeedsWork :: PackageKey -> EcosystemSpec -> Text -> PlannedPvFacts -> Bool
 manifestNeedsWork key eco pn facts =

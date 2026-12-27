@@ -232,9 +232,7 @@ parsePackageManagerBun raw =
                   then T.drop 1 noMeta
                   else noMeta
               core = T.takeWhile (\c -> c == '.' || isDigit c) noV
-           in case parseGoVersionToken core of
-                Just _ -> Just core
-                Nothing -> Nothing
+           in if isBunVersionToken core then Just core else Nothing
 
 parseBunProbe :: Value -> Parser BunProbe
 parseBunProbe =
@@ -297,7 +295,7 @@ isBunVersionToken t =
   let parts = T.splitOn "." t
    in not (null parts)
         && all (\p -> not (T.null p) && T.all isDigit p) parts
-        && length parts <= 4
+        && length parts <= 3
 
 -- | Clone tag → require bun.lock → bun install → pack per 'BunPackagingMode'.
 -- Clone and bun-cache live under unit @workDir@; tarball under @outDir@.

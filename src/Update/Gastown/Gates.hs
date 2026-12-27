@@ -4,12 +4,13 @@
 -- applied before overlay mutation.
 module Update.Gastown.Gates
   ( prepareGastownEbuild,
+    alignDolt,
     isGastownKey,
   )
 where
 
+import Data.Bifunctor (first)
 import Data.Char (isAlpha, isDigit, isSpace)
-import Data.List (findIndex)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -17,6 +18,8 @@ import Data.Text.IO qualified as TIO
 import Overlay.Version (comparePV, parseEbuildVersion)
 import System.Directory (doesFileExist)
 import System.FilePath ((</>))
+import Update.DependText (alignExisting)
+import Update.EbuildText (firstAssignment, inEbuild, insertAbove)
 import Update.Types (PackageKey (..))
 
 -- | Last parsed Beads window. @Nothing@ maximum means no maximum.
@@ -47,18 +50,16 @@ operatorPin = "1.0.4"
 
 -- | Read the tag checkout and rewrite the to-be-written ebuild.
 --
--- The second component is a stdout notice when the recorded Beads window
--- changed. 'Nothing' means the windows match and no notice is printed.
-prepareGastownEbuild :: FilePath -> Text -> IO (Either Text (Text, Maybe Text))
-prepareGastownEbuild root body = do
+-- An error about the ebuild names the file that the body comes from. The
+-- second component is a stdout notice when the recorded Beads window changed.
+-- 'Nothing' means the windows match and no notice is printed.
+prepareGastownEbuild :: FilePath -> FilePath -> Text -> IO (Either Text (Text, Maybe Text))
+prepareGastownEbuild root path body = do
   parsed <- parseCheckout root
-  pure (qualify (parsed >>= rewriteEbuild body))
+  pure (qualify parsed >>= rewriteEbuild path body)
 
 qualify :: Either Text a -> Either Text a
-qualify (Left err)
-  | "dev-util/gastown:" `T.isPrefixOf` err = Left err
-  | otherwise = Left ("dev-util/gastown: " <> err)
-qualify (Right a) = Right a
+qualify = first ("dev-util/gastown: " <>)
 
 ------------------------------------------------------------------------
 -- Checkout parse
@@ -274,11 +275,11 @@ unrecognized detail =
 -- Ebuild rewrite
 ------------------------------------------------------------------------
 
-rewriteEbuild :: Text -> ParsedGates -> Either Text (Text, Maybe Text)
-rewriteEbuild body gates = do
-  withDolt <- replaceDoltAtom (pgDolt gates) body
-  withPin <- applyPin (pgShape gates) withDolt
-  syncWindow (windowOf (pgShape gates)) withPin
+rewriteEbuild :: FilePath -> Text -> ParsedGates -> Either Text (Text, Maybe Text)
+rewriteEbuild path body gates = do
+  withDolt <- first (inEbuild path) (alignDolt (pgDolt gates) body)
+  withPin <- qualify (applyPin (pgShape gates) withDolt)
+  syncWindow path (windowOf (pgShape gates)) withPin
 
 windowOf :: BeadsShape -> BeadsWindow
 windowOf (BeadsFloor ver) = BeadsWindow ver Nothing
@@ -318,51 +319,20 @@ ceilingNotPin ver =
     <> ver
     <> "); a plain update is not sufficient"
 
-replaceDoltAtom :: Text -> Text -> Either Text Text
-replaceDoltAtom ver body
-  | not (dotted ver) = Left "MinDoltVersion is not a dotted numeric version"
-  | not ("dev-db/dolt" `T.isInfixOf` body) =
-      Left "ebuild has no dev-db/dolt dependency atom"
-  | otherwise =
-      let atom = ">=dev-db/dolt-" <> ver
-          rewritten = T.unlines (map (rewriteDoltLine atom) (T.lines body))
-       in if atom `T.isInfixOf` rewritten
-            then Right rewritten
-            else Left "could not rewrite the dev-db/dolt dependency atom"
+-- | Set the floor of the @dev-db/dolt@ atoms. Dolt is a runtime dependency, so
+-- a missing atom is an error and not added to @BDEPEND@.
+alignDolt :: Text -> Text -> Either Text Text
+alignDolt ver body =
+  alignExisting (">=dev-db/dolt-" <> ver) body >>= maybe (Left "ebuild has no dev-db/dolt dependency atom") Right
 
-rewriteDoltLine :: Text -> Text -> Text
-rewriteDoltLine atom line
-  | "dev-db/dolt" `T.isInfixOf` line = go line
-  | otherwise = line
-  where
-    needle = "dev-db/dolt" :: Text
-    go t =
-      case T.breakOn needle t of
-        (_, "") -> t
-        (before, rest) ->
-          let prefix = T.dropWhileEnd isOp before
-              after = dropAtomTail (T.drop (T.length needle) rest)
-           in prefix <> atom <> go after
-    isOp c = c == '>' || c == '=' || c == '<' || c == '~'
-    dropAtomTail t =
-      case T.uncons t of
-        Just ('-', rs) ->
-          let (verTok, rest) = T.span isVer rs
-           in if T.null verTok then t else rest
-        _ -> t
-    isVer c = isDigit c || c == '.' || c == '_' || isAlpha c
-
-syncWindow :: BeadsWindow -> Text -> Either Text (Text, Maybe Text)
-syncWindow new body = do
-  recorded <- findWindow body
-  case recorded of
-    Just old
-      | old == new -> Right (body, Nothing)
-    _ ->
-      Right
-        ( writeWindow new body,
-          Just (windowNotice recorded new)
-        )
+syncWindow :: FilePath -> BeadsWindow -> Text -> Either Text (Text, Maybe Text)
+syncWindow path new body = do
+  recorded <- qualify (findWindow body)
+  if recorded == Just new
+    then Right (body, Nothing)
+    else do
+      written <- first (inEbuild path) (writeWindow new body)
+      pure (written, Just (windowNotice recorded new))
 
 findWindow :: Text -> Either Text (Maybe BeadsWindow)
 findWindow body =
@@ -393,19 +363,14 @@ parseWindowLine raw =
             | otherwise -> Nothing
     _ -> Nothing
 
-writeWindow :: BeadsWindow -> Text -> Text
-writeWindow w body =
-  let line = "# gastown-beads-window: " <> renderWindow w
-      lns = T.lines body
-   in case break (T.isInfixOf "gastown-beads-window") lns of
-        (pre, _old : post) ->
-          T.unlines (pre <> [line] <> filter (not . T.isInfixOf "gastown-beads-window") post)
-        _ ->
-          case findIndex (\ln -> "RDEPEND=" `T.isPrefixOf` T.stripStart ln) lns of
-            Just idx ->
-              let (pre, post) = splitAt idx lns
-               in T.unlines (pre <> [line] <> post)
-            Nothing -> T.unlines (lns <> [line])
+-- | Write the record in place of an old one, or above @RDEPEND@.
+writeWindow :: BeadsWindow -> Text -> Either Text Text
+writeWindow w body = case break isRecord (T.lines body) of
+  (pre, _old : post) -> Right (T.unlines (pre <> [line] <> filter (not . isRecord) post))
+  (lns, []) -> maybe (T.unlines (lns <> [line])) (\rdepend -> insertAbove rdepend [line] body) <$> firstAssignment "RDEPEND" body
+  where
+    line = "# gastown-beads-window: " <> renderWindow w
+    isRecord = T.isInfixOf "gastown-beads-window"
 
 windowNotice :: Maybe BeadsWindow -> BeadsWindow -> Text
 windowNotice mOld new =

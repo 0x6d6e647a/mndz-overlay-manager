@@ -131,7 +131,11 @@ tests =
       testCase "probe order and missing interpreter" testProbeOrder,
       testCase "keywords and lane labels" testKeywords,
       testCase "raw archive tag rewrite" testArchiveTag,
+      testCase "a source URL in a comment stays" testArchiveTagComment,
       testCase "python slot donor rewrite" testDonorSlot,
+      testCase "a comment and a message that name a python slot stay" testSlotMentions,
+      testCase "an interpreter in a comment stays, one in a script moves" testInterpreterMentions,
+      testCase "an array that cannot be set to one slot is refused" testSlotRefused,
       testCase "build-backend sdist closure" testBuildBackends,
       testCase "backend scratch stays in the work dir" testBackendScratch,
       testGroup
@@ -1040,13 +1044,59 @@ testArchiveTag = do
             "  https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/codex-as-mcp-${PV}/codex-as-mcp-${PV}-deps.tar.xz",
             "\""
           ]
-      bare = ensureUvArchiveTag "2026.2.2.1" seed
-      prefixed = ensureUvArchiveTag "v2026.6.29.1" seed
+      bare = orFail (ensureUvArchiveTag "2026.2.2.1" seed)
+      prefixed = orFail (ensureUvArchiveTag "v2026.6.29.1" seed)
   assertTrue "bare tag" ("refs/tags/2026.2.2.1.tar.gz" `T.isInfixOf` bare)
   assertTrue "v tag" ("refs/tags/v2026.6.29.1.tar.gz" `T.isInfixOf` prefixed)
   assertTrue "assets stay parameterized" ("codex-as-mcp-${PV}" `T.isInfixOf` bare)
   assertTrue "prefixed assets stay parameterized" ("codex-as-mcp-${PV}" `T.isInfixOf` prefixed)
   assertTrue "does not invent v${PV}" (not ("refs/tags/v${PV}.tar.gz" `T.isInfixOf` prefixed))
+
+-- | The old URL is in a comment above the real one.
+testArchiveTagComment :: IO ()
+testArchiveTagComment = do
+  let body tag = "# https://github.com/kky42/codex-as-mcp/archive/refs/tags/v2026.2.2.1.tar.gz moved\nSRC_URI=\"https://github.com/kky42/codex-as-mcp/archive/refs/tags/" <> tag <> ".tar.gz -> ${P}.tar.gz\"\n"
+  assertEq "only SRC_URI" (Right (body "v2026.6.29.1")) (ensureUvArchiveTag "v2026.6.29.1" (body "v2026.2.2.1"))
+  assertEq "no URL to set" (Right "# archive/refs/tags/v1.tar.gz\nSRC_URI=\"https://example.org/x.tar.gz\"\n") (ensureUvArchiveTag "v2" "# archive/refs/tags/v1.tar.gz\nSRC_URI=\"https://example.org/x.tar.gz\"\n")
+
+testSlotMentions :: IO ()
+testSlotMentions =
+  assertEq "only the array" (Right (body "( python3_14 python3_13t )")) (ensurePythonSlot "3.14" (body "( python3_12 python3_13t )"))
+  where
+    body compat =
+      T.unlines
+        [ "PYTHON_COMPAT=" <> compat <> " # python3_12 fails with foo",
+          "src_test() {",
+          "\tepytest || die \"python3_12 failed\"",
+          "}"
+        ]
+
+testInterpreterMentions :: IO ()
+testInterpreterMentions =
+  assertEq "commands" (Right (body "3.14" "3_14")) (ensurePythonSlot "3.14" (body "3.12" "3_12"))
+  where
+    body slot compat =
+      T.unlines
+        [ "PYTHON_COMPAT=( python" <> compat <> " )",
+          "# /usr/bin/python3.12 has no pip",
+          "src_install() {",
+          "\t/usr/bin/python" <> slot <> " -m venv x || die # not /usr/bin/python3.12",
+          "\tcat > run <<-EOF || die",
+          "\t\t#!/usr/bin/python" <> slot,
+          "\tEOF",
+          "}"
+        ]
+
+testSlotRefused :: IO ()
+testSlotRefused =
+  for_
+    [ ("PYTHON_COMPAT=( python3_{12..14} )\n", "python3_{12..14} is not a single slot"),
+      ("PYTHON_COMPAT=( python3_12 pypy3 )\n", "pypy3 is not a single slot"),
+      ("PYTHON_COMPAT=( python3_13t )\n", "the ebuild has no array that names a slot"),
+      ("# PYTHON_COMPAT=( python3_12 )\nEAPI=8\n", "the ebuild has no array that names a slot"),
+      ("PYTHON_COMPAT=\"python3_12\"\n", "the ebuild has no array that names a slot")
+    ]
+    $ \(text, reason) -> assertEq (T.unpack text) (Left ("cannot set PYTHON_COMPAT: " <> reason)) (ensurePythonSlot "3.14" text)
 
 donor :: T.Text
 donor =

@@ -2,7 +2,7 @@
 {-# LANGUAGE StrictData #-}
 
 -- | Variable assignments in ebuild text: where they are, what they hold, and
--- where a new one can go.
+-- where a new one can go. Also which text is code, and which is a comment.
 --
 -- 'scanEbuild' walks the text once, as the shell would split it into words. It
 -- knows quotes, escapes, comments, here-documents, substitutions, functions
@@ -29,6 +29,12 @@ module Update.EbuildText
     readVariable,
     readWords,
     inEbuild,
+
+    -- * Code
+    CodeScope (..),
+    codeIn,
+    mapCode,
+    arrayWords,
 
     -- * Rewrites
     setVariable,
@@ -58,12 +64,15 @@ module Update.EbuildText
     joinSrcUri,
     dropCraftLangs,
     hasCraftLangs,
+    pythonCompatSlots,
+    pythonCompatSlot,
   )
 where
 
 import Data.Char (isAlphaNum, isAscii, isDigit)
 import Data.Functor ((<&>))
-import Data.Maybe (fromMaybe, listToMaybe)
+import Data.List (sort)
+import Data.Maybe (fromMaybe, isNothing, listToMaybe, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -95,10 +104,28 @@ data Assignment = Assignment
   }
   deriving (Eq, Show)
 
--- | An assignment, or its variable and line and why it cannot be read.
+-- | Characters before a part of the text, and up to its end.
+type Range = (Int, Int)
+
 data Found
   = Readable Assignment
-  | Unreadable Text Int Text
+  | -- | The variable, the line, and what is between the parentheses.
+    Array Text Int Range
+  | -- | The variable, the line, and why the assignment cannot be read.
+    Unreadable Text Int Text
+
+foundName :: Found -> Text
+foundName = \case
+  Readable a -> asName a
+  Array var _ _ -> var
+  Unreadable var _ _ -> var
+
+-- | A function that the shell defines, and what is between its braces or
+-- parentheses.
+data Function = Function
+  { fuName :: Text,
+    fuBody :: Range
+  }
 
 data Scan = Scan
   { scFound :: [Found],
@@ -107,7 +134,11 @@ data Scan = Scan
     -- | The lines after which a new top-level command can start, newest first.
     scBoundaries :: [Int],
     -- | Something that never ends, so that the text after it is unknown.
-    scUnclosed :: Maybe Unclosed
+    scUnclosed :: Maybe Unclosed,
+    -- | Without the line ends, in file order. Empty when something never ends.
+    scComments :: [Range],
+    -- | Empty when something never ends.
+    scFunctions :: [Function]
   }
 
 data Unclosed = Unclosed Int Text
@@ -118,11 +149,7 @@ data Unclosed = Unclosed Int Text
 
 -- | Every variable that the ebuild assigns outside of functions.
 scanAssigned :: Scan -> Set.Set Text
-scanAssigned scan = Set.fromList (map name (scFound scan))
-  where
-    name = \case
-      Readable a -> asName a
-      Unreadable var _ _ -> var
+scanAssigned scan = Set.fromList (map foundName (scFound scan))
 
 -- | The assignments to some variables, in file order.
 scanAssignments :: (Text -> Bool) -> Scan -> Either Text [Assignment]
@@ -130,14 +157,11 @@ scanAssignments wanted scan =
   case scUnclosed scan of
     Just (Unclosed line what) -> Left (unreadable line "the ebuild" (what <> " is never closed"))
     Nothing -> traverse readable [f | f <- scFound scan, wanted (foundName f)]
-  where
-    foundName = \case
-      Readable a -> asName a
-      Unreadable var _ _ -> var
 
 readable :: Found -> Either Text Assignment
 readable = \case
   Readable a -> Right a
+  Array var line _ -> Left (unreadable line var "the value is an array")
   Unreadable var line reason -> Left (unreadable line var reason)
 
 -- | Every assignment to one variable, in file order.
@@ -159,14 +183,10 @@ firstAssignment var content =
     scan = scanEbuild content
     sets = \case
       Readable a -> asOp a == AssignSet
-      Unreadable {} -> True
+      _ -> True
 
 foundOf :: Text -> Scan -> [Found]
-foundOf var scan = [f | f <- scFound scan, isVar f]
-  where
-    isVar = \case
-      Readable a -> asName a == var
-      Unreadable name _ _ -> name == var
+foundOf var scan = [f | f <- scFound scan, foundName f == var]
 
 -- | A variable that was not found is only known to be missing when the whole
 -- text could be read.
@@ -242,6 +262,66 @@ readVariable var content = fmap assignedValue <$> firstAssignment var content
 -- | The words of a variable. A variable that is not assigned has none.
 readWords :: Text -> Text -> Either Text [Text]
 readWords var content = maybe [] T.words <$> readVariable var content
+
+------------------------------------------------------------------------
+-- Code
+------------------------------------------------------------------------
+
+-- | Where to look for code.
+data CodeScope
+  = WholeEbuild
+  | -- | In the functions that the shell defines under these names.
+    InFunctions [Text]
+  | -- | Between the parentheses of an array variable.
+    InArray Text
+
+-- | The code in a scope, without comments. A here-document is code.
+codeIn :: CodeScope -> Text -> Either Text Text
+codeIn scope content = T.intercalate "\n" . map (T.concat . map part) <$> codeRanges scope content
+  where
+    part (from, to) = T.take (to - from) (T.drop from content)
+
+-- | Change the code in a scope, and leave its comments and everything else
+-- alone. The function gets the text between two comments at a time.
+mapCode :: CodeScope -> (Text -> Text) -> Text -> Either Text Text
+mapCode scope change content = T.concat . rewrite 0 content . concat <$> codeRanges scope content
+  where
+    rewrite offset rest = \case
+      [] -> [rest]
+      (from, to) : more ->
+        let (before, here) = T.splitAt (from - offset) rest
+            (code, after) = T.splitAt (to - from) here
+         in before : change code : rewrite to after more
+
+-- | The elements of an array variable, as written. A variable that is not
+-- assigned or not an array has none.
+arrayWords :: Text -> Text -> Either Text [Text]
+arrayWords var content = T.words . T.replace "\\\n" " " <$> codeIn (InArray var) content
+
+-- | The parts of a scope in file order, each without its comments.
+codeRanges :: CodeScope -> Text -> Either Text [[Range]]
+codeRanges scope content = case scope of
+  WholeEbuild -> [[(0, T.length content)]] `orUnclosed` "the ebuild"
+  InFunctions names -> [map fuBody (filter ((`elem` names) . fuName) (scFunctions scan))] `orUnclosed` "the ebuild"
+  InArray var -> traverse elements (foundOf var scan) >>= (`orUnclosed` var)
+  where
+    scan = scanEbuild content
+    orUnclosed parts var = map withoutComments (outermost (sort (concat parts))) <$ missing var scan
+    elements = \case
+      Array _ _ range -> Right [range]
+      Readable _ -> Right []
+      Unreadable var line reason -> Left (unreadable line var reason)
+    -- A function can define another one.
+    outermost = \case
+      [] -> []
+      range : rest -> range : outermost (dropWhile ((< snd range) . fst) rest)
+    withoutComments (from, to) =
+      [ code
+      | code@(start, end) <- zip (from : map snd comments) (map fst comments <> [to]),
+        start < end
+      ]
+      where
+        comments = filter (\(start, _) -> start >= from && start < to) (scComments scan)
 
 ------------------------------------------------------------------------
 -- Writing
@@ -495,6 +575,18 @@ dropCraftLangs content = assignmentsTo "CRAFT_LANGS" content >>= foldr (\a rest 
 hasCraftLangs :: Text -> Either Text Bool
 hasCraftLangs content = not . all (T.null . T.strip . assignedValue) <$> assignmentsTo "CRAFT_LANGS" content
 
+-- | The CPython slots that @PYTHON_COMPAT@ names one by one, such as @3.13@.
+pythonCompatSlots :: Text -> Either Text [Text]
+pythonCompatSlots content = mapMaybe (pythonCompatSlot . stripSurroundingQuotes) <$> arrayWords "PYTHON_COMPAT" content
+
+-- | The slot of @python3_13@ is @3.13@. A free-threaded @python3_13t@ has none.
+pythonCompatSlot :: Text -> Maybe Text
+pythonCompatSlot element = do
+  digits <- T.stripPrefix "python" element
+  case T.splitOn "_" digits of
+    parts@[_, _] | all (\n -> not (T.null n) && T.all isDigit n) parts -> Just (T.intercalate "." parts)
+    _ -> Nothing
+
 ------------------------------------------------------------------------
 -- Walking
 ------------------------------------------------------------------------
@@ -502,13 +594,15 @@ hasCraftLangs content = not . all (T.null . T.strip . assignedValue) <$> assignm
 data Cursor = Cursor
   { cuOffset :: Int,
     cuLine :: Int,
-    cuRest :: String
+    cuRest :: String,
+    -- | The comments on the way here, newest first.
+    cuComments :: [Range]
   }
 
 advance :: Cursor -> Cursor
 advance cur = case cuRest cur of
   [] -> cur
-  c : cs -> Cursor (cuOffset cur + 1) (if c == '\n' then cuLine cur + 1 else cuLine cur) cs
+  c : cs -> cur {cuOffset = cuOffset cur + 1, cuLine = if c == '\n' then cuLine cur + 1 else cuLine cur, cuRest = cs}
 
 advanceBy :: Int -> Cursor -> Cursor
 advanceBy n cur
@@ -531,8 +625,13 @@ slice from to = take (cuOffset to - cuOffset from) (cuRest from)
 -- | A step over something that has to end.
 type Skip = Cursor -> Either Unclosed Cursor
 
-data BlockKind = InFunction | InGroup | InIf | InLoop | InCase
-  deriving (Eq)
+data BlockKind
+  = -- | The name, and the characters before the body.
+    InFunction Text Int
+  | InGroup
+  | InIf
+  | InLoop
+  | InCase
 
 data Block = Block BlockKind Int
 
@@ -552,9 +651,11 @@ data Walk = Walk
     waOpen :: Bool,
     -- | Between @[[@ and @]]@.
     waTest :: Bool,
-    -- | A function's body comes next.
-    waFunction :: Bool,
+    -- | The body of this function comes next.
+    waFunction :: Maybe Text,
     waBlocks :: [Block],
+    -- | Newest first.
+    waFunctions :: [Function],
     -- | Newest first.
     waHereDocs :: [HereDoc]
   }
@@ -566,10 +667,12 @@ data Event
     Boundary Int
   | -- | The closing parenthesis of a nested command list.
     Closed Cursor
+  | -- | The end of the text.
+    Ended Walk
   | Stopped Unclosed
 
 scanEbuild :: Text -> Scan
-scanEbuild content = go False (Scan [] Nothing [0] Nothing) (walk Nothing (startAt (Cursor 0 1 (T.unpack content))))
+scanEbuild content = go False (Scan [] Nothing [0] Nothing [] []) (walk Nothing (startAt (Cursor 0 1 (T.unpack content) [])))
   where
     go _ scan [] = scan {scFound = reverse (scFound scan)}
     -- An inherit counts once the end of its line is known to be a boundary.
@@ -579,6 +682,7 @@ scanEbuild content = go False (Scan [] Nothing [0] Nothing) (walk Nothing (start
       Boundary line ->
         go False scan {scBoundaries = line : scBoundaries scan, scInheritEnd = if pending then Just line else scInheritEnd scan} rest
       Closed _ -> go pending scan rest
+      Ended w -> go pending scan {scComments = reverse (cuComments (waCursor w)), scFunctions = waFunctions w} rest
       Stopped unclosed -> go pending scan {scUnclosed = Just unclosed} rest
 
 startAt :: Cursor -> Walk
@@ -589,8 +693,9 @@ startAt cur =
       waChained = False,
       waOpen = False,
       waTest = False,
-      waFunction = False,
+      waFunction = Nothing,
       waBlocks = [],
+      waFunctions = [],
       waHereDocs = []
     }
 
@@ -602,13 +707,13 @@ walk nested w = case cuRest cur of
     | Block kind line : _ <- waBlocks w -> [Stopped (Unclosed line (blockName kind))]
     | HereDoc {hdLine = line} : _ <- waHereDocs w -> [Stopped (Unclosed line "a here-document")]
     | Just line <- nested -> [Stopped (Unclosed line "a parenthesis")]
-    | otherwise -> [Boundary (cuLine cur) | not (waOpen w || waTest w)]
+    | otherwise -> Ended w : [Boundary (cuLine cur) | not (waOpen w || waTest w)]
   '\n' : _ -> case hereDocBodies (reverse (waHereDocs w)) (advance cur) of
     Left unclosed -> [Stopped unclosed]
     Right next
       | waOpen w || waTest w -> continue w {waCursor = next, waHereDocs = []}
       | otherwise ->
-          [Boundary (cuLine next - 1) | null (waBlocks w), not (waFunction w)]
+          [Boundary (cuLine next - 1) | null (waBlocks w), isNothing (waFunction w)]
             <> continue (command next) {waHereDocs = []}
   '\\' : '\n' : _ -> continue w {waCursor = advanceBy 2 cur}
   c : _ | isBlank c || c == '\r' -> continue (at 1)
@@ -621,7 +726,12 @@ walk nested w = case cuRest cur of
   '|' : _ -> continue (command (advance cur)) {waChained = True, waOpen = True}
   '(' : '(' : _
     | waStart w, not (waTest w) -> skipping (arithmetic (cuLine cur) (advanceBy 2 cur)) argument
-  '(' : _ -> skipping (parenthesis cur) (\next -> (argument next) {waStart = inCase, waFunction = False})
+  '(' : _ -> skipping (parenthesis cur) $ \next ->
+    (argument next)
+      { waStart = inCase,
+        waFunction = Nothing,
+        waFunctions = [Function name (between cur next) | Just name <- [waFunction w]] <> waFunctions w
+      }
   ')' : _
     | inCase -> continue (command (advance cur))
     | Just _ <- nested, null (waBlocks w) -> [Closed (advance cur)]
@@ -660,7 +770,7 @@ walk nested w = case cuRest cur of
         && not (waTest w)
         && null (waBlocks w)
         && not (waChained w)
-        && not (waFunction w)
+        && isNothing (waFunction w)
         && slice cur (waCursor next) == "inherit"
 
     hereDoc strip start =
@@ -674,41 +784,40 @@ walk nested w = case cuRest cur of
     wordEvents next
       | waTest w = (argument next) {waTest = text /= "]]"}
       | not (waStart w) = (argument next) {waStart = inCase && text == "in"}
-      | Just body <- functionBody next = (command body) {waFunction = True}
+      | Just body <- functionBody next = (command body) {waFunction = Just (T.pack text)}
       | otherwise = case text of
-          "function" -> case word (skipBlanks next) of
-            Right (end, _) -> (command (fromMaybe end (functionBody end))) {waFunction = True}
-            Left _ -> argument next
-          "{" -> enter (if waFunction w then InFunction else InGroup)
-          "}" -> leave [InFunction, InGroup]
+          "function"
+            | name <- skipBlanks next,
+              Right (end, _) <- word name ->
+                (command (fromMaybe end (functionBody end))) {waFunction = Just (T.pack (slice name end))}
+          "{" -> enter (maybe InGroup (`InFunction` cuOffset next) (waFunction w))
           "if" -> enter InIf
-          "fi" -> leave [InIf]
           "do" -> enter InLoop
-          "done" -> leave [InLoop]
           "case" -> (argument next) {waBlocks = Block InCase (cuLine cur) : waBlocks w}
-          "esac" -> leave [InCase]
           "[[" -> (argument next) {waTest = True}
           _
+            | Block kind _ : outer <- waBlocks w, text == closingWord kind -> (argument next) {waBlocks = outer, waFunctions = ended kind <> waFunctions w}
             | text `elem` ["then", "else", "elif", "while", "until", "time", "!"] -> command next
             | otherwise -> argument next
       where
         text = slice cur next
-        enter kind = (command next) {waBlocks = Block kind (cuLine cur) : waBlocks w, waFunction = False}
-        leave kinds = case waBlocks w of
-          Block kind _ : outer | kind `elem` kinds -> (argument next) {waBlocks = outer}
-          _ -> argument next
+        enter kind = (command next) {waBlocks = Block kind (cuLine cur) : waBlocks w, waFunction = Nothing}
+        ended = \case
+          InFunction name start -> [Function name (start, cuOffset cur)]
+          _ -> []
 
     assignment name op value
       | '(' : _ <- cuRest value = case parenthesis value of
           Left unclosed -> found (Left "its closing parenthesis is missing") <> [Stopped unclosed]
-          Right end -> found (Left "the value is an array") <> continue (argument end) {waStart = True}
+          Right end -> outside [Array name (cuLine cur) (between value end)] <> continue (argument end) {waStart = True}
       | otherwise = case assignedWord value of
           Left unclosed@(Unclosed _ what) -> found (Left (what <> " is never closed")) <> [Stopped unclosed]
           Right (end, result) -> found (result >>= standsAlone end) <> continue (argument end) {waStart = True}
       where
-        found result
-          | or [True | Just _ <- [nested]] || or [True | Block InFunction _ <- waBlocks w] = []
-          | otherwise = [Assigned (either (Unreadable name (cuLine cur)) Readable result)]
+        found result = outside [either (Unreadable name (cuLine cur)) Readable result]
+        outside fs
+          | or [True | Just _ <- [nested]] || or [True | Block InFunction {} _ <- waBlocks w] = []
+          | otherwise = map Assigned fs
         assignedWord from = case cuRest from of
           '"' : _ -> quoted DoubleQuoted <$> doubleQuotes (cuLine from) (advance from)
           '\'' : _ -> quoted SingleQuoted <$> singleQuotes (cuLine from) (advance from)
@@ -718,18 +827,18 @@ walk nested w = case cuRest cur of
               ( end,
                 if partlyQuoted
                   then Left "only part of the value is quoted"
-                  else Right (make Unquoted from end end)
+                  else Right (make Unquoted from (cuOffset end) end)
               )
           where
             -- The cursor is behind the closing quote.
             quoted kind end
-              | wordEnds end = (end, Right (make kind (advance from) (Cursor (cuOffset end - 1) 0 "") end))
+              | wordEnds end = (end, Right (make kind (advance from) (cuOffset end - 1) end))
               | otherwise = (either (const end) fst (word end), Left "text after the closing quote")
         make kind from to end =
           Assignment
             { asName = name,
               asOp = op,
-              asRaw = T.pack (slice from to),
+              asRaw = T.pack (take (to - cuOffset from) (cuRest from)),
               asQuoting = kind,
               asLine = cuLine cur,
               asEndLine = cuLine end,
@@ -746,9 +855,21 @@ walk nested w = case cuRest cur of
             commentFollows = take 1 (cuRest after) == "#"
             isAssignment = or [True | Just _ <- [assignmentAt after]]
 
+-- | Between an opening parenthesis and what follows the closing one.
+between :: Cursor -> Cursor -> Range
+between open end = (cuOffset open + 1, cuOffset end - 1)
+
+closingWord :: BlockKind -> String
+closingWord = \case
+  InFunction {} -> "}"
+  InGroup -> "}"
+  InIf -> "fi"
+  InLoop -> "done"
+  InCase -> "esac"
+
 blockName :: BlockKind -> Text
 blockName = \case
-  InFunction -> "a function"
+  InFunction {} -> "a function"
   InGroup -> "a group"
   InIf -> "an if"
   InLoop -> "a loop"
@@ -779,9 +900,12 @@ functionBody end = do
       | otherwise = Nothing
 
 skipComment :: Cursor -> Cursor
-skipComment cur = case cuRest cur of
-  c : _ | c /= '\n' -> skipComment (advance cur)
-  _ -> cur
+skipComment start = end {cuComments = (cuOffset start, cuOffset end) : cuComments end}
+  where
+    end = go start
+    go cur = case cuRest cur of
+      c : _ | c /= '\n' -> go (advance cur)
+      _ -> cur
 
 -- | Behind the bodies of here-documents, from the start of a line.
 hereDocBodies :: [HereDoc] -> Skip

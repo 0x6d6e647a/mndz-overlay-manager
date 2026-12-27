@@ -65,7 +65,6 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, maybeToList)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.IO qualified as TIO
 import Overlay.Discovery (parseEbuildFileName)
 import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion)
 import System.Directory (doesDirectoryExist, listDirectory)
@@ -75,7 +74,9 @@ import Update.OverlayTree
   ( InTree,
     listEbuildNames,
     readEbuildEither,
+    readGentooEbuild,
     tryEbuild,
+    tryReason,
   )
 
 -- | Architecture token without leading @~@ (e.g. @"amd64"@, @"loong"@).
@@ -298,7 +299,7 @@ maxPV [] = Nothing
 maxPV (x : xs) = Just (foldl' higherCeiling x xs)
 
 -- | What was found in the managed Gentoo tree, after an error for each ebuild
--- that was left out because an assignment in it cannot be read.
+-- that was left out because the file or an assignment in it cannot be read.
 type Skipping a = ([Text], a)
 
 -- | Scan a package directory of @*.ebuild@ files for parsed non-live metadata.
@@ -321,16 +322,18 @@ readGentooEbuilds pkgDir mPrefix parse = do
   exists <- doesDirectoryExist pkgDir
   if not exists
     then pure (Left ("directory not found: " <> T.pack pkgDir))
-    else do
-      names <- filter wanted <$> listDirectory pkgDir
-      Right . partitionEithers <$> mapM readOne names
+    else
+      tryReason pkgDir (listDirectory pkgDir) >>= \case
+        Left reason -> pure (Left ("cannot list directory " <> T.pack pkgDir <> ": " <> reason))
+        Right names -> Right . partitionEithers <$> mapM readOne (filter wanted names)
   where
     wanted n =
       ".ebuild" `T.isSuffixOf` T.pack n
         && maybe True (`T.isPrefixOf` T.pack n) mPrefix
     readOne name = do
       let path = pkgDir </> name
-      parse path <$> TIO.readFile path -- allow-non-ebuild: gentoo-repo
+      body <- readGentooEbuild path
+      pure (first (inEbuild path) body >>= parse path)
 
 -- | Overlay bun-bin non-live @SLOT=0@ ebuild metadata (pin slots are ignored).
 discoverBunBinMetas :: InTree -> FilePath -> IO (Either Text [RuntimeEbuildMeta])

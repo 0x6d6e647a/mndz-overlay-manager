@@ -5,12 +5,15 @@
 module Test.PythonPackages (tests) where
 
 import CLI.Jobs (newPackSlot)
+import CLI.Progress (noopMultiHandle)
+import Config.Types (CheckCacheTtl (..))
 import Data.Foldable (for_)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
+import Overlay.Types (Ebuild (..))
 import Overlay.Version (EbuildVersion, parseEbuildVersion, renderPVNoRev)
 import System.Directory (copyFile, createDirectoryIfMissing, listDirectory)
 import System.FilePath (takeFileName, (</>))
@@ -21,19 +24,20 @@ import Test.Materialize
 import Test.PdmBuilder (wheelTools)
 import Test.Support (fakeCommit, plentyOfSpace, unusedVendorOps, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (testCase)
+import Test.Tasty.HUnit (assertFailure, testCase)
 import Test.UvBuilder (plainTools)
 import Update.Apply (ApplyEnv (..), DepsWork (..))
 import Update.Apply.TestSupport (applyDepsAndAssetsFromPlan, applyPackagePhase1)
 import Update.Assets.Hash (FileDigests (..), hashFile)
 import Update.Assets.Layout (localAssets)
 import Update.Assets.Release (ReleaseMeta (..), ReleaseOps (..))
-import Update.Check (PackageEntry (..))
+import Update.Check (PackageEntry (..), checkPackageDeps)
+import Update.CheckCache (openCheckCache)
 import Update.Deps.Plan (DepsPlanOps (..), planDepsPackageWithProgressDonor)
 import Update.Go.Lanes (LaneTarget (..), PlanError (..), RuntimeLanePlan (..))
 import Update.Go.Plan (noopPlanProgress)
 import Update.Pdm.Deps (PdmDepsOps (..), mkPdmDepsOps)
-import Update.Types (EcosystemSpec (..), UpdateSource (..), mkPackageKey)
+import Update.Types (EcosystemSpec (..), OutdatedLine (..), UpdateReport (..), UpdateSource (..), UpdateStatus (..), mkPackageKey)
 import Update.UpstreamFile (UpstreamFile (..))
 import Update.UpstreamTag (UpstreamVersion (..))
 import Update.Uv.Deps (UvDepsOps (..), mkUvDepsOps)
@@ -49,6 +53,9 @@ tests =
           testCase "plan names the tag of an unreadable lock" (testPlanUnreadable python),
           testCase "plan needs a GitHub source" (testPlanSource python),
           testCase "full path up to the published release" (testFullPath python),
+          testCase "an array with another kind of word is refused" (testRefusedArray python),
+          testCase "a slot that is only in a comment needs work" (testOnlyInComment python "=( python3_13 )" "=( python3_12 )"),
+          testCase "a tag that is only in a comment needs work" (testOnlyInComment python "/archive/refs/tags/release-0.1.10.tar.gz" "/archive/refs/tags/0.1.10.tar.gz"),
           testCase "a plan or source that cannot be built runs nothing" (testDispatchErrors python)
         ]
     | python <- [uvPackage, pdmPackage]
@@ -300,6 +307,8 @@ ebuild python version slot =
     [ "EAPI=8",
       "PYTHON_COMPAT=( python" <> T.replace "." "_" slot <> " )",
       "inherit python-single-r1",
+      -- Comments are the same in every version.
+      "# python3_13 and /usr/bin/python3.13 stay, and so does archive/refs/tags/release-0.1.10.tar.gz",
       "# Upstream commit: " <> fakeCommit version,
       "SRC_URI=\"",
       "\thttps://github.com/" <> pyOwner python <> "/" <> pn <> "/archive/refs/tags/" <> rawTag version <> ".tar.gz",
@@ -342,6 +351,52 @@ testFullPath python =
         "verifying published asset"
       ]
       (dropWhile (/= "cloning upstream") [step | event <- steps, Just step <- [T.stripPrefix "step:" event]])
+  where
+    pn = pyPackage python
+
+testRefusedArray :: Python -> IO ()
+testRefusedArray python =
+  withScene python $ \scene -> do
+    let path = pePath (scEntry scene)
+        body = T.replace "python3_13 )" "python3_{12..14} )" (ebuild python oldVersion "3.13")
+        file = T.pack (takeFileName path)
+    TIO.writeFile path body
+    writeMatchingCachesForPackage (scOverlay scene) "dev-util" (pyPackage python) (scPackageDir scene)
+    before <- listDirectory (scPackageDir scene)
+    outcomes <- applyPackagePhase1 (scEnv scene) (scOverlay scene) (scEntry scene)
+    expectHardFail "array" ("dev-util/" <> file <> ": cannot set PYTHON_COMPAT: python3_{12..14} is not a single slot") outcomes
+    assertEq "unchanged" body =<< TIO.readFile path
+    assertEq "nothing written" before =<< listDirectory (scPackageDir scene)
+
+-- | The published version needs no work until the text is only in the comment
+-- of 'ebuild'.
+testOnlyInComment :: Python -> T.Text -> T.Text -> IO ()
+testOnlyInComment python wanted other =
+  withSystemTempDirectory "python-comment" $ \tmp -> do
+    let packageDir = tmp </> "dev-util" </> T.unpack pn
+        path = packageDir </> (T.unpack pn <> "-0.1.10.ebuild")
+        entry = PackageEntry {peKey = mkPackageKey "dev-util" pn, pePN = pn, peLocal = oldVersion, pePath = path}
+        good = ebuild python oldVersion "3.13"
+    createDirectoryIfMissing True packageDir
+    writePythonSlots (tmp </> "gentoo")
+    TIO.writeFile (packageDir </> "Manifest") ("DIST " <> pn <> "-0.1.10-deps.tar.xz 1 SHA512 deadbeef\n")
+    base <- depsPlanOps (tmp </> "gentoo") (Just tmp)
+    (cache, _) <- openCheckCache CacheDisabled False tmp
+    let ops =
+          base
+            { dpoListVersions = \_ -> pure (Right [UpstreamVersion oldVersion (Just (rawTag oldVersion)) (Just (fakeCommit oldVersion))]),
+              dpoFetchUvFile = \_ _ _ file ->
+                pure (FileBody (if file == "pyproject.toml" then "[project]\nrequires-python = \">=3.13,<3.14\"\n" else "version = 1\n[metadata]\n")),
+              dpoProbeUvSync = \_ _ _ _ slots -> pure (Right (Set.fromList slots))
+            }
+        check body = do
+          TIO.writeFile path body
+          reportStatus <$> checkPackageDeps noopMultiHandle (\_ -> pure (Left "unused")) ops cache entry [Ebuild "dev-util" pn "0.1.10" path] (GitHub (pyOwner python) pn "v") (pyEco python Nothing) Set.empty
+    assertEq "nothing to do" (Ok oldVersion) =<< check good
+    check (T.replace wanted other good) >>= \case
+      -- One line for each lane.
+      Outdated lines_@(_ : _) | and [reusable | OutdatedLine {olAssetsReusable = reusable} <- lines_] -> pure ()
+      status -> assertFailure ("expected work that needs no new files, got " <> show status)
   where
     pn = pyPackage python
 
