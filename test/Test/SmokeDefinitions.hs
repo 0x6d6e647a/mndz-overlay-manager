@@ -36,7 +36,7 @@ import Smoke.Check
   )
 import Smoke.Container (smokeDistDir)
 import Smoke.Definitions (craftApps, definitionErrors, smokeDefinitions)
-import System.Directory (createDirectory, createDirectoryIfMissing)
+import System.Directory (createDirectory, createDirectoryIfMissing, doesFileExist, removeFile)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (</>))
@@ -71,12 +71,13 @@ tests =
             let names = map ckName (NE.toList (sdChecks d)),
             length names /= length (Map.keys (Map.fromList [(n, ()) | n <- names]))
           ],
-      testCase "only four checks declare network" $
+      testCase "only five checks declare network" $
         assertEq
           "networked"
           [ (PackageKey "dev-util/cargo-outdated", "outdated"),
             (PackageKey "dev-util/claude-code-bin", "key-current"),
             (PackageKey "dev-util/claude-desktop-bin", "window"),
+            (PackageKey "dev-util/claude-desktop-bin", "setuid-sandbox"),
             (PackageKey "dev-util/claude-desktop-bin", "signed-index")
           ]
           [(k, ckName c) | (k, d) <- Map.toList smokeDefinitions, c <- NE.toList (sdChecks d), ckNetwork c],
@@ -106,8 +107,9 @@ tests =
       testCase "kiro-ide: first line is the PV" testKiroIde,
       testCase "kiro-ide: policy and fonts checks" testKiroIdeChecks,
       testCase "kiro-ide: the policy check reads the installed file" testKiroIdePolicy,
-      testCase "grok-bot: files, loader trace and fonts checks" testGrokBot,
-      testCase "grok-bot: loader trace and fonts fail independently" testGrokBotFailures,
+      testCase "grok-bot: every check passes, natively and in a prefix" testGrokBot,
+      testCase "grok-bot: each check fails on its own" testGrokBotFailures,
+      testCase "grok-bot: window names the step that was not reached" testGrokBotWindowReal,
       testCase "deno-bin: version, eval and update guards, with completions" testDenoBin,
       testCase "deno-bin: each check fails on its own" testDenoBinFailures,
       testCase "deno-bin: upgrade guard reads the installed mode" testDenoBinUpgradeGuardReal,
@@ -144,6 +146,8 @@ tests =
       testCase "claude-desktop-bin: every check passes, natively and in a prefix" testClaudeDesktop,
       testCase "claude-desktop-bin: version, loads and fonts fail on their own" testClaudeDesktopFailures,
       testCase "claude-desktop-bin: window names the step that was not reached" testClaudeDesktopWindowReal,
+      testCase "grok-bot and claude-desktop-bin: setuid-sandbox needs a running helper" testSetuidSandboxReal,
+      testCase "grok-bot and claude-desktop-bin: apparmor-profile checks the path, then the syntax" testApparmorProfileReal,
       testCase "claude-desktop-bin: cowork names the part that is missing" testClaudeDesktopCoworkReal,
       testCase "claude-desktop-bin: signed-index names the file that does not match" testClaudeDesktopSignedReal
     ]
@@ -433,12 +437,25 @@ testKiroIdePolicy = do
     assertEq "non-zero exit" ["policy"] =<< failed run (Outcome 1 (policyOpen path "26") "")
     assertEq "no trace" ["policy"] =<< failed run (ok "")
 
--- | Fake grok-bot: the loader trace and the headless start.
-grokBotRespond :: Outcome -> Outcome -> Command -> Outcome
-grokBotRespond loads fonts cmd = case cmdArgv cmd of
-  ["grok-bot", "--version"] -> fonts
-  ["sh", "-c", script] | "LD_TRACE_LOADED_OBJECTS" `T.isInfixOf` script -> loads
+grokBotKey :: Text
+grokBotKey = "dev-util/grok-bot-bin"
+
+-- | Fake grok-bot, with the outcome of the loader trace.
+grokBotRespond :: Outcome -> CheckCtx -> Command -> Outcome
+grokBotRespond loads ctx cmd = case cmdArgv cmd of
+  ["grok-bot", "--version"] -> displayMissing {oExit = 1}
+  ["sh", "-c", script]
+    | "LD_TRACE_LOADED_OBJECTS" `T.isInfixOf` script -> loads
+    | Just o <- desktopAppRespond ctx script -> o
+    | "Xvfb" `T.isInfixOf` script -> ok "window ok\nlink ok\n"
   _ -> ok ""
+
+-- | Expected outcomes of the checks that every desktop app has.
+desktopAppRespond :: CheckCtx -> Text -> Maybe Outcome
+desktopAppRespond ctx script
+  | "/chrome-sandbox" `T.isInfixOf` script = Just (ok (if T.null (ccEprefix ctx) then "window ok\nhelper ok\n" else "4755\n"))
+  | "/etc/apparmor.d/" `T.isInfixOf` script = Just (ok "")
+  | otherwise = Nothing
 
 cleanTrace :: Outcome
 cleanTrace =
@@ -452,36 +469,180 @@ cleanTrace =
 
 testGrokBot :: IO ()
 testGrokBot = do
-  let d = def "dev-util/grok-bot-bin"
-      checks = NE.toList (sdChecks d)
-  assertEq "checks" ["files", "loads", "fonts"] (map ckName checks)
+  let checks = NE.toList (sdChecks (def grokBotKey))
+  assertEq "checks" ["files", "loads", "fonts", "window", "setuid-sandbox", "apparmor-profile"] (map ckName checks)
   assertTrue "offline" (not (any ckNetwork checks))
-  forM_ [c | c <- checks, ckName c == "loads"] $ \c -> do
-    let cmd = stCommand (NE.head (ckSteps c)) (ctxFor "dev-util/grok-bot-bin" "1.6.0")
-    assertEq "loads sets no environment pairs" [] (cmdEnv cmd)
-    assertTrue
-      "loads traces the ELF through $EPREFIX"
-      (any ("LD_TRACE_LOADED_OBJECTS=1 \"${EPREFIX}/opt/Grok Bot/grok-bot\"" `T.isInfixOf`) (cmdArgv cmd))
+  noEnvPairs grokBotKey
   forM_ [ctxFor, prefixCtxFor] $ \ctxOf -> do
-    (rs, cmds, net) <- runDefIn (ctxOf "dev-util/grok-bot-bin" "1.6.0") (grokBotRespond cleanTrace displayMissing {oExit = 1})
+    let ctx = ctxOf grokBotKey "1.6.0"
+    (rs, cmds, net) <- runDefIn ctx (grokBotRespond cleanTrace ctx)
     assertEq "passes" [] (failedCheckNames rs)
     assertTrue "offline run" ("attach" `notElem` net)
     assertTrue "headless start runs the command" ((60, ["grok-bot", "--version"]) `elem` cmds)
+    let scripts = concatMap snd cmds
+    assertTrue
+      "loads traces the ELF through $EPREFIX"
+      (any ("LD_TRACE_LOADED_OBJECTS=1 \"${EPREFIX}/opt/grok-bot/grok-bot\"" `T.isInfixOf`) scripts)
+    assertTrue "no command turns the app's sandbox off" (not (any ("--no-sandbox" `T.isInfixOf`) scripts))
 
 testGrokBotFailures :: IO ()
 testGrokBotFailures = do
-  let run loads fonts = failedCheckNames . fst3 <$> runDefIn (prefixCtxFor "dev-util/grok-bot-bin" "1.6.0") (grokBotRespond loads fonts)
+  let prefix = prefixCtxFor grokBotKey "1.6.0"
+      native = ctxFor grokBotKey "1.6.0"
+      loading trace = failedCheckNames . fst3 <$> runDefIn prefix (grokBotRespond trace prefix)
+      failing ctx needle outcome =
+        failedCheckNames . fst3
+          <$> runDefIn ctx (\cmd -> if needle `T.isInfixOf` T.unwords (cmdArgv cmd) then outcome else grokBotRespond cleanTrace ctx cmd)
       hostLoader =
         T.unlines
-          [ "/lib64/libc.so.6: version `GLIBC_2.25' not found (required by /home/prefix/gentoo/opt/Grok Bot/grok-bot)",
+          [ "/lib64/libc.so.6: version `GLIBC_2.25' not found (required by /home/prefix/gentoo/opt/grok-bot/grok-bot)",
             "\tlibc.so.6 => /lib64/libc.so.6 (0x00007f0c19c00000)"
           ]
-      missingLib = "\tlibgtk-3.so.0 => not found\n"
-  assertEq "missing symbol version fails only loads" ["loads"] =<< run (ok hostLoader) displayMissing
-  assertEq "missing library fails only loads" ["loads"] =<< run (ok missingLib) displayMissing
-  assertEq "loader error status fails only loads" ["loads"] =<< run (Outcome 127 "" "") displayMissing
-  assertEq "fontconfig error fails only fonts" ["fonts"] =<< run cleanTrace fontconfigError
-  assertEq "no display report fails only fonts" ["fonts"] =<< run cleanTrace (Outcome 1 "" "Trace/breakpoint trap\n")
+  assertEq "missing symbol version fails only loads" ["loads"] =<< loading (ok hostLoader)
+  assertEq "missing library fails only loads" ["loads"] =<< loading (ok "\tlibgtk-3.so.0 => not found\n")
+  assertEq "loader error status fails only loads" ["loads"] =<< loading (Outcome 127 "" "")
+  forM_ [native, prefix] $ \ctx -> do
+    assertEq "fontconfig error fails only fonts" ["fonts"] =<< failing ctx "grok-bot --version" fontconfigError
+    assertEq "no display report fails only fonts" ["fonts"] =<< failing ctx "grok-bot --version" (Outcome 1 "" "Trace/breakpoint trap\n")
+    assertEq "no link fails only window" ["window"] =<< failing ctx "origin=second-instance" (Outcome 1 "window ok\n" "")
+    assertEq "a profile error fails only its check" ["apparmor-profile"] =<< failing ctx "/etc/apparmor.d/" (Outcome 1 "" "AppArmor parser error")
+  assertEq "no helper fails only setuid-sandbox" ["setuid-sandbox"] =<< failing native "/chrome-sandbox" (Outcome 1 "window ok\n" "")
+  assertEq "a helper without setuid fails only setuid-sandbox" ["setuid-sandbox"] =<< failing prefix "/chrome-sandbox" (ok "755\n")
+
+-- | Stand-ins for the X server, which reports its display, and for the D-Bus
+-- session, whose services print to the same output, not always whole lines.
+displayFakes :: [(FilePath, [String])]
+displayFakes =
+  [ ("bin/Xvfb", ["echo 7 >&3", "exec tail -f /dev/null"]),
+    ("bin/dbus-run-session", ["shift", "printf \"display $DISPLAY\"", "exec \"$@\""])
+  ]
+
+testGrokBotWindowReal :: IO ()
+testGrokBotWindowReal = withScratch $ \root -> do
+  desktopFakes root $
+    displayFakes
+      <> [ ("bin/xwininfo", ["cat \"$HOME/windows\""]),
+           ( "bin/grok-bot",
+             [ "echo \"grok-bot $*\" >> \"$EPREFIX/started\"",
+               "case \"$*\" in",
+               "  *grokbot://*)",
+               "    cat \"$EPREFIX/link.log\" >> \"$d/app\"",
+               "    exit \"$(cat \"$EPREFIX/link.exit\")\"",
+               "    ;;",
+               "esac",
+               "[ ! -e \"$EPREFIX/app.exits\" ] || { echo 'no usable sandbox' >&2; exit 1; }",
+               "cp \"$EPREFIX/windows\" \"$HOME/windows\"",
+               "exec tail -f /dev/null"
+             ]
+           )
+         ]
+  let native = ctxFor grokBotKey "1.6.0"
+      prefix = native {ccEprefix = T.pack root}
+      windows = writeFile (root </> "windows") . unlines
+      link code = (writeFile (root </> "link.exit") (show (code :: Int)) >>) . writeFile (root </> "link.log") . unlines
+      other = "     0x400001 \"grok-bot\": (\"grok-bot\" \"Grok-bot\")  10x10+10+10  +10+10"
+      window = "     0x200003 \"Grok Bot\": (\"grok-bot\" \"grok-bot\")  1040x760+120+20  +120+20"
+      received = "[sand] deep-link: rejected reason=authority origin=second-instance"
+  windows [other, window]
+  link 0 [received]
+  forM_ [native, prefix] $ \ctx ->
+    assertEq "passes" Nothing =<< realFailure root ctx grokBotKey "window"
+  started <- readFile (root </> "started")
+  assertEq "a plain start, then the link" (concat (replicate 2 ["grok-bot ", "grok-bot -- grokbot://"])) (lines started)
+  link 0 ["[sand] deep-link: rejected reason=authority origin=argv"]
+  failsNaming root prefix "window" ["not ok: link", "origin=second-instance"]
+  link 124 [received]
+  failsNaming root prefix "window" ["not ok: link", "exited 124"]
+  windows [other]
+  failsNaming root native "window" ["not ok: window, link", "Grok Bot", "within 90 seconds"]
+  writeFile (root </> "app.exits") ""
+  failsNaming root native "window" ["not ok: window, link", "the app exited", "no usable sandbox"]
+
+-- | Both desktop apps, with the name of their command and directory.
+desktopApps :: [(Text, FilePath)]
+desktopApps = [(grokBotKey, "grok-bot"), (desktopKey, "claude-desktop")]
+
+testSetuidSandboxReal :: IO ()
+testSetuidSandboxReal =
+  forM_ desktopApps $ \(key, name) -> withScratch $ \root -> do
+    desktopFakes root $
+      displayFakes
+        <> [ ("bin/ps", ["cat \"$EPREFIX/processes\""]),
+             ("bin/xwininfo", ["cat \"$HOME/windows\""]),
+             -- Either app's window shows in the way that its check looks for.
+             ( "bin" </> name,
+               [ "echo \"$*\" >> \"$EPREFIX/started\"",
+                 "[ ! -e \"$EPREFIX/app.exits\" ] || { echo 'the helper is not configured correctly' >&2; exit 1; }",
+                 "mkdir -p \"$XDG_CONFIG_HOME/Claude/logs\"",
+                 "echo 'main window shown 894 ms after launch' > \"$XDG_CONFIG_HOME/Claude/logs/main.log\"",
+                 "echo '     0x200003 \"Grok Bot\": (\"grok-bot\" \"grok-bot\")' > \"$HOME/windows\"",
+                 "exec tail -f /dev/null"
+               ]
+             )
+           ]
+    let native = ctxFor key "1.6.0"
+        prefix = native {ccEprefix = T.pack root}
+        helper = root </> "opt" </> name </> "chrome-sandbox"
+        processes = writeFile (root </> "processes") . unlines
+        search = ["COMMAND", "sh -c ps -eo args | grep -q \"^$0 \" " <> helper, "grep -q ^" <> helper <> " "]
+        fails ctx = failsNaming root ctx "setuid-sandbox"
+        setMode mode = setFileMode helper (mode :: FileMode)
+    createDirectoryIfMissing True (takeDirectory helper)
+    writeFile helper ""
+    -- A prefix run reads the mode and starts nothing.
+    setMode 0o4755
+    assertEq "a setuid helper passes in a prefix" Nothing =<< realFailure root prefix key "setuid-sandbox"
+    setMode 0o755
+    fails prefix ["\"755\"", "\"4755\""]
+    assertTrue "a prefix run starts no app" . not =<< doesFileExist (root </> "started")
+    -- A native run looks for the window and the helper's process.
+    processes (search <> [helper <> " " <> root </> "opt" </> name </> name <> " --type=zygote"])
+    assertEq "a running helper passes" Nothing =<< realFailure root native key "setuid-sandbox"
+    started <- readFile (root </> "started")
+    assertTrue "user namespaces are off" ("--disable-namespace-sandbox" `T.isInfixOf` T.pack started)
+    assertTrue "the sandbox is on" (not ("--no-sandbox" `T.isInfixOf` T.pack started))
+    processes search
+    fails native ["not ok: helper", "a process of " <> T.pack helper]
+    writeFile (root </> "app.exits") ""
+    fails native ["not ok: window, helper", "the app exited", "the helper is not configured correctly"]
+
+testApparmorProfileReal :: IO ()
+testApparmorProfileReal =
+  forM_ desktopApps $ \(key, name) -> withScratch $ \root -> do
+    desktopFakes
+      root
+      [ ( "bin/apparmor_parser",
+          [ "echo \"$*\" >> \"$EPREFIX/parsed\"",
+            "[ ! -e \"$EPREFIX/broken\" ] || { echo 'AppArmor parser error at line 5: syntax error' >&2; exit 1; }"
+          ]
+        ),
+        ("opt" </> name </> name, ["exit 0"])
+      ]
+    let native = ctxFor key "1.6.0"
+        prefix = native {ccEprefix = T.pack root}
+        app = root </> "opt" </> name </> name
+        profile = root </> "etc/apparmor.d" </> name
+        attach line = writeFile profile (unlines ["abi <abi/4.0>,", line, "  userns,", "}"])
+        fails ctx = failsNaming root ctx "apparmor-profile"
+        passes what ctx = assertEq what Nothing =<< realFailure root ctx key "apparmor-profile"
+    createDirectoryIfMissing True (takeDirectory profile)
+    attach ("profile \"" <> name <> "\" \"" <> app <> "\" flags=(unconfined) {")
+    writeFile (root </> "broken") ""
+    passes "a prefix run passes" prefix
+    assertTrue "a prefix run does not parse" . not =<< doesFileExist (root </> "parsed")
+    fails native ["AppArmor parser error"]
+    removeFile (root </> "broken")
+    attach ("profile " <> name <> " \"" <> app <> "\" flags=(unconfined) {")
+    passes "a native run passes" native
+    parsed <- readFile (root </> "parsed")
+    assertEq "parses without the kernel and the cache" (replicate 2 ("-Q -K " <> profile)) (lines parsed)
+    forM_ [native, prefix] $ \ctx -> do
+      attach ("profile " <> name <> " \"/opt/Other App/app\" flags=(unconfined) {")
+      fails ctx ["attaches to '/opt/Other App/app'"]
+      attach ("profile " <> name <> " \"" <> app <> "\" flags=(unconfined) {")
+      setFileMode app 0o644
+      fails ctx [T.pack app, "not an installed executable"]
+      setFileMode app 0o755
 
 fst3 :: (a, b, c) -> a
 fst3 (a, _, _) = a
@@ -995,7 +1156,12 @@ testUseAndGroups = do
   assertEq "claude-agent-acp: claude-code-bin's x86-64-v2 flags" [claudeCpu] (uses "dev-util/claude-agent-acp")
   assertEq "claude-code-bin: x86-64-v2 flags and verify-sig" [claudeCpu <> " verify-sig"] (uses "dev-util/claude-code-bin")
   assertEq "claude-agent-acp traces with strace" ["dev-debug/strace"] (sdExtraAtoms (def "dev-util/claude-agent-acp"))
-  assertTrue "claude-desktop-bin builds with cowork" ("dev-util/claude-desktop-bin cowork" `elem` uses "dev-util/claude-desktop-bin")
+  assertTrue "claude-desktop-bin's flags" ("dev-util/claude-desktop-bin apparmor cowork suid" `elem` uses desktopKey)
+  assertTrue "grok-bot's flags" ("dev-util/grok-bot-bin apparmor suid" `elem` uses grokBotKey)
+  forM_ [desktopKey, grokBotKey] $ \k -> do
+    assertTrue (T.unpack k <> " virtual display") ("x11-base/xorg-server xvfb minimal -xorg -udev -elogind -systemd" `elem` uses k)
+    assertEq (T.unpack k <> " accepts the profiles that have abi/4.0") ["sec-policy/apparmor-profiles"] (sdAcceptKeywords (def k))
+  assertEq "grok-bot needs a virtual display and its windows" ["x11-base/xorg-server", "x11-apps/xwininfo"] (sdExtraAtoms (def grokBotKey))
   assertEq
     "claude-desktop-bin traces, needs a virtual display, and verifies a signature"
     ["dev-debug/strace", "x11-base/xorg-server", "app-crypt/gnupg", "sec-keys/openpgp-keys-anthropic-claude-code"]
@@ -1559,6 +1725,7 @@ desktopRespond ctx cmd = case cmdArgv cmd of
   ["claude-desktop", "--v=0"] -> displayMissing
   args
     | has "LD_TRACE_LOADED_OBJECTS" -> ok (claudeLoaderTrace (ccEprefix ctx))
+    | Just o <- desktopAppRespond ctx (T.unwords args) -> o
     | has "Xvfb" -> ok (T.unlines (["window ok", "login ok"] <> ["setting ok" | T.null (ccEprefix ctx)] <> ["link ok"]))
     | has "qemu-system" -> ok (coworkOutput (ccEprefix ctx) (coworkTrace (ccEprefix ctx)))
     | has "VALIDSIG" -> ok "signature ok\namd64 ok\narm64 ok\n"
@@ -1571,10 +1738,14 @@ testClaudeDesktop =
   forM_ desktopCtxs $ \ctx -> do
     (rs, cmds, net) <- runDefIn ctx (desktopRespond ctx)
     assertEq "passes" [] (failedCheckNames rs)
-    assertEq "checks" ["version", "loads", "fonts", "window", "cowork", "signed-index"] (map crName rs)
+    assertEq "checks" ["version", "loads", "fonts", "window", "setuid-sandbox", "apparmor-profile", "cowork", "signed-index"] (map crName rs)
     assertEq
-      "network only around window and signed-index"
-      ["exec", "exec", "exec", "attach", "exec", "detach", "exec", "attach", "exec", "detach"]
+      "network only around window, setuid-sandbox and signed-index"
+      ( ["exec", "exec", "exec"]
+          <> concat (replicate 2 ["attach", "exec", "detach"])
+          <> ["exec", "exec"]
+          <> ["attach", "exec", "detach"]
+      )
       net
     let scripts = concatMap snd cmds
     assertTrue "no command turns the app's sandbox off" (not (any ("--no-sandbox" `T.isInfixOf`) scripts))
@@ -1586,7 +1757,7 @@ testClaudeDesktopFailures = do
       native = ctxFor desktopKey "20.3155.1"
       prefix = prefixCtxFor desktopKey "20.3155.1"
       trace = ("LD_TRACE_LOADED_OBJECTS" `T.isInfixOf`)
-      window = ("Xvfb" `T.isInfixOf`)
+      window = ("claude://" `T.isInfixOf`)
       cowork = ("qemu-system" `T.isInfixOf`)
       coworkWith root = ok . coworkOutput root
   forM_ desktopCtxs $ \ctx -> do
@@ -1594,6 +1765,8 @@ testClaudeDesktopFailures = do
     assertEq "missing library" ["loads"] =<< failing ctx trace (ok "\tlibgbm.so.1 => not found")
     assertEq "fontconfig error" ["fonts"] =<< failing ctx (== "claude-desktop --v=0") fontconfigError
     assertEq "no message about the display" ["fonts"] =<< failing ctx (== "claude-desktop --v=0") (Outcome 1 "" "Trace/breakpoint trap\n")
+    assertEq "no setuid helper" ["setuid-sandbox"] =<< failing ctx ("/chrome-sandbox" `T.isInfixOf`) (Outcome 1 "window ok\n" "")
+    assertEq "a profile that does not parse" ["apparmor-profile"] =<< failing ctx ("/etc/apparmor.d/" `T.isInfixOf`) (Outcome 1 "" "AppArmor parser error")
   assertEq "the host's loader in a prefix" ["loads"] =<< failing prefix trace (ok (claudeLoaderTrace ""))
   -- Only a native run looks for the managed setting.
   let withoutSetting = ok "window ok\nlogin ok\nlink ok\n"
@@ -1619,32 +1792,30 @@ desktopFakes root scripts = do
 -- | A check that must fail with every one of these texts in its reason.
 failsNaming :: FilePath -> CheckCtx -> Text -> [Text] -> IO ()
 failsNaming root ctx name needles = do
-  failure <- realFailure root ctx desktopKey name
+  let PackageKey key = ccKey ctx
+  failure <- realFailure root ctx key name
   forM_ needles $ \needle ->
     assertTrue (T.unpack name <> " names " <> T.unpack needle <> ": " <> show failure) (maybe False (needle `T.isInfixOf`) failure)
 
 testClaudeDesktopWindowReal :: IO ()
 testClaudeDesktopWindowReal = withScratch $ \root -> do
-  desktopFakes
-    root
-    [ ("bin/Xvfb", ["echo 7 >&3", "exec tail -f /dev/null"]),
-      -- Its services print to the same output, not always whole lines.
-      ("bin/dbus-run-session", ["shift", "printf \"display $DISPLAY\"", "exec \"$@\""]),
-      ( "bin/claude-desktop",
-        [ "log=\"$XDG_CONFIG_HOME/Claude/logs/main.log\"",
-          "case \"$*\" in",
-          "  *claude://*)",
-          "    cat \"$EPREFIX/link.log\" >> \"$log\"",
-          "    exit \"$(cat \"$EPREFIX/link.exit\")\"",
-          "    ;;",
-          "esac",
-          "mkdir -p \"${log%/*}\"",
-          "cat \"$EPREFIX/app.log\" > \"$log\"",
-          "[ ! -e \"$EPREFIX/app.exits\" ] || { echo 'no usable sandbox' >&2; exit 1; }",
-          "exec tail -f /dev/null"
-        ]
-      )
-    ]
+  desktopFakes root $
+    displayFakes
+      <> [ ( "bin/claude-desktop",
+             [ "log=\"$XDG_CONFIG_HOME/Claude/logs/main.log\"",
+               "case \"$*\" in",
+               "  *claude://*)",
+               "    cat \"$EPREFIX/link.log\" >> \"$log\"",
+               "    exit \"$(cat \"$EPREFIX/link.exit\")\"",
+               "    ;;",
+               "esac",
+               "mkdir -p \"${log%/*}\"",
+               "cat \"$EPREFIX/app.log\" > \"$log\"",
+               "[ ! -e \"$EPREFIX/app.exits\" ] || { echo 'no usable sandbox' >&2; exit 1; }",
+               "exec tail -f /dev/null"
+             ]
+           )
+         ]
   let native = ctxFor desktopKey "20.3155.1"
       prefix = native {ccEprefix = T.pack root}
       setting = "[managedConfig] configuration at launch { type: 'none', managedKeys: [ 'disableAutoUpdates' ] }"

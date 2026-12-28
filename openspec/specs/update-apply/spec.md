@@ -367,7 +367,7 @@ Apply SHALL hard-fail the package without overlay mutation when any of the follo
 - **WHEN** apply bumps `grok-bot-bin` from `0.61.0` to `0.62.0` and both feeds report version `0.62.0`, commit `abc123`, and `debUrl` values ending in `grok-bot_0.62.0_amd64.deb` and `grok-bot_0.62.0_arm64.deb` under that commit
 - **THEN** the new ebuild is `grok-bot-bin-0.62.0.ebuild`
 - **AND** its `GROK_BOT_COMMIT` assignment is `abc123`
-- **AND** `IUSE` and the `/opt/Grok Bot` install layout are unchanged
+- **AND** `IUSE` and the `/opt/grok-bot` install layout are unchanged
 
 #### Scenario: Feed moved past the planned version
 

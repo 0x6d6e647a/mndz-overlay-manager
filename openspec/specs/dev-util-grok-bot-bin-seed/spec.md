@@ -30,36 +30,40 @@ The overlay SHALL ship `dev-util/grok-bot-bin` as a prebuilt package. The introd
 
 ### Requirement: Install layout
 
-`src_install` SHALL install the upstream tree at `/opt/Grok Bot`, SHALL install a `/usr/bin/grok-bot` command that starts `/opt/Grok Bot/grok-bot`, and SHALL install the upstream desktop file and hicolor icons. The desktop file SHALL execute `grok-bot` and SHALL handle `x-scheme-handler/grokbot` and `x-scheme-handler/sand`. The package SHALL NOT install `/usr/bin/sand`, SHALL NOT install an apt source or signing key, and SHALL NOT run the Debian maintainer scripts.
+`src_install` SHALL install the upstream tree at `/opt/grok-bot`, SHALL install a `/usr/bin/grok-bot` command that starts `/opt/grok-bot/grok-bot`, and SHALL install the upstream desktop file and hicolor icons. The desktop file SHALL execute `grok-bot` and SHALL handle `x-scheme-handler/grokbot` and `x-scheme-handler/sand`. The package SHALL NOT install `/usr/bin/sand`, SHALL NOT install an apt source or signing key, and SHALL NOT run the Debian maintainer scripts.
 
 #### Scenario: Commands and schemes
 
 - **WHEN** the package is installed
-- **THEN** `/usr/bin/grok-bot` starts `/opt/Grok Bot/grok-bot`
+- **THEN** `/usr/bin/grok-bot` starts `/opt/grok-bot/grok-bot`
 - **AND** the installed desktop file names `grok-bot` and both `grokbot` and `sand` schemes
 - **AND** `/usr/bin/sand` is absent
 
 ### Requirement: USE flags and runtime dependencies
 
-`IUSE` SHALL default `wayland`, `pulseaudio`, and `libnotify` on, and `suid` and `apparmor` off. The ebuild SHALL unconditionally RDEPEND on GTK 3, NSS, ALSA, GBM, libxkbcommon, Cups, and libsecret. `wayland` SHALL add a Wayland dependency. `pulseaudio` SHALL add libpulse. `libnotify` SHALL add libnotify. `apparmor` SHALL install the upstream AppArmor profile, whose attachment path is `/opt/Grok Bot/grok-bot`, and SHALL NOT install that profile when the flag is off. Cups SHALL be an unconditional dependency because the executable links `libcups`.
+`IUSE` SHALL be `apparmor libnotify pulseaudio suid wayland`, with none on by default. The ebuild SHALL unconditionally RDEPEND on GTK 3, NSS, ALSA, GBM, libxkbcommon, Cups, libsecret and `>=sys-libs/glibc-2.34`. `pulseaudio` SHALL add libpulse. `libnotify` SHALL add libnotify. `apparmor` SHALL install the upstream AppArmor profile, whose attachment path is `/opt/grok-bot/grok-bot`, and SHALL NOT install that profile when the flag is off. Cups SHALL be an unconditional dependency because the executable links `libcups`.
 
 #### Scenario: Default flags
 
 - **WHEN** the ebuild `IUSE` is inspected
-- **THEN** `wayland`, `pulseaudio`, and `libnotify` are enabled by default
-- **AND** `suid` and `apparmor` are disabled by default
+- **THEN** no flag is enabled by default
+
+#### Scenario: Profile decides the desktop flags
+
+- **WHEN** the package is emerged on a desktop profile that sets `libnotify`, `pulseaudio` and `wayland`
+- **THEN** all three are enabled without a `package.use` entry
 
 #### Scenario: AppArmor profile is flag-gated
 
 - **WHEN** the package is installed with `USE=-apparmor`
 - **THEN** the upstream AppArmor profile is not installed
-- **AND** enabling `apparmor` installs that profile for `/opt/Grok Bot/grok-bot`
+- **AND** enabling `apparmor` installs that profile for `/opt/grok-bot/grok-bot`
 
 #### Scenario: AppArmor attachment in a prefix
 
 - **WHEN** the package is installed with `USE=apparmor` in a Gentoo Prefix at `/home/prefix/gentoo`
-- **THEN** the installed profile attaches to `/home/prefix/gentoo/opt/Grok Bot/grok-bot`
-- **AND** a native install's profile attaches to `/opt/Grok Bot/grok-bot`, as upstream ships it
+- **THEN** the installed profile attaches to `/home/prefix/gentoo/opt/grok-bot/grok-bot`
+- **AND** a native install's profile attaches to `/opt/grok-bot/grok-bot`
 
 ### Requirement: Sandbox helper
 
@@ -68,17 +72,22 @@ The installed `/usr/bin/grok-bot` SHALL NOT pass `--no-sandbox`. `chrome-sandbox
 #### Scenario: Default install leaves the helper non-setuid
 
 - **WHEN** the package is installed with `USE=-suid`
-- **THEN** `/opt/Grok Bot/chrome-sandbox` is mode `0755`
+- **THEN** `/opt/grok-bot/chrome-sandbox` is mode `0755`
 - **AND** the `grok-bot` launcher does not pass `--no-sandbox`
 
 #### Scenario: suid sets the helper setuid
 
 - **WHEN** the package is installed with `USE=suid`
-- **THEN** `/opt/Grok Bot/chrome-sandbox` is mode `4755`
+- **THEN** `/opt/grok-bot/chrome-sandbox` is mode `4755`
+
+#### Scenario: Host without user namespaces
+
+- **WHEN** the package is installed natively with `USE=suid` on a host where unprivileged user namespaces are off
+- **THEN** the app starts with its sandbox
 
 ### Requirement: Prebuilt package has no test phase
 
-The ebuild SHALL NOT define `src_test` and SHALL NOT add `test` to `IUSE`. `RESTRICT` SHALL include `bindist`, `mirror`, and `strip`. `QA_PREBUILT` SHALL cover the installed `/opt/Grok Bot` tree with a pattern that Portage expands without error.
+The ebuild SHALL NOT define `src_test` and SHALL NOT add `test` to `IUSE`. `RESTRICT` SHALL include `bindist`, `mirror`, and `strip`. `QA_PREBUILT` SHALL cover the installed `/opt/grok-bot` tree with a pattern that Portage expands without error.
 
 #### Scenario: No test USE
 
@@ -94,27 +103,27 @@ The ebuild SHALL NOT define `src_test` and SHALL NOT add `test` to `IUSE`. `REST
 
 ### Requirement: Command link follows the install root
 
-Natively, `/usr/bin/grok-bot` SHALL be a relative symlink to `/opt/Grok Bot/grok-bot`. In a Gentoo Prefix, it SHALL be a shell wrapper that puts `${EPREFIX}/etc/fonts` first in `FONTCONFIG_PATH`, keeps any value already set after it, and `exec`s `${EPREFIX}/opt/Grok Bot/grok-bot` with its arguments. The wrapper SHALL NOT pass `--no-sandbox`.
+Natively, `/usr/bin/grok-bot` SHALL be a relative symlink to `/opt/grok-bot/grok-bot`. In a Gentoo Prefix, it SHALL be a shell wrapper that puts `${EPREFIX}/etc/fonts` first in `FONTCONFIG_PATH`, keeps any value already set after it, and `exec`s `${EPREFIX}/opt/grok-bot/grok-bot` with its arguments. The wrapper SHALL NOT pass `--no-sandbox`.
 
 #### Scenario: Native link
 
 - **WHEN** the package is installed without `USE=prefix`
-- **THEN** `/usr/bin/grok-bot` is a symlink with a relative target that resolves to `/opt/Grok Bot/grok-bot`
+- **THEN** `/usr/bin/grok-bot` is a symlink with a relative target that resolves to `/opt/grok-bot/grok-bot`
 
 #### Scenario: Prefix wrapper
 
 - **WHEN** the package is installed in a Gentoo Prefix at `/home/prefix/gentoo`
-- **THEN** `/home/prefix/gentoo/usr/bin/grok-bot` starts `/home/prefix/gentoo/opt/Grok Bot/grok-bot` with `FONTCONFIG_PATH` beginning with `/home/prefix/gentoo/etc/fonts`
+- **THEN** `/home/prefix/gentoo/usr/bin/grok-bot` starts `/home/prefix/gentoo/opt/grok-bot/grok-bot` with `FONTCONFIG_PATH` beginning with `/home/prefix/gentoo/etc/fonts`
 - **AND** a `FONTCONFIG_PATH` set by the caller follows that entry
 
 ### Requirement: Prefix binaries use the prefix loader
 
-In a Gentoo Prefix, every ELF executable under `/opt/Grok Bot` that names an interpreter, except `chrome-sandbox`, SHALL name the same interpreter as the prefix's `bash`. `chrome-sandbox` SHALL keep upstream's interpreter. Native installs SHALL keep upstream's interpreters. patchelf SHALL be a build dependency only with `USE=prefix`.
+In a Gentoo Prefix, every ELF executable under `/opt/grok-bot` that names an interpreter, except `chrome-sandbox`, SHALL name the same interpreter as the prefix's `bash`. `chrome-sandbox` SHALL keep upstream's interpreter. Native installs SHALL keep upstream's interpreters. patchelf SHALL be a build dependency only with `USE=prefix`.
 
 #### Scenario: Binary loads in a prefix on an older host
 
 - **WHEN** the package is installed in a Gentoo Prefix whose host glibc is older than the binary requires
-- **THEN** `/opt/Grok Bot/grok-bot` and `/opt/Grok Bot/chrome_crashpad_handler` name the prefix's loader
+- **THEN** `/opt/grok-bot/grok-bot` and `/opt/grok-bot/chrome_crashpad_handler` name the prefix's loader
 - **AND** the loader resolves every library and symbol version the binary needs
 
 #### Scenario: Sandbox helper and native installs are untouched
@@ -123,3 +132,60 @@ In a Gentoo Prefix, every ELF executable under `/opt/Grok Bot` that names an int
 - **THEN** `chrome-sandbox` names upstream's interpreter
 - **AND** a native install's executables name upstream's interpreters
 - **AND** `dev-util/patchelf` is a build dependency only with `USE=prefix`
+
+### Requirement: Wayland flag requires a GTK with Wayland support
+
+`RDEPEND` SHALL contain `x11-libs/gtk+:3[X,wayland?]`. The app opens its dialogs through GTK, and in a Wayland session a GTK without Wayland support cannot show them.
+
+#### Scenario: Message box in a Wayland session
+
+- **WHEN** the package is installed with `USE=wayland` and the app shows a message box in a session that has no X server
+- **THEN** the dialog appears and the app keeps running
+
+#### Scenario: Flag off
+
+- **WHEN** the package is installed with `USE=-wayland`
+- **THEN** Portage does not rebuild `x11-libs/gtk+` for Wayland on account of this package
+
+### Requirement: Dependencies cover the linked libraries
+
+`RDEPEND` SHALL list the packages whose libraries the app links, and SHALL NOT list a package whose libraries it neither links nor loads itself.
+
+#### Scenario: Linked libraries resolve
+
+- **WHEN** the package is installed with every optional flag off
+- **THEN** the dynamic loader finds every library that `/opt/grok-bot/grok-bot` links
+
+#### Scenario: Unused libraries
+
+- **WHEN** the ebuild's `RDEPEND` is inspected
+- **THEN** it does not contain `dev-libs/wayland`, `sys-apps/util-linux`, `x11-libs/libdrm`, `x11-libs/libXScrnSaver` or `x11-libs/libXtst`
+
+### Requirement: AppArmor packages are native dependencies
+
+With `apparmor`, a native install SHALL depend on `>=sec-policy/apparmor-profiles-4.1.1` and `sys-apps/apparmor`. In a Gentoo Prefix, `apparmor` SHALL add no dependency: the host loads the profiles, and `sec-policy/apparmor-profiles` cannot be installed in a prefix.
+
+#### Scenario: Gentoo Prefix
+
+- **WHEN** the package is emerged with `USE=apparmor` in a Gentoo Prefix
+- **THEN** the install succeeds without `sec-policy/apparmor-profiles` and `sys-apps/apparmor`
+- **AND** the profile is at `${EPREFIX}/etc/apparmor.d/grok-bot`
+
+#### Scenario: AppArmor too old for the profile
+
+- **WHEN** a native operator's keywords accept only `sec-policy/apparmor-profiles` below `4.1.1`
+- **THEN** Portage refuses `USE=apparmor` and names the versions that would satisfy it
+
+### Requirement: Desktop entry starts the prefix's command
+
+In a Gentoo Prefix, every `Exec` line of the installed desktop file SHALL start `${EPREFIX}/usr/bin/grok-bot` by its full path. The build SHALL fail when the upstream file has an `Exec` line that does not become such a command.
+
+#### Scenario: Link opened from the host's browser
+
+- **WHEN** the host's desktop opens a `grokbot://` link with the installed entry, and its `PATH` does not have the prefix
+- **THEN** the prefix's `grok-bot` starts with the link
+
+#### Scenario: Upstream changes the command
+
+- **WHEN** a new release's desktop file starts a command other than `grok-bot`
+- **THEN** the prefix build fails and prints the line

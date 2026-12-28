@@ -810,7 +810,7 @@ testGitMvCommitsOnSuccess =
         exitFailure
 
 grokBotIuse :: T.Text
-grokBotIuse = "IUSE=\"+wayland +pulseaudio +libnotify suid apparmor\""
+grokBotIuse = "IUSE=\"apparmor libnotify pulseaudio suid wayland\""
 
 grokBotEbuild :: Maybe T.Text -> T.Text
 grokBotEbuild mCommit =
@@ -822,7 +822,7 @@ grokBotEbuild mCommit =
       <> [ "SRC_URI=\"amd64? ( https://downloads.cursor.com/grokbot/stable/${GROK_BOT_COMMIT}/linux/x64/grok-bot_${PV}_amd64.deb )\"",
            grokBotIuse,
            "src_install() {",
-           "\t# install /opt/Grok Bot",
+           "\t# install /opt/grok-bot",
            "}"
          ]
 
@@ -958,7 +958,7 @@ testGrokBotGitMvCommitRewrite = do
   assertTrue "new ebuild exists" newOk
   assertTrue "commit abc123" ("GROK_BOT_COMMIT=\"abc123\"" `T.isInfixOf` body)
   assertTrue "IUSE preserved" (grokBotIuse `T.isInfixOf` body)
-  assertTrue "install layout preserved" ("/opt/Grok Bot" `T.isInfixOf` body)
+  assertTrue "install layout preserved" ("/opt/grok-bot" `T.isInfixOf` body)
   assertTrue "old commit replaced" (not ("oldsha" `T.isInfixOf` body))
   let mismatchX = grokBotFeed "0.63.0" "abc123" "x64" "amd64"
       mismatchA = grokBotFeed "0.63.0" "abc123" "arm64" "arm64"

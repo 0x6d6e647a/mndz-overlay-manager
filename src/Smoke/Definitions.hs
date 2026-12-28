@@ -30,6 +30,7 @@ import Smoke.Check
     Expect,
     Outcome (..),
     SmokeDef (..),
+    Step (..),
     allOf,
     argv,
     check,
@@ -179,27 +180,47 @@ craftApps =
     ("media-video", "filmcraft")
   ]
 
--- | Files, a loader trace of the binary itself, and a headless start. The
--- trace runs the ELF, not the command, which may be a shell wrapper. The
--- variable is set inside the script because a prefix run sets a command's
+-- | Files, a loader trace of the binary itself, a headless start, a window
+-- that takes a link, the setuid sandbox and the AppArmor profile. The trace
+-- runs the ELF, not the command, which may be a shell wrapper. The variable
+-- is set inside the script because a prefix run sets a command's
 -- environment pairs on its login shell, and the path goes through
 -- @$EPREFIX@ because shell text is not resolved. A trace exits 0 even when
 -- something is missing, so the output is the signal: a missing library and
 -- a missing symbol version both report @not found@.
 grokBotDef :: SmokeDef
 grokBotDef =
-  smokeDef
-    (filesExist ["/usr/bin/grok-bot", "/opt/Grok Bot/grok-bot"])
-    [ check
-        "loads"
-        ( step
-            (const (shell "LD_TRACE_LOADED_OBJECTS=1 \"${EPREFIX}/opt/Grok Bot/grok-bot\""))
-            (allOf [exitsWith 0, outputLacks "not found"])
-        )
-        [],
-      electronFonts ["grok-bot", "--version"]
-    ]
-    `withUse` (pulseaudioUse <> gtkStackUse <> xdgUtilsUse)
+  ( smokeDef
+      (filesExist ["/usr/bin/grok-bot", "/opt/grok-bot/grok-bot"])
+      [ check
+          "loads"
+          ( step
+              (const (shell "LD_TRACE_LOADED_OBJECTS=1 \"${EPREFIX}/opt/grok-bot/grok-bot\""))
+              (allOf [exitsWith 0, outputLacks "not found"])
+          )
+          [],
+        electronFonts ["grok-bot", "--version"],
+        displayCheck "window" (displayStep "window" grokBotApp [] (const [windowStep grokBotApp, linkStep "grok-bot -- grokbot://" "origin=second-instance"])),
+        setuidSandbox grokBotApp,
+        apparmorProfile grokBotApp
+      ]
+  )
+    { sdExtraAtoms = ["x11-base/xorg-server", "x11-apps/xwininfo"],
+      sdAcceptKeywords = apparmorKeywords
+    }
+    `withUse` (["dev-util/grok-bot-bin apparmor suid", virtualDisplayUse] <> pulseaudioUse <> gtkStackUse <> xdgUtilsUse)
+
+-- | The app logs no line for its window, so the window is found by its
+-- title. It logs to its output. The link in the @window@ check has no
+-- target: the running app reports it and opens nothing.
+grokBotApp :: DesktopApp
+grokBotApp =
+  DesktopApp
+    { daName = "grok-bot",
+      daOptions = [],
+      daLog = "$d/app",
+      daWindow = "appears 90 'the window \"Grok Bot\"' sh -c 'xwininfo -root -tree 2>/dev/null | grep -qF \"\\\"Grok Bot\\\"\"'"
+    }
 
 -- | First line, a traced run that must read the installed update policy,
 -- and a headless start. @--list-extensions@ reads the policy without a
@@ -515,9 +536,10 @@ keyMatchesPackage _ o = case oExit o of
   code -> Left ("key check exited " <> T.pack (show code) <> ": " <> T.strip (oStderr o))
 
 -- | Version, a loader trace, a headless start, a window that takes the
--- sign-in link, the parts of a Cowork VM, and the signed release. No check
--- has an account. @window@ needs network because the app shows its window
--- only after the login page has loaded.
+-- sign-in link, the setuid sandbox, the AppArmor profile, the parts of a
+-- Cowork VM, and the signed release. No check has an account. @window@ and
+-- @setuid-sandbox@ need network because the app shows its window only after
+-- the login page has loaded.
 claudeDesktopDef :: SmokeDef
 claudeDesktopDef =
   ( smokeDef
@@ -527,14 +549,9 @@ claudeDesktopDef =
           (step (const (shell "LD_TRACE_LOADED_OBJECTS=1 \"${EPREFIX}/opt/claude-desktop/claude-desktop\"")) loadsFromPrefix)
           [],
         electronFonts ["claude-desktop", "--v=0"],
-        networked . timeoutAfter 240 $
-          check
-            "window"
-            ( step
-                (shell . claudeDesktopWindowWorkload)
-                (\ctx -> allOf [validatesOk (["window", "login", "link"] <> ["setting" | readsManagedSettings ctx]), exitsWith 0] ctx)
-            )
-            [],
+        networked (displayCheck "window" (displayStep "window" claudeDesktopApp [] claudeDesktopWindowSteps)),
+        networked (setuidSandbox claudeDesktopApp),
+        apparmorProfile claudeDesktopApp,
         timeoutAfter 180 $
           check
             "cowork"
@@ -547,11 +564,12 @@ claudeDesktopDef =
             []
       ]
   )
-    { sdExtraAtoms = ["dev-debug/strace", "x11-base/xorg-server", "app-crypt/gnupg", anthropicKeyPackage]
+    { sdExtraAtoms = ["dev-debug/strace", "x11-base/xorg-server", "app-crypt/gnupg", anthropicKeyPackage],
+      sdAcceptKeywords = apparmorKeywords
     }
-    `withUse` ( [ "dev-util/claude-desktop-bin cowork",
+    `withUse` ( [ "dev-util/claude-desktop-bin apparmor cowork suid",
                   "x11-libs/libxkbcommon X",
-                  "x11-base/xorg-server xvfb minimal -xorg -udev -elogind -systemd"
+                  virtualDisplayUse
                 ]
                   <> pulseaudioUse
                   <> gtkStackUse
@@ -563,60 +581,163 @@ claudeDesktopDef =
 readsManagedSettings :: CheckCtx -> Bool
 readsManagedSettings = T.null . ccEprefix
 
--- | Start the app on a virtual display, then start the command again with a
--- sign-in link, which must reach the running app. The steps are read from
--- the app's own log. Prints @\<step\> ok@ for each one it reaches, and stops
--- waiting when the app exits.
-claudeDesktopWindowWorkload :: CheckCtx -> Text
-claudeDesktopWindowWorkload ctx =
+claudeDesktopApp :: DesktopApp
+claudeDesktopApp =
+  DesktopApp
+    { daName = "claude-desktop",
+      daOptions = ["--password-store=basic"],
+      daLog = "$XDG_CONFIG_HOME/Claude/logs/main.log",
+      daWindow = "logged 90 'main window shown'"
+    }
+
+-- | The window, the login page, the managed setting where the app reads it,
+-- and a sign-in link that reaches the running app.
+claudeDesktopWindowSteps :: CheckCtx -> [DisplayStep]
+claudeDesktopWindowSteps ctx =
+  [windowStep claudeDesktopApp, ("login", ["logged 30 'at the login page'"])]
+    <> [("setting", ["logged 10 \"managedKeys: [ 'disableAutoUpdates' ]\""]) | readsManagedSettings ctx]
+    <> [linkStep "claude-desktop 'claude://claude.ai/new'" "second-instance"]
+
+-- | A desktop app that checks start on a virtual display, without an
+-- account.
+data DesktopApp = DesktopApp
+  { -- | Its command, which also names its directory under @/opt@ and its
+    -- AppArmor profile.
+    daName :: Text,
+    -- | Options of every start.
+    daOptions :: [Text],
+    -- | The file where it logs, in shell text.
+    daLog :: Text,
+    -- | The shell command that waits for its main window.
+    daWindow :: Text
+  }
+
+-- | A name, and the shell commands that must all succeed to reach the step.
+-- They can use what the session in 'displayWorkload' defines.
+type DisplayStep = (Text, [Text])
+
+windowStep :: DesktopApp -> DisplayStep
+windowStep app = ("window", [daWindow app])
+
+-- | Run the command with a link, and wait until the running app logs that it
+-- got the link.
+linkStep :: Text -> Text -> DisplayStep
+linkStep command message = ("link", ["opened " <> command, "logged 15 '" <> message <> "'"])
+
+-- | An X server that only has a virtual display.
+virtualDisplayUse :: Text
+virtualDisplayUse = "x11-base/xorg-server xvfb minimal -xorg -udev -elogind -systemd"
+
+-- | The apps' profiles use @abi/4.0@, which only testing versions have.
+apparmorKeywords :: [Text]
+apparmorKeywords = ["sec-policy/apparmor-profiles"]
+
+-- | A path in the app's directory, in shell text.
+appPath :: DesktopApp -> Text -> Text
+appPath app file = "${EPREFIX}/opt/" <> daName app <> "/" <> file
+
+-- | @setuid-sandbox@: without user namespaces, the app must run its setuid
+-- helper to show its window. A process of the helper proves that it does: a
+-- line of @ps@ that begins with the helper's path, so that the search does
+-- not find itself. In a prefix the helper belongs to the prefix's owner and
+-- cannot work, so only its mode is read.
+setuidSandbox :: DesktopApp -> Check
+setuidSandbox app =
+  displayCheck "setuid-sandbox" (step (\ctx -> stCommand (byType ctx) ctx) (\ctx -> stExpect (byType ctx) ctx))
+  where
+    byType ctx
+      | T.null (ccEprefix ctx) = starts
+      | otherwise = step (const (shell ("stat -c %a \"" <> helper <> "\""))) (allOf [exitsWith 0, firstLineIs "4755"])
+    starts = displayStep "setuid-sandbox" app ["--disable-namespace-sandbox"] (const [windowStep app, ("helper", [helperRuns])])
+    helper = appPath app "chrome-sandbox"
+    helperRuns = "appears 10 \"a process of " <> helper <> "\" sh -c 'ps -eo args | grep -q \"^$0 \"' \"" <> helper <> "\""
+
+-- | @apparmor-profile@: the profile attaches to the installed app, and
+-- natively it parses. @-Q@ skips the kernel load and @-K@ the cache, so the
+-- parser needs no privilege. A prefix has no parser.
+apparmorProfile :: DesktopApp -> Check
+apparmorProfile app = check "apparmor-profile" (step (shell . workload) (exitsWith 0)) []
+  where
+    workload ctx =
+      T.unlines $
+        [ "profile=\"${EPREFIX}/etc/apparmor.d/" <> daName app <> "\"",
+          "app=\"" <> appPath app (daName app) <> "\"",
+          "path=$(sed -n 's|^profile .*\"\\(/[^\"]*\\)\".*|\\1|p' \"$profile\")",
+          "if [ \"$path\" != \"$app\" ]; then",
+          "  echo \"the profile attaches to '$path', not to $app\" >&2",
+          "  exit 1",
+          "fi",
+          "if [ ! -f \"$path\" ] || [ ! -x \"$path\" ]; then",
+          "  echo \"the profile attaches to $path, which is not an installed executable\" >&2",
+          "  exit 1",
+          "fi"
+        ]
+          <> ["apparmor_parser -Q -K \"$profile\"" | T.null (ccEprefix ctx)]
+
+-- | A check with time for a display, an app's start and its steps.
+displayCheck :: Text -> Step -> Check
+displayCheck name only = timeoutAfter 240 (check name only [])
+
+-- | Start an app with extra options on a virtual display, for the named
+-- check. It passes when the app reaches every step.
+displayStep :: Text -> DesktopApp -> [Text] -> (CheckCtx -> [DisplayStep]) -> Step
+displayStep name app options steps =
+  step
+    (shell . displayWorkload (daName app <> "-" <> name) app options . steps)
+    (\ctx -> allOf [validatesOk (map fst (steps ctx)), exitsWith 0] ctx)
+
+-- | Start an app on a virtual display, in a D-Bus session and a home of its
+-- own, and go through the steps until one fails. Prints @\<step\> ok@ for
+-- each one it reaches, and stops waiting when the app exits.
+displayWorkload :: Text -> DesktopApp -> [Text] -> [DisplayStep] -> Text
+displayWorkload scratch app options steps =
   T.unlines $
-    [ "d=\"$HOME/claude-desktop-window\"",
+    [ "d=\"$HOME/" <> scratch <> "\"",
       "rm -rf \"$d\"",
       "mkdir -p \"$d/home\"",
       "mkdir -m 700 \"$d/run\"",
       "export d HOME=\"$d/home\" XDG_CONFIG_HOME=\"$d/home/.config\" XDG_RUNTIME_DIR=\"$d/run\"",
       "cat > \"$d/session\" <<'SESSION'",
-      "log=\"$XDG_CONFIG_HOME/Claude/logs/main.log\"",
-      "claude-desktop --password-store=basic > \"$d/app\" 2>&1 &",
+      "log=\"" <> daLog app <> "\"",
+      T.unwords (daName app : daOptions app <> options) <> " > \"$d/app\" 2>&1 &",
       "app=$!",
-      "# logged SECONDS TEXT: the app writes TEXT to its log.",
-      "logged() {",
-      "  i=0",
-      "  while ! grep -aqF -- \"$2\" \"$log\" 2>/dev/null; do",
+      "# appears SECONDS WHAT COMMAND...: COMMAND succeeds while the app runs.",
+      "appears() {",
+      "  limit=$1 what=$2 i=0",
+      "  shift 2",
+      "  while ! \"$@\"; do",
       "    if ! kill -0 \"$app\" 2>/dev/null; then",
       "      tail -n 5 \"$d/app\" >&2",
-      "      echo \"the app exited before it logged '$2'\" >&2",
+      "      echo \"the app exited before $what appeared: $(tail -n 1 \"$d/app\")\" >&2",
       "      return 1",
       "    fi",
-      "    if [ \"$i\" -ge \"$1\" ]; then",
+      "    if [ \"$i\" -ge \"$limit\" ]; then",
       "      tail -n 5 \"$log\" >&2",
-      "      echo \"the app did not log '$2' within $1 seconds\" >&2",
+      "      echo \"$what did not appear within $limit seconds\" >&2",
       "      return 1",
       "    fi",
       "    sleep 1",
       "    i=$((i + 1))",
       "  done",
       "}",
-      "steps() {",
-      "  logged 90 'main window shown' || return 1",
-      "  echo 'window ok'",
-      "  logged 30 'at the login page' || return 1",
-      "  echo 'login ok'"
+      "# logged SECONDS TEXT: the app writes TEXT to its log.",
+      "logged() {",
+      "  appears \"$1\" \"the message '$2'\" grep -aqsF -- \"$2\" \"$log\"",
+      "}",
+      "# opened COMMAND...: the command with a link exits 0.",
+      "opened() {",
+      "  timeout -k 2 30 \"$@\" > \"$d/link\" 2>&1",
+      "  rc=$?",
+      "  if [ \"$rc\" -ne 0 ]; then",
+      "    tail -n 5 \"$d/link\" >&2",
+      "    echo \"the command with the link exited $rc\" >&2",
+      "    return 1",
+      "  fi",
+      "}",
+      "steps() {"
     ]
-      <> [ line
-         | readsManagedSettings ctx,
-           line <- ["  logged 10 \"managedKeys: [ 'disableAutoUpdates' ]\" || return 1", "  echo 'setting ok'"]
-         ]
-      <> [ "  timeout -k 2 30 claude-desktop 'claude://claude.ai/new' > \"$d/link\" 2>&1",
-           "  rc=$?",
-           "  if [ \"$rc\" -ne 0 ]; then",
-           "    tail -n 5 \"$d/link\" >&2",
-           "    echo \"the command with the link exited $rc\" >&2",
-           "    return 1",
-           "  fi",
-           "  logged 15 'second-instance' || return 1",
-           "  echo 'link ok'",
-           "}",
+      <> concat [["  " <> command <> " || return 1" | command <- commands] <> ["  echo '" <> name <> " ok'"] | (name, commands) <- steps]
+      <> [ "}",
            "steps > \"$d/steps\"",
            "rc=$?",
            "kill \"$app\" 2>/dev/null",
