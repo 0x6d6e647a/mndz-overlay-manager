@@ -34,13 +34,14 @@ import Smoke.Check
     failedCheckNames,
     runChecks,
   )
+import Smoke.Container (smokeDistDir)
 import Smoke.Definitions (craftApps, definitionErrors, smokeDefinitions)
 import System.Directory (createDirectory, createDirectoryIfMissing)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
-import System.Posix.Files (setFileMode)
+import System.Posix.Files (createDevice, setFileMode, socketMode, unionFileModes)
 import System.Posix.Types (FileMode)
 import System.Process (CreateProcess (..), callProcess, proc, readCreateProcessWithExitCode)
 import Test.Assert (assertEq, assertTrue)
@@ -70,10 +71,14 @@ tests =
             let names = map ckName (NE.toList (sdChecks d)),
             length names /= length (Map.keys (Map.fromList [(n, ()) | n <- names]))
           ],
-      testCase "only cargo-outdated's outdated and claude-code-bin's key-current declare network" $
+      testCase "only four checks declare network" $
         assertEq
           "networked"
-          [(PackageKey "dev-util/cargo-outdated", "outdated"), (PackageKey "dev-util/claude-code-bin", "key-current")]
+          [ (PackageKey "dev-util/cargo-outdated", "outdated"),
+            (PackageKey "dev-util/claude-code-bin", "key-current"),
+            (PackageKey "dev-util/claude-desktop-bin", "window"),
+            (PackageKey "dev-util/claude-desktop-bin", "signed-index")
+          ]
           [(k, ckName c) | (k, d) <- Map.toList smokeDefinitions, c <- NE.toList (sdChecks d), ckNetwork c],
       testCase "every prefix-unsupported declaration has a reason" $ do
         assertEq "no invalid definitions" [] definitionErrors
@@ -135,7 +140,12 @@ tests =
       testCase "claude-code-bin: key-current compares the download with the Manifest record" testClaudeKeyCurrentReal,
       testCase "claude-code-bin: update-guard finds a home install" testClaudeUpdateGuardReal,
       testCase "claude-code-bin: loads checks the wrapper, then traces the ELF in a prefix" testClaudeLoadsReal,
-      testCase "claude-agent-acp: sessions drive the adapter and print the trace" testClaudeAcpReal
+      testCase "claude-agent-acp: sessions drive the adapter and print the trace" testClaudeAcpReal,
+      testCase "claude-desktop-bin: every check passes, natively and in a prefix" testClaudeDesktop,
+      testCase "claude-desktop-bin: version, loads and fonts fail on their own" testClaudeDesktopFailures,
+      testCase "claude-desktop-bin: window names the step that was not reached" testClaudeDesktopWindowReal,
+      testCase "claude-desktop-bin: cowork names the part that is missing" testClaudeDesktopCoworkReal,
+      testCase "claude-desktop-bin: signed-index names the file that does not match" testClaudeDesktopSignedReal
     ]
 
 def :: Text -> SmokeDef
@@ -977,7 +987,7 @@ testUseAndGroups = do
   -- from Gentoo's binary packages.
   assertTrue "craft apps xmlto" (all (\(c, n) -> "app-text/xmlto text" `elem` uses (c <> "/" <> n)) craftApps)
   let gtkStack = ["app-crypt/gcr:0 gtk", "x11-libs/cairo X", "media-libs/libglvnd X", "media-libs/freetype harfbuzz"]
-  forM_ ["dev-util/cargo-outdated", "dev-util/cargo-update", "dev-util/grok-bot-bin", "dev-util/kiro-ide-bin"] $ \k ->
+  forM_ ["dev-util/cargo-outdated", "dev-util/cargo-update", "dev-util/claude-desktop-bin", "dev-util/grok-bot-bin", "dev-util/kiro-ide-bin"] $ \k ->
     assertTrue (T.unpack k <> " GTK stack") (all (`elem` uses k) gtkStack)
   assertTrue "grok-bot xmlto" ("app-text/xmlto text" `elem` uses "dev-util/grok-bot-bin")
   assertEq "autolith" ["dev-lisp/sbcl source"] (uses "dev-util/autolith")
@@ -985,6 +995,11 @@ testUseAndGroups = do
   assertEq "claude-agent-acp: claude-code-bin's x86-64-v2 flags" [claudeCpu] (uses "dev-util/claude-agent-acp")
   assertEq "claude-code-bin: x86-64-v2 flags and verify-sig" [claudeCpu <> " verify-sig"] (uses "dev-util/claude-code-bin")
   assertEq "claude-agent-acp traces with strace" ["dev-debug/strace"] (sdExtraAtoms (def "dev-util/claude-agent-acp"))
+  assertTrue "claude-desktop-bin builds with cowork" ("dev-util/claude-desktop-bin cowork" `elem` uses "dev-util/claude-desktop-bin")
+  assertEq
+    "claude-desktop-bin traces, needs a virtual display, and verifies a signature"
+    ["dev-debug/strace", "x11-base/xorg-server", "app-crypt/gnupg", "sec-keys/openpgp-keys-anthropic-claude-code"]
+    (sdExtraAtoms (def "dev-util/claude-desktop-bin"))
   assertEq "the key check uses gnupg" ["app-crypt/gnupg"] (sdExtraAtoms (def "sec-keys/openpgp-keys-anthropic-claude-code"))
   assertEq "warden builds with its profile" ["net-analyzer/witen-warden-bin apparmor"] (uses "net-analyzer/witen-warden-bin")
   assertEq "warden group" ["witen-warden"] (sdCheckGroups (def "net-analyzer/witen-warden-bin"))
@@ -1511,3 +1526,249 @@ testClaudeAcpReal = withScratch $ \root -> do
       "mount: --bind " <> T.pack root <> "/claude-acp-fallback/hidden " <> T.pack root <> "/usr/bin/claude"
     ]
     $ \needle -> assertTrue ("fallback log has " <> T.unpack needle) (needle `T.isInfixOf` crLog fallback)
+
+------------------------------------------------------------------------
+-- Claude Desktop
+------------------------------------------------------------------------
+
+desktopKey :: Text
+desktopKey = "dev-util/claude-desktop-bin"
+
+desktopCtxs :: [CheckCtx]
+desktopCtxs = [ctxFor desktopKey "20.3155.1", prefixCtxFor desktopKey "20.3155.1"]
+
+-- | Successful lookups of the three Cowork parts under a root.
+coworkTrace :: Text -> [Text]
+coworkTrace root =
+  [ "access(\"" <> root <> "/usr/bin/qemu-system-x86_64\", R_OK) = 0",
+    "access(\"" <> root <> "/usr/share/OVMF/OVMF_CODE_4M.fd\", R_OK) = 0",
+    "access(\"" <> root <> "/usr/libexec/virtiofsd\", R_OK) = 0"
+  ]
+
+coworkOutput :: Text -> [Text] -> Text
+coworkOutput root calls =
+  T.unlines $
+    ["firmware ok", "virtiofsd ok"]
+      <> map (("part " <> root) <>) ["/usr/bin/qemu-system-x86_64", "/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/libexec/virtiofsd"]
+      <> calls
+
+-- | Expected outcomes for every claude-desktop-bin command in this run.
+desktopRespond :: CheckCtx -> Command -> Outcome
+desktopRespond ctx cmd = case cmdArgv cmd of
+  ["claude-desktop", "--version"] -> ok (ccPv ctx)
+  ["claude-desktop", "--v=0"] -> displayMissing
+  args
+    | has "LD_TRACE_LOADED_OBJECTS" -> ok (claudeLoaderTrace (ccEprefix ctx))
+    | has "Xvfb" -> ok (T.unlines (["window ok", "login ok"] <> ["setting ok" | T.null (ccEprefix ctx)] <> ["link ok"]))
+    | has "qemu-system" -> ok (coworkOutput (ccEprefix ctx) (coworkTrace (ccEprefix ctx)))
+    | has "VALIDSIG" -> ok "signature ok\namd64 ok\narm64 ok\n"
+    | otherwise -> Outcome 127 "" ("unexpected " <> T.unwords args)
+    where
+      has needle = any (needle `T.isInfixOf`) args
+
+testClaudeDesktop :: IO ()
+testClaudeDesktop =
+  forM_ desktopCtxs $ \ctx -> do
+    (rs, cmds, net) <- runDefIn ctx (desktopRespond ctx)
+    assertEq "passes" [] (failedCheckNames rs)
+    assertEq "checks" ["version", "loads", "fonts", "window", "cowork", "signed-index"] (map crName rs)
+    assertEq
+      "network only around window and signed-index"
+      ["exec", "exec", "exec", "attach", "exec", "detach", "exec", "attach", "exec", "detach"]
+      net
+    let scripts = concatMap snd cmds
+    assertTrue "no command turns the app's sandbox off" (not (any ("--no-sandbox" `T.isInfixOf`) scripts))
+    assertTrue "signed-index reads the installed download" (any (T.pack smokeDistDir `T.isInfixOf`) scripts)
+
+testClaudeDesktopFailures :: IO ()
+testClaudeDesktopFailures = do
+  let failing ctx matches outcome = failedCheckNames . fst3 <$> runDefIn ctx (\cmd -> if matches (T.unwords (cmdArgv cmd)) then outcome else desktopRespond ctx cmd)
+      native = ctxFor desktopKey "20.3155.1"
+      prefix = prefixCtxFor desktopKey "20.3155.1"
+      trace = ("LD_TRACE_LOADED_OBJECTS" `T.isInfixOf`)
+      window = ("Xvfb" `T.isInfixOf`)
+      cowork = ("qemu-system" `T.isInfixOf`)
+      coworkWith root = ok . coworkOutput root
+  forM_ desktopCtxs $ \ctx -> do
+    assertEq "wrong version" ["version"] =<< failing ctx (== "claude-desktop --version") (ok "20.3155.2")
+    assertEq "missing library" ["loads"] =<< failing ctx trace (ok "\tlibgbm.so.1 => not found")
+    assertEq "fontconfig error" ["fonts"] =<< failing ctx (== "claude-desktop --v=0") fontconfigError
+    assertEq "no message about the display" ["fonts"] =<< failing ctx (== "claude-desktop --v=0") (Outcome 1 "" "Trace/breakpoint trap\n")
+  assertEq "the host's loader in a prefix" ["loads"] =<< failing prefix trace (ok (claudeLoaderTrace ""))
+  -- Only a native run looks for the managed setting.
+  let withoutSetting = ok "window ok\nlogin ok\nlink ok\n"
+  assertEq "native without the setting" ["window"] =<< failing native window withoutSetting
+  assertEq "prefix without the setting" [] =<< failing prefix window withoutSetting
+  -- In a prefix the app may find a part only under the prefix.
+  let hostVirtiofsd = "access(\"/usr/libexec/virtiofsd\", R_OK) = 0"
+      trace3 = coworkTrace prefixRoot
+  assertEq "the host's virtiofsd instead" ["cowork"] =<< failing prefix cowork (coworkWith prefixRoot (take 2 trace3 <> [hostVirtiofsd]))
+  assertEq "the host's virtiofsd as well" ["cowork"] =<< failing prefix cowork (coworkWith prefixRoot (hostVirtiofsd : trace3))
+  assertEq "a failed lookup" ["cowork"] =<< failing prefix cowork (coworkWith prefixRoot (take 2 trace3 <> [T.replace "= 0" "= -1 ENOENT (No such file or directory)" (last trace3)]))
+  assertEq "a trace of another architecture's parts" ["cowork"] =<< failing native cowork (ok "firmware ok\nvirtiofsd ok\n")
+
+-- | The scratch root's @bin@ with the tools that both workloads poll with.
+-- The short wait lets a step that is never reached fail quickly.
+desktopFakes :: FilePath -> [(FilePath, [String])] -> IO ()
+desktopFakes root scripts = do
+  createDirectoryIfMissing True (root </> "bin")
+  forM_ (("bin/sleep", ["command -p sleep 0.02"]) : scripts) $ \(name, body) -> do
+    createDirectoryIfMissing True (takeDirectory (root </> name))
+    installScript (root </> name) (unlines ("#!/bin/sh" : body))
+
+-- | A check that must fail with every one of these texts in its reason.
+failsNaming :: FilePath -> CheckCtx -> Text -> [Text] -> IO ()
+failsNaming root ctx name needles = do
+  failure <- realFailure root ctx desktopKey name
+  forM_ needles $ \needle ->
+    assertTrue (T.unpack name <> " names " <> T.unpack needle <> ": " <> show failure) (maybe False (needle `T.isInfixOf`) failure)
+
+testClaudeDesktopWindowReal :: IO ()
+testClaudeDesktopWindowReal = withScratch $ \root -> do
+  desktopFakes
+    root
+    [ ("bin/Xvfb", ["echo 7 >&3", "exec tail -f /dev/null"]),
+      -- Its services print to the same output, not always whole lines.
+      ("bin/dbus-run-session", ["shift", "printf \"display $DISPLAY\"", "exec \"$@\""]),
+      ( "bin/claude-desktop",
+        [ "log=\"$XDG_CONFIG_HOME/Claude/logs/main.log\"",
+          "case \"$*\" in",
+          "  *claude://*)",
+          "    cat \"$EPREFIX/link.log\" >> \"$log\"",
+          "    exit \"$(cat \"$EPREFIX/link.exit\")\"",
+          "    ;;",
+          "esac",
+          "mkdir -p \"${log%/*}\"",
+          "cat \"$EPREFIX/app.log\" > \"$log\"",
+          "[ ! -e \"$EPREFIX/app.exits\" ] || { echo 'no usable sandbox' >&2; exit 1; }",
+          "exec tail -f /dev/null"
+        ]
+      )
+    ]
+  let native = ctxFor desktopKey "20.3155.1"
+      prefix = native {ccEprefix = T.pack root}
+      setting = "[managedConfig] configuration at launch { type: 'none', managedKeys: [ 'disableAutoUpdates' ] }"
+      shown = "main window shown 894 ms after launch"
+      login = "window 1 at the login page (stepUp: no)"
+      app = writeFile (root </> "app.log") . unlines
+      link code = (writeFile (root </> "link.exit") (show (code :: Int)) >>) . writeFile (root </> "link.log") . unlines
+      instanceLine = "second-instance: the main window is made; it is shown now"
+  app [setting, shown, login]
+  link 0 [instanceLine]
+  assertEq "native passes" Nothing =<< realFailure root native desktopKey "window"
+  app [shown, login]
+  assertEq "prefix passes without the setting" Nothing =<< realFailure root prefix desktopKey "window"
+  failsNaming root native "window" ["setting", "disableAutoUpdates"]
+  link 0 []
+  failsNaming root prefix "window" ["not ok: link", "second-instance"]
+  link 124 [instanceLine]
+  failsNaming root prefix "window" ["not ok: link", "exited 124"]
+  app [shown]
+  failsNaming root prefix "window" ["not ok: login", "at the login page"]
+  app []
+  failsNaming root prefix "window" ["not ok: window", "main window shown"]
+  writeFile (root </> "app.exits") ""
+  failsNaming root prefix "window" ["not ok: window", "the app exited"]
+  installScript (root </> "bin/Xvfb") "#!/bin/sh\necho 'no screens' >&2\nexit 1\n"
+  failsNaming root prefix "window" ["the virtual display did not start"]
+
+testClaudeDesktopCoworkReal :: IO ()
+testClaudeDesktopCoworkReal = withScratch $ \root -> do
+  let boots = ["for a; do case \"$a\" in file:*) serial=${a#file:} ;; esac; done", "echo 'BdsDxe: starting Boot0001' > \"$serial\"", "exec tail -f /dev/null"]
+      listens = ["ln \"$EPREFIX/socket\" \"${1#--socket-path=}\"", "exec tail -f /dev/null"]
+      qemu = "usr/bin/qemu-system-x86_64"
+      code = "usr/share/OVMF/OVMF_CODE_4M.fd"
+      virtiofsd = "usr/libexec/virtiofsd"
+      native = ctxFor desktopKey "20.3155.1"
+      prefix = native {ccEprefix = T.pack root}
+      replace name body = installScript (root </> name) (unlines ("#!/bin/sh" : body))
+      trace = writeFile (root </> "trace") . T.unpack . T.unlines
+      good = coworkTrace (T.pack root)
+  desktopFakes
+    root
+    [ ("bin/uname", ["echo x86_64"]),
+      ("bin/strace", ["while [ \"$1\" != -o ]; do shift; done", "cp \"$EPREFIX/trace\" \"$2.1\""]),
+      (qemu, boots),
+      (virtiofsd, listens)
+    ]
+  createDevice (root </> "socket") (socketMode `unionFileModes` 0o600) 0
+  createDirectoryIfMissing True (takeDirectory (root </> code))
+  writeFile (root </> code) "code"
+  writeFile (root </> "usr/share/OVMF/OVMF_VARS_4M.fd") "vars"
+  trace good
+  forM_ [native, prefix] $ \ctx ->
+    assertEq "passes" Nothing =<< realFailure root ctx desktopKey "cowork"
+  forM_ (zip [0 ..] [qemu, code, virtiofsd]) $ \(i, part) -> do
+    trace [call | (j, call) <- zip [0 :: Int ..] good, j /= i]
+    failsNaming root prefix "cowork" ["does not find", T.pack part]
+  trace (good <> ["access(\"/usr/libexec/virtiofsd\", R_OK) = -1 ENOENT (No such file or directory)"])
+  failsNaming root prefix "cowork" ["outside the prefix", "/usr/libexec/virtiofsd"]
+  trace good
+  replace qemu ["echo 'could not read the flash image' >&2", "exit 1"]
+  failsNaming root prefix "cowork" ["not ok: firmware"]
+  replace qemu boots
+  replace virtiofsd ["echo 'no permission' >&2", "exit 1"]
+  failsNaming root prefix "cowork" ["not ok: virtiofsd", "did not open its socket"]
+
+testClaudeDesktopSignedReal :: IO ()
+testClaudeDesktopSignedReal = withScratch $ \root -> do
+  desktopFakes
+    root
+    [ ( "bin/wget",
+        [ "while [ \"$1\" != -O ]; do shift; done",
+          "cp \"$EPREFIX/www/${3#https://downloads.claude.ai/claude-desktop/apt/stable/}\" \"$2\""
+        ]
+      ),
+      ("bin/gpg", ["case \"$*\" in *--verify*) cat \"$EPREFIX/status\" ;; esac"]),
+      ("bin/portageq", ["echo \"$EPREFIX/repo\""])
+    ]
+  let ctx = ctxFor desktopKey "20.3155.1"
+      fingerprint = "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
+      put path body = createDirectoryIfMissing True (takeDirectory (root </> path)) >> writeFile (root </> path) body
+      digest tool path = do
+        (_, out, _) <- readCreateProcessWithExitCode (proc tool [root </> path]) ""
+        pure (takeWhile (/= ' ') out)
+      deb arch = "claude-desktop_20.3155.1_" <> arch <> ".deb"
+      pool arch = "www/pool/main/c/claude-desktop/" <> deb arch
+      index arch = "main/binary-" <> arch <> "/Packages"
+      arches = ["amd64", "arm64"]
+      -- Another package has the tested version, and another version is listed.
+      entry package version sha = unlines ["Package: " <> package, "Version: " <> version, "SHA256: " <> sha]
+      writeIndexes = do
+        forM_ arches $ \arch -> do
+          sha <- digest "sha256sum" (pool arch)
+          put ("www/dists/stable/" <> index arch) $
+            entry "other" "20.3155.1" "00" <> "\n" <> entry "claude-desktop" "20.3155.2" "11" <> "\n" <> entry "claude-desktop" "20.3155.1" sha
+        shas <- mapM (digest "sha256sum" . ("www/dists/stable/" <>) . index) arches
+        put "www/dists/stable/Release" . unlines $
+          ["Suite: stable", "MD5Sum:"]
+            <> [" 00 1 " <> index arch | arch <- arches]
+            <> ["SHA256:"]
+            <> [" " <> sha <> " 1 " <> index arch | (arch, sha) <- zip arches shas]
+      writeManifest = do
+        records <- mapM (\arch -> (\sha -> "DIST " <> deb arch <> " 6 BLAKE2B 00 SHA512 " <> sha) <$> digest "sha512sum" (pool arch)) arches
+        put "repo/dev-util/claude-desktop-bin/Manifest" (unlines records)
+      signedBy key = put "status" ("[GNUPG:] VALIDSIG " <> key <> " 2026-12-27 1798000000 0 4 0 1 10 00 " <> key <> "\n")
+      restore = do
+        forM_ arches $ \arch -> put (pool arch) (arch <> "\n")
+        writeIndexes
+        writeManifest
+        signedBy fingerprint
+  put "www/dists/stable/Release.gpg" "signature"
+  restore
+  assertEq "passes" Nothing =<< realFailure root ctx desktopKey "signed-index"
+  signedBy (replicate 40 'A')
+  failsNaming root ctx "signed-index" ["not ok: signature", T.pack fingerprint]
+  put "status" "[GNUPG:] BADSIG BAA929FF1A7ECACE Anthropic\n"
+  failsNaming root ctx "signed-index" ["not ok: signature", T.pack fingerprint]
+  forM_ arches $ \arch -> do
+    restore
+    appendFile (root </> "www/dists/stable" </> index arch) "\nPackage: added\n"
+    failsNaming root ctx "signed-index" [T.pack (index arch) <> " does not match Release"]
+    restore
+    put (pool arch) "other\n"
+    failsNaming root ctx "signed-index" [T.pack (deb arch) <> " does not match the signed"]
+    writeIndexes
+    failsNaming root ctx "signed-index" [T.pack (deb arch) <> " does not match its Manifest record"]
+  restore
+  assertEq "passes again" Nothing =<< realFailure root ctx desktopKey "signed-index"

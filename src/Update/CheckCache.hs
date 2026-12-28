@@ -202,6 +202,8 @@ updateSourceId = \case
   Http primary _fb -> "http:" <> primary
   HttpJson urls field ->
     "httpjson:" <> field <> ":" <> T.intercalate "," urls
+  AptIndex package urls ->
+    "apt:" <> package <> ":" <> T.intercalate "," urls
 
 -- | Stable identifier of a package's release channels: every channel's
 -- label and source, in policy order.

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Seeded overlay package truth for `sec-keys/openpgp-keys-anthropic-claude-code`: Anthropic's Claude Code release-signing key, pinned by fingerprint, for `verify-sig` in `dev-util/claude-code-bin`.
+Seeded overlay package truth for `sec-keys/openpgp-keys-anthropic-claude-code`: Anthropic's Claude Code release-signing key, pinned by fingerprint, for `verify-sig` in `dev-util/claude-code-bin`. The key also signs Claude Desktop's apt repository, which the smoke check of `dev-util/claude-desktop-bin` verifies.
 
 ## Requirements
 

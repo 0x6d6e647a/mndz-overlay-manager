@@ -14,6 +14,7 @@ import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (sort)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
+import Data.Text.Encoding (encodeUtf8)
 import Network.HTTP.Client (path, queryString, requestHeaders)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version
@@ -61,7 +62,7 @@ import Update.Go.ModFetch
     fetchGoModAtTag,
   )
 import Update.Hardcoded (isAccountPackage, lookupHardcoded, lookupLaneArches, lookupPolicy)
-import Update.Http (HttpLbs, fetchHttpJsonWithHttp, fetchHttpWithHttp)
+import Update.Http (HttpLbs, aptIndexVersions, fetchAptIndexWithHttp, fetchHttpJsonWithHttp, fetchHttpWithHttp, newestCommonVersion)
 import Update.Npm (fetchNpmWithHttp)
 import Update.Npm.Cache
   ( NpmEngines (..),
@@ -109,6 +110,7 @@ tests =
       testCase "Hardcoded Kiro" testHardcodedKiro,
       testCase "Hardcoded Kiro IDE" testHardcodedKiroIde,
       testCase "Hardcoded Claude Code" testHardcodedClaudeCode,
+      testCase "Hardcoded Claude Desktop" testHardcodedClaudeDesktop,
       testCase "Hardcoded Anthropic key" testHardcodedAnthropicKey,
       testCase "Account packages are recognised by category" testAccountPackages,
       testCase "Policy Classification" testPolicyClassification,
@@ -127,6 +129,9 @@ tests =
       testCase "Fetch Http With Fake" testFetchHttpWithFake,
       testCase "Fetch HttpJson With Fake" testFetchHttpJsonWithFake,
       testCase "Fetch Grok Bot Feeds Agree" testFetchGrokBotFeedsAgree,
+      testCase "Apt index versions" testAptIndexVersions,
+      testCase "Apt index newest common version" testAptIndexNewestCommon,
+      testCase "Fetch Apt index" testFetchAptIndex,
       testCase "Fetch Npm Wrong Source" testFetchNpmWrongSource,
       testCase "Fetch Npm With Fake" testFetchNpmWithFake,
       testCase "Fetch GitHub With Fake" testFetchGitHubWithFake,
@@ -396,6 +401,18 @@ testHardcodedClaudeCode = do
   assertEq "allowlist lookup" [] (lookupLaneArches key)
   assertEq "resolve map only" (lookupHardcoded key) (resolveSource key)
   assertSelectsWithoutVersion key "claude-code-bin" "2.1.355"
+
+testHardcodedClaudeDesktop :: IO ()
+testHardcodedClaudeDesktop = do
+  let key = PackageKey "dev-util/claude-desktop-bin"
+      index arch = "https://downloads.claude.ai/claude-desktop/apt/stable/dists/stable/main/binary-" <> arch <> "/Packages"
+  case lookupPolicy key of
+    Just (PackagePolicy src GitMvAndManifest [] []) ->
+      assertEq "both indexes" (AptIndex "claude-desktop" [index "amd64", index "arm64"]) src
+    other -> assertFailure ("claude-desktop-bin policy: " <> show other)
+  assertEq "allowlist" [] (lookupLaneArches key)
+  assertEq "resolve map only" (lookupHardcoded key) (resolveSource key)
+  assertSelectsWithoutVersion key "claude-desktop-bin" "20.3155.1"
 
 testHardcodedAnthropicKey :: IO ()
 testHardcodedAnthropicKey = do
@@ -1151,6 +1168,95 @@ testFetchGrokBotFeedsAgree = do
     assertLeft "disagree"
       =<< fetchHttpJsonWithHttp (http (json "0.62.0", json "0.61.0")) src
   assertTrue "versions disagree" ("disagree" `T.isInfixOf` err)
+
+-- | An apt index with one entry per (package, version).
+aptIndex :: [(T.Text, T.Text)] -> T.Text
+aptIndex entries =
+  T.intercalate
+    "\n"
+    [ T.unlines
+        [ "Package: " <> package,
+          "Version: " <> version,
+          "Architecture: amd64",
+          "Filename: pool/main/c/" <> package <> "/" <> package <> "_" <> version <> "_amd64.deb"
+        ]
+    | (package, version) <- entries
+    ]
+
+claudeIndex :: [T.Text] -> T.Text
+claudeIndex = aptIndex . map ("claude-desktop",)
+
+testAptIndexVersions :: IO ()
+testAptIndexVersions = do
+  let listed = aptIndexVersions "claude-desktop"
+      pvs = map parseEbuildVersion
+  assertEq "every entry, in the index's order" (pvs ["19.56994.1", "19.39161.8"]) (listed (claudeIndex ["19.56994.1", "19.39161.8"]))
+  assertEq
+    "another package has a higher version"
+    (pvs ["20.3155.2"])
+    (listed (aptIndex [("claude-desktop-beta", "21.0.0"), ("claude-desktop", "20.3155.2"), ("other", "99.1")]))
+  assertEq
+    "a version that is not a numeric PV is skipped"
+    (pvs ["20.3155.1"])
+    (listed (claudeIndex ["20.3156.0~rc1", "1:20.3156.0", "20.3156.0-1", "20.3156.0-r1", "20.3155.1"]))
+  assertEq
+    "continuation lines are not fields"
+    (pvs ["20.3155.1"])
+    ( listed
+        ( T.unlines
+            [ "Package: claude-desktop",
+              "Description: the app",
+              " Version: 99.0.0",
+              "\tPackage: other",
+              " .",
+              " Package: other",
+              "Version: 20.3155.1"
+            ]
+        )
+    )
+  assertEq
+    "blank lines around entries and carriage returns"
+    (pvs ["1.2", "1.3"])
+    (listed "\n\nPackage: claude-desktop\r\nVersion: 1.2\r\n\r\n \n\nVersion: 1.3\nPackage: claude-desktop\n\n")
+  assertEq "an entry without a version" [] (listed "Package: claude-desktop\n\nVersion: 1.2\n")
+  assertEq "a page" [] (listed "<!DOCTYPE html>\n<html><body>Package: claude-desktop</body></html>\n")
+
+testAptIndexNewestCommon :: IO ()
+testAptIndexNewestCommon = do
+  let newest = newestCommonVersion . map (aptIndexVersions "claude-desktop" . claudeIndex)
+      is label expected = assertEq label (parseEbuildVersion <$> expected) . newest
+  is "both list the newest" (Just "20.3155.2") [["20.3155.1", "20.3155.2"], ["20.3155.1", "20.3155.2"]]
+  is "one architecture is behind" (Just "20.3155.2") [["20.3155.2", "20.3156.0"], ["20.3155.1", "20.3155.2"]]
+  is "the other architecture is behind" (Just "20.3155.2") [["20.3155.1", "20.3155.2"], ["20.3155.2", "20.3156.0"]]
+  is "a backport is the last entry" (Just "19.56994.1") [["19.56994.1", "19.39161.8"], ["19.56994.1", "19.39161.8"]]
+  is "numbers are not compared as text" (Just "20.10.0") [["20.9.0", "20.10.0"], ["20.10.0", "20.9.0"]]
+  is "one index" (Just "2.0") [["1.0", "2.0"]]
+  is "nothing in common" Nothing [["20.3155.1"], ["20.3155.2"]]
+  is "no index" Nothing []
+
+testFetchAptIndex :: IO ()
+testFetchAptIndex = do
+  let amd64 = "https://example.com/dists/stable/main/binary-amd64/Packages"
+      arm64 = "https://example.com/dists/stable/main/binary-arm64/Packages"
+      src = AptIndex "claude-desktop" [amd64, arm64]
+      index = fakeResponse 200 . L8.fromStrict . encodeUtf8 . claudeIndex
+      serve amd arm req = pure (Right (if "binary-arm64" `BSC.isInfixOf` path req then arm else amd))
+      good = index ["20.3155.1", "20.3155.2"]
+      failsWith label expected http = do
+        err <- assertLeft label =<< fetchAptIndexWithHttp http src
+        for_ expected $ \part -> assertTrue (label <> " says " <> T.unpack part <> ": " <> T.unpack err) (part `T.isInfixOf` err)
+  version <- assertRight "two good indexes" =<< fetchAptIndexWithHttp (serve good good) src
+  assertEq "newest" (parseEbuildVersion "20.3155.2") version
+  late <- assertRight "arm64 is late" =<< fetchAptIndexWithHttp (serve (index ["20.3155.2", "20.3156.0"]) good) src
+  assertEq "newest common" (parseEbuildVersion "20.3155.2") late
+  failsWith "arm64 is down" ["HTTP 503", arm64] (serve good (fakeResponse 503 "down"))
+  failsWith "arm64 is a page" [arm64] (serve good (fakeResponse 200 "<!DOCTYPE html><html></html>"))
+  failsWith "amd64 is a page" [amd64] (serve (fakeResponse 200 "<!DOCTYPE html><html></html>") good)
+  failsWith "no version in common" ["claude-desktop", "common to all"] (serve good (index ["20.3155.3"]))
+  noUrl <- assertLeft "no URL" =<< fetchAptIndexWithHttp noRequest (AptIndex "claude-desktop" [])
+  assertTrue "no URL" ("no index URL" `T.isInfixOf` noUrl)
+  other <- assertLeft "wrong source" =<< fetchAptIndexWithHttp noRequest (Npm "x")
+  assertTrue "wrong source" ("not an AptIndex source" `T.isInfixOf` other)
 
 testFetchNpmWrongSource :: IO ()
 testFetchNpmWrongSource = do

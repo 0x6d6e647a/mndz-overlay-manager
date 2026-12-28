@@ -120,7 +120,7 @@ import Update.Go.Plan
     localNonLivePVs,
   )
 import Update.Hardcoded (isAccountPackage, lookupLaneArches, lookupPolicy)
-import Update.Http (HttpLbs, fetchHttpJsonWithHttp, fetchHttpWithHttp)
+import Update.Http (HttpLbs, fetchAptIndexWithHttp, fetchHttpJsonWithHttp, fetchHttpWithHttp)
 import Update.Npm (fetchNpmWithHttp)
 import Update.OverlayTree (InTree, ObserveOverlay, readEbuild, withNewTreeLock)
 import Update.OverlayWaves
@@ -1009,6 +1009,7 @@ productionFetcherWithLatch :: HttpLbs -> GitHubLatch -> Maybe T.Text -> Fetcher
 productionFetcherWithLatch http latch mToken src = case src of
   Http {} -> fetchHttpWithHttp http src
   HttpJson {} -> fetchHttpJsonWithHttp http src
+  AptIndex {} -> fetchAptIndexWithHttp http src
   GitHub {} -> fetchGitHubWithHttpLbsOn latch http mToken src
   Npm {} -> fetchNpmWithHttp http src
 

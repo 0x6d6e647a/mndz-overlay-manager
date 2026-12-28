@@ -99,6 +99,7 @@ smokeDefinitions =
       (PackageKey "dev-util/codex-as-mcp", smokeDef (helpCheck "/usr/bin/codex-as-mcp") []),
       (PackageKey "dev-util/claude-agent-acp", claudeAgentAcpDef),
       (PackageKey "dev-util/claude-code-bin", claudeCodeDef),
+      (PackageKey "dev-util/claude-desktop-bin", claudeDesktopDef),
       (PackageKey "sec-keys/openpgp-keys-anthropic-claude-code", anthropicKeyDef),
       (PackageKey "dev-util/grok-bot-bin", grokBotDef),
       (PackageKey "dev-util/kiro-cli-bin", kiroCliDef),
@@ -390,7 +391,7 @@ claudeCodeDef =
         "update-guard"
         (step (const (shell claudeUpdateGuardWorkload)) (allOf [exitsWith 0, outputContains "disabled by your administrator"]))
         [],
-      check "loads" (step (shell . claudeLoadsWorkload) claudeLoads) [],
+      check "loads" (step (shell . claudeLoadsWorkload) loadsFromPrefix) [],
       check "search" (step (const (argv ["claude", "doctor"])) searchesWithSystemRg) [],
       networked (check "key-current" (step (const (shell claudeKeyCurrentWorkload)) keyMatchesPackage) [])
     ]
@@ -433,8 +434,8 @@ claudeLoadsWorkload ctx
 
 -- | The trace exits 0 without a missing library. In a prefix every path
 -- it loads, the loader included, is under @${EPREFIX}@.
-claudeLoads :: Expect
-claudeLoads ctx o = do
+loadsFromPrefix :: Expect
+loadsFromPrefix ctx o = do
   allOf [exitsWith 0, outputLacks "not found"] ctx o
   unless (T.null prefix) $
     case [w | w <- T.words (oStdout o), "/" `T.isPrefixOf` w, not ((prefix <> "/") `T.isPrefixOf` w)] of
@@ -459,6 +460,9 @@ searchesWithSystemRg ctx o = do
 
 anthropicKeyPackage :: Text
 anthropicKeyPackage = "sec-keys/openpgp-keys-anthropic-claude-code"
+
+anthropicKeyFingerprint :: Text
+anthropicKeyFingerprint = "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
 
 -- | Download the published key and compare its size and SHA-512 with the
 -- Manifest record of the installed key package's version. Exits 1 on a
@@ -510,6 +514,286 @@ keyMatchesPackage _ o = case oExit o of
       )
   code -> Left ("key check exited " <> T.pack (show code) <> ": " <> T.strip (oStderr o))
 
+-- | Version, a loader trace, a headless start, a window that takes the
+-- sign-in link, the parts of a Cowork VM, and the signed release. No check
+-- has an account. @window@ needs network because the app shows its window
+-- only after the login page has loaded.
+claudeDesktopDef :: SmokeDef
+claudeDesktopDef =
+  ( smokeDef
+      (exactFirstLine "claude-desktop" "{PV}")
+      [ check
+          "loads"
+          (step (const (shell "LD_TRACE_LOADED_OBJECTS=1 \"${EPREFIX}/opt/claude-desktop/claude-desktop\"")) loadsFromPrefix)
+          [],
+        electronFonts ["claude-desktop", "--v=0"],
+        networked . timeoutAfter 240 $
+          check
+            "window"
+            ( step
+                (shell . claudeDesktopWindowWorkload)
+                (\ctx -> allOf [validatesOk (["window", "login", "link"] <> ["setting" | readsManagedSettings ctx]), exitsWith 0] ctx)
+            )
+            [],
+        timeoutAfter 180 $
+          check
+            "cowork"
+            (step (const (shell claudeDesktopCoworkWorkload)) (allOf [validatesOk ["firmware", "virtiofsd"], findsCoworkParts, exitsWith 0]))
+            [],
+        networked . timeoutAfter 900 $
+          check
+            "signed-index"
+            (step (shell . claudeDesktopSignedWorkload . ccPv) (allOf [validatesOk ["signature", "amd64", "arm64"], exitsWith 0]))
+            []
+      ]
+  )
+    { sdExtraAtoms = ["dev-debug/strace", "x11-base/xorg-server", "app-crypt/gnupg", anthropicKeyPackage]
+    }
+    `withUse` ( [ "dev-util/claude-desktop-bin cowork",
+                  "x11-libs/libxkbcommon X",
+                  "x11-base/xorg-server xvfb minimal -xorg -udev -elogind -systemd"
+                ]
+                  <> pulseaudioUse
+                  <> gtkStackUse
+                  <> xdgUtilsUse
+              )
+
+-- | The app reads managed settings only from the host's @/etc@, so a prefix
+-- package installs none.
+readsManagedSettings :: CheckCtx -> Bool
+readsManagedSettings = T.null . ccEprefix
+
+-- | Start the app on a virtual display, then start the command again with a
+-- sign-in link, which must reach the running app. The steps are read from
+-- the app's own log. Prints @\<step\> ok@ for each one it reaches, and stops
+-- waiting when the app exits.
+claudeDesktopWindowWorkload :: CheckCtx -> Text
+claudeDesktopWindowWorkload ctx =
+  T.unlines $
+    [ "d=\"$HOME/claude-desktop-window\"",
+      "rm -rf \"$d\"",
+      "mkdir -p \"$d/home\"",
+      "mkdir -m 700 \"$d/run\"",
+      "export d HOME=\"$d/home\" XDG_CONFIG_HOME=\"$d/home/.config\" XDG_RUNTIME_DIR=\"$d/run\"",
+      "cat > \"$d/session\" <<'SESSION'",
+      "log=\"$XDG_CONFIG_HOME/Claude/logs/main.log\"",
+      "claude-desktop --password-store=basic > \"$d/app\" 2>&1 &",
+      "app=$!",
+      "# logged SECONDS TEXT: the app writes TEXT to its log.",
+      "logged() {",
+      "  i=0",
+      "  while ! grep -aqF -- \"$2\" \"$log\" 2>/dev/null; do",
+      "    if ! kill -0 \"$app\" 2>/dev/null; then",
+      "      tail -n 5 \"$d/app\" >&2",
+      "      echo \"the app exited before it logged '$2'\" >&2",
+      "      return 1",
+      "    fi",
+      "    if [ \"$i\" -ge \"$1\" ]; then",
+      "      tail -n 5 \"$log\" >&2",
+      "      echo \"the app did not log '$2' within $1 seconds\" >&2",
+      "      return 1",
+      "    fi",
+      "    sleep 1",
+      "    i=$((i + 1))",
+      "  done",
+      "}",
+      "steps() {",
+      "  logged 90 'main window shown' || return 1",
+      "  echo 'window ok'",
+      "  logged 30 'at the login page' || return 1",
+      "  echo 'login ok'"
+    ]
+      <> [ line
+         | readsManagedSettings ctx,
+           line <- ["  logged 10 \"managedKeys: [ 'disableAutoUpdates' ]\" || return 1", "  echo 'setting ok'"]
+         ]
+      <> [ "  timeout -k 2 30 claude-desktop 'claude://claude.ai/new' > \"$d/link\" 2>&1",
+           "  rc=$?",
+           "  if [ \"$rc\" -ne 0 ]; then",
+           "    tail -n 5 \"$d/link\" >&2",
+           "    echo \"the command with the link exited $rc\" >&2",
+           "    return 1",
+           "  fi",
+           "  logged 15 'second-instance' || return 1",
+           "  echo 'link ok'",
+           "}",
+           "steps > \"$d/steps\"",
+           "rc=$?",
+           "kill \"$app\" 2>/dev/null",
+           "wait \"$app\"",
+           "exit \"$rc\"",
+           "SESSION",
+           "Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp 3> \"$d/display\" 2> \"$d/xvfb\" &",
+           "xvfb=$!",
+           "i=0",
+           "while [ ! -s \"$d/display\" ]; do",
+           "  if [ \"$i\" -ge 20 ] || ! kill -0 \"$xvfb\" 2>/dev/null; then",
+           "    tail -n 5 \"$d/xvfb\" >&2",
+           "    echo 'the virtual display did not start' >&2",
+           "    kill \"$xvfb\" 2>/dev/null",
+           "    exit 1",
+           "  fi",
+           "  sleep 1",
+           "  i=$((i + 1))",
+           "done",
+           "# The session's services print to its output, so the results are in a file.",
+           "DISPLAY=\":$(cat \"$d/display\")\" dbus-run-session -- sh \"$d/session\" >&2",
+           "rc=$?",
+           "cat \"$d/steps\" 2>/dev/null",
+           "kill \"$xvfb\" 2>/dev/null",
+           "wait \"$xvfb\"",
+           "exit \"$rc\""
+         ]
+
+-- | Boot the firmware with software emulation, wait for virtiofsd's socket,
+-- and trace the app's start without a display. Prints @firmware ok@ and
+-- @virtiofsd ok@, then @part \<path\>@ for each part the app should find, and
+-- every traced call that names one. One trace file per thread keeps each
+-- call on one line. Needs no KVM, vsock device, account or VM image.
+claudeDesktopCoworkWorkload :: Text
+claudeDesktopCoworkWorkload =
+  T.unlines
+    [ "d=\"$HOME/claude-desktop-cowork\"",
+      "rm -rf \"$d\"",
+      "mkdir -p \"$d/home\" \"$d/share\"",
+      "mkdir -m 700 \"$d/run\"",
+      "export HOME=\"$d/home\" XDG_CONFIG_HOME=\"$d/home/.config\" XDG_RUNTIME_DIR=\"$d/run\"",
+      "case \"$(uname -m)\" in",
+      "  aarch64)",
+      "    qemu=\"${EPREFIX}/usr/bin/qemu-system-aarch64\"",
+      "    machine=virt cpu=cortex-a57",
+      "    code=\"${EPREFIX}/usr/share/AAVMF/AAVMF_CODE.fd\"",
+      "    vars=\"${EPREFIX}/usr/share/AAVMF/AAVMF_VARS.fd\"",
+      "    ;;",
+      "  *)",
+      "    qemu=\"${EPREFIX}/usr/bin/qemu-system-x86_64\"",
+      "    machine=q35 cpu=qemu64",
+      "    code=\"${EPREFIX}/usr/share/OVMF/OVMF_CODE_4M.fd\"",
+      "    vars=\"${EPREFIX}/usr/share/OVMF/OVMF_VARS_4M.fd\"",
+      "    ;;",
+      "esac",
+      "virtiofsd=\"${EPREFIX}/usr/libexec/virtiofsd\"",
+      "# within SECONDS PID COMMAND...: COMMAND succeeds while PID runs.",
+      "within() {",
+      "  left=$(($1 * 2)) pid=$2",
+      "  shift 2",
+      "  while ! \"$@\"; do",
+      "    if [ \"$left\" -le 0 ] || ! kill -0 \"$pid\" 2>/dev/null; then return 1; fi",
+      "    sleep 0.5",
+      "    left=$((left - 1))",
+      "  done",
+      "}",
+      "stop() { kill \"$1\" 2>/dev/null; wait \"$1\" 2>/dev/null; }",
+      "rc=0",
+      "",
+      "cat \"$vars\" > \"$d/vars.fd\"",
+      "\"$qemu\" -accel tcg -M \"$machine\" -cpu \"$cpu\" -m 256 -display none -monitor none -nic none -serial \"file:$d/serial\" \\",
+      "  -drive \"if=pflash,unit=0,format=raw,readonly=on,file=$code\" \\",
+      "  -drive \"if=pflash,unit=1,format=raw,file=$d/vars.fd\" > \"$d/qemu\" 2>&1 &",
+      "vm=$!",
+      "if within 60 \"$vm\" grep -aqs BdsDxe \"$d/serial\"; then",
+      "  echo 'firmware ok'",
+      "else",
+      "  rc=1",
+      "  tail -n 5 \"$d/qemu\" >&2",
+      "  echo \"the firmware $code did not boot\" >&2",
+      "fi",
+      "stop \"$vm\"",
+      "",
+      "\"$virtiofsd\" --socket-path=\"$d/run/virtiofsd\" --shared-dir \"$d/share\" --sandbox none > \"$d/virtiofsd\" 2>&1 &",
+      "fs=$!",
+      "if within 10 \"$fs\" test -S \"$d/run/virtiofsd\"; then",
+      "  echo 'virtiofsd ok'",
+      "else",
+      "  rc=1",
+      "  tail -n 5 \"$d/virtiofsd\" >&2",
+      "  echo \"$virtiofsd did not open its socket\" >&2",
+      "fi",
+      "stop \"$fs\"",
+      "",
+      "found() {",
+      "  for part in \"$qemu\" \"$code\" \"$virtiofsd\"; do",
+      "    cat \"$d\"/trace.* 2>/dev/null | grep -aF \"\\\"$part\\\"\" | grep -aqv ' = -1 ' || return 1",
+      "  done",
+      "}",
+      "strace -f -ff -qq -e trace=%file -e signal=none -o \"$d/trace\" claude-desktop --ozone-platform=headless --disable-gpu > \"$d/app\" 2>&1 &",
+      "app=$!",
+      "within 60 \"$app\" found",
+      "stop \"$app\"",
+      "printf 'part %s\\n' \"$qemu\" \"$code\" \"$virtiofsd\"",
+      "cat \"$d\"/trace.* 2>/dev/null | grep -aE '/(qemu-system-[a-z0-9_]+|(OVMF|AAVMF)_CODE[A-Za-z0-9_]*\\.fd|virtiofsd)\"'",
+      "exit \"$rc\""
+    ]
+
+-- | The traced calls find every @part@ line's path, and in a prefix run none
+-- of them names such a part outside the prefix.
+findsCoworkParts :: Expect
+findsCoworkParts ctx o =
+  case ([p | p <- parts, not (any (finds p) calls)], filter outside calls) of
+    (_, call : _) | not (T.null prefix) -> Left ("the app looks for a Cowork part outside the prefix: " <> call)
+    (missing@(_ : _), _) -> Left ("the app does not find " <> T.intercalate ", " missing)
+    _ | null parts -> Left "the script names no Cowork parts"
+    _ -> Right ()
+  where
+    prefix = ccEprefix ctx
+    (parts, calls) = foldMap (\l -> maybe ([], [l]) (\p -> ([p], [])) (T.stripPrefix "part " l)) (T.lines (oStdout o))
+    finds p call = quoted p `T.isInfixOf` call && not (" = -1 " `T.isInfixOf` call)
+    outside call = or [quoted host `T.isInfixOf` call | p <- parts, Just host <- [T.stripPrefix prefix p]]
+    quoted p = "\"" <> p <> "\""
+
+-- | Follow Anthropic's signature to both architectures' downloads: the key
+-- package's key signs @Release@, which has the digest of each @Packages@
+-- index, which has the digest of each @.deb@. Each @.deb@ must also be the
+-- file that the Manifest records. Prints @signature ok@ and
+-- @\<architecture\> ok@. The installed download is read from the package
+-- step's directory, any other is fetched.
+claudeDesktopSignedWorkload :: Text -> Text
+claudeDesktopSignedWorkload pv =
+  T.unlines
+    [ "pv=" <> pv,
+      "fingerprint=" <> anthropicKeyFingerprint,
+      "base=https://downloads.claude.ai/claude-desktop/apt/stable",
+      "d=\"$HOME/claude-desktop-signed\"",
+      "rm -rf \"$d\"",
+      "mkdir -p \"$d\"",
+      "mkdir -m 700 \"$d/gnupg\"",
+      "fail() { echo \"$*\" >&2; exit 1; }",
+      "get() { wget -q -O \"$2\" \"$base/$1\" || fail \"could not download $base/$1\"; }",
+      "digest() { \"$1\" < \"$2\" | cut -d ' ' -f 1; }",
+      "",
+      "get dists/stable/Release \"$d/Release\"",
+      "get dists/stable/Release.gpg \"$d/Release.gpg\"",
+      "gpg --homedir \"$d/gnupg\" --batch --quiet --import \"${EPREFIX}/usr/share/openpgp-keys/anthropic-claude-code.asc\"",
+      "gpg --homedir \"$d/gnupg\" --batch --status-fd 1 --verify \"$d/Release.gpg\" \"$d/Release\" > \"$d/status\"",
+      "# The last field is the primary key.",
+      "grep -q \"^\\[GNUPG:\\] VALIDSIG .* $fingerprint\\$\" \"$d/status\" || fail \"Release is not signed by $fingerprint\"",
+      "echo 'signature ok'",
+      "",
+      "manifest=\"$(portageq get_repo_path \"${EPREFIX}/\" mndz)/dev-util/claude-desktop-bin/Manifest\"",
+      "for arch in amd64 arm64; do",
+      "  index=main/binary-$arch/Packages",
+      "  get \"dists/stable/$index\" \"$d/Packages\"",
+      "  want=$(awk -v index_file=\"$index\" '/^[^ ]/ { sha256 = ($1 == \"SHA256:\") } sha256 && $3 == index_file { print $1 }' \"$d/Release\")",
+      "  [ -n \"$want\" ] && [ \"$want\" = \"$(digest sha256sum \"$d/Packages\")\" ] || fail \"$index does not match Release\"",
+      "",
+      "  deb=claude-desktop_${pv}_$arch.deb",
+      "  file=/var/tmp/smoke-distfiles/$deb",
+      "  if [ ! -r \"$file\" ]; then",
+      "    file=$d/$deb",
+      "    get \"pool/main/c/claude-desktop/$deb\" \"$file\"",
+      "  fi",
+      "  want=$(awk -v version=\"$pv\" 'BEGIN { RS = \"\" } { entry = \"\\n\" $0 \"\\n\" } index(entry, \"\\nPackage: claude-desktop\\n\") && index(entry, \"\\nVersion: \" version \"\\n\")' \"$d/Packages\" | sed -n 's/^SHA256: //p')",
+      "  [ -n \"$want\" ] && [ \"$want\" = \"$(digest sha256sum \"$file\")\" ] || fail \"$deb does not match the signed $index\"",
+      "",
+      "  record=\"DIST $deb $(wc -c < \"$file\") \"",
+      "  case \"$(grep \"^DIST $deb \" \"$manifest\") \" in",
+      "    \"$record\"*\" SHA512 $(digest sha512sum \"$file\") \"*) echo \"$arch ok\" ;;",
+      "    *) fail \"$deb does not match its Manifest record\" ;;",
+      "  esac",
+      "  rm -f \"$d/$deb\"",
+      "done"
+    ]
+
 -- | The installed key file holds exactly Anthropic's one primary key.
 anthropicKeyDef :: SmokeDef
 anthropicKeyDef =
@@ -528,7 +812,7 @@ anthropicKeyDef =
                       )
                   )
               )
-              (onePrimaryKey "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE")
+              (onePrimaryKey anthropicKeyFingerprint)
           )
           []
       )

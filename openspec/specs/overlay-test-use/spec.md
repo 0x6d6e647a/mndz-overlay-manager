@@ -10,7 +10,7 @@ Portage `IUSE=test` + `RESTRICT="!test? ( test )"` convention for non-prebuilt m
 
 Every non-prebuilt mndz-overlay package that exposes a Portage test phase SHALL declare `test` in `IUSE` and SHALL set `RESTRICT` to include `!test? ( test )` (merged with any other RESTRICT tokens) so Portage skips the test phase when `USE=-test` even if `FEATURES` includes `test`.
 
-Prebuilt packages (`dev-lang/bun-bin`, `dev-lang/deno-bin`, `dev-util/grok-build-bin`, `dev-util/grok-bot-bin`, `net-analyzer/witen-warden-bin`, `dev-util/kiro-cli-bin`, `dev-util/kiro-ide-bin`, `dev-util/claude-code-bin`) are exempt from this requirement.
+Prebuilt packages (`dev-lang/bun-bin`, `dev-lang/deno-bin`, `dev-util/grok-build-bin`, `dev-util/grok-bot-bin`, `net-analyzer/witen-warden-bin`, `dev-util/kiro-cli-bin`, `dev-util/kiro-ide-bin`, `dev-util/claude-code-bin`, `dev-util/claude-desktop-bin`) are exempt from this requirement.
 
 #### Scenario: Compliant package has both tokens
 
@@ -51,6 +51,12 @@ Prebuilt packages (`dev-lang/bun-bin`, `dev-lang/deno-bin`, `dev-util/grok-build
 #### Scenario: Claude Code is prebuilt
 
 - **WHEN** `dev-util/claude-code-bin` is inspected
+- **THEN** it is exempt from the `IUSE=test` convention
+- **AND** its `IUSE` does not include `test`
+
+#### Scenario: Claude Desktop is prebuilt
+
+- **WHEN** `dev-util/claude-desktop-bin` is inspected
 - **THEN** it is exempt from the `IUSE=test` convention
 - **AND** its `IUSE` does not include `test`
 

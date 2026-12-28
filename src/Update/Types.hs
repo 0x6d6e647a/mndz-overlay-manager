@@ -54,6 +54,12 @@ data UpdateSource
       { httpJsonUrls :: [Text],
         httpJsonField :: Text
       }
+  | -- | Debian package name, and one @Packages@ index per architecture. The
+    -- version is the newest one that every index lists.
+    AptIndex
+      { aptPackage :: Text,
+        aptIndexUrls :: [Text]
+      }
   deriving (Eq, Ord, Show)
 
 -- | @category/package@ key.

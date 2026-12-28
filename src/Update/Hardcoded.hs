@@ -72,6 +72,17 @@ hardcodedPolicies =
             }
         ],
       policy
+        "dev-util/claude-desktop-bin"
+        ( AptIndex
+            { aptPackage = "claude-desktop",
+              aptIndexUrls =
+                [ "https://downloads.claude.ai/claude-desktop/apt/stable/dists/stable/main/binary-amd64/Packages",
+                  "https://downloads.claude.ai/claude-desktop/apt/stable/dists/stable/main/binary-arm64/Packages"
+                ]
+            }
+        )
+        GitMvAndManifest,
+      policy
         "sec-keys/openpgp-keys-anthropic-claude-code"
         ( Http
             { httpPrimary = "https://downloads.claude.ai/keys/claude-code.asc",

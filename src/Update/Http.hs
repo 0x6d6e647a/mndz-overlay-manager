@@ -26,6 +26,9 @@ module Update.Http
     -- * Version feeds
     fetchHttpWithHttp,
     fetchHttpJsonWithHttp,
+    fetchAptIndexWithHttp,
+    aptIndexVersions,
+    newestCommonVersion,
     resolveGrokBotCommit,
   )
 where
@@ -41,9 +44,10 @@ import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy.Char8 qualified as L8
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import Data.List (maximumBy)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, isNothing)
+import Data.Maybe (catMaybes, fromMaybe, isNothing, listToMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -77,6 +81,7 @@ import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Network.HTTP.Types.Status (statusCode)
 import Overlay.Version
   ( EbuildVersion (..),
+    comparePV,
     parseEbuildVersion,
     renderPVNoRev,
   )
@@ -472,6 +477,58 @@ agreeVersions vers =
     (v : rest)
       | all (== v) rest -> Right (parseEbuildVersion v)
       | otherwise -> Left "HttpJson: feed versions disagree"
+
+-- | Read every index and take the newest version that all of them list. An
+-- architecture that is published late therefore holds the version back.
+fetchAptIndexWithHttp :: HttpLbs -> UpdateSource -> IO (Either Text EbuildVersion)
+fetchAptIndexWithHttp http = \case
+  AptIndex package urls
+    | null urls -> pure (Left "AptIndex: no index URL")
+    | otherwise -> do
+        eListed <- mapM (fetchAptVersions http package) urls
+        pure $ do
+          listed <- sequence eListed
+          case newestCommonVersion listed of
+            Just version -> Right version
+            Nothing -> Left ("AptIndex: no version of " <> package <> " is common to all indexes")
+  other ->
+    pure (Left ("Update.Http: not an AptIndex source: " <> T.pack (show other)))
+
+fetchAptVersions :: HttpLbs -> Text -> Text -> IO (Either Text [EbuildVersion])
+fetchAptVersions http package url = do
+  ebody <- getUrlBody http url
+  pure $ case aptIndexVersions package . utf8 . L8.toStrict <$> ebody of
+    Right [] -> Left ("AptIndex: no usable entry for " <> package <> " in " <> url)
+    listed -> listed
+
+-- | The versions that an apt @Packages@ index lists for a package, in the
+-- index's order. A version that is not a numeric PV is left out.
+--
+-- Blank lines separate the entries. A field starts at the beginning of its
+-- line, and the lines that continue its value start with a space or a tab.
+aptIndexVersions :: Text -> Text -> [EbuildVersion]
+aptIndexVersions package index =
+  [ version
+  | entry <- entries (map T.stripEnd (T.lines index)),
+    field "Package" entry == Just package,
+    Just version@(Numeric _ Nothing) <- [parseEbuildVersion <$> field "Version" entry]
+  ]
+  where
+    entries ls = case break T.null (dropWhile T.null ls) of
+      ([], _) -> []
+      (entry, rest) -> entry : entries rest
+    field name entry =
+      listToMaybe [T.strip value | Just value <- map (T.stripPrefix (name <> ":")) entry]
+
+-- | The newest version that every list has.
+newestCommonVersion :: [[EbuildVersion]] -> Maybe EbuildVersion
+newestCommonVersion = \case
+  [] -> Nothing
+  first : rest -> case filter (\v -> all (v `elem`) rest) first of
+    [] -> Nothing
+    common -> Just (maximumBy newer common)
+  where
+    newer a b = fromMaybe EQ (comparePV a b)
 
 -- | One stable-feed document used to pin @GROK_BOT_COMMIT@.
 data GrokBotFeed = GrokBotFeed

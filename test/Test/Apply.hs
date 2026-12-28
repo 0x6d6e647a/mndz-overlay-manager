@@ -239,6 +239,7 @@ integrationTests =
       testCase "Warden GitMv Preserves Body" testWardenGitMvPreservesBody,
       testCase "Kiro CLI GitMv" testKiroCliGitMv,
       testCase "Kiro IDE GitMv" testKiroIdeGitMv,
+      testCase "Claude Desktop GitMv" testClaudeDesktopGitMv,
       testCase "Go Multi Pv Sequential Commits" testGoMultiPvSequentialCommits,
       testCase "Go Multi Pv Stop On Hard Fail" testGoMultiPvStopOnHardFail,
       testCase "Full Path Apply Progress Sequence" testFullPathApplyProgressSequence,
@@ -1257,27 +1258,27 @@ kiroIdeEbuild =
       "}"
     ]
 
--- | Bump kiro-ide-bin and report manifest activity plus the renamed body.
-runKiroIdeGitMv :: String -> T.Text -> IO (ApplyOutcome, Int, Bool, Bool, T.Text)
-runKiroIdeGitMv label body =
-  withSystemTempDirectory label $ \tmp -> do
+-- | Bump a @dev-util@ package between two versions and report manifest
+-- activity, whether the old and the new ebuild exist, and the new body.
+runPlainGitMv :: T.Text -> T.Text -> T.Text -> T.Text -> IO (ApplyOutcome, Int, Bool, Bool, T.Text)
+runPlainGitMv pn from to body =
+  withSystemTempDirectory ("mndz-gitmv-" <> T.unpack pn) $ \tmp -> do
     let overlayRoot = tmp </> "overlay"
-        pkgDir = overlayRoot </> "dev-util" </> "kiro-ide-bin"
-        oldName = "kiro-ide-bin-1.4.5.ebuild"
-        newName = "kiro-ide-bin-1.4.10.ebuild"
-        oldPath = pkgDir </> oldName
-        newPath = pkgDir </> newName
+        pkgDir = overlayRoot </> "dev-util" </> T.unpack pn
+        ebuildAt pv = pkgDir </> T.unpack (pn <> "-" <> pv <> ".ebuild")
+        oldPath = ebuildAt from
+        newPath = ebuildAt to
         entry =
           PackageEntry
-            { peKey = mkPackageKey "dev-util" "kiro-ide-bin",
-              pePN = "kiro-ide-bin",
-              peLocal = parseEbuildVersion "1.4.5",
+            { peKey = mkPackageKey "dev-util" pn,
+              pePN = pn,
+              peLocal = parseEbuildVersion from,
               pePath = oldPath
             }
     createDirectoryIfMissing True pkgDir
     TIO.writeFile oldPath body
     TIO.writeFile (pkgDir </> "Manifest") "DIST x 1\n"
-    writeMatchingCachesForPackage overlayRoot "dev-util" "kiro-ide-bin" pkgDir
+    writeMatchingCachesForPackage overlayRoot "dev-util" pn pkgDir
     manifests <- newIORef (0 :: Int)
     let gitOps =
           GitOps
@@ -1320,9 +1321,9 @@ runKiroIdeGitMv label body =
         overlayLock
     let env =
           env0
-            { aeFetcher = \_ -> pure (Right (parseEbuildVersion "1.4.10")),
+            { aeFetcher = \_ -> pure (Right (parseEbuildVersion to)),
               aeHttpLbs = \_ -> do
-                hPutStrLn stderr "kiro IDE GitMv must not fetch the grok-bot commit feed"
+                hPutStrLn stderr (T.unpack pn <> " GitMv must not fetch the grok-bot commit feed")
                 exitFailure
             }
     outcomes <- applyPackagePhase1 env overlayRoot entry
@@ -1333,14 +1334,14 @@ runKiroIdeGitMv label body =
     outcome <- case outcomes of
       [one] -> pure one
       other -> do
-        hPutStrLn stderr ("expected one kiro ide outcome, got: " <> show other)
+        hPutStrLn stderr ("expected one outcome, got: " <> show other)
         exitFailure
     pure (outcome, nMan, oldExists, newExists, newBody)
 
 testKiroIdeGitMv :: IO ()
 testKiroIdeGitMv = do
   (ok, nOk, oldOk, newOk, body) <-
-    runKiroIdeGitMv "mndz-kiro-ide-gitmv-" kiroIdeEbuild
+    runPlainGitMv "kiro-ide-bin" "1.4.5" "1.4.10" kiroIdeEbuild
   case ok of
     ApplySuccess {} -> pure ()
     other -> do
@@ -1360,6 +1361,37 @@ testKiroIdeGitMv = do
   assertTrue "share layout preserved" ("/usr/share/kiro" `T.isInfixOf` body)
   assertTrue "policy file preserved" ("/etc/kiro/policy.json" `T.isInfixOf` body)
   assertEq "body was not rewritten" kiroIdeEbuild body
+
+claudeDesktopEbuild :: T.Text
+claudeDesktopEbuild =
+  T.unlines
+    [ "EAPI=8",
+      "inherit mndz-prefix-loader prefix unpacker xdg",
+      "APT_POOL=\"https://downloads.claude.ai/claude-desktop/apt/stable/pool/main/c/claude-desktop\"",
+      "SRC_URI=\"",
+      "\tamd64? ( ${APT_POOL}/claude-desktop_${PV}_amd64.deb )",
+      "\tarm64? ( ${APT_POOL}/claude-desktop_${PV}_arm64.deb )",
+      "\"",
+      "IUSE=\"apparmor +command-sandbox cowork gnome libnotify pulseaudio suid wayland\"",
+      "RDEPEND=\"cowork? ( app-emulation/virtiofsd )\"",
+      "src_install() {",
+      "\tcp -a usr/lib/claude-desktop \"${ED}/opt/claude-desktop\" || die",
+      "}"
+    ]
+
+testClaudeDesktopGitMv :: IO ()
+testClaudeDesktopGitMv = do
+  (outcome, manifests, oldExists, newExists, body) <-
+    runPlainGitMv "claude-desktop-bin" "20.3155.1" "20.3155.2" claudeDesktopEbuild
+  case outcome of
+    ApplySuccess {} -> pure ()
+    other -> do
+      hPutStrLn stderr ("expected success, got: " <> show other)
+      exitFailure
+  assertEq "manifest ran" 1 manifests
+  assertTrue "old ebuild is gone" (not oldExists)
+  assertTrue "new ebuild is claude-desktop-bin-20.3155.2.ebuild" newExists
+  assertEq "body was not rewritten" claudeDesktopEbuild body
 
 assertHardNoRename :: String -> ApplyOutcome -> Int -> Bool -> Bool -> IO ()
 assertHardNoRename label outcome nMan oldExists newExists = do

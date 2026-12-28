@@ -35,7 +35,7 @@ import Test.Assert (assertEq, assertTrue)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.Cargo.Msrv (cargoFloorPolicyKey)
-import Update.Check (ChannelCheck (..), PackageEntry (..), checkChannels)
+import Update.Check (ChannelCheck (..), PackageEntry (..), checkChannels, checkPackage)
 import Update.CheckCache
   ( CacheFingerprint (..),
     CacheStats (..),
@@ -79,9 +79,12 @@ import Update.TagGuard (tagFindings)
 import Update.Types
   ( CargoSource (..),
     EcosystemSpec (..),
+    OutdatedLine (..),
     PackageKey (..),
     ReleaseChannel (..),
+    UpdateReport (..),
     UpdateSource (..),
+    UpdateStatus (..),
   )
 import Update.UpstreamTag (FindingLevel (..), SkippedVersion (..), TagFinding (..), UpstreamTags (..), UpstreamVersion (..))
 
@@ -118,6 +121,8 @@ tests =
       testCase "Cargo v2 snapshot round-trip and usability" testCargoV2SnapshotRoundTrip,
       testCase "Cargo plans of older policy versions miss" testCargoOldPolicyMisses,
       testCase "Cargo prefix/subdir/policy-version invalidation" testCargoPolicyKeyInvalidation,
+      testCase "Apt entry misses when any index URL changes" testAptUrlChangeMisses,
+      testCase "Apt entry is reused within the TTL" testAptReusedWithinTtl,
       testCase "Channel entry is reused within the TTL" testChannelsReusedWithinTtl,
       testCase "Changed channel URL is a miss" testChannelsUrlChangeMisses,
       testCase "Channel fetch failure stores nothing" testChannelsFetchFailureStoresNothing
@@ -218,6 +223,10 @@ testSourceId = do
     "http"
     "http:https://example.com/x"
     (updateSourceId (Http "https://example.com/x" Nothing))
+  assertEq
+    "apt"
+    "apt:claude-desktop:https://example.com/amd64,https://example.com/arm64"
+    (updateSourceId (AptIndex "claude-desktop" ["https://example.com/amd64", "https://example.com/arm64"]))
 
 setupPkg :: FilePath -> IO FilePath
 setupPkg overlay = do
@@ -664,6 +673,59 @@ claudeEntry locals =
         e : _ -> ebuildPath e
         [] -> ""
     }
+
+testAptUrlChangeMisses :: IO ()
+testAptUrlChangeMisses =
+  withSystemTempDirectory "om-cc-apt-url" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        cacheDir = tmp </> "check-cache"
+        key = PackageKey "dev-lang/foo"
+        open = openAt getCurrentTime cacheDir (CacheTtl (5 * 60)) False overlay
+        stored = AptIndex "foo" ["https://example.com/amd64", "https://example.com/arm64"]
+    pkgDir <- setupPkg overlay
+    let fingerprint src = withNewTreeLock $ \tree -> computeFingerprintFromDir tree src pkgDir "foo"
+    (h, _) <- open
+    fp <- fingerprint stored
+    storeLatest h key fp (parseEbuildVersion "2.0.0")
+    flushCheckCache h
+    (h2, _) <- open
+    assertEq "same source" (Just (parseEbuildVersion "2.0.0")) =<< lookupLatest h2 key fp
+    for_
+      [ ("arm64 URL", AptIndex "foo" ["https://example.com/amd64", "https://example.com/new"]),
+        ("amd64 URL", AptIndex "foo" ["https://example.com/new", "https://example.com/arm64"]),
+        ("package", AptIndex "bar" ["https://example.com/amd64", "https://example.com/arm64"])
+      ]
+      $ \(label, src) -> do
+        changed <- fingerprint src
+        assertEq (label <> " changed") Nothing =<< lookupLatest h2 key changed
+
+-- | A check stores the version, and the next one reads neither index.
+testAptReusedWithinTtl :: IO ()
+testAptReusedWithinTtl =
+  withSystemTempDirectory "om-cc-apt" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        cacheDir = tmp </> "check-cache"
+        pn = "claude-desktop-bin"
+        pkgDir = overlay </> "dev-util" </> T.unpack pn
+        ebuild = Ebuild {ebuildCategory = "dev-util", ebuildPackage = pn, ebuildVersion = "20.3155.1", ebuildPath = pkgDir </> "claude-desktop-bin-20.3155.1.ebuild"}
+        entry = PackageEntry {peKey = PackageKey "dev-util/claude-desktop-bin", pePN = pn, peLocal = parseEbuildVersion "20.3155.1", pePath = ebuildPath ebuild}
+    createDirectoryIfMissing True pkgDir
+    TIO.writeFile (ebuildPath ebuild) "EAPI=8\n"
+    now <- getCurrentTime
+    clock <- newIORef now
+    let run fetch = do
+          (h, _) <- openAt (readIORef clock) cacheDir (CacheTtl (5 * 60)) False overlay
+          report <- checkPackage fetch h entry [ebuild]
+          flushCheckCache h
+          pure report
+    first <- run (const (pure (Right (parseEbuildVersion "20.3155.2"))))
+    assertEq
+      "outdated"
+      (Outdated [OutdatedLine (parseEbuildVersion "20.3155.1") (parseEbuildVersion "20.3155.2") Nothing False])
+      (reportStatus first)
+    writeIORef clock (addUTCTime 60 now)
+    second <- run (const (fail "an index was fetched within the TTL"))
+    assertEq "same report" first second
 
 testChannelsReusedWithinTtl :: IO ()
 testChannelsReusedWithinTtl =
