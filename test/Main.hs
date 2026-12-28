@@ -63,12 +63,15 @@ import Test.SmokePlan qualified as SmokePlan
 import Test.SmokePrefix qualified as SmokePrefix
 import Test.SmokeRun qualified as SmokeRun
 import Test.Ssh qualified as Ssh
+import Test.StoredFiles qualified as StoredFiles
 import Test.Targets qualified as Targets
 import Test.Tasty (DependencyType (AllFinish), TestTree, Timeout (..), adjustOption, after, defaultMain, inOrderTestGroup, mkTimeout, testGroup)
 import Test.Tasty.Options (IsOption (defaultValue))
 import Test.Tasty.QuickCheck (QuickCheckReplay (..), QuickCheckTests (..))
 import Test.TempWorkspace qualified as TempWorkspace
 import Test.ToolsContainer qualified as ToolsContainer
+import Test.UpstreamFile qualified as UpstreamFile
+import Test.UpstreamStore qualified as UpstreamStore
 import Test.UpstreamTag qualified as UpstreamTag
 import Test.Uv qualified as Uv
 import Test.UvBuilder qualified as UvBuilder
@@ -177,6 +180,8 @@ main = do
                   PdmBuilder.tests,
                   Uv.tests,
                   UvBuilder.tests,
+                  UpstreamStore.tests,
+                  UpstreamFile.tests,
                   UpstreamTag.unitTests,
                   Targets.tests,
                   Preflight.tests,
@@ -231,6 +236,7 @@ main = do
                   Rebuild.integrationTests,
                   GitHubResilience.integrationTests,
                   FailedFetch.integrationTests,
+                  StoredFiles.integrationTests,
                   Waves.integrationTests,
                   SmokeRun.tests,
                   Gate.tests,

@@ -109,11 +109,13 @@ Override with `--config FILE.toml`. Work subcommands always load the config file
 
 **Token resolution order** (first non-empty wins): environment `GITHUB_TOKEN`, then `GH_TOKEN`, then the decrypted `github-token` envelope in the config. Using an environment token logs a warning (and an extra warning when that value is not a fine-grained PAT `github_pat_`). `outdated` and `update` use that token for live `api.github.com` version fetch when a token is available. If the winning source is the encrypted config envelope, they prompt for the wrap password on a controlling TTY when this run will call `api.github.com`. `outdated` does not prompt when every `api.github.com` read for the run is a valid check-cache hit, including when a cached plan still needs work. `update` still prompts when it will look up or publish an assets release. A cache miss or `--refresh` of a GitHub-source package also prompts. Unattended `outdated` / `update` **must** set `GITHUB_TOKEN` or `GH_TOKEN` rather than relying on TTY decrypt; without a controlling TTY the command exits `1` and does not fall back to unauthenticated fetch. Live unauthenticated fetch is still allowed when no token is configured, is limited to **60 requests per hour** per IP, and logs a warning. The program never logs the raw token, wrap password, or ciphertext.
 
+**Upstream files and the API quota.** `outdated`, `update` and `rebuild` read the files that state a version's runtime requirement (`go.mod`, `Cargo.toml`, `pyproject.toml`, `uv.lock` and similar). With a token they read them from `api.github.com`, without one from `raw.githubusercontent.com`. They never switch to the other host after a failure. A run that uses only cached plans does not ask for the token, so a file that it still needs and that is not [stored](#stored-upstream-files) comes from `raw.githubusercontent.com`. With a token GitHub allows 5,000 API calls per hour. A first run over the whole overlay makes about 650, and later runs make about 100 to 160, because fetched files are kept. When the quota runs out, the command ends with exit `1` and an error that gives the reset time. A run after that time continues with the files that are still missing.
+
 When `outdated`, `update` or `rebuild` will call `api.github.com`, they first check GitHub Statuspage (**API Requests**; **Git Operations** immediately before each assets or overlay `git push` and before the overlay and assets sync fetch, even when the run makes no `api.github.com` call) and `GET /rate_limit`. Remaining `0`, HTTP 401, a required component `partial_outage`/`major_outage`, or a `/rate_limit` fetch failure **hard-fails** the command with exit `1`. Rate-limit exhaustion and rejected tokens during package work also exit `1` (not per-package warnings). `gencache` does not use this GitHub health gate.
 
 **Retries.** When a download or another read request gets a 5xx response, no response, or a broken connection, the program sends it again: at most 6 attempts, with waits of 0.5, 1, 2, 4 and 8 seconds between them, and no new attempt later than 60 seconds after the first one started. This applies to every host. HTTP 403, 404 and 429, like every other response below 500, are not retried. Downloads made by `git` or `aria2c` follow those programs' own rules.
 
-A package whose upstream files could not be fetched is reported with the URL that failed, and is left unchanged. When a host still failed on the last attempt, `outdated`, `update` and `rebuild` end with one warning for it:
+A package whose upstream files could not be fetched is reported with the URL that failed and the tag of the version, and is left unchanged. The files fetched so far are [kept](#stored-upstream-files), so running the command again requests only those that are still missing. When a host still failed on the last attempt, `outdated`, `update` and `rebuild` end with one warning for it:
 
 ```text
 raw.githubusercontent.com failed 34 times (last: HTTP 503); 5 packages failed because of it. This is a problem at that host or the connection to it; try again later.
@@ -168,7 +170,20 @@ Default location (XDG cache):
 - `$XDG_CACHE_HOME/mndz/overlay-manager/check-cache/` when `XDG_CACHE_HOME` is set and non-empty
 - otherwise `~/.cache/mndz/overlay-manager/check-cache/`
 
-One JSON file per overlay is named `<friendly>-<hash12>.json` (sanitized overlay directory basename plus a short hash of the absolute overlay path). Entries are invalidated when the package’s local non-live versions, update source, or ebuild/Manifest content change. A plan also keeps the upstream tag commits it saw; a GitHub plan stored without them is a miss. It also keeps the versions whose requirement could not be read, so a cached plan gives the same warning; a plan stored without that list is a miss. DepsAndAssets Bun plans also fingerprint overlay `dev-lang/bun-bin` (a missing field is a miss). Every DepsAndAssets plan records the managed Gentoo tree commit it was planned against, so a tree sync to a new commit makes those plans miss once (latest-version entries are unaffected). Use `--refresh` on either command to ignore existing entries for reads and force live network work (fresh entries are still written when caching is enabled). `--refresh` also syncs the managed Gentoo tree. `rebuild` neither reads nor writes these plans.
+One JSON file per overlay is named `<friendly>-<hash12>.json` (sanitized overlay directory basename plus a short hash of the absolute overlay path). Entries are invalidated when the package’s local non-live versions, update source, or ebuild/Manifest content change. A plan also keeps the upstream tag commits it saw; a GitHub plan stored without them is a miss. It also keeps the versions whose requirement could not be read, so a cached plan gives the same warning; a plan stored without that list is a miss. DepsAndAssets Bun plans also fingerprint overlay `dev-lang/bun-bin` (a missing field is a miss). Every DepsAndAssets plan records the managed Gentoo tree commit it was planned against, so a tree sync to a new commit makes those plans miss once (latest-version entries are unaffected). Use `--refresh` on either command to ignore existing entries for reads and force live network work (fresh entries are still written when caching is enabled). `--refresh` also syncs the managed Gentoo tree. `rebuild` neither reads nor writes these plans. `--refresh` and `check-cache-ttl` do not affect the [stored upstream files](#stored-upstream-files).
+
+### Stored upstream files
+
+The [files that state a version's runtime requirement](#configuration) are kept on disk after they are fetched, so each one is requested once. Every overlay shares them:
+
+- `$XDG_CACHE_HOME/mndz/overlay-manager/upstream-files/<owner>/<repo>/<commit>/` when `XDG_CACHE_HOME` is set and non-empty
+- otherwise `~/.cache/mndz/overlay-manager/upstream-files/<owner>/<repo>/<commit>/`
+
+A file is stored under the commit of its tag, and the content at a commit never changes. `--refresh` therefore still uses stored files, and `check-cache-ttl = "0s"` does not turn them off. That cannot hide a new version, because `--refresh` lists the upstream tags again, and a new or moved tag has another commit. A file that upstream does not have is not stored and is looked up again in the next run.
+
+The program never removes these files, and neither does `eclean`. They grow by roughly 100 MB a year. You can delete the directory at any time; the next run then fetches the files again and needs about as many API calls as a first run.
+
+Each stored file begins with a checksum of its content. A damaged file is fetched again. When the directory cannot be read or written, for example because the filesystem is full, the run logs one warning with the directory and the cause. It then fetches what it needs and works as usual, but the next run has to fetch those files again.
 
 ### Managed Gentoo tree
 
@@ -344,7 +359,7 @@ The published version then no longer installs from a fresh download, because Git
 
 **Targets:** zero or more package arguments as `category/package` or an unambiguous package name (same form as `update` / `gencache`). With no arguments, every discovered package is checked. With one or more targets, only the selected packages are checked.
 
-**Flags:** `--refresh` forces live check/plan work (ignores the check cache for reads) and a managed Gentoo tree sync. `--exclude 'PACKAGE ...'` accepts a whitespace-separated list of package tokens in that same form. Quote multiple tokens as one shell argument. An unquoted second word is a positional target. Replace `--exclude a,b` with `--exclude 'a b'` or `--exclude a --exclude b`. Those tokens are subtracted from the positional targets, or from the whole inventory when none are given. A non-empty removal logs one warning. An empty selection is an error.
+**Flags:** `--refresh` forces live check/plan work (ignores the check cache for reads) and a managed Gentoo tree sync. It still uses [upstream files stored by commit](#stored-upstream-files). `--exclude 'PACKAGE ...'` accepts a whitespace-separated list of package tokens in that same form. Quote multiple tokens as one shell argument. An unquoted second word is a positional target. Replace `--exclude a,b` with `--exclude 'a b'` or `--exclude a --exclude b`. Those tokens are subtracted from the positional targets, or from the whole inventory when none are given. A non-empty removal logs one warning. An empty selection is an error.
 
 ```bash
 # All discovered packages
@@ -371,7 +386,7 @@ A GitMv package with **release channels** (`dev-util/claude-code-bin`) gets one 
 
 **Targets:** zero or more package arguments as `category/package` or an unambiguous package name. With no arguments, every inventory package is planned; packages that need work are mutated and others soft-skipped. Explicit targets that do not need work are soft-skipped. Account packages (category `acct-user` or `acct-group`) are left out without a warning, also when named as targets.
 
-**Flags:** `--refresh` forces live latest fetch / deps plan (ignores the check cache for reads) and a managed Gentoo tree sync. After a successful apply, the package’s cache entry is rewritten with the post-apply fingerprint when caching is enabled. `--exclude 'PACKAGE ...'` accepts a whitespace-separated list of package tokens (`category/package` or an unambiguous package name), subtracted from the positional targets, or from the whole inventory when none are given. A non-empty removal logs one warning. An empty selection is an error. `update` does not pull an excluded package back into the selection. `--exclude dev-lang/bun-bin` leaves bun-bin an unselected ceiling provider and does not add bun-bin back. A dirty ensure-emerge atom is still checked when the materialize recipe will emerge it.
+**Flags:** `--refresh` forces live latest fetch / deps plan (ignores the check cache for reads) and a managed Gentoo tree sync. It still uses [upstream files stored by commit](#stored-upstream-files). After a successful apply, the package’s cache entry is rewritten with the post-apply fingerprint when caching is enabled. `--exclude 'PACKAGE ...'` accepts a whitespace-separated list of package tokens (`category/package` or an unambiguous package name), subtracted from the positional targets, or from the whole inventory when none are given. A non-empty removal logs one warning. An empty selection is an error. `update` does not pull an excluded package back into the selection. `--exclude dev-lang/bun-bin` leaves bun-bin an unselected ceiling provider and does not add bun-bin back. A dirty ensure-emerge atom is still checked when the materialize recipe will emerge it.
 
 `update` logs the same messages as [`outdated`](#outdated) for upstream tags without a full release, for versions whose requirement cannot be read, and for moved or missing tags. It writes the `# Upstream commit:` line into every ebuild that downloads a GitHub tag archive, and checks that the archive in the Manifest was made from that commit. A cached archive from another commit is downloaded again; if the tag moves during the run, the version fails before its smoke gate. A newer version of a package with a moved tag is applied as usual. A new revision of the version whose tag moved is refused, because it would publish the new source without your approval: the version fails before any write, and the message names the [`rebuild`](#rebuild) command.
 
@@ -832,7 +847,7 @@ Create the PAT on GitHub: **Fine-grained**, resource owner matching the assets r
 
 ### `eclean`
 
-Delete the **manager private distfiles cache** used by `update` for Portage `ebuild … manifest` fetches (default under XDG cache `mndz/overlay-manager/distfiles`). This is **not** Gentoo `app-portage/eclean` and does **not** clean system Portage distfiles under `/var/cache/distfiles`. If the effective path is the system Portage DISTDIR (for example after `--distfiles-path /var/cache/distfiles`), the command refuses, logs an error, and exits `1`. A missing cache directory is a successful no-op. `eclean` leaves `mndz-smoke-compile-cache` and its contents untouched. [Held entries](#held-units) are never touched, even when `distfiles-path` points at a directory that contains them.
+Delete the **manager private distfiles cache** used by `update` for Portage `ebuild … manifest` fetches (default under XDG cache `mndz/overlay-manager/distfiles`). This is **not** Gentoo `app-portage/eclean` and does **not** clean system Portage distfiles under `/var/cache/distfiles`. If the effective path is the system Portage DISTDIR (for example after `--distfiles-path /var/cache/distfiles`), the command refuses, logs an error, and exits `1`. A missing cache directory is a successful no-op. `eclean` leaves `mndz-smoke-compile-cache` and its contents untouched. [Held entries](#held-units) and [stored upstream files](#stored-upstream-files) are never touched, even when `distfiles-path` points at a directory that contains them.
 
 ```bash
 # Clean the default (or config) manager distfiles cache
@@ -882,6 +897,22 @@ Each [message about an upstream tag](#outdated) from `outdated`, `update` or `re
 The `run_end` counters `upstream_tags.no_release` and `upstream_tags.changed` give the number of skipped versions and of moved or missing tags; both are `0` when nothing was found.
 
 Each version that `outdated` or `update` skipped because its [requirement could not be read](#outdated) is one `unreadable_version` event, whatever the verbosity, with `package`, `version`, `reason` and `from_cache`. The `run_end` counter `unreadable_versions` gives their number, `0` when there were none.
+
+Each [upstream file](#stored-upstream-files) that `outdated`, `update` or `rebuild` requested over the network is one `upstream_file` event, however many attempts it took:
+
+| Field | Meaning |
+|-------|---------|
+| `repository`, `tag`, `path` | the file and the version it was read for |
+| `host` | `api.github.com` or `raw.githubusercontent.com` |
+| `commit` | the tag's commit; absent when the file was requested by tag, and then it is not stored |
+| `result` | `fetched`, `missing` (upstream has no such file) or `failed` |
+| `reason` | the error, only when the result is `failed` |
+
+The `run_end` counters `upstream_files.fetched` and `upstream_files.reused` give the number of files fetched over the network and read from disk. Both are `0` when every plan came from the check cache. To see which files made a run send many requests:
+
+```bash
+grep '"ev":"upstream_file"' run.jsonl
+```
 
 Each container or tree snapshot that a command examines for [leftovers](#overlapping-commands-and-leftovers), except its own, is one `sweep` event with `kind` (`container` or `snapshot`), `name`, `owner_run` and `owner_pid` when recorded, `result` and `cause`:
 

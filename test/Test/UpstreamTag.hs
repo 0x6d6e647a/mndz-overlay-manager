@@ -39,7 +39,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse, fakeResponseHeaders)
 import Test.Metrics (Event, evKind, field, footerOf, withRecorded)
-import Test.Support (dualArchGoCeilings, fakeCommit, fakeTagArchive, fullyReleased, taggedVersions)
+import Test.Support (dualArchGoCeilings, fakeCommit, fakeTagArchive, fullyReleased, scratchStore, taggedVersions)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.Apply (PlanEnv (..), planPackage)
@@ -311,7 +311,8 @@ runWalkNeeds walk listed locals released =
     createDirectoryIfMissing True pyDir
     TIO.writeFile (pyDir </> "python-3.13.1.ebuild") "SLOT=\"3.13\"\nKEYWORDS=\"amd64 ~arm64\"\n"
     TIO.writeFile (pyDir </> "python-3.14.0.ebuild") "SLOT=\"3.14\"\nKEYWORDS=\"~amd64 ~arm64\"\n"
-    base <- productionDepsPlanOps tree Nothing 2 Nothing
+    store <- scratchStore
+    base <- productionDepsPlanOps store tree Nothing 2 Nothing
     budget <- newWorkBudget 2
     goCache <- newMVar (Just (dualArchGoCeilings (Just "1.26.3") (Just "1.26.5")))
     lookups <- newIORef []
@@ -713,7 +714,8 @@ runCrush tmp listed act = do
       ebuilds = [Ebuild "dev-util" "crush" "1.0.0" (pkgDir </> "crush-1.0.0.ebuild")]
   createDirectoryIfMissing True pkgDir
   for_ ebuilds $ \e -> TIO.writeFile (ebuildPath e) (taggedBody Nothing)
-  base <- productionDepsPlanOps (tmp </> "tree") Nothing 2 (Just overlay)
+  store <- scratchStore
+  base <- productionDepsPlanOps store (tmp </> "tree") Nothing 2 (Just overlay)
   goCache <- newMVar (Just (dualArchGoCeilings (Just "1.26.3") (Just "1.26.5")))
   (cache, _) <- openCheckCacheAt getCurrentTime (Just (tmp </> "cache")) (CacheTtl 300) False overlay
   readTags <- newIORef []
@@ -823,7 +825,8 @@ testOutdatedFindings = withSystemTempDirectory "om-outdated-tags-" $ \tmp -> do
       check mCommit = do
         createDirectoryIfMissing True pkgDir
         TIO.writeFile file (taggedBody mCommit)
-        base <- productionDepsPlanOps (tmp </> "tree") Nothing 2 (Just overlay)
+        store <- scratchStore
+        base <- productionDepsPlanOps store (tmp </> "tree") Nothing 2 (Just overlay)
         goCache <- newMVar (Just (dualArchGoCeilings (Just "1.26.3") (Just "1.26.5")))
         (cache, _) <- openCheckCacheAt getCurrentTime (Just (tmp </> "cache")) (CacheTtl 300) False overlay
         lists <- newIORef (0 :: Int)

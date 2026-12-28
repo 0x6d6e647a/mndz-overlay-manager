@@ -16,7 +16,7 @@ import System.Directory
     listDirectory,
   )
 import System.Exit (ExitCode (..))
-import System.FilePath ((</>))
+import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (fileMode, getFileStatus)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
@@ -36,6 +36,7 @@ import Update.Distfiles
     resolveDistfilesPath,
     systemDistfilesFallback,
   )
+import Update.UpstreamStore (StoredFile (..), defaultUpstreamStoreDirFromEnv, openUpstreamStore, readStoredFile, writeStoredFile)
 
 tests :: TestTree
 tests =
@@ -51,6 +52,7 @@ tests =
       testCase "Ebuild env DISTDIR and empty GENTOO_MIRRORS" testEbuildEnv,
       testCase "Sticky error detection and guidance" testStickyMessages,
       testCase "Eclean refuse system and clean manager" testEclean,
+      testCase "Eclean keeps the stored upstream files" testEcleanKeepsUpstreamFiles,
       testCase "Eclean runs no docker and keeps the compile cache volume" testEcleanNoDocker,
       testCase "Eclean work begins at the first removal, not at a refusal" testEcleanWorkStarted
     ]
@@ -169,6 +171,29 @@ testEclean =
     -- system path must not have been deleted by us (if it exists on host, still there)
     -- We only assert the refuse outcome.
     pure ()
+
+-- | Both directories at their default places under one cache directory, then
+-- @distfiles-path@ at the manager's cache root and inside the store.
+testEcleanKeepsUpstreamFiles :: IO ()
+testEcleanKeepsUpstreamFiles =
+  withSystemTempDirectory "om-dist-eclean-files" $ \tmp -> do
+    let distfiles = defaultDistfilesPathFromEnv (Just tmp) "/home/op"
+        files = defaultUpstreamStoreDirFromEnv (Just tmp) "/home/op"
+        root = takeDirectory files
+        file = StoredFile "o" "r" (T.replicate 40 "a") "go.mod"
+        portage _ _ _ = pure (ExitSuccess, "/var/cache/distfiles", "")
+    createDirectoryIfMissing True distfiles
+    writeFile (distfiles </> "blob") "data"
+    store <- openUpstreamStore (fail . T.unpack) files
+    writeStoredFile store file "go 1.25\n"
+    assertRight "clean" =<< cleanManagerDistfilesWith noopMetrics portage distfiles
+    assertEq "emptied" [] =<< listDirectory distfiles
+    assertEq "still stored" (Just "go 1.25\n") =<< readStoredFile store file
+    assertRight "clean the root" =<< cleanManagerDistfilesKeeping noopMetrics portage [files] root
+    assertEq "everything else is removed" ["upstream-files"] =<< listDirectory root
+    refused <- assertLeft "inside" =<< cleanManagerDistfilesKeeping noopMetrics portage [files] (files </> "o")
+    assertEq "refusal" ("eclean refuses to clean " <> T.pack (files </> "o") <> ": it is inside " <> T.pack files <> ", which eclean never cleans") refused
+    assertEq "stored after all" (Just "go 1.25\n") =<< readStoredFile store file
 
 testEcleanWorkStarted :: IO ()
 testEcleanWorkStarted =

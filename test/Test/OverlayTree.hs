@@ -222,6 +222,8 @@ nonEbuildAllowlist =
     "src/Update/Pdm/Lock.hs",
     "src/Update/Sbcl/Deps.hs",
     "src/Update/SshAgent.hs",
+    -- Files of upstream repositories under the cache.
+    "src/Update/UpstreamStore.hs",
     "src/Update/Uv/Deps.hs",
     "src/Update/Uv/Lock.hs",
     "src/Update/Uv/Python.hs"

@@ -46,6 +46,7 @@ import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
+import Data.Time.Clock (getCurrentTime)
 import Logging.Bootstrap (holdingLogger, mkLogHold)
 import Metrics.Container (productionCgroupRoots)
 import Metrics.Core (Metrics (..), noopMetrics, setCount)
@@ -106,6 +107,7 @@ import Update.CheckCache
   ( computeFingerprintFromDir,
     lookupDeps,
     openCheckCache,
+    openCheckCacheAt,
   )
 import Update.Deps.Plan (BunProbe, DepsPlanOps (..), minimumBunProbe)
 import Update.DiskSpace (DiskSpaceProbe (..), MaterializeClass (FullNpmBun), directoryTreeBytes, estimateNeedBytes, resolveTempRoot)
@@ -443,6 +445,7 @@ mkWavePlanOps listVers fetchBun overlay = do
         dpoListVersions = listTagged listVers,
         dpoReleases = fullyReleased,
         dpoOnUpstreamTags = \_ _ _ -> pure (),
+        dpoOnCachedTags = \_ _ -> pure (),
         dpoOnUnreadable = \_ _ _ -> pure (),
         dpoOnSkippedEbuilds = \_ -> pure (),
         dpoUnreadableLocalFails = True,
@@ -2785,12 +2788,11 @@ testHypoPlanNotCachedUnderOldBunBin =
     let overlay = tmp </> "ov"
         assets = tmp </> "assets"
         dist = tmp </> "dist"
-        cacheDir = tmp </> "check-cache"
     bunPath <- seedBunBin overlay "1.1.0"
     ralphPath <- seedRalph overlay
     initGitDir assets
     createDirectoryIfMissing True dist
-    (cache, _) <- openCheckCache (CacheTtl (60 * 60)) False overlay
+    (cache, _) <- openCheckCacheAt getCurrentTime (Just (tmp </> "check-cache")) (CacheTtl (60 * 60)) False overlay
     bunFp <-
       withNewTreeLock $ \tree ->
         computeFingerprintFromDir
@@ -2823,8 +2825,6 @@ testHypoPlanNotCachedUnderOldBunBin =
           "no 1.2.0 hypo plan under bun-bin 1.1.0 fingerprint"
           Nothing
           hit
-        -- Silence unused cacheDir (handle is in-memory + overlay path).
-        createDirectoryIfMissing True cacheDir
 
 seedQlot :: FilePath -> T.Text -> IO FilePath
 seedQlot overlay ver = do

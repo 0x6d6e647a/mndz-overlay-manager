@@ -240,6 +240,7 @@ import Update.Targets
 import Update.TempWorkspace (newRunId, openRunRootWith, rrPath)
 import Update.Types (PackageKey (..), PackagePolicy (..), UpdateReport (..), mkPackageKey, packageKeyText)
 import Update.Types qualified as U
+import Update.UpstreamStore (defaultUpstreamStoreDir, openUpstreamStore)
 
 -- | Per-invocation state. @c@ is the resolved counts: '()' until the config
 -- is loaded ('BaseRuntime'), 'Counts' after ('CountedRuntime'), so no code
@@ -465,12 +466,14 @@ runOutdated rt0 refresh pkgArgs excludeArgs = do
         when willLive $ runGitHubHealth rt l tok
         pure (tok, l)
     let fetch = productionFetcherWithLatch (rtHttp rt) latch token
+    store <- liftIO (openUpstreamStore (usingLoggerT (rtLogger rt) . logWarning) =<< defaultUpstreamStoreDir)
     depsOps <-
       liftIO
         ( productionDepsPlanOpsWithLatch
             (rtMetrics rt)
             (rtHttp rt)
             latch
+            store
             (gentooTreePath tree)
             token
             (rtNetJobs rt)
@@ -615,12 +618,14 @@ runSpineCommand rt0 refresh pkgArgs excludeArgs noCompileCache phasesFor = do
         when willLive $ runGitHubHealth rt l tok
         pure (tok, l)
     let fetch = productionFetcherWithLatch (rtHttp rt) latch token
+    store <- liftIO (openUpstreamStore (usingLoggerT (rtLogger rt) . logWarning) =<< defaultUpstreamStoreDir)
     depsOps <-
       liftIO
         ( productionDepsPlanOpsWithLatch
             (rtMetrics rt)
             (rtHttp rt)
             latch
+            store
             (gentooTreePath tree)
             token
             (rtNetJobs rt)

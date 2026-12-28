@@ -46,6 +46,7 @@ import System.FilePath (addTrailingPathSeparator, normalise, splitDirectories, t
 import System.Posix.Files (setFileMode)
 import System.Process (readProcessWithExitCode)
 import Update.Held (defaultHeldRoot)
+import Update.UpstreamStore (defaultUpstreamStoreDir)
 
 -- | Canonical system Portage DISTDIR when Portage is not queryable.
 systemDistfilesFallback :: FilePath
@@ -181,11 +182,11 @@ cleanManagerDistfilesWith ::
   FilePath ->
   IO (Either Text ())
 cleanManagerDistfilesWith m readProc path = do
-  held <- defaultHeldRoot
-  cleanManagerDistfilesKeeping m readProc [held] path
+  keeps <- sequence [defaultHeldRoot, defaultUpstreamStoreDir]
+  cleanManagerDistfilesKeeping m readProc keeps path
 
 -- | 'cleanManagerDistfilesWith' that never removes anything under the
--- @keep@ paths (held entries): a top-level entry leading to one is left in
+-- @keep@ paths (held entries, stored upstream files): a top-level entry leading to one is left in
 -- place, and a distfiles path inside one is refused.
 cleanManagerDistfilesKeeping ::
   Metrics ->
@@ -211,8 +212,9 @@ cleanManagerDistfilesKeeping m readProc keepPaths path = do
         pure . Left $
           "eclean refuses to clean "
             <> T.pack path
-            <> ": it is inside the held entries at "
+            <> ": it is inside "
             <> T.pack k
+            <> ", which eclean never cleans"
       [] -> do
         exists <- doesDirectoryExist path
         if not exists

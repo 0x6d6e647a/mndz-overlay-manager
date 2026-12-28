@@ -8,15 +8,17 @@ import CLI.Progress (noopMultiHandle)
 import Config.TokenEnvelope (testEnvelopeParams, wrapTokenWith)
 import Config.Types (CheckCacheTtl (..), OverlayConfig (..), defaultCheckCacheTtl, defaultGentooTreeMaxAge, defaultMaterializeBaseCheckInterval, defaultSmokeCompileCacheMaxSize, defaultSmokeImageRefreshInterval, noCountSettings)
 import Control.Concurrent.Async (concurrently)
+import Control.Monad (forM_)
+import Data.Bifunctor (first)
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy.Char8 qualified as L8
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
-import Data.Maybe (isJust)
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
+import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (getCurrentTime)
-import Network.HTTP.Client (getUri, parseRequest_, path)
+import Network.HTTP.Client (getUri, host, parseRequest_, path, queryString, requestHeaders)
 import Network.HTTP.Types (ResponseHeaders)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (parseEbuildVersion)
@@ -26,7 +28,7 @@ import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse, fakeResponseHeaders)
-import Test.Support (mockEgencacheWriteMatching)
+import Test.Support (mockEgencacheWriteMatching, scratchStore)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.Auth
@@ -56,9 +58,12 @@ import Update.Git
   )
 import Update.GitHub
   ( GitHubHttpError (..),
+    fetchCommittedCargoLock,
     fetchGitHubWithHttpLbs,
     fetchGitHubWithHttpLbsOn,
     fetchHasRepoFile,
+    fetchRepoFile,
+    formatGitHubGetError,
     formatGitHubHttpError,
     gitHubErrorIsRateLimitClass,
     gitHubErrorIsTokenRejected,
@@ -98,6 +103,9 @@ unitTests =
       testCase "GitMv latest 403 skips tags" testLatest403SkipsTags,
       testCase "GitMv latest 404 still lists tags" testLatest404FallsBack,
       testCase "repository file present, absent, unknown" testHasRepoFile,
+      testCase "repository file by the API" testRepoFile,
+      testCase "repository file and the latch" testRepoFileLatch,
+      testCase "committed Cargo.lock" testCommittedCargoLock,
       testCase "latch stops a second tags GET" testLatchStopsSecondGet,
       testCase "raw.githubusercontent.com does not trip latch" testRawDoesNotLatch,
       testCase "health remaining 0 fails" testHealthRemainingZero,
@@ -239,6 +247,64 @@ testHasRepoFile = do
   err <- assertLeft "500" =<< has 500
   assertTrue "status in err" ("500" `T.isInfixOf` err)
   assertEq "path" (replicate 3 "/repos/storytold/wordcraft/contents/craft-i18n.rev") =<< readIORef seen
+
+testRepoFile :: IO ()
+testRepoFile = do
+  latch <- newGitHubLatch
+  seen <- newIORef []
+  let fetch token ref file code =
+        first formatGitHubGetError <$> fetchRepoFile latch (http code) token "storytold" "designcraft" ref file
+      http code req = do
+        modifyIORef' seen (<> [(BSC.unpack (host req <> path req <> queryString req), requestHeaders req)])
+        pure (Right (fakeResponse code "[package]\n"))
+      commit = T.replicate 40 "a"
+  assertEq "body" (Right "[package]\n") =<< fetch (Just "tok") commit "crates/engine/Cargo.toml" 200
+  _ <- fetch Nothing "refs/tags/@scope/x+1&2#3" "a dir/50%?.toml" 200
+  _ <- fetch (Just "") commit "x" 200
+  requests <- readIORef seen
+  assertEq
+    "URLs"
+    [ "api.github.com/repos/storytold/designcraft/contents/crates/engine/Cargo.toml?ref=" <> T.unpack commit,
+      "api.github.com/repos/storytold/designcraft/contents/a%20dir/50%25%3F.toml?ref=refs%2Ftags%2F%40scope%2Fx%2B1%262%233",
+      "api.github.com/repos/storytold/designcraft/contents/x?ref=" <> T.unpack commit
+    ]
+    (map fst requests)
+  assertEq "file content is asked for" (replicate 3 ["application/vnd.github.raw+json"]) (map (\(_, hs) -> [v | ("Accept", v) <- hs]) requests)
+  assertEq "token" [["Bearer tok"], [], []] (map (\(_, hs) -> [v | ("Authorization", v) <- hs]) requests)
+  missing <- assertLeft "404" =<< fetch (Just "tok") commit "gone" 404
+  assertTrue (T.unpack missing) ("HTTP 404 from https://api.github.com/repos/storytold/designcraft/contents/gone" `T.isPrefixOf` missing)
+  assertTrue "a missing file does not trip the latch" . isNothing =<< peekGitHubLatch latch
+
+-- | One rate-limit answer stops every later read of a file from the API.
+testRepoFileLatch :: IO ()
+testRepoFileLatch = do
+  latch <- newGitHubLatch
+  requests <- newIORef (0 :: Int)
+  let http _ = do
+        modifyIORef' requests (+ 1)
+        pure (Right (fakeResponseHeaders 403 rateLimitHeaders (L8.fromStrict rateLimitBody)))
+      fetch = first formatGitHubGetError <$> fetchRepoFile latch http (Just "tok") "o" "r" "v1" "go.mod"
+  err <- assertLeft "limit" =<< fetch
+  forM_ ["HTTP 403", "API rate limit exceeded", "reset="] $ \part -> assertTrue (T.unpack part) (part `T.isInfixOf` err)
+  assertEq "stopped" (Left githubLatchAbortedMessage) =<< fetch
+  assertEq "one request" 1 =<< readIORef requests
+
+testCommittedCargoLock :: IO ()
+testCommittedCargoLock = do
+  latch <- newGitHubLatch
+  seen <- newIORef []
+  let commit = T.replicate 40 "a"
+      sha = L8.pack ("{\"sha\":\"" <> T.unpack commit <> "\"}")
+      fetch resolved file = fetchCommittedCargoLock latch (http resolved file) (Just "tok") "o" "r" "rel/v1" "sub/Cargo.lock"
+      http resolved file req = do
+        modifyIORef' seen (<> [BSC.unpack (path req <> queryString req)])
+        pure (Right (if "/commits/" `BSC.isInfixOf` path req then resolved else file))
+  assertEq "lock at the tag's commit" (Right (commit, "version = 4\n")) =<< fetch (fakeResponse 200 sha) (fakeResponse 200 "version = 4\n")
+  assertEq "URLs" ["/repos/o/r/commits/refs%2Ftags%2Frel%2Fv1", "/repos/o/r/contents/sub/Cargo.lock?ref=" <> T.unpack commit] =<< readIORef seen
+  assertEq "bad commit" (Left "could not parse the GitHub tag commit") =<< fetch (fakeResponse 200 "{\"sha\":\"main\"}") (fakeResponse 200 "")
+  assertEq "not text" (Left "Cargo.lock is not UTF-8") =<< fetch (fakeResponse 200 sha) (fakeResponse 200 "\xff")
+  missing <- assertLeft "no lock" =<< fetch (fakeResponse 200 sha) (fakeResponse 404 "{}")
+  assertTrue (T.unpack missing) ("HTTP 404" `T.isInfixOf` missing)
 
 testLatest404FallsBack :: IO ()
 testLatest404FallsBack = do
@@ -931,7 +997,8 @@ testOutdatedAbortEmitsLines =
           GitHub "fukamachi" "qlot" _ ->
             fetchGitHubWithHttpLbsOn latch http403 Nothing src
           _ -> pure (Left "unexpected source")
-    depsOps <- productionDepsPlanOps "/nonexistent/gentoo-tree" Nothing 1 Nothing
+    store <- scratchStore
+    depsOps <- productionDepsPlanOps store "/nonexistent/gentoo-tree" Nothing 1 Nothing
     reports <-
       checkOverlayWithDepsPlan 1 noopMultiHandle fetch depsOps cache ebuilds
     (keep, mAbort) <- finishOutdatedReports latch reports

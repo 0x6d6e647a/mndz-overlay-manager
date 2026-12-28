@@ -198,6 +198,7 @@ library
       , Update.TextUtil
       , Update.Types
       , Update.UpstreamFile
+      , Update.UpstreamStore
       , Update.UpstreamTag
 
     -- Implementation details not imported by app/ or test/.
@@ -393,10 +394,13 @@ test-suite mndz-overlay-manager-test
         Test.SmokeRun
         Test.Shutdown
         Test.Ssh
+        Test.StoredFiles
         Test.Support
         Test.Targets
         Test.TempWorkspace
         Test.ToolsContainer
+        Test.UpstreamFile
+        Test.UpstreamStore
         Test.UpstreamTag
         Test.Uv
         Test.UvBuilder

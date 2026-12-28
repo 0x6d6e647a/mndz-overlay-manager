@@ -19,6 +19,8 @@ module Test.Support
     peakFetcher,
     plentyOfSpace,
     nearlyFull,
+    scratchStore,
+    filesOver,
     unusedVendorOps,
     unusedReleaseOps,
     installScript,
@@ -49,12 +51,14 @@ import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
+import Metrics.Core (noopMetrics)
 import Overlay.Version
   ( EbuildVersion (..),
     parseEbuildVersion,
   )
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath (takeDirectory, (</>))
+import System.IO.Temp (createTempDirectory, getCanonicalTemporaryDirectory)
 import System.Process (readProcess)
 import Text.Printf (printf)
 import Update.Apply
@@ -77,12 +81,14 @@ import Update.DiskSpace (ReadFreeBytes)
 import Update.Gate (passThroughGate)
 import Update.Gate.Staging (copyStagingFile)
 import Update.Git (GitOps (..), OverlayTarget (..))
+import Update.GitHub (newGitHubLatch)
 import Update.Go.Plan
   ( PlanOps (..),
   )
 import Update.Go.Vendor
   ( VendorOps (..),
   )
+import Update.Http (HttpLbs)
 import Update.Md5Cache
   ( EgencacheRequest (..),
     cacheFilePath,
@@ -103,6 +109,8 @@ import Update.TempWorkspace (newRunId, openRunRootWith)
 import Update.Types
   ( UpdateSource (..),
   )
+import Update.UpstreamFile (UpstreamFiles, newUpstreamFiles)
+import Update.UpstreamStore (UpstreamStore, openUpstreamStore)
 import Update.UpstreamTag
   ( ReleaseLookup (..),
     UpstreamVersion (..),
@@ -194,6 +202,19 @@ fullyReleased =
 sidecarsDirty :: FilePath -> [FilePath] -> IO (Either T.Text Bool)
 sidecarsDirty _ paths = pure (Right (any (".sha256" `isSuffixOf`) paths))
 
+-- | A store of upstream files in a new directory. The run of the test suite
+-- removes it.
+scratchStore :: IO UpstreamStore
+scratchStore = do
+  tmp <- getCanonicalTemporaryDirectory
+  openUpstreamStore (\_ -> pure ()) =<< createTempDirectory tmp "om-store-"
+
+-- | A run's reader of upstream files over this HTTP runner and token.
+filesOver :: HttpLbs -> Maybe T.Text -> IO UpstreamFiles
+filesOver http token = do
+  latch <- newGitHubLatch
+  newUpstreamFiles noopMetrics http latch token =<< scratchStore
+
 -- | Minimal ApplyEnv for content-fix / unit-apply tests.
 mkTestApplyEnv ::
   GitOps ->
@@ -207,7 +228,8 @@ mkTestApplyEnv ::
   IO ApplyEnv
 mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLock overlayLock = do
   treeLock <- newTreeLock
-  depsBase <- productionDepsPlanOps "/nonexistent/gentoo-tree" (Just "tok") 1 Nothing
+  store <- scratchStore
+  depsBase <- productionDepsPlanOps store "/nonexistent/gentoo-tree" (Just "tok") 1 Nothing
   tempRun <- newRunId >>= openRunRootWith
   let depsOps =
         depsBase

@@ -24,6 +24,7 @@ import System.Exit (exitFailure)
 import System.IO (hPutStrLn, stderr)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse)
+import Test.Support (filesOver, scratchStore)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
@@ -710,7 +711,8 @@ testPolicyClassification = do
     "craft-fonts needs no assets publish"
     (not (techniqueNeedsAssets (Unsupported fontsReason)))
   cache <- fst <$> openCheckCache CacheDisabled False "/tmp"
-  depsOps <- productionDepsPlanOps "/nonexistent/gentoo-tree" Nothing 1 Nothing
+  store <- scratchStore
+  depsOps <- productionDepsPlanOps store "/nonexistent/gentoo-tree" Nothing 1 Nothing
   let fontsEntry =
         PackageEntry
           { peKey = fontsKey,
@@ -1503,6 +1505,7 @@ testNpmEnginesDonorFallback = do
 
 testFetchGoModAtTagWithFake :: IO ()
 testFetchGoModAtTagWithFake = do
+  let overHttp http token key' = filesOver http token >>= \files -> fetchGoModAtTag files key'
   let key =
         GoModKey
           { gmkOwner = "o",
@@ -1514,7 +1517,7 @@ testFetchGoModAtTagWithFake = do
         key {gmkSubdir = Just "cmd/tool"}
       body = "module example.com/r\n\ngo 1.22.0\n"
       httpOk _ = pure (Right (fakeResponse 200 (L8.pack body)))
-  fetched <- fetchGoModAtTag httpOk Nothing key
+  fetched <- overHttp httpOk Nothing key
   assertEq "body" (FileBody (T.pack body)) fetched
 
   -- Subdir path is requested
@@ -1522,21 +1525,21 @@ testFetchGoModAtTagWithFake = do
   let httpSub req = do
         writeIORef pathRef (path req)
         pure (Right (fakeResponse 200 "module x\ngo 1.21\n"))
-  void $ fetchGoModAtTag httpSub Nothing keySub
+  void $ overHttp httpSub Nothing keySub
   p <- readIORef pathRef
   assertTrue "subdir in path" ("cmd/tool/go.mod" `BSC.isInfixOf` p)
 
   -- A missing file and a failed request are different results
   let http404 _ = pure (Right (fakeResponse 404 "missing"))
-  missing <- fetchGoModAtTag http404 Nothing key
+  missing <- overHttp http404 Nothing key
   assertEq "404" FileMissing missing
   let http503 _ = pure (Right (fakeResponse 503 "busy"))
       url = "https://raw.githubusercontent.com/o/r/v1.2.3/go.mod"
-  busy <- fetchGoModAtTag http503 Nothing key
-  assertEq "503" (FileFailed ("HTTP 503 from " <> url)) busy
+  busy <- overHttp http503 Nothing key
+  assertEq "503" (FileFailed ("HTTP 503 from " <> url <> " (tag v1.2.3)")) busy
   let httpNet _ = pure (Left "gomod net")
-  errNet <- fetchGoModAtTag httpNet Nothing key
-  assertEq "net" (FileFailed "gomod net") errNet
+  errNet <- overHttp httpNet Nothing key
+  assertEq "net" (FileFailed "gomod net (tag v1.2.3)") errNet
 
   -- Token present / absent
   tokHdrs <- newIORef False
@@ -1554,9 +1557,9 @@ testFetchGoModAtTagWithFake = do
         let hasAuth = any (\(k, _) -> k == "Authorization") (requestHeaders req)
         when hasAuth $ writeIORef noTokHdrs False
         pure (Right (fakeResponse 200 "go 1.20\n"))
-  void $ fetchGoModAtTag httpTok (Just "t0k") key
-  void $ fetchGoModAtTag httpNoTok Nothing key
-  void $ fetchGoModAtTag httpNoTok (Just "") key
+  void $ overHttp httpTok (Just "t0k") key
+  void $ overHttp httpNoTok Nothing key
+  void $ overHttp httpNoTok (Just "") key
   hasTok <- readIORef tokHdrs
   noTok <- readIORef noTokHdrs
   assertTrue "bearer set" hasTok

@@ -24,7 +24,7 @@ import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse)
-import Test.Support (fullyReleased, listTagged, mkTestApplyEnv, plentyOfSpace, taggedVersions, writeMatchingCachesForPackage)
+import Test.Support (filesOver, fullyReleased, listTagged, mkTestApplyEnv, plentyOfSpace, scratchStore, taggedVersions, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Test.Tasty.QuickCheck (Property, forAll, sublistOf, testProperty)
@@ -334,7 +334,8 @@ planWithCeilings ::
   (EbuildVersion -> IO (Either PlanError (Maybe T.Text))) ->
   IO RuntimeLanePlan
 planWithCeilings ceilings arches versions locals fetchReq = do
-  base <- productionDepsPlanOps "/nonexistent/gentoo-tree" (Just "tok") 2 Nothing
+  store <- scratchStore
+  base <- productionDepsPlanOps store "/nonexistent/gentoo-tree" (Just "tok") 2 Nothing
   cache <- newMVar (Just ceilings)
   budget <- newWorkBudget 4
   probed <- newIORef ([] :: [GoModKey])
@@ -415,7 +416,8 @@ testFakeHttp = do
             gmkTag = "v0.7.4",
             gmkSubdir = Nothing
           }
-  req <- fetchGoReq (fetchGoModAtTag httpMod Nothing) key
+  files <- filesOver httpMod Nothing
+  req <- fetchGoReq (fetchGoModAtTag files) key
   assertEq "go 1.25.13" (Right (Readable "1.25.13")) req
   requested <- readIORef modPath
   assertTrue
@@ -433,8 +435,9 @@ testFakeHttp = do
     "malformed tags stay package-scoped"
     "Unexpected \"nope\", expecting record key literal or }"
     errBad
-  errNet <- fetchGoModAtTag (\_ -> pure (Left "go.mod down")) Nothing key
-  assertEq "transport" (FileFailed "go.mod down") errNet
+  down <- filesOver (\_ -> pure (Left "go.mod down")) Nothing
+  errNet <- fetchGoModAtTag down key
+  assertEq "transport" (FileFailed "go.mod down (tag v0.7.4)") errNet
   assertEq "malformed module has no requirement" Nothing (parseGoReqFromMod "not a module\n")
 
 testProbeFailures :: IO ()
@@ -481,7 +484,8 @@ planEither ::
   (GoModKey -> IO UpstreamFile) ->
   IO (Either PlanError RuntimeLanePlan)
 planEither list fetch = do
-  base <- productionDepsPlanOps "/nonexistent/gentoo-tree" (Just "tok") 2 Nothing
+  store <- scratchStore
+  base <- productionDepsPlanOps store "/nonexistent/gentoo-tree" (Just "tok") 2 Nothing
   cache <- newMVar (Just (threeArchCeilings "1.26.5"))
   budget <- newWorkBudget 4
   let ops =

@@ -5,6 +5,10 @@
 module Test.FailedFetch
   ( unitTests,
     integrationTests,
+    PlanCase (..),
+    cases,
+    planTree,
+    raw,
   )
 where
 
@@ -31,7 +35,7 @@ import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeClient, fakeResponse)
-import Test.Support (dualArchGoCeilings, fullyReleased, taggedVersions, writeMatchingCachesForPackage)
+import Test.Support (dualArchGoCeilings, filesOver, fullyReleased, scratchStore, taggedVersions, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Test.Waves (baseSpine, cleanGit, initGitDir, preflightOk, releaseMissing)
@@ -75,11 +79,13 @@ type Site = Map.Map T.Text (Int, T.Text)
 testFetchFile :: IO ()
 testFetchFile = do
   (client, readUrls) <- serve (Map.fromList [(raw "o/r/v1/ok", (200, "body")), (raw "o/r/v1/down", (503, "try later"))])
-  let file = fetchFileAtTag (httpLbsEither client) (Just "tok") "o" "r" "v1"
+  files <- filesOver (httpLbsEither client) Nothing
+  broken <- filesOver (\_ -> pure (Left "no reply")) Nothing
+  let file = fetchFileAtTag files "o" "r" "v1"
   assertEq "200" (FileBody "body") =<< file "ok"
   assertEq "404" FileMissing =<< file "absent"
-  assertEq "503" (FileFailed ("HTTP 503 from " <> raw "o/r/v1/down after 6 attempts")) =<< file "down"
-  assertEq "transport error" (FileFailed "no reply") =<< fetchFileAtTag (\_ -> pure (Left "no reply")) Nothing "o" "r" "v1" "ok"
+  assertEq "503" (FileFailed ("HTTP 503 from " <> raw "o/r/v1/down after 6 attempts (tag v1)")) =<< file "down"
+  assertEq "transport error" (FileFailed "no reply (tag v1)") =<< fetchFileAtTag broken "o" "r" "v1" "ok"
   assertEq "URLs" [raw "o/r/v1/ok", raw "o/r/v1/absent", raw "o/r/v1/down"] =<< readUrls
 
 raw :: T.Text -> T.Text
@@ -181,31 +187,36 @@ cargoToml = "[package]\nname = \"x\"\nversion = \"1.0.0\"\nrust-version = \"1.70
 -- the requested URLs, in order and each once.
 runCase :: PlanCase -> Site -> IO (Either PlanError RuntimeLanePlan, [T.Text])
 runCase c site = withSystemTempDirectory "om-failed-fetch-" $ \tree -> do
+  (client, readUrls) <- serve site
+  latch <- newGitHubLatch
+  store <- scratchStore
+  base <- productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch store tree Nothing 2 (Just tree)
+  ops <- planTree tree base {dpoListVersions = \src -> pure (Right (taggedVersions src (map parseEbuildVersion ["1.4.2", "1.0.4"])))}
+  result <- pcPlan c ops (pcSource c) [parseEbuildVersion "1.0.4"]
+  (result,) <$> readUrls
+
+-- | Give this tree a Python, and these ops runtimes that take every version.
+planTree :: FilePath -> DepsPlanOps -> IO DepsPlanOps
+planTree tree ops = do
   let pyDir = tree </> "dev-lang" </> "python"
       filled atom version = newMVar (Just ((dualArchGoCeilings (Just version) (Just version)) {rcAtom = atom}))
   createDirectoryIfMissing True pyDir
   TIO.writeFile (pyDir </> "python-3.13.1.ebuild") "SLOT=\"3.13\"\nKEYWORDS=\"amd64 arm64\"\n"
-  (client, readUrls) <- serve site
-  latch <- newGitHubLatch
-  base <- productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch tree Nothing 2 (Just tree)
   go <- filled "dev-lang/go" "1.26.0"
   node <- filled "net-libs/nodejs" "24.0.0"
   bun <- filled "dev-lang/bun-bin" "1.2.0"
   rust <- filled "dev-lang/rust|rust-bin" "1.90.0"
   sbcl <- filled "dev-lisp/sbcl" "2.6.4"
-  let ops =
-        base
-          { dpoListVersions = \src -> pure (Right (taggedVersions src (map parseEbuildVersion ["1.4.2", "1.0.4"]))),
-            dpoReleases = fullyReleased,
-            dpoProbeUvSync = \_ _ _ _ slots -> pure (Right (Set.fromList (take 1 slots))),
-            dpoGoCeilingsCache = go,
-            dpoNodeCeilingsCache = node,
-            dpoBunCeilingsCache = bun,
-            dpoRustCeilingsCache = rust,
-            dpoSbclCeilingsCache = sbcl
-          }
-  result <- pcPlan c ops (pcSource c) [parseEbuildVersion "1.0.4"]
-  (result,) <$> readUrls
+  pure
+    ops
+      { dpoReleases = fullyReleased,
+        dpoProbeUvSync = \_ _ _ _ slots -> pure (Right (Set.fromList (take 1 slots))),
+        dpoGoCeilingsCache = go,
+        dpoNodeCeilingsCache = node,
+        dpoBunCeilingsCache = bun,
+        dpoRustCeilingsCache = rust,
+        dpoSbclCeilingsCache = sbcl
+      }
 
 serve :: Site -> IO (HttpClient, IO [T.Text])
 serve site = do
@@ -223,7 +234,8 @@ siteOf c = Map.fromList [(url, (200, body)) | (url, body) <- pcSite c]
 testFailureEndsPlan :: PlanCase -> IO ()
 testFailureEndsPlan c = do
   (result, urls) <- runCase c (Map.insert (pcFailing c) (503, "") (siteOf c))
-  assertEq "the error names the URL" (Left (PlanProbeFailed ("HTTP 503 from " <> pcFailing c <> " after 6 attempts"))) (void result)
+  let tag = if raw "" `T.isPrefixOf` pcFailing c then " (tag v1.4.2)" else ""
+  assertEq "the error names the URL and the tag" (Left (PlanProbeFailed ("HTTP 503 from " <> pcFailing c <> " after 6 attempts" <> tag))) (void result)
   assertEq "no older version is read" [] (filter ("1.0.4" `T.isInfixOf`) urls)
 
 testUnreadableMovesOn :: PlanCase -> Maybe T.Text -> T.Text -> IO ()
@@ -246,7 +258,7 @@ testToolchainFile = do
   let toolchain = raw "o/r/v1.4.2/rust-toolchain.toml"
       site = Map.insert (raw "o/r/v1.4.2/Cargo.toml") (200, "[package]\nname = \"x\"\nversion = \"1.4.2\"\n") (siteOf cargoCase)
   (failed, _) <- runCase cargoCase (Map.insert toolchain (503, "") site)
-  assertEq "failed" (Left (PlanProbeFailed ("HTTP 503 from " <> toolchain <> " after 6 attempts"))) (void failed)
+  assertEq "failed" (Left (PlanProbeFailed ("HTTP 503 from " <> toolchain <> " after 6 attempts (tag v1.4.2)"))) (void failed)
   (absent, _) <- runCase cargoCase site
   assertEq "absent" [parseEbuildVersion "1.4.2"] . glpUniquePVs =<< assertRight "plan" absent
 
@@ -309,7 +321,8 @@ runUpdate site git k = withSystemTempDirectory "om-failed-fetch-update-" $ \tmp 
   (cache, _) <- openCheckCacheAt getCurrentTime (Just (tmp </> "cache")) (CacheTtl 300) False overlay
   (client, readUrls) <- serve (Map.insert (raw "gastownhall/beads/v1.0.4/go.mod") (200, "module x\ngo 1.25.0\n") site)
   latch <- newGitHubLatch
-  base <- productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch (tmp </> "tree") Nothing 2 (Just overlay)
+  store <- scratchStore
+  base <- productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch store (tmp </> "tree") Nothing 2 (Just overlay)
   go <- newMVar (Just (dualArchGoCeilings (Just "1.26.0") (Just "1.26.0")))
   let settings =
         deps

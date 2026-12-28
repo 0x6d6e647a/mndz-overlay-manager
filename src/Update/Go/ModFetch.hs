@@ -17,9 +17,8 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import System.FilePath (normalise)
 import Update.Go.Version (parseGoModGoDirective)
-import Update.Http (HttpLbs)
 import Update.Requirement (Requirement (..))
-import Update.UpstreamFile (UpstreamFile (..), fetchFileAtTag)
+import Update.UpstreamFile (UpstreamFile (..), UpstreamFiles, fetchFileAtTag)
 
 -- | Cache key for go.mod at a repository ref.
 data GoModKey = GoModKey
@@ -81,7 +80,7 @@ cachedFetch cacheVar base key = do
           Just hit -> pure (cache, hit)
           Nothing -> pure (Map.insert key result cache, result)
 
--- | Fetch go.mod at tag via raw.githubusercontent.com (token optional).
-fetchGoModAtTag :: HttpLbs -> Maybe Text -> GoModFetcher
-fetchGoModAtTag http mToken key =
-  fetchFileAtTag http mToken (gmkOwner key) (gmkRepo key) (gmkTag key) (goModPath key)
+-- | Read the go.mod of a tag.
+fetchGoModAtTag :: UpstreamFiles -> GoModFetcher
+fetchGoModAtTag files key =
+  fetchFileAtTag files (gmkOwner key) (gmkRepo key) (gmkTag key) (goModPath key)

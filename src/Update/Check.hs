@@ -156,6 +156,7 @@ import Update.Types
     packageKeyText,
     splitPackageKey,
   )
+import Update.UpstreamTag (UpstreamTags (..))
 
 -- | One package's newest local ebuild used for checks / apply entry.
 data PackageEntry = PackageEntry
@@ -441,6 +442,7 @@ checkPackageDeps mh fetch depsOps cache entry locals src eco checkSet = do
       | cachedDepsPlanUsable eco src plan -> do
           recordHit cache
           mapM_ (dpoOnUpstreamTags depsOps key True) (glpUpstreamTags plan)
+          mapM_ (dpoOnCachedTags depsOps src . utKnown) (glpUpstreamTags plan)
           mapM_ (dpoOnUnreadable depsOps key True) (glpUnreadable plan)
           reportFromDepsPlan mh fetch depsOps cache eco src entry locals localPVs plan checkSet
     _ -> do
@@ -1214,7 +1216,8 @@ finishOutdatedReports latch reports = do
             | r <- reports,
               case reportStatus r of
                 FetchError t ->
-                  t /= githubLatchAbortedMessage && t /= formatted
+                  -- A failed read of a file adds the tag at the end.
+                  t /= githubLatchAbortedMessage && not (formatted `T.isPrefixOf` t)
                 _ -> True
             ]
        in pure (keep, Just (gitHubAbortLog err))

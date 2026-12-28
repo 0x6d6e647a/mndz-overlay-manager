@@ -160,6 +160,7 @@ import Update.Types
     ecosystemIsCargo,
     splitPackageKey,
   )
+import Update.UpstreamTag (UpstreamTags (..))
 
 ------------------------------------------------------------------------
 -- Plan result types
@@ -418,6 +419,7 @@ planDeps env entry locals src eco = do
         Just plan -> do
           recordHit cache
           mapM_ (dpoOnUpstreamTags depsOps key True) (glpUpstreamTags plan)
+          mapM_ (dpoOnCachedTags depsOps src . utKnown) (glpUpstreamTags plan)
           mapM_ (dpoOnUnreadable depsOps key True) (glpUnreadable plan)
           pure (Right plan)
         Nothing -> do

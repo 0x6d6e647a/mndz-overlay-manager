@@ -16,6 +16,10 @@ module Update.GitHub
     listGitHubVersionsWithHttpLbs,
     listGitHubVersionsWithHttpLbsOn,
     githubHeaders,
+    GitHubGetError (..),
+    formatGitHubGetError,
+    fetchRepoFile,
+    fetchRawFile,
     fetchCommittedCargoLock,
     fetchHasRepoFile,
     githubGetJson,
@@ -44,7 +48,7 @@ import Data.List (sortBy)
 import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.Encoding (decodeUtf8', encodeUtf8)
+import Data.Text.Encoding (decodeUtf8', decodeUtf8Lenient, encodeUtf8)
 import Data.Time.Clock (UTCTime)
 import Network.HTTP.Client
   ( host,
@@ -162,20 +166,47 @@ githubGetJson latch http mToken url =
   mapLeft formatGitHubGetError
     <$> httpGetJson latch http (githubHeaders mToken) url
 
+-- | Read a repository file at a commit or a full ref such as @refs/tags/v1@:
+-- token, owner, repo, ref, path. HTTP 404 can also mean that the repository or
+-- the ref does not exist.
+fetchRepoFile ::
+  GitHubLatch -> HttpLbs -> Maybe Text -> Text -> Text -> Text -> FilePath -> IO (Either GitHubGetError LBS.ByteString)
+fetchRepoFile latch http token owner repo ref path =
+  httpGetBody latch http headers . T.unpack $
+    T.intercalate "/" ["https://api.github.com/repos", owner, repo, "contents", encodedPath (T.pack path)]
+      <> "?ref="
+      <> decodeUtf8Lenient (urlEncode True (encodeUtf8 ref))
+  where
+    headers = ("Accept", "application/vnd.github.raw+json") : filter ((/= "Accept") . fst) (githubHeaders token)
+
+-- | Read a repository file at a commit or tag from
+-- @raw.githubusercontent.com@: owner, repo, commit or tag, path. It needs no
+-- token and does not touch the latch.
+fetchRawFile :: HttpLbs -> Text -> Text -> Text -> FilePath -> IO (Either GitHubGetError LBS.ByteString)
+fetchRawFile http owner repo ref path =
+  getBody http [("User-Agent", "mndz-overlay-manager"), ("Accept", "text/plain")] . T.unpack $
+    T.intercalate "/" ["https://raw.githubusercontent.com", owner, repo, encodedPath ref, encodedPath (T.pack path)]
+
+-- | Escape a path for a URL. Its slashes stay.
+encodedPath :: Text -> Text
+encodedPath = T.intercalate "/" . map (decodeUtf8Lenient . urlEncode False . encodeUtf8) . T.splitOn "/"
+
 -- | Resolve a tag to a commit before reading its committed lock.
 fetchCommittedCargoLock ::
   GitHubLatch -> HttpLbs -> Maybe Text -> Text -> Text -> Text -> FilePath -> IO (Either Text (Text, Text))
 fetchCommittedCargoLock latch http token owner repo tag lockPath = do
-  let base = "https://api.github.com/repos/" <> T.unpack owner <> "/" <> T.unpack repo
-      encode = BS8.unpack . urlEncode False . encodeUtf8
-      encodedPath = T.unpack (T.intercalate "/" (map (T.pack . encode) (T.splitOn "/" (T.pack lockPath))))
-      refUrl = base <> "/commits/" <> encode ("refs/tags/" <> tag)
-      headers = ("Accept", "application/vnd.github.raw+json") : filter ((/= "Accept") . fst) (githubHeaders token)
+  let refUrl =
+        "https://api.github.com/repos/"
+          <> T.unpack owner
+          <> "/"
+          <> T.unpack repo
+          <> "/commits/"
+          <> BS8.unpack (urlEncode False (encodeUtf8 ("refs/tags/" <> tag)))
   resolved <- githubGetJson latch http token refUrl
   case resolved >>= readCommit of
     Left err -> pure (Left err)
     Right commit -> do
-      body <- httpGetBody latch http headers (base <> "/contents/" <> encodedPath <> "?ref=" <> T.unpack commit)
+      body <- fetchRepoFile latch http token owner repo commit lockPath
       pure $ do
         bytes <- mapLeft formatGitHubGetError body
         case decodeUtf8' (LBS.toStrict bytes) of
@@ -191,9 +222,7 @@ fetchCommittedCargoLock latch http token owner repo tag lockPath = do
 fetchHasRepoFile ::
   GitHubLatch -> HttpLbs -> Maybe Text -> Text -> Text -> Text -> FilePath -> IO (Either Text Bool)
 fetchHasRepoFile latch http token owner repo commit path = do
-  body <-
-    httpGetBody latch http (githubHeaders token) $
-      "https://api.github.com/repos/" <> T.unpack owner <> "/" <> T.unpack repo <> "/contents/" <> path <> "?ref=" <> T.unpack commit
+  body <- fetchRepoFile latch http token owner repo commit path
   pure $ case body of
     Right _ -> Right True
     Left (GitHubErrHttp e) | gheStatus e == 404 -> Right False
@@ -346,7 +375,8 @@ data GitHubGetError
   = GitHubErrHttp GitHubHttpError
   | GitHubErrTransport Text
   | GitHubErrParse Text
-  | GitHubErrAborted Text
+  | -- | The latch had tripped, so nothing was requested.
+    GitHubErrAborted Text
 
 formatGitHubGetError :: GitHubGetError -> Text
 formatGitHubGetError = \case
@@ -637,6 +667,7 @@ httpGetJson latch http headers url = do
     bytes <- body
     mapLeft (GitHubErrParse . T.pack) (eitherDecode bytes)
 
+-- | GET a body from @api.github.com@, unless the latch has tripped.
 httpGetBody ::
   GitHubLatch ->
   HttpLbs ->
@@ -648,20 +679,25 @@ httpGetBody latch http headers url = do
   case tripped of
     Just _ -> pure (Left (GitHubErrAborted githubLatchAbortedMessage))
     Nothing -> do
-      req0 <- parseRequest url
-      let req =
-            req0
-              { method = "GET",
-                requestHeaders = headers
-              }
-      eres <- http req
-      case eres of
-        Left err -> pure (Left (GitHubErrTransport err))
-        Right resp -> do
-          let code = statusCode (responseStatus resp)
-          if code >= 200 && code < 300
-            then pure (Right (responseBody resp))
-            else do
-              let ghe = httpErrorFromResponse req resp
-              whenLatchClass latch ghe
-              pure (Left (GitHubErrHttp ghe))
+      result <- getBody http headers url
+      case result of
+        Left (GitHubErrHttp e) -> whenLatchClass latch e
+        _ -> pure ()
+      pure result
+
+getBody :: HttpLbs -> RequestHeaders -> String -> IO (Either GitHubGetError LBS.ByteString)
+getBody http headers url = do
+  req0 <- parseRequest url
+  let req =
+        req0
+          { method = "GET",
+            requestHeaders = headers
+          }
+  eres <- http req
+  pure $ case eres of
+    Left err -> Left (GitHubErrTransport err)
+    Right resp
+      | code >= 200 && code < 300 -> Right (responseBody resp)
+      | otherwise -> Left (GitHubErrHttp (httpErrorFromResponse req resp))
+      where
+        code = statusCode (responseStatus resp)

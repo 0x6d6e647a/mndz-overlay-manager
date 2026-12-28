@@ -23,6 +23,7 @@ import CLI.Jobs (WorkBudget, newWorkBudget, withWorkSlot, workBudgetWithMetrics)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar, withMVar)
 import Data.Bifunctor (bimap, first)
 import Data.Containers.ListUtils (nubOrd)
+import Data.Foldable (for_)
 import Data.Functor ((<&>))
 import Data.List (sortBy)
 import Data.Map.Strict qualified as Map
@@ -113,7 +114,8 @@ import Update.Runtime.Ceilings
 import Update.Sbcl.Deps (sbclRequirement)
 import Update.TagGuard (VersionGate (..), gateVersion)
 import Update.Types (EcosystemSpec (..), PackageKey, UpdateSource (..))
-import Update.UpstreamFile (UpstreamFile (..), fetchFileAtTag)
+import Update.UpstreamFile (UpstreamFile (..), fetchFileAtTag, newUpstreamFiles, noteCachedTags, noteListedTags)
+import Update.UpstreamStore (UpstreamStore)
 import Update.UpstreamTag
   ( ReleaseLookup (..),
     UpstreamTags,
@@ -147,6 +149,9 @@ data DepsPlanOps = DepsPlanOps
     -- | Told of a package's upstream tags, and whether they come from the check
     -- cache, each time a check or plan sees them.
     dpoOnUpstreamTags :: PackageKey -> Bool -> UpstreamTags -> IO (),
+    -- | Told of the tags in a cached plan, so that its files are read at the
+    -- commits it was made from.
+    dpoOnCachedTags :: UpdateSource -> [UpstreamVersion] -> IO (),
     -- | The same for the versions that planning passed over because their
     -- requirement cannot be read.
     dpoOnUnreadable :: PackageKey -> Bool -> [UnreadableVersion] -> IO (),
@@ -239,26 +244,30 @@ withSuccessCache base = do
                 Just hit -> pure (cache, Right hit)
                 Nothing -> pure (Map.insert key val cache, Right val)
 
-productionDepsPlanOps :: FilePath -> Maybe Text -> Int -> Maybe FilePath -> IO DepsPlanOps
-productionDepsPlanOps gentooTree mToken netJobs mOverlay = do
+productionDepsPlanOps :: UpstreamStore -> FilePath -> Maybe Text -> Int -> Maybe FilePath -> IO DepsPlanOps
+productionDepsPlanOps store gentooTree mToken netJobs mOverlay = do
   latch <- newGitHubLatch
   client <- newHttpClient noopMetrics
-  productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch gentooTree mToken netJobs mOverlay
+  productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch store gentooTree mToken netJobs mOverlay
 
 productionDepsPlanOpsWithLatch ::
   Metrics ->
   HttpLbs ->
   GitHubLatch ->
+  UpstreamStore ->
   -- | Managed Gentoo tree root.
   FilePath ->
   Maybe Text ->
   Int ->
   Maybe FilePath ->
   IO DepsPlanOps
-productionDepsPlanOpsWithLatch m http latch gentooTree mToken netJobs mOverlay = do
-  let atVersion owner repo prefix = fetchFileAtTag http mToken owner repo . versionTag prefix
-  cachedMod <- withGoModCache (fetchGoModAtTag http mToken)
-  cachedList <- withListVersionsSuccessCache (listUpstreamVersions latch http mToken)
+productionDepsPlanOpsWithLatch m http latch store gentooTree mToken netJobs mOverlay = do
+  files <- newUpstreamFiles m http latch mToken store
+  let atVersion owner repo prefix = fetchFileAtTag files owner repo . versionTag prefix
+  cachedMod <- withGoModCache (fetchGoModAtTag files)
+  cachedList <- withListVersionsSuccessCache $ \src -> do
+    listed <- listUpstreamVersions latch http mToken src
+    listed <$ for_ listed (noteListedTags files src)
   cachedBun <- withBunEnginesSuccessCache (fetchBunEnginesAtTag atVersion)
   budget <- workBudgetWithMetrics m <$> newWorkBudget netJobs
   goCache <- newMVar Nothing
@@ -271,6 +280,7 @@ productionDepsPlanOpsWithLatch m http latch gentooTree mToken netJobs mOverlay =
       { dpoGentooTree = gentooTree,
         dpoListVersions = cachedList,
         dpoOnUpstreamTags = \_ _ _ -> pure (),
+        dpoOnCachedTags = noteCachedTags files,
         dpoOnUnreadable = \_ _ _ -> pure (),
         dpoOnSkippedEbuilds = \_ -> pure (),
         dpoUnreadableLocalFails = True,
@@ -288,7 +298,7 @@ productionDepsPlanOpsWithLatch m http latch gentooTree mToken netJobs mOverlay =
         dpoRustCeilingsCache = rustCache,
         dpoSbclCeilingsCache = sbclCache,
         dpoOverlayRoot = mOverlay,
-        dpoFetchUvFile = fetchFileAtTag http mToken,
+        dpoFetchUvFile = fetchFileAtTag files,
         dpoProbeUvSync = productionProbeUvSync (timedRunner m productionCommandRunner)
       }
 
