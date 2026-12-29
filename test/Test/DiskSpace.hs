@@ -7,6 +7,7 @@ import Control.Concurrent.Async (cancel, wait, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar, tryReadMVar)
 import Control.Exception (ErrorCall (..), throwIO, try)
 import Control.Monad (void)
+import Data.Foldable (for_)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (listToMaybe)
 import Data.Ratio ((%))
@@ -116,6 +117,7 @@ tests =
     [ testCase "margin and floors include 256 MiB" testMarginAndFloors,
       testCase "baseline times factors" testFactors,
       testCase "craft app estimate covers the git vendor copy" testCraftGitVendorEstimate,
+      testCase "opencode estimate covers its unpacked packages" testInstallTreeEstimate,
       testCase "max and concurrent sum jobs 1 and 2" testMaxAndConcurrent,
       testCase "same-device combined needs" testSameDeviceCombine,
       testCase "same-device gates probe free bytes once" testSameDeviceProbe,
@@ -209,6 +211,37 @@ testCraftGitVendorEstimate = do
     "craft floor exceeds non-craft floor"
     (estimateNeedBytes craftCls Nothing > estimateNeedBytes plainCls Nothing)
   assertEq "go stays Go" FullGo (materializeClassFullFor (PackageKey "app-office/designcraft") (Go Nothing))
+
+-- | Opencode's archive is the installed tree for two architectures, which
+-- needs more space per archive byte than another Bun package does.
+testInstallTreeEstimate :: IO ()
+testInstallTreeEstimate = do
+  assertAtLeast "Manifest baseline" 3200000000 =<< estimate "opencode" (Just 376274560)
+  assertAtLeast "no baseline" 3200000000 =<< estimate "opencode" Nothing
+  assertEq "another Bun package" (4 * 376274560 + safetyMarginBytes) =<< estimate "ralph-tui" (Just 376274560)
+  where
+    assertAtLeast label wanted got = assertTrue (label <> ": " <> show got) (got >= wanted)
+    -- What the free-space gate asks for.
+    estimate :: T.Text -> Maybe Integer -> IO Integer
+    estimate pn baseline =
+      withSystemTempDirectory "mndz-install-tree-estimate-" $ \tmp -> do
+        let dir = tmp </> "dev-util" </> T.unpack pn
+        createDirectoryIfMissing True dir
+        for_ baseline $ \size ->
+          TIO.writeFile (dir </> "Manifest") ("DIST " <> pn <> "-1.0.0-deps.tar.xz " <> T.pack (show size) <> " SHA512 ab\n")
+        classified <-
+          classifyPackageUnits
+            (fakeReleaseOps (pure (Right Nothing)))
+            "owner"
+            "repo"
+            tmp
+            (tmp </> "dist")
+            (PackageKey ("dev-util/" <> pn))
+            pn
+            (mkDepsWork Bun [parseEbuildVersion "2.0.0"])
+        case classified of
+          ClassifyOk _ units | [plan] <- buildUnitPlansFromClassified units -> pure (udpTempNeed plan)
+          other -> fail ("unexpected: " <> show other)
 
 testFactors :: IO ()
 testFactors = do

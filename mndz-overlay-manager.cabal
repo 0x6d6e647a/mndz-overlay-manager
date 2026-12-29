@@ -333,6 +333,7 @@ test-suite mndz-overlay-manager-test
     other-modules:
         CoverageGate
         Test.Apply
+        Test.Arm64Check
         Test.Assert
         Test.AtomClosure
         Test.Assets

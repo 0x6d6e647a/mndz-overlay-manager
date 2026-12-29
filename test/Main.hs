@@ -4,6 +4,7 @@ import Control.Monad (unless)
 import System.Environment (setEnv)
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Apply qualified as Apply
+import Test.Arm64Check qualified as Arm64Check
 import Test.Assets qualified as Assets
 import Test.AtomClosure qualified as AtomClosure
 import Test.CLI qualified as CLI
@@ -181,6 +182,7 @@ main = do
                   PdmBuilder.tests,
                   Uv.tests,
                   UvBuilder.tests,
+                  Arm64Check.tests,
                   UpstreamStore.tests,
                   UpstreamFile.tests,
                   UpstreamTag.unitTests,

@@ -8,6 +8,7 @@ module Smoke.Type
     allSmokeTypes,
     smokeTypeLabel,
     parseSmokeTypes,
+    testsArm64OnAmd64,
   )
 where
 
@@ -27,6 +28,14 @@ smokeTypeLabel :: SmokeType -> Text
 smokeTypeLabel = \case
   Native -> "native"
   Prefix -> "prefix"
+
+-- | Whether a smoke type tests arm64 on an amd64 host. The first one that does
+-- replaces opencode's arm64 build check ('Update.Bun.Cache.checkArm64Build');
+-- a test fails until that check is removed, and this function with it.
+testsArm64OnAmd64 :: SmokeType -> Bool
+testsArm64OnAmd64 = \case
+  Native -> False
+  Prefix -> False
 
 -- | A @--type@ value: @native@, @prefix@, or @all@.
 parseSmokeTypes :: String -> Either String [SmokeType]

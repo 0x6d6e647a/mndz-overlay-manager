@@ -104,7 +104,7 @@ import Update.Assets.Release
     ReleaseMeta (..),
     ReleaseOps (..),
   )
-import Update.Bun.Cache (BunCacheOps (..))
+import Update.Bun.Cache (BunCacheOps (..), BunPackagingMode (..))
 import Update.Cargo.Crates (CargoOps (..))
 import Update.Check (PackageEntry (..))
 import Update.Deps.Plan (BunProbe (..), DepsPlanOps (..), minimumBunProbe)
@@ -153,6 +153,9 @@ integrationTests =
       testCase "Bun Reuse Names A Failed Lookup" testBunReuseLookupFails,
       testCase "A Version Whose Requirement Cannot Be Read Is Not Built" testUnreadableNotBuilt,
       testCase "opencode deps-only full path" testOpencodeDepsOnlyFullPath,
+      testCase "opencode arm64 build is part of the install step" testOpencodeArm64Progress,
+      testCase "opencode is installed and built for the ebuild's folder" testOpencodeFolderFollowsEbuild,
+      testCase "opencode failed arm64 build publishes nothing" testOpencodeArm64BuildFails,
       testCase "opencode deps-only reuse path" testOpencodeDepsOnlyReusePath,
       testCase "opencode extra models.json does not block reuse" testOpencodeExtraModelsReuse,
       testCase "a packaging fix keeps the assets revision" testAssetsRevKept,
@@ -335,6 +338,7 @@ fakeBunSuccessOps =
       bcoBunInstall = \_mode cloneDir _cache -> do
         createDirectoryIfMissing True (cloneDir </> "node_modules" </> "dep")
         pure (Right ()),
+      bcoCheckArm64 = \_pv _folder _cache _scratch -> pure (Left "only opencode is built for arm64"),
       bcoTarXz = \_work _entries outPath -> do
         BS.writeFile outPath bunAssetBytes
         pure (Right ()),
@@ -722,7 +726,8 @@ fakeBunOpencodeOps =
         TIO.writeFile (dest </> "bun.lock") "{}"
         createDirectoryIfMissing True (dest </> "packages" </> "cli" </> "script")
         TIO.writeFile (dest </> "packages" </> "cli" </> "script" </> "build.ts") "// build\n"
-        pure (Right ())
+        pure (Right ()),
+      bcoCheckArm64 = \_pv _folder _cache _scratch -> pure (Right ())
     }
 
 cargoEbuildBody :: T.Text -> T.Text -> T.Text
@@ -1511,6 +1516,90 @@ testOpencodeDepsOnlyFullPath =
     assertTrue "deps sidecar" depsSide
     assertTrue "no models sidecar" (not modelsSide)
 
+-- | The arm64 build is a status of the install step, not a step of its own.
+testOpencodeArm64Progress :: IO ()
+testOpencodeArm64Progress =
+  withSystemTempDirectory "mndz-mat-opencode-progress-" $ \tmp -> do
+    let overlayRoot = tmp </> "overlay"
+        assetsRoot = tmp </> "assets"
+        pkgDir = overlayRoot </> "dev-util" </> "opencode"
+        pn = "opencode" :: T.Text
+    createDirectoryIfMissing True assetsRoot
+    seedOpencodeLocalOk overlayRoot pkgDir pn
+    events <- newIORef []
+    env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseMissing fakeBunOpencodeOps
+    outcomes <- applyPackagePhase1 env {aeMulti = recordingMulti events} overlayRoot (opencodeEntry pkgDir pn)
+    expectSuccess "opencode full path" outcomes
+    evs <- reverse . filter (not . ("at:" `T.isPrefixOf`)) <$> readIORef events
+    let building = takeWhile (/= "step:compressing tarball") (dropWhile (/= "status:cloning upstream") evs)
+        completed = length (filter ("step:" `T.isPrefixOf`) evs)
+    assertEq
+      "install and build"
+      [ "status:cloning upstream",
+        "step:cloning upstream",
+        "status:bun install",
+        "status:building for arm64",
+        "step:bun install",
+        "status:compressing tarball"
+      ]
+      building
+    assertEq "announced steps, the last for the prune" ["steps:3", "steps:12", "steps:12", "steps:0"] (filter ("steps:" `T.isPrefixOf`) evs)
+    assertEq "completed steps" 12 completed
+
+-- | The ebuild alone decides which folder is installed for and built.
+testOpencodeFolderFollowsEbuild :: IO ()
+testOpencodeFolderFollowsEbuild =
+  withSystemTempDirectory "mndz-mat-opencode-folder-" $ \tmp -> do
+    let overlayRoot = tmp </> "overlay"
+        assetsRoot = tmp </> "assets"
+        pkgDir = overlayRoot </> "dev-util" </> "opencode"
+        pn = "opencode" :: T.Text
+        body = opencodeEbuildBodyWithCwd kwTilde "~dev-lang/bun-bin-1.1.0" "packages/app" "bun-1.1.0"
+    installs <- newIORef []
+    builds <- newIORef []
+    let bunOps =
+          fakeBunOpencodeOps
+            { bcoClone = \url tag dest -> do
+                createDirectoryIfMissing True (dest </> "packages" </> "app" </> "script")
+                TIO.writeFile (dest </> "packages" </> "app" </> "script" </> "build.ts") "// build\n"
+                bcoClone fakeBunOpencodeOps url tag dest,
+              bcoBunInstall = \mode cloneDir cache -> do
+                modifyIORef' installs (<> [mode])
+                bcoBunInstall fakeBunOpencodeOps mode cloneDir cache,
+              bcoCheckArm64 = \pv folder _ _ -> do
+                modifyIORef' builds (<> [(pv, "/src/packages/app" `isSuffixOf` folder)])
+                pure (Right ())
+            }
+    createDirectoryIfMissing True assetsRoot
+    seedOpencodeLocal overlayRoot pkgDir pn body
+    env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseMissing bunOps
+    outcomes <- applyPackagePhase1 env overlayRoot (opencodeEntry pkgDir pn)
+    expectSuccess "opencode in packages/app" outcomes
+    assertEq "installed for the folder" [InstallTree "packages/app"] =<< readIORef installs
+    assertEq "built in the folder" [("2.0.0", True)] =<< readIORef builds
+
+testOpencodeArm64BuildFails :: IO ()
+testOpencodeArm64BuildFails =
+  withSystemTempDirectory "mndz-mat-opencode-arm64-" $ \tmp -> do
+    let overlayRoot = tmp </> "overlay"
+        assetsRoot = tmp </> "assets"
+        pkgDir = overlayRoot </> "dev-util" </> "opencode"
+        pn = "opencode" :: T.Text
+    happened <- newIORef ([] :: [T.Text])
+    let bunOps =
+          fakeBunOpencodeOps
+            { bcoCheckArm64 = \_ _ _ _ -> pure (Left "arm64 build failed: exit code 1; end of its output:\nno pty"),
+              bcoTarXz = \_ _ _ -> Left "no pack" <$ modifyIORef' happened ("pack" :)
+            }
+        releaseOps = releaseMissing {roCreateReleaseWithAssets = \_ _ -> Right () <$ modifyIORef' happened ("release" :)}
+    createDirectoryIfMissing True assetsRoot
+    seedOpencodeLocalOk overlayRoot pkgDir pn
+    env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseOps bunOps
+    outcomes <- applyPackagePhase1 env overlayRoot (opencodeEntry pkgDir pn)
+    expectHardFail "arm64 build" "arm64 build failed: exit code 1; end of its output:\nno pty" outcomes
+    assertEq "nothing packed or released" [] =<< readIORef happened
+    assertEq "no ebuild written" False =<< doesFileExist (pkgDir </> "opencode-2.0.0.ebuild")
+
 testOpencodeDepsOnlyReusePath :: IO ()
 testOpencodeDepsOnlyReusePath =
   withSystemTempDirectory "mndz-mat-opencode-reuse-" $ \tmp -> do
@@ -1519,13 +1608,17 @@ testOpencodeDepsOnlyReusePath =
         pkgDir = overlayRoot </> "dev-util" </> "opencode"
         pn = "opencode" :: T.Text
     installCalls <- newIORef (0 :: Int)
+    buildCalls <- newIORef (0 :: Int)
     createDirectoryIfMissing True assetsRoot
     seedOpencodeLocalOk overlayRoot pkgDir pn
     let bunOps =
           fakeBunOpencodeOps
             { bcoBunInstall = \_ _ _ -> do
                 atomicModifyIORef' installCalls (\n -> (n + 1, ()))
-                pure (Left "bun install should not run on reuse")
+                pure (Left "bun install should not run on reuse"),
+              bcoCheckArm64 = \_ _ _ _ -> do
+                atomicModifyIORef' buildCalls (\n -> (n + 1, ()))
+                pure (Left "the arm64 build should not run on reuse")
             }
     env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseDepsOnlyOpencode bunOps
     outcomes <- applyPackagePhase1 env overlayRoot (opencodeEntry pkgDir pn)
@@ -1534,6 +1627,7 @@ testOpencodeDepsOnlyReusePath =
         assertTrue "reuse marks lines" (all isJust (reusedReleases sls))
         n <- readIORef installCalls
         assertEq "bun install skipped on deps-only reuse" 0 n
+        assertEq "arm64 build skipped on reuse" 0 =<< readIORef buildCalls
       other -> do
         hPutStrLn stderr ("opencode reuse: expected success, got " <> show other)
         exitFailure
@@ -1679,6 +1773,12 @@ testOpencodeBunExactRewriteApply =
     assertTrue "test tracks pin" ("bun-1.4.2 test" `T.isInfixOf` written)
     assertTrue "old compile token gone" (not ("bun-1.3.14 --bun" `T.isInfixOf` written))
 
+-- | The same operations, and how often they installed packages.
+countingInstalls :: BunCacheOps -> IO (IORef Int, BunCacheOps)
+countingInstalls ops = do
+  installs <- newIORef 0
+  pure (installs, ops {bcoBunInstall = \mode cloneDir cache -> modifyIORef' installs (+ 1) *> bcoBunInstall ops mode cloneDir cache})
+
 testOpencodeMissingCompileCwdHardFails :: IO ()
 testOpencodeMissingCompileCwdHardFails =
   withSystemTempDirectory "mndz-mat-opencode-missing-cwd-" $ \tmp -> do
@@ -1694,10 +1794,11 @@ testOpencodeMissingCompileCwdHardFails =
             "bun-1.1.0"
     createDirectoryIfMissing True assetsRoot
     seedOpencodeLocal overlayRoot pkgDir pn body
-    env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseMissing fakeBunOpencodeOps
+    (installs, bunOps) <- countingInstalls fakeBunOpencodeOps
+    env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseMissing bunOps
     outcomes <- applyPackagePhase1 env overlayRoot (opencodeEntry pkgDir pn)
-    expectHardFail "missing packages/opencode" "packages/opencode" outcomes
-    expectHardFail "names PV" "opencode-2.0.0" outcomes
+    expectHardFail "missing packages/opencode" "opencode-2.0.0 compile cwd missing: packages/opencode" outcomes
+    assertEq "nothing installed" 0 =<< readIORef installs
 
 testOpencodeMissingBuildTsHardFails :: IO ()
 testOpencodeMissingBuildTsHardFails =
@@ -1716,9 +1817,11 @@ testOpencodeMissingBuildTsHardFails =
             }
     createDirectoryIfMissing True assetsRoot
     seedOpencodeLocalOk overlayRoot pkgDir pn
-    env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseMissing bunOps
+    (installs, countedOps) <- countingInstalls bunOps
+    env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseMissing countedOps
     outcomes <- applyPackagePhase1 env overlayRoot (opencodeEntry pkgDir pn)
-    expectHardFail "missing build.ts" "script/build.ts" outcomes
+    expectHardFail "missing build.ts" "opencode-2.0.0 missing script/build.ts under packages/cli" outcomes
+    assertEq "nothing installed" 0 =<< readIORef installs
 
 -- | The plan reads the ebuild before the clone. Someone edits it then, or
 -- after the layout check.

@@ -283,6 +283,7 @@ isFull u = case cpuClass u of
   FullCargo -> True
   FullCargoGitVendor -> True
   FullNpmBun -> True
+  FullInstallTree -> True
   FullSbcl -> True
   FullUv -> True
   FullPdm -> True

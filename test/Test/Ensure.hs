@@ -1099,7 +1099,7 @@ autolithKey = mkPackageKey "dev-util" "autolith"
 bunFixture :: ([(PackageKey, PackageKey)], [ClassifyPackageResult], [PackagePlanResult])
 bunFixture =
   ( [(opencodeKey, bunKey)],
-    [ fullUnit opencodeKey "opencode" "1.0.0" Bun FullNpmBun,
+    [ fullUnit opencodeKey "opencode" "1.0.0" Bun FullInstallTree,
       fullUnit doltKey "dolt" "1.0.0" (Go Nothing) FullGo
     ],
     [ PlanNeedsWork bunKey (PlannedGitMv (parseEbuildVersion "1.4.6")),

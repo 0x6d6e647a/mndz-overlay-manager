@@ -226,6 +226,9 @@ unitTests =
             buildVendorTarball (mkVendorOps 1 slot run) {voFreeBytes = nearlyFull} noopVendorProgress "owner" "repo" "v" "1.0.0" Nothing work out "deps.tar.xz",
           testCase "bun" $ testNoSpace ["bun --version"] $ \slot run work out ->
             buildBunDepsTarball (mkBunCacheOps 1 slot run) {bcoFreeBytes = nearlyFull} noopBunProgress BunCache "owner" "repo" "v" "1.0.0" "1.2.0" work out "deps.tar.xz",
+          -- Enough for another Bun package, whose rest needs 1.75 GiB.
+          testCase "bun install tree" $ testNoSpace ["bun --version"] $ \slot run work out ->
+            buildBunDepsTarball (mkBunCacheOps 1 slot run) {bcoFreeBytes = \_ -> pure (Right (3 * 1024 * 1024 * 1024))} noopBunProgress (InstallTree (\_ -> pure (Right "packages/cli"))) "owner" "repo" "v" "1.0.0" "1.2.0" work out "deps.tar.xz",
           testCase "cargo" $ testNoSpace [] $ \slot run work out ->
             buildCargoCratesTarball (mkCargoOps 1 1 slot run) {coFreeBytes = nearlyFull} noopCargoProgress "owner" "repo" "v" "1.0.0" Nothing Nothing CargoGitTag "" Nothing False (PackageKey "test/pkg") Nothing "pkg" work out "deps.tar.xz",
           testCase "sbcl" $ testNoSpace [] $ \slot run work out ->
@@ -301,7 +304,7 @@ unitTests =
         "production CommandRunner adapters"
         [ testCase "npm mk path success + failure" testNpmMkCommandRunner,
           testCase "bun mk path success + failure" testBunMkCommandRunner,
-          testCase "bun install covers every CPU for BunCache only" testBunInstallPlatforms,
+          testCase "bun install covers other architectures" testBunInstallPlatforms,
           testCase "vendor mk path success + failure" testVendorMkCommandRunner,
           testCase "cargo mk path success + failure" testCargoMkCommandRunner,
           testCase "pycargoFailureSummary" pycargoFailureSummary,
@@ -435,7 +438,7 @@ testBunPackagingModeFor :: IO ()
 testBunPackagingModeFor = do
   assertEq
     "opencode is InstallTree"
-    InstallTree
+    (InstallTree ())
     (bunPackagingModeFor (PackageKey "dev-util/opencode"))
   assertEq
     "ralph-tui is BunCache"
@@ -961,6 +964,7 @@ noopBunProgress =
     { bcpOnCloneStart = pure (),
       bcpOnCloneDone = pure (),
       bcpOnInstallStart = pure (),
+      bcpOnArm64Start = pure (),
       bcpOnInstallDone = pure (),
       bcpOnCompressStart = pure (),
       bcpOnCompressDone = pure ()
@@ -1107,6 +1111,7 @@ fakeBunSuccessOps =
         pure (Right ()),
       bcoHostBunVersion = pure (Right "1.2.3"),
       bcoBunInstall = \_mode _clone _cache -> pure (Right ()),
+      bcoCheckArm64 = \_pv _folder _cache _scratch -> pure (Right ()),
       bcoTarXz = \_work _entries outPath -> do
         writeFile outPath "bun-cache-tarball"
         pure (Right ()),
@@ -1128,6 +1133,7 @@ fakeBunInstallTreeOps tarCalls =
           True
           (cloneDir </> "packages" </> "opencode" </> "node_modules" </> "dep")
         pure (Right ()),
+      bcoCheckArm64 = \_pv _folder _cache _scratch -> pure (Right ()),
       bcoTarXz = \work entries outPath -> do
         atomicModifyIORef' tarCalls (\cs -> ((work, entries) : cs, ()))
         writeFile outPath "install-tree-tarball"
@@ -1146,6 +1152,7 @@ testBunBuilderSuccess =
             { bcpOnCloneStart = logEv "clone-start",
               bcpOnCloneDone = logEv "clone-done",
               bcpOnInstallStart = logEv "install-start",
+              bcpOnArm64Start = logEv "arm64-start",
               bcpOnInstallDone = logEv "install-done",
               bcpOnCompressStart = logEv "compress-start",
               bcpOnCompressDone = logEv "compress-done"
@@ -1216,7 +1223,7 @@ testBunBuilderInstallTree =
         =<< buildBunDepsTarball
           ops
           noopBunProgress
-          InstallTree
+          (InstallTree (\_ -> pure (Right "packages/opencode")))
           "anomalyco"
           "opencode"
           "v"
@@ -1251,7 +1258,7 @@ testBunBuilderInstallTreeEmpty = withSystemTempDirectory "mndz-eco-tmp-" $ \tmp 
       =<< buildBunDepsTarball
         ops
         noopBunProgress
-        InstallTree
+        (InstallTree (\_ -> pure (Right "packages/opencode")))
         "o"
         "r"
         "v"
@@ -3976,12 +3983,17 @@ testBunMkCommandRunner =
           "x.tar.xz"
     assertTrue "clone error" ("git clone failed" `T.isInfixOf` err)
 
--- | The BunCache install asks for the Linux packages of every CPU; the
--- InstallTree install keeps Bun's default, the building machine.
+-- | The BunCache install asks for the Linux packages of every CPU. The
+-- InstallTree install asks for those of amd64 and arm64, and only for what the
+-- root and the compile folder need.
 testBunInstallPlatforms :: IO ()
 testBunInstallPlatforms = do
   assertEq "BunCache" ["install", "--frozen-lockfile", "--cache-dir", "CACHE", "--os", "linux", "--cpu", "*"] =<< installArgs BunCache
-  assertEq "InstallTree" ["install", "--frozen-lockfile", "--cache-dir", "CACHE"] =<< installArgs InstallTree
+  forM_ ["packages/cli", "packages/app"] $ \folder ->
+    assertEq
+      ("InstallTree in " <> folder)
+      ["install", "--frozen-lockfile", "--cache-dir", "CACHE", "--os", "linux", "--cpu", "x64", "--cpu", "arm64", "--filter", "./", "--filter", "./" <> folder]
+      =<< installArgs (InstallTree (\_ -> pure (Right folder)))
   where
     installArgs mode = withSystemTempDirectory "mndz-bun-platforms-" $ \outDir -> do
       slot <- newPackSlot
@@ -3992,7 +4004,7 @@ testBunInstallPlatforms = do
               createDirectoryIfMissing True (last args)
               TIO.writeFile (last args </> "bun.lock") "{}"
               pure (okResult "")
-            Just ("bun", args) -> do
+            Just ("bun", args@("install" : _)) -> do
               modifyIORef' installs (<> [[if a == outDir </> "bun-cache" then "CACHE" else a | a <- args]])
               for_ (prCwd req) $ \clone -> createDirectoryIfMissing True (clone </> "node_modules")
               pure (okResult "")
@@ -4002,7 +4014,7 @@ testBunInstallPlatforms = do
             _ -> pure (failResult ("unexpected: " <> show (prMode req)))
       _ <-
         assertRight "build"
-          =<< buildBunDepsTarball ((mkBunCacheOps 1 slot run) {bcoFreeBytes = plentyOfSpace}) noopBunProgress mode "owner" "repo" "v" "0.1.0" "1.0.0" outDir outDir "x.tar.xz"
+          =<< buildBunDepsTarball ((mkBunCacheOps 1 slot run) {bcoFreeBytes = plentyOfSpace, bcoCheckArm64 = \_ _ _ _ -> pure (Right ())}) noopBunProgress mode "owner" "repo" "v" "0.1.0" "1.0.0" outDir outDir "x.tar.xz"
       calls <- readIORef installs
       case calls of
         [args] -> pure args

@@ -24,28 +24,35 @@ where
 
 import CLI.Jobs (PackSlot)
 import Control.Applicative ((<|>))
-import Control.Exception (IOException, try)
-import Control.Monad (foldM, forM)
+import Control.Exception (IOException, finally, try)
+import Control.Monad (foldM, forM, unless)
+import Control.Monad.Trans.Class (lift)
+import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE)
 import Data.Aeson (Value, eitherDecode, withObject, (.:?))
 import Data.Aeson.Types (Parser, parseMaybe)
+import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.Char (isDigit)
 import Data.Either (fromRight)
+import Data.Foldable (for_)
 import Data.List (isPrefixOf, sort)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import System.Directory
-  ( createDirectoryIfMissing,
+  ( Permissions (executable),
+    createDirectoryIfMissing,
     createFileLink,
     doesDirectoryExist,
     doesFileExist,
     doesPathExist,
+    getPermissions,
     getSymbolicLinkTarget,
     listDirectory,
     makeAbsolute,
     pathIsSymbolicLink,
     removeFile,
+    removePathForcibly,
   )
 import System.Exit (ExitCode (..))
 import System.FilePath
@@ -59,8 +66,9 @@ import System.FilePath
     takeFileName,
     (</>),
   )
+import System.IO (IOMode (ReadMode), withBinaryFile)
 import Update.DiskSpace
-  ( MaterializeClass (FullNpmBun),
+  ( MaterializeClass (FullInstallTree, FullNpmBun),
     ReadFreeBytes,
     checkPostCloneForClass,
     getFreeBytes,
@@ -70,6 +78,7 @@ import Update.Go.Version
   ( compareGoVersions,
     parseGoVersionToken,
   )
+import Update.Hardcoded (isInstallTreePackage)
 import Update.Pack.XzTar (packTarXz)
 import Update.Process
   ( CommandRunner,
@@ -79,27 +88,30 @@ import Update.Process
     ProcessResult (..),
     productionCommandRunner,
   )
-import Update.Types (PackageKey (..))
+import Update.Types (PackageKey)
 
--- | How the Bun deps tarball is packaged for Portage.
-data BunPackagingMode
+-- | How the Bun deps tarball is packaged for Portage. @folder@ is what is
+-- known about the folder that the ebuild compiles in: nothing, how to find it
+-- in the clone, or its path relative to the clone.
+data BunPackagingMode folder
   = -- | Top-level @bun-cache/@ only (e.g. ralph-tui). Ebuild re-runs
     -- @bun install --cache-dir@ at compile time.
     BunCache
   | -- | Repo-relative install tree (@node_modules@ layout) so Portage can
     -- skip @bun install@ entirely (e.g. opencode under network-sandbox).
-    InstallTree
-  deriving (Eq, Show)
+    InstallTree folder
+  deriving (Eq, Show, Functor, Foldable, Traversable)
 
 -- | Package-specific packaging mode. @dev-util/opencode@ uses InstallTree;
 -- other Bun packages keep BunCache.
-bunPackagingModeFor :: PackageKey -> BunPackagingMode
-bunPackagingModeFor (PackageKey "dev-util/opencode") = InstallTree
-bunPackagingModeFor _ = BunCache
+bunPackagingModeFor :: PackageKey -> BunPackagingMode ()
+bunPackagingModeFor key
+  | isInstallTreePackage key = InstallTree ()
+  | otherwise = BunCache
 
 -- | InstallTree / @build.ts --compile@ packages (today opencode).
 isBunCompilePinPackage :: PackageKey -> Bool
-isBunCompilePinPackage key = bunPackagingModeFor key == InstallTree
+isBunCompilePinPackage = isInstallTreePackage
 
 -- | Probed Bun minimum (ceilings, image gate, floor atoms) and optional
 -- compile-pin exact version.
@@ -118,7 +130,10 @@ data BunCacheOps = BunCacheOps
   { bcoClone :: Text -> Text -> FilePath -> IO (Either Text ()),
     bcoHostBunVersion :: IO (Either Text Text),
     -- | Packaging mode, clone directory, cache directory.
-    bcoBunInstall :: BunPackagingMode -> FilePath -> FilePath -> IO (Either Text ()),
+    bcoBunInstall :: BunPackagingMode FilePath -> FilePath -> FilePath -> IO (Either Text ()),
+    -- | 'checkArm64Build': PV, compile folder, cache directory, scratch
+    -- directory for the program.
+    bcoCheckArm64 :: Text -> FilePath -> FilePath -> FilePath -> IO (Either Text ()),
     -- | @workDir@, relative entry paths, output tarball path.
     bcoTarXz :: FilePath -> [FilePath] -> FilePath -> IO (Either Text ()),
     -- | Free space on the temp filesystem, read after the clone.
@@ -129,6 +144,8 @@ data BunCacheProgress = BunCacheProgress
   { bcpOnCloneStart :: IO (),
     bcpOnCloneDone :: IO (),
     bcpOnInstallStart :: IO (),
+    -- | The arm64 build check starts. It is part of the install step.
+    bcpOnArm64Start :: IO (),
     bcpOnInstallDone :: IO (),
     bcpOnCompressStart :: IO (),
     bcpOnCompressDone :: IO ()
@@ -145,6 +162,7 @@ mkBunCacheOps threads slot run =
     { bcoClone = gitCloneTag run,
       bcoHostBunVersion = hostBunVersion run,
       bcoBunInstall = bunInstallCache run,
+      bcoCheckArm64 = checkArm64Build run,
       bcoTarXz = tarXzEntries threads slot run,
       bcoFreeBytes = getFreeBytes
     }
@@ -297,12 +315,15 @@ isBunVersionToken t =
         && all (\p -> not (T.null p) && T.all isDigit p) parts
         && length parts <= 3
 
--- | Clone tag → require bun.lock → bun install → pack per 'BunPackagingMode'.
--- Clone and bun-cache live under unit @workDir@; tarball under @outDir@.
+-- | Clone tag → require bun.lock → find the compile folder → bun install →
+-- pack per 'BunPackagingMode'. An 'InstallTree' must also build for arm64
+-- before it is packed. Clone and bun-cache live under unit @workDir@; tarball
+-- under @outDir@.
 buildBunDepsTarball ::
   BunCacheOps ->
   BunCacheProgress ->
-  BunPackagingMode ->
+  -- | An 'InstallTree' looks for its compile folder in the clone.
+  BunPackagingMode (FilePath -> IO (Either Text FilePath)) ->
   Text ->
   Text ->
   Text ->
@@ -343,55 +364,45 @@ buildBunDepsTarball ops progress mode owner repo prefix pv bunReq workDir outDir
             Left err -> pure (Left err)
             Right () -> do
               bcpOnCloneDone progress
-              spaceOk <- checkPostCloneForClass (bcoFreeBytes ops) FullNpmBun cloneDir
-              case spaceOk of
-                Left err -> pure (Left err)
-                Right () -> do
-                  let lockPath = cloneDir </> "bun.lock"
-                  hasLock <- doesFileExist lockPath
-                  if not hasLock
-                    then
-                      pure $
-                        Left
-                          "bun.lock missing at repository root; \
-                          \DepsAndAssets Bun requires a root bun.lock"
-                    else do
-                      bcpOnInstallStart progress
-                      installed <- bcoBunInstall ops mode cloneDir cacheDir
-                      case installed of
-                        Left err -> pure (Left err)
-                        Right () -> do
-                          bcpOnInstallDone progress
-                          packResult <-
-                            packAfterInstall ops mode workDir cloneDir cacheDir
-                          case packResult of
-                            Left err -> pure (Left err)
-                            Right (tarWorkDir, entries) -> do
-                              let outPath = outDir </> tarballName
-                              bcpOnCompressStart progress
-                              compressed <-
-                                bcoTarXz ops tarWorkDir entries outPath
-                              case compressed of
-                                Left err -> pure (Left err)
-                                Right () -> do
-                                  bcpOnCompressDone progress
-                                  pure (Right outPath)
+              runExceptT $ do
+                ExceptT $ checkPostCloneForClass (bcoFreeBytes ops) spaceClass cloneDir
+                hasLock <- lift $ doesFileExist (cloneDir </> "bun.lock")
+                unless hasLock $
+                  throwE
+                    "bun.lock missing at repository root; \
+                    \DepsAndAssets Bun requires a root bun.lock"
+                located <- ExceptT $ sequenceA <$> traverse ($ cloneDir) mode
+                lift $ bcpOnInstallStart progress
+                ExceptT $ bcoBunInstall ops located cloneDir cacheDir
+                for_ located $ \folder -> do
+                  lift $ bcpOnArm64Start progress
+                  ExceptT $ bcoCheckArm64 ops pv (cloneDir </> folder) cacheDir (workDir </> "arm64-check")
+                lift $ bcpOnInstallDone progress
+                (tarWorkDir, entries) <- ExceptT $ packAfterInstall located workDir cloneDir cacheDir
+                let outPath = outDir </> tarballName
+                lift $ bcpOnCompressStart progress
+                ExceptT $ bcoTarXz ops tarWorkDir entries outPath
+                lift $ bcpOnCompressDone progress
+                pure outPath
+  where
+    spaceClass = case mode of
+      BunCache -> FullNpmBun
+      InstallTree _ -> FullInstallTree
 
 -- | Resolve tar work directory and relative members after a successful install.
 packAfterInstall ::
-  BunCacheOps ->
-  BunPackagingMode ->
+  BunPackagingMode folder ->
   FilePath ->
   FilePath ->
   FilePath ->
   IO (Either Text (FilePath, [FilePath]))
-packAfterInstall _ BunCache tmp _cloneDir cacheDir = do
+packAfterInstall BunCache tmp _cloneDir cacheDir = do
   rewritten <- rewriteBunCacheSymlinks cacheDir
   pure $ case rewritten of
     Left err -> Left err
     Right () -> Right (tmp, ["bun-cache"])
 -- InstallTree uses the shared hermetic tar only (no bun-cache alias rewrite).
-packAfterInstall _ InstallTree _tmp cloneDir _cacheDir = do
+packAfterInstall (InstallTree _) _tmp cloneDir _cacheDir = do
   entries <- collectInstallTreeEntries cloneDir
   pure $
     case entries of
@@ -628,10 +639,12 @@ gitCloneTag run url tag dest = do
       then Right ()
       else Left ("git clone failed: " <> T.pack (prStderr res))
 
--- | A 'BunCache' install covers the lockfile's Linux packages for every CPU,
--- so one asset serves each architecture. An 'InstallTree' is the tree users
--- run, so it holds only the packages of the building machine.
-bunInstallCache :: CommandRunner -> BunPackagingMode -> FilePath -> FilePath -> IO (Either Text ())
+-- | Either install covers more than the building machine, so that one asset
+-- serves every architecture. A 'BunCache' holds the lockfile's Linux packages
+-- for every CPU. An 'InstallTree' holds those for amd64 and arm64, and only
+-- what the repository root and the compile folder need; Bun follows
+-- dependencies into other workspace folders by itself.
+bunInstallCache :: CommandRunner -> BunPackagingMode FilePath -> FilePath -> FilePath -> IO (Either Text ())
 bunInstallCache run mode cloneDir cacheDir = do
   res <-
     run
@@ -644,7 +657,7 @@ bunInstallCache run mode cloneDir cacheDir = do
                   "--cache-dir",
                   cacheDir
                 ]
-                  <> platforms
+                  <> scope
               ),
           prCwd = Just cloneDir,
           prEnv = Nothing,
@@ -656,9 +669,78 @@ bunInstallCache run mode cloneDir cacheDir = do
       then Right ()
       else Left ("bun install failed: " <> T.pack (prStderr res))
   where
-    platforms = case mode of
+    scope = case mode of
       BunCache -> ["--os", "linux", "--cpu", "*"]
-      InstallTree -> []
+      InstallTree folder ->
+        ["--os", "linux", "--cpu", "x64", "--cpu", "arm64", "--filter", "./", "--filter", "./" <> folder]
+
+-- | Build opencode's arm64 program from the installed packages, to find
+-- packages that only arm64 needs and the asset lacks. The program is not run,
+-- and the scratch directory is gone afterwards. Bun downloads its own arm64
+-- program into the cache directory for this.
+--
+-- This check is temporary: 'Smoke.Type.testsArm64OnAmd64' ends it.
+checkArm64Build :: CommandRunner -> Text -> FilePath -> FilePath -> FilePath -> IO (Either Text ())
+checkArm64Build run pv compileDir cacheDir scratchDir =
+  build `finally` removePathForcibly scratchDir
+  where
+    build = do
+      res <-
+        run
+          ProcessRequest
+            { prMode =
+                ExecCmd
+                  "bun"
+                  [ "--bun",
+                    "./script/build.ts",
+                    "--skip-install",
+                    "--skip-ripgrep",
+                    "--skip-web-ui",
+                    "--outdir=" <> scratchDir
+                  ],
+              prCwd = Just compileDir,
+              prEnv =
+                Just
+                  [ ("OPENCODE_TARGET", "linux-arm64"),
+                    ("OPENCODE_VERSION", T.unpack pv),
+                    ("OPENCODE_CHANNEL", "prod"),
+                    ("OPENCODE_DISABLE_MODELS_FETCH", "1"),
+                    ("NODE_OPTIONS", "--max-old-space-size=4096"),
+                    ("BUN_INSTALL_CACHE_DIR", cacheDir)
+                  ],
+              prStdin = "",
+              prMeasure = Timed
+            }
+      let failure reason = Left ("arm64 build failed: " <> reason <> "; end of its output:\n" <> endOf res)
+      case prExitCode res of
+        ExitFailure n -> pure (failure ("exit code " <> T.pack (show n)))
+        ExitSuccess -> do
+          built <- hasArm64Program scratchDir
+          pure (if built then Right () else failure "it wrote no arm64 program")
+    -- The script's errors go to stderr, so they come last.
+    endOf res =
+      let output = filter (not . T.null) (map T.stripEnd (T.lines (T.pack (prStdout res <> "\n" <> prStderr res))))
+       in T.takeEnd 2000 (T.intercalate "\n" (drop (length output - 12) output))
+
+-- | Whether @path@ is an arm64 program or a directory with one below it.
+hasArm64Program :: FilePath -> IO Bool
+hasArm64Program path = do
+  isDir <- doesDirectoryExist path
+  if isDir
+    then or <$> (mapM (hasArm64Program . (path </>)) =<< listDirectory path)
+    else do
+      isFile <- doesFileExist path
+      mayRun <- if isFile then executable <$> getPermissions path else pure False
+      if mayRun
+        then isArm64Program <$> withBinaryFile path ReadMode (`BS.hGet` 20)
+        else pure False
+
+-- | A 64-bit little-endian ELF header with an executable type (fixed or
+-- position-independent) for the AArch64 machine.
+isArm64Program :: BS.ByteString -> Bool
+isArm64Program header =
+  BS.take 6 header == BS.pack [0x7f, 0x45, 0x4c, 0x46, 2, 1]
+    && BS.drop 16 header `elem` [BS.pack [kind, 0, 0xb7, 0] | kind <- [2, 3]]
 
 tarXzEntries :: Int -> PackSlot -> CommandRunner -> FilePath -> [FilePath] -> FilePath -> IO (Either Text ())
 tarXzEntries threads slot run workDir =

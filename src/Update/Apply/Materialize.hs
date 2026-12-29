@@ -1538,7 +1538,7 @@ materializePrimaryDistfile env eco src entry key plan pvNoRev workDir outDir tar
         Left err -> pure (Left err)
         Right probe -> do
           let progress = bunCacheProgress stepsDoneRef mh key
-              packMode = bunPackagingModeFor key
+              packMode = opencodeCompileFolder env entry pvNoRev <$ bunPackagingModeFor key
               bunMin = bunProbeMinimum probe
               bunEbuildVer =
                 if isBunCompilePinPackage key
@@ -1557,14 +1557,7 @@ materializePrimaryDistfile env eco src entry key plan pvNoRev workDir outDir tar
               workDir
               outDir
               tarballName
-          case built of
-            Left err -> pure (Left err)
-            Right p -> do
-              guarded <-
-                guardOpencodeCompileLayout env key entry pvNoRev workDir
-              pure $ case guarded of
-                Left err -> Left err
-                Right () -> Right (p, Just bunEbuildVer, Nothing)
+          pure ((,Just bunEbuildVer,Nothing) <$> built)
     (Cargo mLock mPkg mCargoSrc, GitHub owner repo prefix) -> do
       let plannedPv = parseEbuildVersion pvNoRev
       eDonor <-
@@ -1766,19 +1759,19 @@ materializeCompanionAssets _ key _ _ _ names =
                    <> T.intercalate ", " (map T.pack names)
       )
 
--- | After the opencode GitHub clone, require the donor @src_compile@ @cd@
--- target and @script/build.ts@ under it. Does not rewrite the @cd@ path.
-guardOpencodeCompileLayout ::
+-- | The folder that opencode's donor ebuild compiles in, relative to the
+-- clone: its @src_compile@ @cd@ target, which must exist there and hold
+-- @script/build.ts@. Does not rewrite the @cd@ path.
+opencodeCompileFolder ::
   ApplyEnv ->
-  PackageKey ->
   PackageEntry ->
   Text ->
+  -- | The clone.
   FilePath ->
-  IO (Either Text ())
-guardOpencodeCompileLayout env (PackageKey "dev-util/opencode") entry pvNoRev workDir = do
+  IO (Either Text FilePath)
+opencodeCompileFolder env entry pvNoRev cloneDir = do
   let pkgDir = takeDirectory (pePath entry)
       plannedPv = parseEbuildVersion pvNoRev
-      cloneDir = workDir </> "src"
   eDonor <-
     readDonorEbuild env pkgDir (pePN entry) plannedPv (pePath entry)
   case eDonor of
@@ -1817,8 +1810,7 @@ guardOpencodeCompileLayout env (PackageKey "dev-util/opencode") entry pvNoRev wo
                         <> pvNoRev
                         <> " missing script/build.ts under "
                         <> rel
-                else pure (Right ())
-guardOpencodeCompileLayout _ _ _ _ _ = pure (Right ())
+                else pure (Right (T.unpack rel))
 
 npmCacheProgress :: IORef Int -> MultiHandle PackageKey -> PackageKey -> NpmCacheProgress
 npmCacheProgress stepsDoneRef mh key =
@@ -1837,6 +1829,7 @@ bunCacheProgress stepsDoneRef mh key =
     { bcpOnCloneStart = mhStatus mh key "cloning upstream",
       bcpOnCloneDone = markMaterializeStep stepsDoneRef mh key "cloning upstream",
       bcpOnInstallStart = mhStatus mh key "bun install",
+      bcpOnArm64Start = mhStatus mh key "building for arm64",
       bcpOnInstallDone = markMaterializeStep stepsDoneRef mh key "bun install",
       bcpOnCompressStart = mhStatus mh key "compressing tarball",
       bcpOnCompressDone = markMaterializeStep stepsDoneRef mh key "compressing tarball"

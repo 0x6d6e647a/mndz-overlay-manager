@@ -13,6 +13,7 @@ module Update.DiskSpace
     factorCargo,
     factorCargoGitVendor,
     factorNpmBun,
+    factorInstallTree,
     factorSbcl,
     factorUv,
     factorPdm,
@@ -22,6 +23,7 @@ module Update.DiskSpace
     floorCargoTemp,
     floorCargoGitVendorTemp,
     floorNpmBunTemp,
+    floorInstallTreeTemp,
     floorSbclTemp,
     floorUvTemp,
     floorPdmTemp,
@@ -134,7 +136,7 @@ import System.Posix.Files
   )
 import System.Posix.Types (DeviceID)
 import Update.DiskSpace.StatVfs (freeBytesStatvfs)
-import Update.Hardcoded (isStorytoldCraftApp)
+import Update.Hardcoded (isInstallTreePackage, isStorytoldCraftApp)
 import Update.Types
   ( EcosystemSpec (..),
     PackageKey (..),
@@ -164,6 +166,12 @@ factorCargoGitVendor = factorCargo + 13
 factorNpmBun :: Rational
 factorNpmBun = 4
 
+-- | An installed tree for two architectures and the arm64 build check.
+-- Measured on opencode 2.6.7: 2,614 MiB of clone, packages and Bun's arm64
+-- program plus 359 MiB of archive, 8.3x the archive.
+factorInstallTree :: Rational
+factorInstallTree = 9
+
 factorSbcl :: Rational
 factorSbcl = 10
 
@@ -192,6 +200,9 @@ floorCargoGitVendorTemp = floorCargoTemp + giB
 
 floorNpmBunTemp :: Integer
 floorNpmBunTemp = (3 * giB) `div` 2
+
+floorInstallTreeTemp :: Integer
+floorInstallTreeTemp = 3 * giB
 
 floorSbclTemp :: Integer
 floorSbclTemp = 2 * giB
@@ -224,6 +235,8 @@ data MaterializeClass
     -- crates (a transient copy of the staged registry crates).
     FullCargoGitVendor
   | FullNpmBun
+  | -- | Full-path Bun for a package whose archive is the installed tree.
+    FullInstallTree
   | FullSbcl
   | FullUv
   | FullPdm
@@ -246,11 +259,13 @@ materializeClassForEcosystem eco =
 materializeClassFull :: EcosystemSpec -> MaterializeClass
 materializeClassFull = materializeClassForEcosystem
 
--- | Full-path class for one package: Storytold craft apps vendor git crates.
+-- | Full-path class for one package: Storytold craft apps vendor git crates,
+-- and some Bun packages keep their installed tree.
 materializeClassFullFor :: PackageKey -> EcosystemSpec -> MaterializeClass
 materializeClassFullFor key eco =
   case (materializeClassFull eco, splitPackageKey key) of
     (FullCargo, Just (_, pn)) | isStorytoldCraftApp pn -> FullCargoGitVendor
+    (FullNpmBun, _) | isInstallTreePackage key -> FullInstallTree
     (cls, _) -> cls
 
 ------------------------------------------------------------------------
@@ -271,6 +286,7 @@ factorFor = \case
   FullCargo -> factorCargo
   FullCargoGitVendor -> factorCargoGitVendor
   FullNpmBun -> factorNpmBun
+  FullInstallTree -> factorInstallTree
   FullSbcl -> factorSbcl
   FullUv -> factorUv
   FullPdm -> factorPdm
@@ -283,6 +299,7 @@ floorFor = \case
   FullCargo -> floorCargoTemp
   FullCargoGitVendor -> floorCargoGitVendorTemp
   FullNpmBun -> floorNpmBunTemp
+  FullInstallTree -> floorInstallTreeTemp
   FullSbcl -> floorSbclTemp
   FullUv -> floorUvTemp
   FullPdm -> floorPdmTemp
@@ -372,6 +389,7 @@ lookupManifestBaselineForClass content cls =
     FullCargo -> lookupManifestBaselineBySuffix content "-crates.tar.xz"
     FullCargoGitVendor -> lookupManifestBaselineBySuffix content "-crates.tar.xz"
     FullNpmBun -> lookupManifestBaselineBySuffix content "-deps.tar.xz"
+    FullInstallTree -> lookupManifestBaselineBySuffix content "-deps.tar.xz"
     FullSbcl -> lookupManifestBaselineBySuffix content "-deps.tar.xz"
     FullUv -> lookupManifestBaselineBySuffix content "-deps.tar.xz"
     FullPdm -> lookupManifestBaselineBySuffix content "-deps.tar.xz"
@@ -1194,6 +1212,7 @@ postCloneRemainingEstimate cls =
     FullPdm -> floorPdmTemp + safetyMarginBytes
     FullGo -> floorFor cls + safetyMarginBytes
     FullNpmBun -> floorFor cls + safetyMarginBytes
+    FullInstallTree -> floorFor cls + safetyMarginBytes
     FullSbcl -> floorFor cls + safetyMarginBytes
     ReusePath -> floorFor cls + safetyMarginBytes
     GitMvFetch -> floorFor cls + safetyMarginBytes

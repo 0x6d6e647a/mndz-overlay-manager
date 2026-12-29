@@ -8,6 +8,7 @@ module Update.Hardcoded
     isAccountPackage,
     storytoldCraftAppNames,
     isStorytoldCraftApp,
+    isInstallTreePackage,
   )
 where
 
@@ -363,3 +364,8 @@ storytoldCraftAppNames =
 
 isStorytoldCraftApp :: Text -> Bool
 isStorytoldCraftApp pn = pn `Set.member` storytoldCraftAppNames
+
+-- | Bun packages whose archive is the installed @node_modules@ tree, so that
+-- the ebuild needs no @bun install@.
+isInstallTreePackage :: PackageKey -> Bool
+isInstallTreePackage key = key == PackageKey "dev-util/opencode"
