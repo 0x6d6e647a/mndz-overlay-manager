@@ -9,7 +9,7 @@ module CLI.Results
 where
 
 import Colog (Message, WithLog, logError, logInfo, logWarning)
-import Control.Monad (forM_, when)
+import Control.Monad (when)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Foldable (for_)
 import Data.List (partition)
@@ -67,17 +67,15 @@ emitOutcome putLine = \case
     liftIO $
       mapM_ (putLine . formatSuccessLine key) lines_
     mapM_
-      ( \sl ->
-          forM_ (slAssetsReused sl) $ \release ->
-            logInfo $
-              packageKeyText key
-                <> ": reused release assets for "
-                <> prettyVersion (slTo sl)
-                <> " (tag/asset "
-                <> release
-                <> "); verify complete"
-      )
-      lines_
+      logInfo
+      [ packageKeyText key
+          <> ": reused release assets for "
+          <> prettyVersion to
+          <> " (tag/asset "
+          <> release
+          <> "); verify complete"
+      | SuccessLine {slTo = to, slAssetsReused = Just release} <- lines_
+      ]
   ApplySoftSkip key reason ->
     logWarning $ packageKeyText key <> ": " <> reason
   ApplyHardFail key msg halfApplied assetsPublished -> do
@@ -121,6 +119,7 @@ emitReport putLine report = do
         packageKeyText (reportKey report)
           <> ": "
           <> err
+  liftIO $ mapM_ (putLine . formatRemoval (reportKey report)) (reportLeftovers report)
   for_ (reportWarnings report) $ \err ->
     logWarning $
       packageKeyText (reportKey report)
@@ -128,13 +127,15 @@ emitReport putLine report = do
         <> err
 
 formatSuccessLine :: PackageKey -> SuccessLine -> Text
-formatSuccessLine key sl =
-  packageKeyText key
-    <> " "
-    <> prettyVersion (slFrom sl)
-    <> " -> "
-    <> prettyVersion (slTo sl)
-    <> case slLabel sl of
-      Nothing -> ""
-      Just lab -> " " <> lab
-    <> if isJust (slAssetsReused sl) then " [assets reused]" else ""
+formatSuccessLine key = \case
+  SuccessLine {slFrom, slTo, slLabel, slAssetsReused} ->
+    packageKeyText key
+      <> " "
+      <> prettyVersion slFrom
+      <> " -> "
+      <> prettyVersion slTo
+      <> case slLabel of
+        Nothing -> ""
+        Just lab -> " " <> lab
+      <> if isJust slAssetsReused then " [assets reused]" else ""
+  SuccessRemoval pv -> formatRemoval key pv

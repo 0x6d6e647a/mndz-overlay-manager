@@ -238,7 +238,7 @@ import Update.Targets
     targetErrorMessage,
   )
 import Update.TempWorkspace (newRunId, openRunRootWith, rrPath)
-import Update.Types (PackageKey (..), PackagePolicy (..), UpdateReport (..), mkPackageKey, packageKeyText)
+import Update.Types (PackageKey (..), PackagePolicy (..), UpdateReport (..), mkPackageKey, packageKeyText, reportNeedsWork)
 import Update.Types qualified as U
 import Update.UpstreamStore (defaultUpstreamStoreDir, openUpstreamStore)
 
@@ -496,7 +496,7 @@ runOutdated rt0 refresh pkgArgs excludeArgs = do
     liftIO $ do
       recordCacheCounters (rtMetrics rt) cache
       setCount (rtMetrics rt) "packages.selected" total
-      setCount (rtMetrics rt) "packages.needs_work" (length [() | U.Outdated _ <- map reportStatus reports])
+      setCount (rtMetrics rt) "packages.needs_work" (length (filter reportNeedsWork reports))
       setCount (rtMetrics rt) "packages.failed" (length [() | U.FetchError _ <- map reportStatus reports])
     mSummary <- liftIO (cacheSummaryLine cache)
     mapM_ logInfo mSummary

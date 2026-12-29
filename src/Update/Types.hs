@@ -9,8 +9,10 @@ module Update.Types
     splitPackageKey,
     OutdatedLine (..),
     formatOutdatedLine,
+    formatRemoval,
     UpdateStatus (..),
     UpdateReport (..),
+    reportNeedsWork,
     Fetcher,
     EcosystemSpec (..),
     CargoSource (..),
@@ -117,13 +119,13 @@ formatOutdatedLine key = \case
         Nothing -> ""
         Just lab -> " " <> lab
       <> if olAssetsReusable then " [assets reusable]" else ""
-  OutdatedRemoval {orPV} ->
-    packageKeyText key
-      <> " "
-      <> renderPVNoRev orPV
-      <> " -> removed"
+  OutdatedRemoval {orPV} -> formatRemoval key orPV
   OutdatedNote {onNote} ->
     packageKeyText key <> ": " <> onNote
+
+-- | The stdout line for a version that is, or would be, removed.
+formatRemoval :: PackageKey -> EbuildVersion -> Text
+formatRemoval key pv = packageKeyText key <> " " <> renderPVNoRev pv <> " -> removed"
 
 data UpdateStatus
   = -- | One or more outdated transitions (non-deps: single unlabeled line).
@@ -144,18 +146,30 @@ data UpdateReport = UpdateReport
     -- | Stderr warnings logged alongside the status, one per line: a
     -- keep-set failure while stdout lines are still emitted, or a release
     -- channel that is ahead of upstream.
-    reportWarnings :: [Text]
+    reportWarnings :: [Text],
+    -- | Versions the last step of @update@ would remove, oldest first,
+    -- whatever the status is. Printed after the lines of the status.
+    reportLeftovers :: [EbuildVersion]
   }
   deriving (Eq, Show)
 
+-- | Whether @update@ would do something for the package.
+reportNeedsWork :: UpdateReport -> Bool
+reportNeedsWork report = case reportStatus report of
+  Outdated _ -> True
+  _ -> not (null (reportLeftovers report))
+
 -- | One success stdout line after apply/commit.
-data SuccessLine = SuccessLine
-  { slFrom :: EbuildVersion,
-    slTo :: EbuildVersion,
-    slLabel :: Maybe Text,
-    -- | Tag of the existing release whose assets were reused, if any.
-    slAssetsReused :: Maybe Text
-  }
+data SuccessLine
+  = SuccessLine
+      { slFrom :: EbuildVersion,
+        slTo :: EbuildVersion,
+        slLabel :: Maybe Text,
+        -- | Tag of the existing release whose assets were reused, if any.
+        slAssetsReused :: Maybe Text
+      }
+  | -- | A version that a prune unit removed.
+    SuccessRemoval EbuildVersion
   deriving (Eq, Show)
 
 -- | Injectable fetch function for tests and production.

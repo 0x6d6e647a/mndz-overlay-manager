@@ -60,6 +60,7 @@ import Update.Apply.Plan
     PlannedWork (..),
     classifyNeedsWorkPackages,
     needsWorkDepsAssets,
+    planLeftovers,
     planPackages,
     planResultKey,
     unitPlansFromClassifyResults,
@@ -99,6 +100,7 @@ import Update.Go.Lanes (missingTargets)
 import Update.Go.Vendor (mkVendorOps, versionTag)
 import Update.Hardcoded (isAccountPackage, lookupPolicy)
 import Update.Http (HttpLbs)
+import Update.Leftovers (LeftoverPlan, leftoverWork)
 import Update.Materialize
   ( EnsureOutcome (..),
     NeededFloors (..),
@@ -344,21 +346,26 @@ runUpdatePhases ::
   [PackageEntry] ->
   IO (Either Text UpdateSpineResult)
 runUpdatePhases deps entries allEbuilds selection =
-  runPhases deps entries allEbuilds selected tagFindingMessage $ \depsOps ->
-    planPackages
-      (usdProgress deps)
-      (usdFetcher deps)
-      depsOps
-      (usdCheckCache deps)
-      (usdNetJobs deps)
-      withNewTreeLock
-      selected
-      (groupByPackage allEbuilds)
+  runPhases deps entries allEbuilds selected tagFindingMessage $ \depsOps -> do
+    results <-
+      planPackages
+        (usdProgress deps)
+        (usdFetcher deps)
+        depsOps
+        (usdCheckCache deps)
+        (usdNetJobs deps)
+        withNewTreeLock
+        selected
+        byPkg
+    leftovers <- planLeftovers (pcMetrics (usdProgress deps)) (usdNetJobs deps) (usdOverlayRoot deps) byPkg results
+    pure (results, leftovers)
   where
+    byPkg = groupByPackage allEbuilds
     -- Account packages leave before planning: a soft skip would log a warning.
     selected = filter (not . isAccountPackage . peKey) selection
 
--- | The same phases for @rebuild@, which only plans differently.
+-- | The same phases for @rebuild@, which plans differently and removes no
+-- version.
 runRebuildPhases ::
   UpdateSpineDeps ->
   [PackageEntry] ->
@@ -367,7 +374,7 @@ runRebuildPhases ::
   IO (Either Text UpdateSpineResult)
 runRebuildPhases deps entries allEbuilds selection =
   runPhases deps entries allEbuilds (rebuildEntries selection) rebuildFindingMessage $ \depsOps ->
-    planRebuild (usdProgress deps) depsOps (usdNetJobs deps) withNewTreeLock selection
+    (,Map.empty) <$> planRebuild (usdProgress deps) depsOps (usdNetJobs deps) withNewTreeLock selection
 
 runPhases ::
   UpdateSpineDeps ->
@@ -376,7 +383,7 @@ runPhases ::
   [PackageEntry] ->
   -- | How this command words what it finds about upstream tags.
   (PackageKey -> TagFinding -> Text) ->
-  (DepsPlanOps -> IO [PackagePlanResult]) ->
+  (DepsPlanOps -> IO ([PackagePlanResult], LeftoverPlan)) ->
   IO (Either Text UpdateSpineResult)
 runPhases deps entries allEbuilds selected findingMessage plan = do
   let jobs = usdJobs deps
@@ -388,11 +395,11 @@ runPhases deps entries allEbuilds selected findingMessage plan = do
   -- PLAN
   mEnterPhase (pcMetrics pcfg) "plan"
   planNotes <- newPlanNotes
-  planResults <- plan (observePlans planNotes (usdDepsPlanOps deps))
+  (planResults, leftovers) <- plan (observePlans planNotes (usdDepsPlanOps deps))
   setCount
     (pcMetrics pcfg)
     "packages.needs_work"
-    (length [() | PlanNeedsWork {} <- planResults])
+    (Set.size (Set.fromList [k | PlanNeedsWork k _ <- planResults] <> leftoverWork leftovers))
   -- Before any write: the findings compare the ebuilds as they are now.
   reportPlans pcfg findingMessage planNotes byPkg
   mPlanAbort <- peekGitHubLatch (usdGitHubLatch deps)
@@ -405,7 +412,7 @@ runPhases deps entries allEbuilds selected findingMessage plan = do
           pins = concat commits
           gitLocks = Set.fromList [k | (k, pin) <- pins, cpGitLock pin]
           languagePins = Set.fromList [k | (k, pin) <- pins, cpLanguagePin pin]
-      runAfterPlan deps entries selected plans (Map.fromList [(k, cpCommit pin) | (k, pin) <- pins]) gitLocks languagePins cache overlayRoot distDir jobs pcfg
+      runAfterPlan deps entries selected plans leftovers (Map.fromList [(k, cpCommit pin) | (k, pin) <- pins]) gitLocks languagePins cache overlayRoot distDir jobs pcfg
   case result of
     Left _ -> do
       failing <- usdHostWarnings deps [(key, reason) | PlanHardFail key reason <- planResults]
@@ -498,6 +505,7 @@ runAfterPlan ::
   [PackageEntry] ->
   [PackageEntry] ->
   [PackagePlanResult] ->
+  LeftoverPlan ->
   Map.Map (PackageKey, Text) Text ->
   Set.Set (PackageKey, Text) ->
   Set.Set (PackageKey, Text) ->
@@ -507,7 +515,7 @@ runAfterPlan ::
   Int ->
   ProgressConfig ->
   IO (Either Text UpdateSpineResult)
-runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftLanguagePins cache overlayRoot distDir jobs pcfg = do
+runAfterPlan deps entries selected planResults leftovers cargoCommits cargoGitLocks craftLanguagePins cache overlayRoot distDir jobs pcfg = do
   let kinds = [(planResultKey r, planKind r) | r <- planResults]
       admit = classifyAdmit overlayCeilingProviderForKey kinds
       admittedKeys = asReady admit
@@ -777,12 +785,13 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                                         pure (failNeedsWork err planned')
                                       Right ok -> pure ok
                       maySign =
-                        any
-                          ( \case
-                              PlanNeedsWork _ _ -> True
-                              _ -> False
-                          )
-                          planResults'
+                        not (Set.null (leftoverWork leftovers))
+                          || any
+                            ( \case
+                                PlanNeedsWork _ _ -> True
+                                _ -> False
+                            )
+                            planResults'
                       mayPublishAssets =
                         any
                           ( \case
@@ -842,6 +851,9 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                             closing <- newIORef Nothing
                             let sd = usdShutdown deps
                                 closeStep = beginStep sd "closing the gate session" >>= writeIORef closing . Just
+                            -- Without the packages that only have leftovers:
+                            -- their removal comes last, so no unit may wait
+                            -- for them.
                             usdWithGate
                               deps
                               (scheduledSmokeSetup pool)
@@ -952,6 +964,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                               overlayRoot
                               entries
                               planResults'
+                              leftovers
                               (prepare pool)
                               emptyMutate
                           else
@@ -964,6 +977,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                                   overlayRoot
                                   entries
                                   planResults'
+                                  leftovers
                                   (prepare pool)
                                   MutateEnsure
                                     { meFullPathKeys = imageWaitKeys,
@@ -1001,6 +1015,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                                       overlayRoot
                                       entries
                                       planResults'
+                                      leftovers
                                       (prepare pool)
                                       emptyMutate
                                   Left err ->
@@ -1011,6 +1026,7 @@ runAfterPlan deps entries selected planResults cargoCommits cargoGitLocks craftL
                                       overlayRoot
                                       entries
                                       planResults'
+                                      leftovers
                                       (prepare pool)
                                       MutateEnsure
                                         { meFullPathKeys = t0FullKeys,

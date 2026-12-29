@@ -70,6 +70,7 @@ import Test.Support
   ( fullyReleased,
     mkTestApplyEnv,
     plentyOfSpace,
+    reusedReleases,
     unusedReleaseOps,
     unusedVendorOps,
     writeMatchingCachesForPackage,
@@ -176,7 +177,7 @@ testApplyPressure = do
       pack k = step k (withPackSlot (if k == "pack-1" then cratesSlot slot else slot) hold)
       row k = JobActive (if k `elem` packs then ActiveJob 9 2 "compressing tarball" else ActiveJob 0 0 "smoke testing")
       jobs = Map.fromList [(k, row k) | k <- packs <> smokes <> ["disk", "a", "b"]]
-      panel = MultiState "Updating packages" 15 0 jobs Map.empty Nothing Nothing
+      panel = MultiState "Updating packages" 15 0 jobs Map.empty Map.empty Nothing Nothing
       render h view state = T.pack (renderReadyMulti ColorOff (Just (TerminalSize h 120)) 0 id (Just view) state)
       block key = step key (readMVar start)
       exercise = withPackPool slot pool $
@@ -421,20 +422,12 @@ testContentFixManifest =
 
 testMarkSuccessLinesReused :: IO ()
 testMarkSuccessLinesReused = do
-  let sl =
-        SuccessLine
-          { slFrom = parseEbuildVersion "0.80.0",
-            slTo = parseEbuildVersion "0.84.0",
-            slLabel = Just "(dev-lang/go ~amd64)",
-            slAssetsReused = Nothing
-          }
-      marked = markSuccessLinesReused "crush-0.84.0" [sl]
-  assertEq "release named" [Just "crush-0.84.0"] (map slAssetsReused marked)
-  case marked of
-    (m : _) -> assertEq "from preserved" (slFrom sl) (slFrom m)
-    [] -> do
-      hPutStrLn stderr "expected non-empty marked success lines"
-      exitFailure
+  let version = SuccessLine (parseEbuildVersion "0.80.0") (parseEbuildVersion "0.84.0") (Just "(dev-lang/go ~amd64)")
+      removal = SuccessRemoval (parseEbuildVersion "0.80.0")
+  assertEq
+    "a version line names the release, a removal stays"
+    [version (Just "crush-0.84.0"), removal]
+    (markSuccessLinesReused "crush-0.84.0" [version Nothing, removal])
 
 testReuseVsFullPublish :: IO ()
 testReuseVsFullPublish =
@@ -597,7 +590,7 @@ testReuseVsFullPublish =
         1
     case outcomeReuse of
       ApplySuccess _ sls _ -> do
-        assertTrue "reuse marks lines" (all (isJust . slAssetsReused) sls)
+        assertTrue "reuse marks lines" (all isJust (reusedReleases sls))
         n <- readIORef vendorCallRef
         assertEq "reuse skips vendor" 0 n
       other -> do
@@ -1854,6 +1847,7 @@ testFullPathApplyProgressSequence =
               mhStopping = \_ -> pure (),
               mhWaitingOn = \_ -> pure (),
               mhStart = \_ -> pure (),
+              mhReopen = \_ -> pure (),
               mhWaitAt = \_ _ _ -> pure (),
               mhStatusAt = \_ _ name -> logEv ("status:" <> name),
               mhSteps = \_ n -> logEv ("steps:" <> T.pack (show n)),
@@ -2043,6 +2037,7 @@ testReusePathApplyProgressSequence =
               mhStopping = \_ -> pure (),
               mhWaitingOn = \_ -> pure (),
               mhStart = \_ -> pure (),
+              mhReopen = \_ -> pure (),
               mhWaitAt = \_ _ _ -> pure (),
               mhStatusAt = \_ _ name -> logEv ("status:" <> name),
               mhSteps = \_ n -> logEv ("steps:" <> T.pack (show n)),
@@ -2165,7 +2160,7 @@ testReusePathApplyProgressSequence =
       ApplySuccess _ sls _ -> do
         dockerCalls <- readIORef dockerReqs
         assertEq "reuse starts no docker session" 0 (length dockerCalls)
-        assertTrue "reuse marks lines" (all (isJust . slAssetsReused) sls)
+        assertTrue "reuse marks lines" (all isJust (reusedReleases sls))
       other -> do
         hPutStrLn stderr ("expected reuse success, got: " <> show other)
         exitFailure
@@ -2852,6 +2847,7 @@ runClosureApply env overlayRoot entries plans = do
     overlayRoot
     entries
     plans
+    Map.empty
     (\_ _ _ -> pure [])
     emptyMutate
 
@@ -3006,6 +3002,7 @@ runImageStall blocker withRelease = withSystemTempDirectory "mndz-image-stall" $
           overlay
           entries
           plans
+          Map.empty
           (\_ _ _ -> pure [])
           mutate
       )
@@ -3226,6 +3223,7 @@ runProviderSettle sc = withSystemTempDirectory "mndz-provider-settle" $ \overlay
           overlay
           entries
           plans
+          Map.empty
           (\_ _ _ -> pure [])
           mutate
       )

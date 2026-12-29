@@ -7,7 +7,8 @@ module Test.CheckPlan (unitTests, integrationTests) where
 import CLI.Jobs (newWorkBudget)
 import CLI.Parser (ColorMode (..))
 import CLI.Progress (MultiHandle (..), ProgressConfig (pcMetrics), mkProgressConfig, noopMultiHandle)
-import Colog (LogAction (..))
+import CLI.Results (reportOutdated)
+import Colog (LogAction (..), Msg (..), Severity (..), usingLoggerT)
 import Config.Types (CheckCacheTtl (..))
 import Control.Concurrent.MVar (modifyMVar_, newMVar)
 import Control.Exception (finally)
@@ -29,6 +30,7 @@ import System.Directory (createDirectoryIfMissing, emptyPermissions, setOwnerRea
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertRight, assertTrue)
+import Test.Git (withSignedRepo)
 import Test.HttpFake (fakeResponse)
 import Test.Metrics (spanStarts, withRecorded)
 import Test.Support (dualArchGoCeilings, fullyReleased, listTagged, peakFetcher, taggedVersions)
@@ -64,6 +66,7 @@ import Update.Deps.Plan
     withListVersionsSuccessCache,
   )
 import Update.EbuildEdit (ensureNodejsBdepend, nodejsBdependMatches)
+import Update.GitHub (newGitHubLatch)
 import Update.Go.Lanes
   ( CargoTagFloorSnapshot (..),
     LaneTarget (..),
@@ -90,6 +93,7 @@ import Update.Types
     UpdateStatus (..),
     formatOutdatedLine,
     mkPackageKey,
+    reportNeedsWork,
   )
 import Update.UpstreamFile (UpstreamFile (..))
 
@@ -183,7 +187,18 @@ integrationTests =
       testCase "prune-only package prints removal lines" testOutdatedPruneOnly,
       testCase "pinned PV is not reported removed" testOutdatedPinnedNotRemoved,
       testCase "keep-set failure does not guess a removal" testOutdatedKeepFailure,
-      testCase "GitMv bun-bin does not use removal lines" testOutdatedGitMvNoRemoval,
+      testGroup
+        "leftover versions"
+        [ testCase "a pinned version stays, the rest are listed" testLeftoverPinnedStays,
+          testCase "a minimum version keeps nothing old" testLeftoverMinimumKeepsNothing,
+          testCase "an older version added by hand is listed" testLeftoverAddedByHand,
+          testCase "a live ebuild is no leftover" testLeftoverLiveStays,
+          testCase "removals follow the version line" testLeftoverAfterVersionLine,
+          testCase "a package ahead of upstream keeps its warning" testLeftoverAhead,
+          testCase "an unreadable ebuild is an error without a removal" testLeftoverUnreadable,
+          testCase "a version that cannot be ordered is an error" testLeftoverUnorderedVersion,
+          testCase "one version does not read the keep-set" testLeftoverOneVersionReadsNothing
+        ],
       testGroup
         "channel outdated"
         [ testCase "both channels behind print two labelled lines" testChannelOutdatedBothBehind,
@@ -2789,40 +2804,180 @@ testOutdatedKeepFailure =
       other ->
         assertFailure $ "expected gaps plus keep error, got " <> show other
 
-testOutdatedGitMvNoRemoval :: IO ()
-testOutdatedGitMvNoRemoval =
-  withSystemTempDirectory "om-gitmv-pin" $ \tmp -> do
-    newest <- writeBunEbuild tmp "1.2.0" "~amd64 ~arm64"
-    let pkgDir = tmp </> "dev-lang" </> "bun-bin"
-        pin = pkgDir </> "bun-bin-1.1.0.ebuild"
-    TIO.writeFile pin "EAPI=8\nSLOT=\"${PV}\"\nKEYWORDS=\"~amd64\"\n"
-    cache <- disabledCache
-    let locals =
-          [ Ebuild "dev-lang" "bun-bin" "1.2.0" newest,
-            Ebuild "dev-lang" "bun-bin" "1.1.0" pin
+------------------------------------------------------------------------
+-- Leftover versions (GitMvAndManifest without release channels)
+------------------------------------------------------------------------
+
+-- | Write one ebuild of the overlay and return it.
+writeOverlayEbuild :: FilePath -> (T.Text, T.Text, T.Text, T.Text) -> IO Ebuild
+writeOverlayEbuild root (cat, pn, pv, body) = do
+  let pkgDir = root </> T.unpack cat </> T.unpack pn
+      file = pkgDir </> T.unpack (pn <> "-" <> pv <> ".ebuild")
+  createDirectoryIfMissing True pkgDir
+  TIO.writeFile file body
+  TIO.writeFile (pkgDir </> "Manifest") "DIST x 1\n"
+  pure (Ebuild cat pn pv file)
+
+bunVersion, denoVersion :: T.Text -> (T.Text, T.Text, T.Text, T.Text)
+bunVersion pv = ("dev-lang", "bun-bin", pv, "EAPI=8\nKEYWORDS=\"~amd64 ~arm64\"\n")
+denoVersion pv = ("dev-lang", "deno-bin", pv, "EAPI=8\nKEYWORDS=\"~amd64\"\n")
+
+-- | An ebuild of another package with this dependency.
+requiring :: T.Text -> T.Text -> (T.Text, T.Text, T.Text, T.Text)
+requiring pn atom = ("dev-util", pn, "1.0.0", "EAPI=8\nBDEPEND=\"" <> atom <> "\"\n")
+
+data OutdatedRun = OutdatedRun
+  { orPrinted :: [T.Text],
+    orLogged :: [(Severity, T.Text)],
+    orReport :: UpdateReport,
+    -- | How the row of the package ended.
+    orRow :: [T.Text]
+  }
+
+-- | @outdated@ for the package of the first ebuilds, printing and logging
+-- included, when upstream reports the given version. The other ebuilds are
+-- in the overlay but not selected.
+runLeftoverOutdated ::
+  FilePath ->
+  T.Text ->
+  [(T.Text, T.Text, T.Text, T.Text)] ->
+  [(T.Text, T.Text, T.Text, T.Text)] ->
+  IO OutdatedRun
+runLeftoverOutdated root upstream selected others = do
+  ebuilds <- mapM (writeOverlayEbuild root) selected
+  mapM_ (writeOverlayEbuild root) others
+  outdatedAt root (Right (parseEbuildVersion upstream)) ebuilds
+
+outdatedAt :: FilePath -> Either T.Text EbuildVersion -> [Ebuild] -> IO OutdatedRun
+outdatedAt root upstream ebuilds = do
+  printed <- newIORef []
+  logged <- newIORef []
+  rows <- newIORef []
+  latch <- newGitHubLatch
+  cache <- disabledCache
+  ops <- mkDepsPlanOps (listFixed []) unusedGoMod unusedNpm unusedBun unusedCargo (Just root)
+  let add ref x = atomicModifyIORef' ref (\xs -> (xs <> [x], ()))
+      mh = noopMultiHandle {mhSuccess = \_ -> add rows "success", mhFail = \_ reason -> add rows reason}
+  reports <- checkOverlayWithDepsPlan 2 mh (\_ -> pure upstream) ops cache ebuilds
+  failure <-
+    usingLoggerT (LogAction (\m -> add logged (msgSeverity m, msgText m))) $
+      reportOutdated (add printed) (\_ -> pure []) latch reports
+  assertEq "outdated does not abort" Nothing failure
+  report <- case reports of
+    [r] -> pure r
+    _ -> assertFailure ("expected one report, got " <> show reports)
+  OutdatedRun <$> readIORef printed <*> readIORef logged <*> pure report <*> readIORef rows
+
+testLeftoverPinnedStays :: IO ()
+testLeftoverPinnedStays =
+  withSystemTempDirectory "om-leftover-pin" $ \tmp -> do
+    let versions = map bunVersion ["1.3.14", "1.4.2-r1", "1.4.4", "1.5.0"]
+        pins =
+          [ requiring "opencode" "~dev-lang/bun-bin-1.4.4",
+            requiring "ralph-tui" ">=dev-lang/bun-bin-1.3.6:0"
           ]
-        e =
-          PackageEntry
-            { peKey = mkPackageKey "dev-lang" "bun-bin",
-              pePN = "bun-bin",
-              peLocal = parseEbuildVersion "1.2.0",
-              pePath = newest
-            }
-        fetch src = case src of
-          GitHub "oven-sh" "bun" _ ->
-            pure (Right (parseEbuildVersion "1.3.0"))
-          _ -> pure (Left "unexpected")
-    report <- checkPackage fetch cache e locals
-    case reportStatus report of
-      Outdated [line@OutdatedLine {}] -> do
-        assertEq "from" (parseEbuildVersion "1.2.0") (olFrom line)
-        assertEq "to" (parseEbuildVersion "1.3.0") (olTo line)
-        assertEq "unlabeled" Nothing (olLabel line)
-        assertTrue
-          "no removal line"
-          (not (any ("-> removed" `T.isInfixOf`) (formattedReport report)))
-      other ->
-        assertFailure $ "expected unlabeled bun-bin line, got " <> show other
+        expected = ["dev-lang/bun-bin 1.3.14 -> removed", "dev-lang/bun-bin 1.4.2 -> removed"]
+    run <- runLeftoverOutdated tmp "1.5.0" versions pins
+    assertEq "only the unneeded versions, oldest first" expected (orPrinted run)
+    assertEq "nothing logged" [] (orLogged run)
+    assertEq "row" ["success"] (orRow run)
+    assertTrue "the package has work" (reportNeedsWork (orReport run))
+    -- In a Git work tree the committed ebuilds decide.
+    ebuilds <- mapM (writeOverlayEbuild tmp) versions
+    committed <- withSignedRepo tmp $ \_ -> outdatedAt tmp (Right (parseEbuildVersion "1.5.0")) ebuilds
+    assertEq "same from the committed tree" expected (orPrinted committed)
+
+testLeftoverMinimumKeepsNothing :: IO ()
+testLeftoverMinimumKeepsNothing =
+  withSystemTempDirectory "om-leftover-min" $ \tmp -> do
+    run <-
+      runLeftoverOutdated
+        tmp
+        "1.5.0"
+        (map bunVersion ["1.4.2", "1.5.0", "1.3.14", "1.4.4"])
+        [requiring "ralph-tui" ">=dev-lang/bun-bin-1.3.6:0"]
+    assertEq
+      "everything except the newest"
+      ["dev-lang/bun-bin 1.3.14 -> removed", "dev-lang/bun-bin 1.4.2 -> removed", "dev-lang/bun-bin 1.4.4 -> removed"]
+      (orPrinted run)
+
+testLeftoverAddedByHand :: IO ()
+testLeftoverAddedByHand =
+  withSystemTempDirectory "om-leftover-hand" $ \tmp -> do
+    run <- runLeftoverOutdated tmp "2.9.10" (map denoVersion ["2.9.8", "2.9.10"]) []
+    assertEq "not limited to bun-bin" ["dev-lang/deno-bin 2.9.8 -> removed"] (orPrinted run)
+
+testLeftoverLiveStays :: IO ()
+testLeftoverLiveStays =
+  withSystemTempDirectory "om-leftover-live" $ \tmp -> do
+    run <- runLeftoverOutdated tmp "2.9.10" (map denoVersion ["2.9.8", "2.9.10", "9999"]) []
+    assertEq "neither the live nor the newest version" ["dev-lang/deno-bin 2.9.8 -> removed"] (orPrinted run)
+
+testLeftoverAfterVersionLine :: IO ()
+testLeftoverAfterVersionLine =
+  withSystemTempDirectory "om-leftover-newer" $ \tmp -> do
+    run <-
+      runLeftoverOutdated
+        tmp
+        "1.5.1"
+        (map bunVersion ["1.3.14", "1.4.4", "1.5.0"])
+        [requiring "opencode" "~dev-lang/bun-bin-1.4.4"]
+    assertEq
+      "version line first, no line for the pinned version"
+      ["dev-lang/bun-bin 1.5.0 -> 1.5.1", "dev-lang/bun-bin 1.3.14 -> removed"]
+      (orPrinted run)
+
+testLeftoverAhead :: IO ()
+testLeftoverAhead =
+  withSystemTempDirectory "om-leftover-ahead" $ \tmp -> do
+    run <- runLeftoverOutdated tmp "1.4.4" (map bunVersion ["1.3.14", "1.5.0"]) []
+    assertEq "the newest stays" ["dev-lang/bun-bin 1.3.14 -> removed"] (orPrinted run)
+    assertEq
+      "usual warning"
+      [(Warning, "dev-lang/bun-bin is ahead of upstream (1.5.0 > 1.4.4)")]
+      (orLogged run)
+
+-- | An ebuild whose requirements cannot be parsed.
+unreadableEbuild :: (T.Text, T.Text, T.Text, T.Text)
+unreadableEbuild = ("dev-util", "needs-bun", "1.0.0", "EAPI=8\nDEPEND=\"unterminated\n")
+
+testLeftoverUnreadable :: IO ()
+testLeftoverUnreadable =
+  withSystemTempDirectory "om-leftover-unreadable" $ \tmp -> do
+    let versions = map bunVersion ["1.3.14", "1.5.0"]
+        onlyWarnings label run = do
+          assertTrue (label <> ": no removal line") (not (any ("-> removed" `T.isSuffixOf`) (orPrinted run)))
+          assertTrue (label <> ": no leftovers") (null (reportLeftovers (orReport run)))
+          case orLogged run of
+            [(Warning, msg)] -> assertTrue (label <> ": names the package") ("dev-lang/bun-bin: " `T.isPrefixOf` msg)
+            other -> assertFailure (label <> ": expected one warning, got " <> show other)
+    current <- runLeftoverOutdated tmp "1.5.0" versions [unreadableEbuild]
+    onlyWarnings "current" current
+    case reportStatus (orReport current) of
+      FetchError err -> assertEq "row fails" [err] (orRow current)
+      other -> assertFailure ("expected an error report, got " <> show other)
+    behind <- runLeftoverOutdated tmp "1.5.1" versions [unreadableEbuild]
+    onlyWarnings "behind" behind
+    assertEq "version line stays" ["dev-lang/bun-bin 1.5.0 -> 1.5.1"] (orPrinted behind)
+
+testLeftoverUnorderedVersion :: IO ()
+testLeftoverUnorderedVersion =
+  withSystemTempDirectory "om-leftover-raw" $ \tmp -> do
+    run <- runLeftoverOutdated tmp "1.5.0" (map bunVersion ["1.5.0", "1.4.0_beta2"]) []
+    assertEq "no line" [] (orPrinted run)
+    assertTrue
+      "error for the package"
+      ((Warning, "dev-lang/bun-bin: incomparable local version: 1.4.0_beta2") `elem` orLogged run)
+
+-- | Reading the keep-set of this overlay fails, so it was not read.
+testLeftoverOneVersionReadsNothing :: IO ()
+testLeftoverOneVersionReadsNothing =
+  withSystemTempDirectory "om-leftover-one" $ \tmp -> do
+    run <- runLeftoverOutdated tmp "1.5.0" [bunVersion "1.5.0"] [unreadableEbuild]
+    assertEq "nothing printed" [] (orPrinted run)
+    assertEq "nothing logged" [] (orLogged run)
+    revisions <- runLeftoverOutdated tmp "1.5.0" (map bunVersion ["1.5.0", "1.5.0-r1"]) [unreadableEbuild]
+    assertEq "revisions are one version" [] (orLogged revisions)
 
 headReport :: PackageKey -> [UpdateReport] -> UpdateReport
 headReport key reports =
@@ -2832,7 +2987,8 @@ headReport key reports =
       UpdateReport
         { reportKey = key,
           reportStatus = FetchError "missing report",
-          reportWarnings = []
+          reportWarnings = [],
+          reportLeftovers = []
         }
 
 testListVersionsSuccessCache :: IO ()

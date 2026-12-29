@@ -8,6 +8,7 @@ module Update.Check
     PackageEntry (..),
     checkOverlayWithDepsPlan,
     checkPackage,
+    findLeftovers,
     checkPackageDeps,
     ChannelCheck (..),
     ChannelWork (..),
@@ -36,7 +37,7 @@ import CLI.Jobs (mapConcurrentlyKind)
 import CLI.Progress (MultiHandle (..), mhStatus)
 import Data.Bifunctor (first)
 import Data.Functor ((<&>))
-import Data.List (sortBy, sortOn)
+import Data.List (sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set qualified as Set
@@ -121,6 +122,7 @@ import Update.Go.Plan
   )
 import Update.Hardcoded (isAccountPackage, lookupLaneArches, lookupPolicy)
 import Update.Http (HttpLbs, fetchAptIndexWithHttp, fetchHttpJsonWithHttp, fetchHttpWithHttp)
+import Update.Leftovers (ascendingPVs, beyondKeep, hasLeftoverRule, newestOfSeveral)
 import Update.Npm (fetchNpmWithHttp)
 import Update.OverlayTree (InTree, ObserveOverlay, readEbuild, withNewTreeLock)
 import Update.OverlayWaves
@@ -252,7 +254,8 @@ checkOne mh fetch depsOps cache byPkg checkSet entry = do
         <$> checkChannels withNewTreeLock fetch (dpoOverlayRoot depsOps) cache entry locals chans
     _ -> do
       mhStatus mh key "fetching"
-      checkPackage fetch cache entry locals
+      report <- checkPackage fetch cache entry locals
+      reportWithLeftovers report <$> findLeftovers (dpoOverlayRoot depsOps) key locals
   case reportStatus report of
     Outdated _ -> mhSuccess mh key
     Ok _
@@ -263,6 +266,29 @@ checkOne mh fetch depsOps cache byPkg checkSet entry = do
     SkippedUnsupported _ -> mhSkip mh key "unsupported"
     FetchError err -> mhFail mh key err
   pure report
+
+-- | The versions of a package that the last step of @update@ would remove,
+-- oldest first. The keep-set is read only when there is more than one
+-- version: that read takes in every ebuild of the overlay.
+findLeftovers :: Maybe FilePath -> PackageKey -> [Ebuild] -> IO (Either Text [EbuildVersion])
+findLeftovers overlayRoot key ebuilds
+  | not (any hasLeftoverRule (lookupPolicy key)) = pure (Right [])
+  | otherwise = case newestOfSeveral locals of
+      Left err -> pure (Left err)
+      Right Nothing -> pure (Right [])
+      Right (Just newest) ->
+        fmap (\keep -> ascendingPVs (beyondKeep [newest] keep locals))
+          <$> readKeepPVs overlayRoot key [newest]
+  where
+    locals = localNonLivePVs ebuilds
+
+-- | Add the leftovers, or the reason they are unknown, to a report.
+reportWithLeftovers :: UpdateReport -> Either Text [EbuildVersion] -> UpdateReport
+reportWithLeftovers report = \case
+  Right leftovers -> report {reportLeftovers = leftovers}
+  Left err
+    | Ok _ <- reportStatus report -> report {reportStatus = FetchError err}
+    | otherwise -> report {reportWarnings = reportWarnings report <> [err]}
 
 -- | Resolve, fetch, and compare one package (latest-only path).
 checkPackage ::
@@ -738,7 +764,7 @@ removalOutcome depsOps key localPVs plan =
           pure $ case eKeep of
             Left err -> Left err
             Right keep ->
-              Right (map OutdatedRemoval (removalPVs extras keep))
+              Right (map OutdatedRemoval (ascendingPVs (beyondKeep [] keep extras)))
 
 -- | The package's on-disk versions the overlay keeps beside the planned
 -- set: committed overlay atoms in a Git work tree, else the work tree's.
@@ -753,26 +779,6 @@ readKeepPVs mOverlayRoot key planned =
       if committed
         then committedKeepPVs run overlayRoot key planned
         else withNewTreeLock $ \tree -> keepPVsForProvider Nothing tree overlayRoot key planned
-
-removalPVs :: [EbuildVersion] -> [EbuildVersion] -> [EbuildVersion]
-removalPVs extras keep =
-  collapseAscending [v | v <- extras, v `notElem` keep]
-
-collapseAscending :: [EbuildVersion] -> [EbuildVersion]
-collapseAscending vs = go (sortBy pvOrd vs)
-  where
-    go [] = []
-    go (v : rest) = stripRevision v : go (dropWhile (samePV v) rest)
-
-stripRevision :: EbuildVersion -> EbuildVersion
-stripRevision (Numeric comps _) = Numeric comps Nothing
-stripRevision raw = raw
-
-pvOrd :: EbuildVersion -> EbuildVersion -> Ordering
-pvOrd a b =
-  case comparePV a b of
-    Just o -> o
-    Nothing -> compare (show a) (show b)
 
 applyRemovalOutcome ::
   UpdateReport ->
@@ -792,19 +798,9 @@ applyRemovalOutcome base outcome mNote =
         Just t -> [OutdatedNote t]
       lines_ = gaps ++ removals ++ notes
    in case (lines_, mWarn) of
-        ([], Just err) ->
-          UpdateReport
-            { reportKey = key,
-              reportStatus = FetchError err,
-              reportWarnings = []
-            }
+        ([], Just err) -> mkReport key (FetchError err)
         ([], Nothing) -> base
-        (ls, w) ->
-          UpdateReport
-            { reportKey = key,
-              reportStatus = Outdated ls,
-              reportWarnings = maybe [] pure w
-            }
+        (ls, w) -> (mkReport key (Outdated ls)) {reportWarnings = maybe [] pure w}
 
 failClosed :: PackageKey -> PackageKey -> UpdateReport
 failClosed key provider =
@@ -815,7 +811,8 @@ mkReport key status =
   UpdateReport
     { reportKey = key,
       reportStatus = status,
-      reportWarnings = []
+      reportWarnings = [],
+      reportLeftovers = []
     }
 
 depsPlanProgress :: DepsPlanOps -> MultiHandle PackageKey -> PackageKey -> EcosystemSpec -> PlanProgress

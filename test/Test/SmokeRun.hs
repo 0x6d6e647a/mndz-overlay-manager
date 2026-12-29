@@ -192,7 +192,7 @@ testParallelPackages = withSystemTempDirectory "om-smoke-parallel" $ \tmp -> do
   denoStarted <- newEmptyMVar
   beadsFinished <- newEmptyMVar
   beadsOrder <- newIORef []
-  progressState <- newIORef (MultiState "Smoke items" 6 0 Map.empty Map.empty Nothing Nothing)
+  progressState <- newIORef (MultiState "Smoke items" 6 0 Map.empty Map.empty Map.empty Nothing Nothing)
   overlap <- newIORef ""
   let handle = multiHandle progressState
       frame = renderMulti ColorOff Nothing 0 fst <$> readIORef progressState

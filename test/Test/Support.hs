@@ -27,6 +27,8 @@ module Test.Support
     installStub,
     procStat,
     waitGone,
+    printedLines,
+    reusedReleases,
   )
 where
 
@@ -34,7 +36,9 @@ import CLI.Jobs (newPackSlot)
 import CLI.Progress
   ( noopMultiHandle,
   )
+import CLI.Results (reportOutcomes)
 import Codec.Compression.GZip qualified as GZip
+import Colog (LogAction, Message, usingLoggerT)
 import Config.Types (CheckCacheTtl (..))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (MVar)
@@ -44,7 +48,7 @@ import Data.Aeson qualified as Aeson
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy qualified as BL
-import Data.IORef (IORef, atomicModifyIORef', newIORef)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (isSuffixOf)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
@@ -107,7 +111,9 @@ import Update.Shutdown (newShutdown)
 import Update.SourceArchive (SourceArchiveOps (..))
 import Update.TempWorkspace (newRunId, openRunRootWith)
 import Update.Types
-  ( UpdateSource (..),
+  ( ApplyOutcome,
+    SuccessLine (..),
+    UpdateSource (..),
   )
 import Update.UpstreamFile (UpstreamFiles, newUpstreamFiles)
 import Update.UpstreamStore (UpstreamStore, openUpstreamStore)
@@ -118,6 +124,17 @@ import Update.UpstreamTag
   )
 import Update.Uv.Deps (UvDepsOps (..), productionUvDepsOps)
 import Update.Uv.Python (PythonSlotInventory, inventoryFromRows, parseFinalPyVer)
+
+-- | What @update@ prints to standard output for these outcomes.
+printedLines :: [ApplyOutcome] -> IO [T.Text]
+printedLines outcomes = do
+  printed <- newIORef []
+  _ <- usingLoggerT (mempty :: LogAction IO Message) (reportOutcomes (\l -> atomicModifyIORef' printed (\ls -> (ls <> [l], ()))) (\_ -> pure []) outcomes)
+  readIORef printed
+
+-- | Per version line, the release whose assets it reused.
+reusedReleases :: [SuccessLine] -> [Maybe T.Text]
+reusedReleases lines_ = [release | SuccessLine {slAssetsReused = release} <- lines_]
 
 -- | The rows of a table in @test/fixtures/references@, without its header.
 referenceRows :: FilePath -> IO [[T.Text]]

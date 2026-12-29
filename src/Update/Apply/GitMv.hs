@@ -39,7 +39,7 @@ import Update.Apply.Errors
   ( ApplyUnitError (..),
     applyUnitHardFail,
   )
-import Update.Apply.Prune (runPruneUnit)
+import Update.Apply.Prune (addPruneOutcome, runPruneUnit)
 import Update.Apply.Publish
   ( GatedUnit,
     UnitCtx (..),
@@ -570,13 +570,10 @@ applyChannelPlan env overlayRoot entry chans targets plan = do
   if not (null failures)
     then pure (successes <> failures)
     else do
-      mPrune <- runPruneUnit env overlayRoot entry "GitMvAndManifest" (map channelSuccessLine (cpLines plan)) (cpPlanned plan)
+      mPrune <- runPruneUnit env overlayRoot entry "GitMvAndManifest" (cpPlanned plan)
       let outcomes = case mPrune of
-            Nothing
-              | null successes -> [ApplySoftSkip key "already at every release channel's version"]
-              | otherwise -> successes
-            Just ApplySuccess {} | not (null successes) -> successes
-            Just outcome -> successes <> [outcome]
+            Nothing | null successes -> [ApplySoftSkip key "already at every release channel's version"]
+            _ -> maybe id addPruneOutcome mPrune successes
       unless (any outcomeIsHardFail outcomes) storeTargets
       pure outcomes
   where
@@ -598,15 +595,6 @@ applyChannelPlan env overlayRoot entry chans targets plan = do
           computeChannelsFingerprintFromDir tree chans (takeDirectory (pePath entry)) (pePN entry)
       for_ eFp $ \fp ->
         storeChannelTargets (aeCheckCache env) key fp [(ctLabel t, ctTarget t) | t <- targets]
-
-channelSuccessLine :: ChannelLine -> SuccessLine
-channelSuccessLine line =
-  SuccessLine
-    { slFrom = clFrom line,
-      slTo = clTo line,
-      slLabel = Just (channelLabelText (clLabel line)),
-      slAssetsReused = Nothing
-    }
 
 -- | Write, gate and commit one channel line.
 channelUnit :: ApplyEnv -> FilePath -> PackageEntry -> ChannelLine -> IO ApplyOutcome

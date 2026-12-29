@@ -68,7 +68,7 @@ import Update.Apply.Errors
 import Update.Apply.GitMv (requirePackageMd5Cache)
 import Update.Apply.OverlayWrite (CodexV8Overlay (..), WriteSource (..), findTemplate, overlayAfterAssets)
 import Update.Apply.Plan (DepsWork (..))
-import Update.Apply.Prune (runPruneUnit)
+import Update.Apply.Prune (addPruneOutcome, runPruneUnit)
 import Update.Apply.Publish (AfterGateStop (..), UnitTail (..), publicationStages)
 import Update.Assets.Hash (FileDigests (..), hashFile, writeSidecars)
 import Update.Assets.Layout
@@ -731,14 +731,10 @@ materializeDepsPlan env overlayRoot entry src eco plan localPVs contentFix force
           overlayRoot
           entry
           (depsTechniqueText eco)
-          (gapSuccessLines localPVs needPVs plan)
           (glpUniquePVs plan)
       pure $ case mPrune of
-        Nothing
-          | null successes -> [ApplySoftSkip key "already matches runtime-lane plan"]
-          | otherwise -> successes
-        Just ApplySuccess {} | not (null successes) -> successes
-        Just outcome -> successes <> [outcome]
+        Nothing | null successes -> [ApplySoftSkip key "already matches runtime-lane plan"]
+        _ -> maybe id addPruneOutcome mPrune successes
   where
     materializeUntilFail _ [] = pure []
     materializeUntilFail stepsDoneRef remaining@(pe : rest) = do
@@ -824,7 +820,9 @@ gapSuccessLines localPVs needs plan =
 
 -- | Mark success lines as completed from the assets of an existing release.
 markSuccessLinesReused :: Text -> [SuccessLine] -> [SuccessLine]
-markSuccessLinesReused release = map (\sl -> sl {slAssetsReused = Just release})
+markSuccessLinesReused release = map $ \case
+  sl@SuccessLine {} -> sl {slAssetsReused = Just release}
+  removal -> removal
 
 materializeOneDeps ::
   ApplyEnv ->
@@ -845,9 +843,10 @@ materializeOneDeps env overlayRoot entry src eco localPVs plan forceFull assets 
       writeVer = plannedWriteVersion localPVs pe
       forced = any (samePV targetVer) forceFull
       lines_ =
-        filter
-          (\sl -> samePV (slTo sl) targetVer)
-          (gapSuccessLines localPVs [targetVer] plan)
+        [ sl
+        | sl@SuccessLine {slTo = to} <- gapSuccessLines localPVs [targetVer] plan,
+          samePV to targetVer
+        ]
   -- A new revision would publish whatever the tag names now. A rebuild was
   -- asked to do that.
   changed <- if aplRebuild assets then pure (Right Nothing) else localTagChange env entry localPVs plan targetVer

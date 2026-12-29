@@ -113,6 +113,7 @@ unitTests =
       testCase "Rows change after Ctrl-C" testStopRows,
       testCase "Smoke prerequisites track operations, waits, folding and shutdown" testSmokePrerequisites,
       testCase "Stopping takes precedence over suspended and shared grants" testStopGrants,
+      testCase "a removal gets a row and leaves the counts alone" testReopenedRow,
       testCase "Container removal is slow: the panel shows the step" testSlowRemovalPanel,
       testCase "Multi Progress Skip Vs Fail" testMultiProgressSkipVsFail,
       testCase "Terminal size of a pseudo-terminal" testWindowSize,
@@ -174,6 +175,7 @@ testMultiProgressState = do
           msSucceeded = 0,
           msJobs = Map.empty,
           msVersions = Map.empty,
+          msReopened = Map.empty,
           msStopping = Nothing,
           msWaitingOn = Nothing
         }
@@ -240,6 +242,7 @@ testMultiProgressSkipVsFail = do
           msSucceeded = 0,
           msJobs = Map.empty,
           msVersions = Map.empty,
+          msReopened = Map.empty,
           msStopping = Nothing,
           msWaitingOn = Nothing
         }
@@ -295,6 +298,7 @@ testWaitingNotHardFail = do
           msSucceeded = 0,
           msJobs = Map.empty,
           msVersions = Map.empty,
+          msReopened = Map.empty,
           msStopping = Nothing,
           msWaitingOn = Nothing
         }
@@ -334,6 +338,7 @@ testWaitingOnEnsureNotHardFail = do
           msSucceeded = 0,
           msJobs = Map.empty,
           msVersions = Map.empty,
+          msReopened = Map.empty,
           msStopping = Nothing,
           msWaitingOn = Nothing
         }
@@ -371,6 +376,7 @@ testRalphWaitsThroughManifestAndCommit = do
           msSucceeded = 0,
           msJobs = Map.empty,
           msVersions = Map.empty,
+          msReopened = Map.empty,
           msStopping = Nothing,
           msWaitingOn = Nothing
         }
@@ -408,6 +414,7 @@ testQlotManifestVisibleAutolithNotWaiting = do
           msSucceeded = 0,
           msJobs = Map.empty,
           msVersions = Map.empty,
+          msReopened = Map.empty,
           msStopping = Nothing,
           msWaitingOn = Nothing
         }
@@ -446,6 +453,7 @@ testNodeGypManifestVisibleOpencodeNotWaiting = do
           msSucceeded = 0,
           msJobs = Map.empty,
           msVersions = Map.empty,
+          msReopened = Map.empty,
           msStopping = Nothing,
           msWaitingOn = Nothing
         }
@@ -485,6 +493,7 @@ testHkWaitingOnUsageMiseNot = do
           msSucceeded = 0,
           msJobs = Map.empty,
           msVersions = Map.empty,
+          msReopened = Map.empty,
           msStopping = Nothing,
           msWaitingOn = Nothing
         }
@@ -546,6 +555,7 @@ testApplyProgressSoftSkipHandle = do
               mhStopping = \_ -> pure (),
               mhWaitingOn = \_ -> pure (),
               mhStart = \_ -> logTerm "start",
+              mhReopen = \_ -> pure (),
               mhWaitAt = \_ _ _ -> pure (),
               mhStatusAt = \_ _ _ -> pure (),
               mhSteps = \_ _ -> pure (),
@@ -1128,6 +1138,7 @@ testViewport = do
                   ("dev-util/skip", JobSkipped "full skip reason")
                 ],
             msVersions = Map.empty,
+            msReopened = Map.empty,
             msStopping = Nothing,
             msWaitingOn = Nothing
           }
@@ -1186,7 +1197,7 @@ testColumnAlignment = do
               (Just (TerminalSize height width))
               0
               id
-              (MultiState "Checking" 9 1 (Map.fromList jobs) Map.empty Nothing Nothing)
+              (MultiState "Checking" 9 1 (Map.fromList jobs) Map.empty Map.empty Nothing Nothing)
           )
       frame = frameAt 30
       running name = (name, JobActive (ActiveJob 4 1 "building"))
@@ -1258,7 +1269,7 @@ testAlignmentFallback = do
               (Just (TerminalSize 30 width))
               0
               id
-              (MultiState "Checking" 9 1 jobs Map.empty Nothing Nothing)
+              (MultiState "Checking" 9 1 jobs Map.empty Map.empty Nothing Nothing)
           )
       barColumns rows = [columnOf "[" row | row <- rows, "/4" `isInfixOf` row]
   -- Roomy terminal: aligned rows, one line each, bars in one column.
@@ -1285,7 +1296,7 @@ testAlignmentFallback = do
 
 testStopHeader :: IO ()
 testStopHeader = do
-  stateRef <- newIORef (MultiState "Updating packages" 2 0 Map.empty Map.empty Nothing Nothing)
+  stateRef <- newIORef (MultiState "Updating packages" 2 0 Map.empty Map.empty Map.empty Nothing Nothing)
   let mh = multiHandle stateRef
       frame = lines . renderMulti ColorOff Nothing 0 packageKeyText <$> readIORef stateRef
   mhStart mh (mkPackageKey "dev-util" "grok-bot-bin")
@@ -1302,7 +1313,7 @@ testStopHeader = do
 
 testSmokePrerequisites :: IO ()
 testSmokePrerequisites = do
-  let panel = MultiState "Updating packages" 3 0 (Map.singleton "dev/failed" (JobFailed "failed build")) Map.empty Nothing Nothing
+  let panel = MultiState "Updating packages" 3 0 (Map.singleton "dev/failed" (JobFailed "failed build")) Map.empty Map.empty Nothing Nothing
       frame height state view = snd (renderTimedMulti 0 Map.empty ColorOff (Just (TerminalSize height 140)) 0 id (Just view) state)
       draw = frame 12 panel
       stage op grant = ReadySnapshot 2 (if grant == Executing then 1 else 0) 0 Map.empty [(SmokePrerequisite op, grant)]
@@ -1346,7 +1357,7 @@ testSmokePrerequisites = do
 
 testStopGrants :: IO ()
 testStopGrants = do
-  ref <- newIORef (MultiState "Updating packages" 1 0 Map.empty Map.empty Nothing Nothing)
+  ref <- newIORef (MultiState "Updating packages" 1 0 Map.empty Map.empty Map.empty Nothing Nothing)
   let mh = multiHandle ref
       key = "dev-util/probe" :: T.Text
       snapshot = ReadySnapshot 2 1 0 (Map.singleton key AwaitExecution) [(ImageStage False 4 6 "building image" (Just "installing packages"), Executing)]
@@ -1362,9 +1373,50 @@ testStopGrants = do
   holding <- draw <$> readIORef ref
   assertTrue "hold survives queue snapshot" ("HOLDING" `isInfixOf` holding)
 
+-- | A removal runs after the packages have their outcomes. It shows a row,
+-- also for a package that had none, and the header keeps its counts.
+testReopenedRow :: IO ()
+testReopenedRow = do
+  ref <- newIORef (MultiState "Updating packages" 7 4 (Map.fromList [("dev/skipped", JobSkipped "current"), ("dev/failed", JobFailed "build")]) Map.empty Map.empty Nothing Nothing)
+  let mh = multiHandle ref
+      frame = lines . renderMulti ColorOff (Just (TerminalSize 20 140)) 0 id <$> readIORef ref
+      header rows = [row | row <- rows, "Updating packages" `isInfixOf` row || "succeeded" `isInfixOf` row]
+      rowOf key rows = [row | row <- rows, key `isInfixOf` row]
+  mhStart mh "dev/built"
+  mhSuccess mh "dev/built"
+  finished <- frame
+  assertTrue ("seven of seven: " <> show finished) (any ("7/7" `isInfixOf`) (header finished))
+  let unchanged at rows = assertEq (at <> ": same header") (header finished) (header rows)
+  forM_ ["dev/new", "dev/built", "dev/skipped"] $ \key -> do
+    let name = T.unpack key
+    before <- frame
+    mhReopen mh key
+    mhStatus mh key "native smoke testing"
+    running <- frame
+    unchanged (name <> " running") running
+    assertTrue (name <> " shows its step: " <> show running) (any ("native smoke testing" `isInfixOf`) (rowOf name running))
+    mhWait mh key "waiting for an execution slot"
+    waiting <- frame
+    unchanged (name <> " waiting") waiting
+    assertTrue (name <> " shows its wait") (any ("waiting for an execution slot" `isInfixOf`) (rowOf name waiting))
+    mhSuccess mh key
+    after <- frame
+    unchanged (name <> " done") after
+    assertEq (name <> " leaves the panel as it was") before after
+  mhReopen mh "dev/new"
+  mhFail mh "dev/new" "held: gate"
+  failed <- frame
+  unchanged "failed removal" failed
+  assertTrue "the failed removal stays visible" (any ("held: gate" `isInfixOf`) (rowOf "dev/new" failed))
+  -- A run that only removes versions counts no packages.
+  only <- newIORef (MultiState "Updating packages" 0 0 Map.empty Map.empty Map.empty Nothing Nothing)
+  mhReopen (multiHandle only) ("dev/new" :: T.Text)
+  alone <- renderMulti ColorOff (Just (TerminalSize 20 140)) 0 id <$> readIORef only
+  assertTrue ("names the work: " <> alone) ("Removing unneeded versions" `isInfixOf` alone && not ("0/0" `isInfixOf` alone))
+
 testStopRows :: IO ()
 testStopRows = do
-  stateRef <- newIORef (MultiState "Updating packages" 2 0 Map.empty Map.empty Nothing Nothing)
+  stateRef <- newIORef (MultiState "Updating packages" 2 0 Map.empty Map.empty Map.empty Nothing Nothing)
   let mh = multiHandle stateRef
       grok = mkPackageKey "dev-util" "grok-bot-bin"
       ralph = mkPackageKey "dev-util" "ralph"
@@ -1396,7 +1448,7 @@ testSlowRemovalPanel :: IO ()
 testSlowRemovalPanel = do
   now <- newIORef 0
   sd <- newShutdownWith (readIORef now)
-  stateRef <- newIORef (MultiState "Updating packages" 1 0 Map.empty Map.empty Nothing Nothing)
+  stateRef <- newIORef (MultiState "Updating packages" 1 0 Map.empty Map.empty Map.empty Nothing Nothing)
   let mh = multiHandle stateRef
       header = take 3 . lines . renderMulti ColorOff Nothing 0 packageKeyText <$> readIORef stateRef
   mhStart mh (mkPackageKey "dev-util" "hk")
@@ -1417,7 +1469,7 @@ testSlowRemovalPanel = do
 testApplyTimers :: IO ()
 testApplyTimers = do
   let key = "dev/consumer" :: T.Text
-      state = MultiState "Updating packages" 1 0 Map.empty Map.empty Nothing Nothing
+      state = MultiState "Updating packages" 1 0 Map.empty Map.empty Map.empty Nothing Nothing
       snapshot AwaitPack = ReadySnapshot 2 2 1 (Map.fromList [(key, AwaitPack), ("dev/owner", Packing)]) []
       snapshot AwaitExecution = ReadySnapshot 2 0 0 (Map.singleton key AwaitExecution) []
       snapshot grant = ReadySnapshot 2 1 (if grant == Packing then 1 else 0) (Map.singleton key grant) []
@@ -1495,7 +1547,7 @@ testTimerColumns = do
       draw now old height activeJobs =
         let runningGrants = Map.fromList [(key, Executing) | key <- [barless, "app/wrap", young], Map.member key activeJobs]
             grants = ReadySnapshot 5 (Map.size runningGrants + 1) 0 runningGrants [(ImageStage False 4 6 "build" Nothing, Executing)]
-            panel = MultiState "Updating" 5 0 activeJobs Map.empty Nothing Nothing
+            panel = MultiState "Updating" 5 0 activeJobs Map.empty Map.empty Nothing Nothing
          in renderTimedMulti now old ColorOff (Just (TerminalSize height 100)) 0 id (Just grants) panel
       second = 1000000000
       (initial, _) = draw 0 Map.empty 20 jobs
@@ -1528,7 +1580,7 @@ testTimerColumnFit = do
       allJobs = Map.insert "app/work" (JobActive (ActiveJob 0 0 "work")) jobs
       draw now old width activeJobs =
         let grants = ReadySnapshot 3 1 0 (Map.singleton "app/work" Executing) []
-            panel = MultiState "Updating" 3 0 activeJobs Map.empty Nothing Nothing
+            panel = MultiState "Updating" 3 0 activeJobs Map.empty Map.empty Nothing Nothing
          in renderTimedMulti now old ColorOff (Just (TerminalSize 12 width)) 0 id (Just grants) panel
       second = 1000000000
       (initial, _) = draw 0 Map.empty 100 initialJobs
@@ -1555,7 +1607,7 @@ progressRow key frame = case filter (isInfixOf key) (lines frame) of
 
 testVersionLabels :: IO ()
 testVersionLabels = do
-  stateRef <- newIORef (MultiState "Updating packages" 2 0 Map.empty Map.empty Nothing Nothing)
+  stateRef <- newIORef (MultiState "Updating packages" 2 0 Map.empty Map.empty Map.empty Nothing Nothing)
   let mh = multiHandle stateRef
       pkg = mkPackageKey "dev-util" "b"
       -- Sorts after "dev-util/b" by key but before "dev-util/b-z" by label.

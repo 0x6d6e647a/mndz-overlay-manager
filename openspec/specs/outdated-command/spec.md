@@ -45,7 +45,7 @@ When a package other than an account package (category `acct-user` or `acct-grou
 
 ### Requirement: Outdated stdout format
 
-For each non-`DepsAndAssets` package whose local PV is strictly less than the fetched remote PV, the program SHALL write exactly one line to standard output of the form `category/package LOCAL -> REMOTE`, where `LOCAL` and `REMOTE` are pretty-rendered ebuild versions in PV form (no leading `v`, optional `-rN` on local when present). For `DepsAndAssets` packages, stdout lines SHALL follow the runtime-lane outdated reporting requirement (possibly multiple lines and lane labels) instead of a single latest-only comparison. For a `GitMvAndManifest` package whose policy names release channels, stdout lines SHALL follow `release-channels` (one labelled line per channel gap, then `PV -> removed` lines) instead of a single latest-only comparison. Packages that are up to date under their applicable rules SHALL NOT produce a stdout line.
+For each non-`DepsAndAssets` package whose local PV is strictly less than the fetched remote PV, the program SHALL write one line `category/package LOCAL -> REMOTE` to standard output, in PV form (no leading `v`, optional `-rN` on local). `leftover-versions` specifies the `PV -> removed` lines of such a package. `DepsAndAssets` packages SHALL follow the runtime-lane outdated reporting requirement, and packages with release channels SHALL follow `release-channels`. A package with nothing to report SHALL NOT produce a line.
 
 #### Scenario: GitMv outdated single line
 
@@ -435,42 +435,6 @@ When the provider is in the check set and is itself GitMv-outdated, that provide
 - **THEN** the program does not create an overlay git commit
 - **AND** the program does not start a materialize-image build
 
-### Requirement: Outdated reports ebuild removals apply would perform
-
-For each `DepsAndAssets` package, after the runtime-lane gap lines of the plan this check is displaying (the hypothetical working plan when `outdated-command` selects that plan, otherwise the on-disk plan), the program SHALL print one removal line per non-live PV that `update` of that package alone would delete. A PV is a removal candidate when it is a non-live local PV absent from that plan's unique PV set. The program SHALL omit a candidate that overlay-internal atom closure would keep because another on-disk ebuild still requires it, using on-disk ebuilds only and not a same-run plan of other packages. Each removal line SHALL have the form `category/package PV -> removed`, with `PV` in pretty form without a leading `v` and without a revision suffix. Multiple revisions of one PV SHALL produce one line. Removal lines SHALL NOT include a lane label or an assets marker. Removal lines SHALL follow the gap lines and SHALL precede a provider-refuse line when that line is emitted, in ascending PV order.
-
-`GitMvAndManifest` packages SHALL NOT gain `-> removed` lines because older ebuilds remain beside the newest ebuild.
-
-When the displayed plan has at least one removal candidate and the keep decision cannot be read or parsed, the program SHALL emit an error-class report for that package, SHALL NOT print a removal line for it, and SHALL still emit any lane gap lines and provider-refuse line that the displayed plan otherwise requires.
-
-#### Scenario: Prune-only package prints a removal line
-
-- **WHEN** a `DepsAndAssets` package's displayed plan selects only an installed PV and another non-live local PV is absent from that plan and no on-disk ebuild requires the absent PV
-- **THEN** stdout includes `category/package PV -> removed` for the absent PV
-- **AND** the program does not omit the package as current
-
-#### Scenario: Pinned PV is not reported removed
-
-- **WHEN** the displayed plan's unique set omits `6.6.1` and a remaining on-disk ebuild still requires that PV
-- **THEN** stdout does not include a `6.6.1 -> removed` line for that package
-
-#### Scenario: Removals follow gaps and precede the refuse line
-
-- **WHEN** `outdated` checks a Bun consumer whose hypothetical plan has a lane gap and a removable local PV, and the provider is not in the check set so a refuse line is emitted
-- **THEN** the lane gap line appears before the `PV -> removed` line
-- **AND** the `PV -> removed` line appears before the `category/package:` refuse line
-
-#### Scenario: Keep-set failure does not guess a removal
-
-- **WHEN** the displayed plan has a removal candidate and the keep decision fails
-- **THEN** the package check emits an error-class report
-- **AND** stdout does not include a `-> removed` line for that package
-
-#### Scenario: GitMv bun-bin does not use removal lines
-
-- **WHEN** `outdated` checks `dev-lang/bun-bin` and the package directory still contains an older compile-pin ebuild beside the newest ebuild
-- **THEN** stdout does not include a `dev-lang/bun-bin <PV> -> removed` line for that older ebuild
-
 ### Requirement: Unsupported packages are not fetched
 
 For a package whose technique is `Unsupported`, `outdated` SHALL NOT fetch its update source, SHALL NOT write a stdout line, and SHALL NOT log a soft warning for it. The package SHALL still count as checked: its progress row finishes and the exit status is unaffected.
@@ -499,3 +463,34 @@ For a package in category `acct-user` or `acct-group`, `outdated` SHALL make no 
 
 - **WHEN** the operator runs `outdated acct-user/witen-warden`
 - **THEN** stdout is empty, no warning is logged, and the exit status is `0`
+
+### Requirement: Outdated lists DepsAndAssets removals
+
+For each `DepsAndAssets` package, `outdated` SHALL print `category/package PV -> removed` for each non-live local PV that is absent from the plan it displays and that no other on-disk ebuild requires. A same-run plan of another package SHALL NOT count. Several revisions of one PV SHALL give one line, without a revision, a lane label or an assets marker. These lines SHALL follow the gap lines, precede a provider-refuse line, and be in ascending PV order.
+
+#### Scenario: Prune-only package prints a removal line
+
+- **WHEN** a `DepsAndAssets` package's displayed plan selects only an installed PV and another non-live local PV is absent from that plan and no on-disk ebuild requires the absent PV
+- **THEN** stdout includes `category/package PV -> removed` for the absent PV
+- **AND** the program does not omit the package as current
+
+#### Scenario: Pinned PV is not reported removed
+
+- **WHEN** the displayed plan's unique set omits `6.6.1` and a remaining on-disk ebuild still requires that PV
+- **THEN** stdout does not include a `6.6.1 -> removed` line for that package
+
+#### Scenario: Removals follow gaps and precede the refuse line
+
+- **WHEN** `outdated` checks a Bun consumer whose hypothetical plan has a lane gap and a removable local PV, and the provider is not in the check set so a refuse line is emitted
+- **THEN** the lane gap line appears before the `PV -> removed` line
+- **AND** the `PV -> removed` line appears before the `category/package:` refuse line
+
+### Requirement: Outdated does not guess DepsAndAssets removals
+
+When the displayed plan of a `DepsAndAssets` package has a removal candidate and the program cannot read or parse which versions other ebuilds require, it SHALL emit an error-class report for that package and SHALL NOT print a removal line for it. It SHALL still print the gap lines and the provider-refuse line that the plan requires.
+
+#### Scenario: Keep-set failure does not guess a removal
+
+- **WHEN** the displayed plan has a removal candidate and the keep decision fails
+- **THEN** the package check emits an error-class report
+- **AND** stdout does not include a `-> removed` line for that package

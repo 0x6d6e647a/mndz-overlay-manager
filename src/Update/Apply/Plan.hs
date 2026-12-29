@@ -17,6 +17,7 @@ module Update.Apply.Plan
     -- * Plan phase
     PlanEnv (..),
     planPackages,
+    planLeftovers,
     planPackage,
     planEach,
     planProgress,
@@ -51,6 +52,7 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Metrics.Core (Metrics)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version
   ( EbuildVersion,
@@ -85,6 +87,7 @@ import Update.Check
     checkChannels,
     checkPackage,
     contentFixPVs,
+    findLeftovers,
   )
 import Update.CheckCache
   ( CheckCacheHandle,
@@ -127,6 +130,7 @@ import Update.Go.Lanes
   )
 import Update.Go.Plan (PlanProgress (..), localNonLivePVs)
 import Update.Hardcoded (lookupLaneArches, lookupPolicy)
+import Update.Leftovers (LeftoverPlan, hasLeftoverRule)
 import Update.Manifest.Dist (exactDistSize)
 import Update.OverlayTree (ObserveOverlay, readEbuild)
 import Update.OverlayWaves
@@ -271,6 +275,18 @@ planPackages pcfg fetch depsOps cache netJobs observe selected byPkg =
           peSelectedKeys = map peKey selected,
           peObserveTree = observe
         }
+
+-- | The leftovers of every planned package that the last step covers. A
+-- package whose own check failed keeps its versions in this run.
+planLeftovers :: Metrics -> Int -> FilePath -> Map.Map PackageKey [Ebuild] -> [PackagePlanResult] -> IO LeftoverPlan
+planLeftovers metrics netJobs overlayRoot byPkg results =
+  Map.fromList <$> mapConcurrentlyKind "net" metrics netJobs leftoversOf covered
+  where
+    covered = [key | r <- results, not (planFailed r), let key = planResultKey r, any hasLeftoverRule (lookupPolicy key)]
+    planFailed = \case
+      PlanHardFail {} -> True
+      _ -> False
+    leftoversOf key = (key,) <$> findLeftovers (Just overlayRoot) key (Map.findWithDefault [] key byPkg)
 
 -- | Plan packages concurrently, each with its line of progress.
 planEach ::

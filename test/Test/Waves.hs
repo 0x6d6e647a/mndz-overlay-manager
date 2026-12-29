@@ -8,9 +8,12 @@ module Test.Waves
     disabledProgress,
     initGitDir,
     mkWavePlanOps,
+    newPublishTrace,
     preflightOk,
+    PublishTrace (..),
     recordingGate,
     releaseMissing,
+    tracedPublish,
   )
 where
 
@@ -636,6 +639,12 @@ baseSpine overlay assets dist gitOps releaseOps jobs preflight = do
         usdAbandon = pure ()
       }
 
+-- | Whether the line reports a move to this version.
+reaches :: SuccessLine -> T.Text -> Bool
+reaches line pv = case line of
+  SuccessLine {slTo = to} -> prettyVersion to == pv
+  SuccessRemoval _ -> False
+
 outcomeKey :: ApplyOutcome -> PackageKey
 outcomeKey = \case
   ApplySuccess k _ _ -> k
@@ -1002,7 +1011,7 @@ testSameRunBunThenRalph =
           (lines_ : _) ->
             assertTrue
               "ralph higher PV"
-              (any (\sl -> prettyVersion (slTo sl) == "1.5.0") lines_)
+              (any (`reaches` "1.5.0") lines_)
           [] ->
             assertFailure $
               "expected ralph success, outcomes=" <> show (map outcomeKey outs)
@@ -1085,7 +1094,7 @@ testMovedTagStillUpdated =
         entries
     outs <- either (assertFailure . ("spine failed: " <>) . T.unpack) (pure . usrOutcomes) result
     case [ls | ApplySuccess k ls _ <- outs, k == mkPackageKey "dev-util" "ralph-tui"] of
-      ls : _ -> assertTrue "newer version" (any (\sl -> prettyVersion (slTo sl) == "1.5.0") ls)
+      ls : _ -> assertTrue "newer version" (any (`reaches` "1.5.0") ls)
       [] -> assertFailure ("expected a ralph-tui success, got " <> show outs)
     assertEq "no failure" 0 (ocFailed (outcomeCounts outs))
     body <- TIO.readFile (takeDirectory ralphPath </> "ralph-tui-1.5.0.ebuild")

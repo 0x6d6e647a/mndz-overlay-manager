@@ -138,6 +138,10 @@ data PanelController = PanelController
 -- stays keyed, sorted, and counted by @key@.
 data MultiHandle key = MultiHandle
   { mhStart :: key -> IO (),
+    -- | Show further work of a package that already has its outcome, or that
+    -- never had work. The row runs until 'mhSuccess' or 'mhFail', and the
+    -- counts in the header stay as they are.
+    mhReopen :: key -> IO (),
     -- | Waiting (not in-flight, not skip, not hard-fail). Reason names the provider.
     mhWaitAt :: key -> Maybe Text -> Text -> IO (),
     -- | Set current step/phase name without advancing the step counter.
@@ -191,6 +195,7 @@ noopMultiHandle :: MultiHandle key
 noopMultiHandle =
   MultiHandle
     { mhStart = \_ -> pure (),
+      mhReopen = \_ -> pure (),
       mhWaitAt = \_ _ _ -> pure (),
       mhStatusAt = \_ _ _ -> pure (),
       mhSteps = \_ _ -> pure (),
@@ -403,6 +408,9 @@ data MultiState key = MultiState
     msJobs :: Map key JobRow,
     -- | Exact version of each row's current work, shown after its key.
     msVersions :: Map key Text,
+    -- | Rows opened again after their package's outcome, each with the row
+    -- it replaced, if there was one. The header counts the replaced row.
+    msReopened :: Map key (Maybe JobRow),
     -- | Header line while the run stops.
     msStopping :: Maybe Text,
     -- | Header line naming the shutdown step the run waits on.
@@ -480,6 +488,7 @@ withMultiProgressRaw pio0 cfg pool displayKey label total afterClear action
               msSucceeded = 0,
               msJobs = Map.empty,
               msVersions = Map.empty,
+              msReopened = Map.empty,
               msStopping = Nothing,
               msWaitingOn = Nothing
             }
@@ -520,6 +529,15 @@ multiHandleWith update =
                 Just (JobSuspended saved _) -> (saved, msVersions s)
                 _ -> (ActiveJob 0 0 "", Map.delete key (msVersions s))
            in (s {msJobs = Map.insert key (JobActive job) (msJobs s), msVersions = versions}, ()),
+      mhReopen = \key ->
+        update $ \s ->
+          ( s
+              { msJobs = Map.insert key (JobActive (ActiveJob 0 0 "")) (msJobs s),
+                msVersions = Map.delete key (msVersions s),
+                msReopened = Map.insertWith (\_ replaced -> replaced) key (Map.lookup key (msJobs s)) (msReopened s)
+              },
+            ()
+          ),
       mhWaitAt = \key version reason ->
         update $ \s ->
           let (job, current) = case Map.lookup key (msJobs s) of
@@ -598,9 +616,17 @@ multiHandleWith update =
           ),
       mhSuccess = \key ->
         update $ \s ->
-          let jobs' = Map.delete key (msJobs s)
-              succ' = msSucceeded s + 1
-           in (s {msJobs = jobs', msSucceeded = succ', msVersions = Map.delete key (msVersions s)}, ()),
+          let (row, succ') = case Map.lookup key (msReopened s) of
+                Just replaced -> (replaced, msSucceeded s)
+                Nothing -> (Nothing, msSucceeded s + 1)
+           in ( s
+                  { msJobs = Map.alter (const row) key (msJobs s),
+                    msSucceeded = succ',
+                    msVersions = Map.delete key (msVersions s),
+                    msReopened = Map.delete key (msReopened s)
+                  },
+                ()
+              ),
       mhSkip = \key reason ->
         update $ \s ->
           ( s
@@ -758,8 +784,10 @@ renderTimedMulti now previous color dimensions tick displayKey grants MultiState
             _ -> awaiting
        in (jobState job, (rowText tick name job) {rtDetail = if isNothing msStopping then detail else Nothing})
     ordered = sortOn (\(key, job) -> (jobState job, displayKey key)) (Map.toList visibleJobs)
-    skipped = length [() | (_, JobSkipped _) <- ordered]
-    failed = length [() | (_, JobFailed _) <- ordered]
+    -- What each package came to, whatever a reopened row shows now.
+    settled = Map.elems (Map.mapMaybe id msReopened) <> Map.elems (msJobs `Map.withoutKeys` Map.keysSet msReopened)
+    skipped = length [() | JobSkipped _ <- settled]
+    failed = length [() | JobFailed _ <- settled]
     done = msSucceeded + skipped + failed
     phaseCount = if msTotal == 0 then "image" else fraction done msTotal
     title = cleanText (T.unpack msLabel) <> " " <> phaseCount
@@ -770,9 +798,10 @@ renderTimedMulti now previous color dimensions tick displayKey grants MultiState
       Just snapshot -> " | " <> fraction (jobsUsed snapshot) (jobsCapacity snapshot) <> " jobs | " <> fraction (packsUsed snapshot) 1 <> " pack"
     hasOutcomes = skipped + failed > 0
     phase
-      | msTotal == 0 = ["Image preparation" <> usage | cells ("Image preparation" <> usage) <= width && height > 1]
+      | msTotal == 0 = [unnumbered <> usage | cells (unnumbered <> usage) <= width && height > 1]
       | not hasOutcomes && cells title + cells usage + 5 <= width = progressLines width 0 title usage done msTotal
       | otherwise = barLines width 0 title done msTotal
+    unnumbered = if Map.null msReopened then "Image preparation" else "Removing unneeded versions"
     summary = if cells outcomes + cells usage <= width then outcomes <> usage else outcomes
     header =
       [(ColorBrightCyan, phase)]
@@ -1406,6 +1435,11 @@ instrumentMultiHandle m label inner action
             inner
               { mhStart = \key -> do
                   mhStart inner key
+                  finish key OutcomeOk []
+                  void (firstSeen key)
+                  open key,
+                mhReopen = \key -> do
+                  mhReopen inner key
                   finish key OutcomeOk []
                   void (firstSeen key)
                   open key,

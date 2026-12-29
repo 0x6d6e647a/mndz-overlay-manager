@@ -228,6 +228,7 @@ library
       , Update.DiskSpace.StatVfs
       , Update.EbuildSelection
       , Update.EbuildText
+      , Update.Leftovers
       , Update.Materialize.BuildProgress
       , Update.Materialize.Ensure
       , Update.Materialize.Floors
@@ -359,6 +360,7 @@ test-suite mndz-overlay-manager-test
         Test.Git
         Test.GitVendor
         Test.LanguageData
+        Test.LeftoverRuns
         Test.GitHubResilience
         Test.GentooTree
         Test.Gpg

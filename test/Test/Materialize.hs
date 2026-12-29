@@ -8,6 +8,8 @@ module Test.Materialize
     mkDepsPlanOps,
     mkMatEnv,
     cleanGitOps,
+    opencodeEbuildBody,
+    releaseDepsOnlyOpencode,
     releaseMissing,
     recordingMulti,
     expectHardFail,
@@ -53,6 +55,8 @@ import Test.Support
     mkTestApplyEnv,
     nearlyFull,
     plentyOfSpace,
+    printedLines,
+    reusedReleases,
     sidecarsDirty,
     unusedReleaseOps,
     unusedVendorOps,
@@ -64,8 +68,10 @@ import Update.Apply
   ( ApplyEnv (..),
     DepsWork (..),
     HoldRequest (..),
+    OutcomeCounts (..),
     PublishControl (..),
     applyPackagePhase1,
+    outcomeCounts,
   )
 import Update.Apply.Errors
   ( ApplyUnitError (..),
@@ -117,7 +123,6 @@ import Update.Types
   ( ApplyOutcome (..),
     EcosystemSpec (..),
     PackageKey,
-    SuccessLine (..),
     UpdateSource (..),
     mkPackageKey,
   )
@@ -458,6 +463,7 @@ recordingMulti events =
           mhStopping = \_ -> pure (),
           mhWaitingOn = \_ -> pure (),
           mhStart = \_ -> pure (),
+          mhReopen = \_ -> pure (),
           mhWaitAt = \_ _ _ -> pure (),
           mhStatusAt = \_ version name -> do
             logEv ("at:" <> fromMaybe "-" version <> ":" <> name)
@@ -862,7 +868,7 @@ testNpmReusePathSuccess =
     outcomes <- applyPackagePhase1 env overlayRoot entry
     case outcomes of
       [ApplySuccess _ sls _] -> do
-        assertTrue "reuse marks lines" (all (isJust . slAssetsReused) sls)
+        assertTrue "reuse marks lines" (all isJust (reusedReleases sls))
         n <- readIORef packCalls
         assertEq "npm pack skipped on reuse" 0 n
       other -> do
@@ -1209,7 +1215,7 @@ testBunReusePathSuccess =
     outcomes <- applyPackagePhase1 env overlayRoot entry
     case outcomes of
       [ApplySuccess _ sls _] -> do
-        assertTrue "reuse marks lines" (all (isJust . slAssetsReused) sls)
+        assertTrue "reuse marks lines" (all isJust (reusedReleases sls))
         n <- readIORef cloneCalls
         assertEq "bun clone skipped on reuse" 0 n
       other -> do
@@ -1525,7 +1531,7 @@ testOpencodeDepsOnlyReusePath =
     outcomes <- applyPackagePhase1 env overlayRoot (opencodeEntry pkgDir pn)
     case outcomes of
       [ApplySuccess _ sls _] -> do
-        assertTrue "reuse marks lines" (all (isJust . slAssetsReused) sls)
+        assertTrue "reuse marks lines" (all isJust (reusedReleases sls))
         n <- readIORef installCalls
         assertEq "bun install skipped on deps-only reuse" 0 n
       other -> do
@@ -1584,7 +1590,7 @@ testAssetsRevKept :: IO ()
 testAssetsRevKept = do
   (outcomes, tags, ebuilds) <- updateRevisedOpencode "opencode-2.0.0-r1.ebuild" "-r1" "~amd64" ["opencode-2.0.0-r1"]
   case outcomes of
-    [ApplySuccess _ sls _] -> assertEq "reused release" [Just "opencode-2.0.0-r1"] (nubOrd (map slAssetsReused sls))
+    [ApplySuccess _ sls _] -> assertEq "reused release" [Just "opencode-2.0.0-r1"] (nubOrd (reusedReleases sls))
     other -> assertFailure ("expected success, got " <> show other)
   assertEq "only that release was looked up" ["opencode-2.0.0-r1"] (nubOrd tags)
   case Map.toList ebuilds of
@@ -1639,7 +1645,7 @@ testOpencodeExtraModelsReuse =
     outcomes <- applyPackagePhase1 env overlayRoot (opencodeEntry pkgDir pn)
     case outcomes of
       [ApplySuccess _ sls _] -> do
-        assertTrue "extra models still reuse" (all (isJust . slAssetsReused) sls)
+        assertTrue "extra models still reuse" (all isJust (reusedReleases sls))
         n <- readIORef installCalls
         assertEq "bun install skipped when models.json is extra" 0 n
       other -> do
@@ -1958,7 +1964,7 @@ testCargoReusePath conflict =
         assertTrue "workspace retained" ("retained temp unit:" `T.isInfixOf` reason)
         assertEq "target ebuild unwritten" False =<< doesFileExist (pkgDir </> "hk-0.50.0.ebuild")
       [ApplySuccess _ sls _] | not conflict -> do
-        assertTrue "reuse marks lines" (all (isJust . slAssetsReused) sls)
+        assertTrue "reuse marks lines" (all isJust (reusedReleases sls))
         n <- readIORef cloneCalls
         assertEq "cargo clone skipped on reuse" 0 n
         p <- readIORef pycargoCalls
@@ -2067,7 +2073,7 @@ testCraftReuseLayout vendored pinned =
         where
           reason' = T.unpack reason
       [ApplySuccess _ sls _] | reused -> do
-        assertTrue "reuse marks lines" (all (isJust . slAssetsReused) sls)
+        assertTrue "reuse marks lines" (all isJust (reusedReleases sls))
         written <- TIO.readFile (pkgDir </> "cadcraft-0.50.0.ebuild")
         assertEq
           "language list"
@@ -2477,11 +2483,14 @@ testMaterializePruneExtras =
     seen <- readIORef gates
     assertTrue "PV gate precedes separate prune gate" (case map (\(identity, _, _) -> identity) seen of [GatePV _, GatePrune] -> True; _ -> False)
     assertTrue "prune stages no assets" (case reverse seen of (_, [], []) : _ -> True; _ -> False)
-    -- Success may be a single ApplySuccess (gap) or success + prune-only success.
-    let oks = [o | o@ApplySuccess {} <- outcomes]
-        fails = [o | o@ApplyHardFail {} <- outcomes]
-    assertTrue "at least one success" (not (null oks))
-    assertEq "no hard fail" 0 (length fails)
+    assertEq "the package counts once" (OutcomeCounts 1 0 0) (outcomeCounts outcomes)
+    assertEq
+      "removal line after the version lines"
+      [ "dev-util/openspec 0.5.0 -> 2.0.0 (net-libs/nodejs ~amd64)",
+        "dev-util/openspec 0.5.0 -> 2.0.0 (net-libs/nodejs ~arm64)",
+        "dev-util/openspec 0.5.0 -> removed"
+      ]
+      =<< printedLines outcomes
     extraExists <- doesFileExist (pkgDir </> extraName)
     assertTrue "extra ebuild pruned" (not extraExists)
 
@@ -2855,6 +2864,9 @@ testMaterializePruneGate mode =
             other -> assertFailure ("expected one held prune, got " <> show (length other))
         _ -> assertEq "nothing held" 0 (length requests)
       let fails = [o | o@ApplyHardFail {} <- outcomes]
+          pruned = mode `notElem` [PruneGateFails, PruneHeadStale]
+      printed <- printedLines outcomes
+      assertEq "removal lines only for a pushed prune" pruned (any (" -> removed" `T.isSuffixOf`) printed)
       case mode of
         PruneGateFails -> do
           assertEq "only the PV commit was pushed" 1 (length pushedCommits)

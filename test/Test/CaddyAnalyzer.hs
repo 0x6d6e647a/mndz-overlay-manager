@@ -24,7 +24,7 @@ import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse)
-import Test.Support (filesOver, fullyReleased, listTagged, mkTestApplyEnv, plentyOfSpace, scratchStore, taggedVersions, writeMatchingCachesForPackage)
+import Test.Support (filesOver, fullyReleased, listTagged, mkTestApplyEnv, plentyOfSpace, reusedReleases, scratchStore, taggedVersions, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Test.Tasty.QuickCheck (Property, forAll, sublistOf, testProperty)
@@ -808,7 +808,7 @@ testFullPath =
     case outcome of
       ApplySuccess key lines_ paths -> do
         assertEq "key" caddyKey key
-        assertTrue "not marked reused" (not (any (isJust . slAssetsReused) lines_))
+        assertTrue "not marked reused" (not (any isJust (reusedReleases lines_)))
         assertTrue
           "signed paths include the ebuild"
           (any (("caddy-analyzer-0.8.0.ebuild" `T.isSuffixOf`) . T.pack) paths)
@@ -855,7 +855,7 @@ testReuse =
         False
     case outcome of
       ApplySuccess _ lines_ _ ->
-        assertTrue "reuse marks the line" (all (isJust . slAssetsReused) lines_)
+        assertTrue "reuse marks the line" (all isJust (reusedReleases lines_))
       other -> assertFailure ("reuse: " <> show other)
     clones <- readIORef (prClone probe)
     assertEq "no vendor clone" [] clones

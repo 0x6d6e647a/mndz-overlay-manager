@@ -203,7 +203,7 @@ The `update` subcommand SHALL accept zero or more package targets and the subcom
 
 ### Requirement: Update stdout for successful bumps
 
-For each non-`DepsAndAssets` package successfully updated, committed, and pushed, the program SHALL write exactly one line to standard output of the form `category/package LOCAL -> REMOTE`, using the same version pretty-rendering conventions as `outdated` (PV form, no leading `v`). For `DepsAndAssets` packages, stdout SHALL follow the runtime-lane update stdout requirement (possibly multiple labeled lines). Packages that are soft-skipped, hard-failed, or held SHALL NOT produce a success stdout line.
+For each non-`DepsAndAssets` package successfully updated, committed, and pushed, the program SHALL write one version line `category/package LOCAL -> REMOTE` to standard output, in the version form of `outdated` (PV, no leading `v`). `DepsAndAssets` packages SHALL follow the runtime-lane update stdout requirement, which allows several labeled lines. `leftover-versions` specifies the lines for removed versions. Work that is soft-skipped, hard-failed, or held SHALL NOT produce a line.
 
 #### Scenario: GitMv single line
 

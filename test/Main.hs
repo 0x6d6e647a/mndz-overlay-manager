@@ -36,6 +36,7 @@ import Test.Held qualified as Held
 import Test.HttpClient qualified as HttpClient
 import Test.Lanes qualified as Lanes
 import Test.LanguageData qualified as LanguageData
+import Test.LeftoverRuns qualified as LeftoverRuns
 import Test.ManifestDist qualified as ManifestDist
 import Test.Materialize qualified as Materialize
 import Test.Md5Cache qualified as Md5Cache
@@ -238,6 +239,7 @@ main = do
                   FailedFetch.integrationTests,
                   StoredFiles.integrationTests,
                   Waves.integrationTests,
+                  LeftoverRuns.integrationTests,
                   SmokeRun.tests,
                   Gate.tests,
                   GatedPublish.tests,

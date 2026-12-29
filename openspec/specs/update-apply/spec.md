@@ -694,14 +694,14 @@ When a planned PV is materialized via the reuse path (existing release asset), t
 - **WHEN** package A reuses an existing release asset and package B needs a full assets publish
 - **THEN** package A’s reuse work does not block on the assets git lock for commit/push/release of A’s PV
 
-### Requirement: GitMvAndManifest leaves other versions
+### Requirement: A GitMvAndManifest version unit leaves other versions
 
-`GitMvAndManifest` apply behavior for non-selected ebuild versions in the package directory SHALL leave other non-selected versions in place. Exact-set pruning applies only to `DepsAndAssets` runtime-lane apply, as extended by `overlay-atom-closure` reverse-dep keep. GitMv rename of the newest ebuild SHALL honor the rename-away guard specified by `overlay-atom-closure`, except that `dev-lang/bun-bin` compile-pin keep SHALL add latest and rewrite the pin SLOT as specified below rather than hard-failing.
+The unit that moves a `GitMvAndManifest` package to a new version SHALL leave the package's other versions in place. `leftover-versions` specifies when `update` removes them, and `release-channels` does so for a package with release channels. The rename of the newest ebuild SHALL honor the rename-away guard of `overlay-atom-closure`, except that a `dev-lang/bun-bin` compile pin SHALL be kept by adding the latest version and rewriting the pin's SLOT as specified for bun-bin.
 
 #### Scenario: Binary update does not delete siblings
 
 - **WHEN** a `GitMvAndManifest` package directory has two ebuild versions and newest is renamed to a new remote PV
-- **THEN** the non-selected older ebuild is left in place by that technique
+- **THEN** the non-selected older ebuild is left in place by that unit
 
 #### Scenario: Rename-away of a required exact pin fails
 

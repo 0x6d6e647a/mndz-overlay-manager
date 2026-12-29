@@ -301,7 +301,7 @@ testGrantSnapshot capacity = do
         observed <- snapshot
         assertEq label (ReadySnapshot capacity used packed (Map.fromList states) []) observed
         let rows = Map.fromList [(key, JobActive (ActiveJob 9 2 "work")) | (key, _) <- states]
-            panel = MultiState "Updating packages" 4 0 rows Map.empty Nothing Nothing
+            panel = MultiState "Updating packages" 4 0 rows Map.empty Map.empty Nothing Nothing
             frame = lines (renderReadyMulti ColorOff (Just (TerminalSize 10 120)) 0 id (Just observed) panel)
             count marker = length (filter (isInfixOf marker) frame)
         assertEq (label <> " running rows") used (count "RUNNING")
@@ -396,7 +396,7 @@ testSharedGrant = do
   let batch = PreparingConsumers ("dev/provider" :: T.Text)
       waiting = JobWaiting "waiting for preparation"
       jobs = Map.fromList [("dev/a", waiting), ("dev/b", waiting)]
-      state = MultiState "Updating packages" 2 0 jobs Map.empty Nothing Nothing
+      state = MultiState "Updating packages" 2 0 jobs Map.empty Map.empty Nothing Nothing
       checkFrame owner expected absent = do
         view <- atomically (readySnapshot pool)
         assertEq "one shared grant" (ReadySnapshot 1 1 0 Map.empty [(owner, Executing)]) view

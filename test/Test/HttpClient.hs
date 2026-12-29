@@ -407,8 +407,8 @@ testOutdatedReport = do
   let ver = parseEbuildVersion
       key = PackageKey
       reports =
-        [ UpdateReport (key "c/new") (Outdated [OutdatedLine (ver "1.0") (ver "2.0") Nothing False]) [],
-          UpdateReport (key "c/down") (FetchError ("HTTP 503 from " <> fileUrl)) []
+        [ UpdateReport (key "c/new") (Outdated [OutdatedLine (ver "1.0") (ver "2.0") Nothing False]) [] [],
+          UpdateReport (key "c/down") (FetchError ("HTTP 503 from " <> fileUrl)) [] []
         ]
       run latch expectedFailed warnings = reported $ \putLine ->
         reportOutdated putLine (\failed -> assertEq "failed packages" expectedFailed failed >> warnings) latch reports

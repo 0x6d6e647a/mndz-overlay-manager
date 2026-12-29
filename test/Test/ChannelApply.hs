@@ -20,13 +20,14 @@ import Test.Git (withSigningRepo)
 import Test.Support
   ( fullyReleased,
     mkTestApplyEnv,
+    printedLines,
     unusedReleaseOps,
     unusedVendorOps,
     writeMatchingCachesForPackage,
   )
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
-import Update.Apply (ApplyEnv (..))
+import Update.Apply (ApplyEnv (..), OutcomeCounts (..), PublishControl (..), outcomeCounts)
 import Update.Apply.Errors (ApplyUnitError (..), applyUnitErrorMessage)
 import Update.Apply.TestSupport (applyPackagePhase1)
 import Update.Check (PackageEntry (..))
@@ -51,6 +52,7 @@ integrationTests =
         "Claude channels prune"
         [ testCase "catch-up prunes the old stable version" testPruneCatchUp,
           testCase "leftover after a bump is pruned in its own commit" testPruneAfterBump,
+          testCase "a held or unpushed prune prints no removal" testPruneNotPublished,
           testCase "failed latest gate runs no prune" testFailedGateNoPrune
         ]
     ]
@@ -87,11 +89,12 @@ data Setup = Setup
     -- | Gate identity that fails.
     suFailGate :: Maybe GateIdentity,
     -- | Edit this ebuild after the seed commit.
-    suDirty :: Maybe T.Text
+    suDirty :: Maybe T.Text,
+    suFailPush :: Bool
   }
 
 setup :: [(T.Text, T.Text)] -> T.Text -> T.Text -> Setup
-setup ebuilds latest stable = Setup ebuilds latest stable Nothing Nothing
+setup ebuilds latest stable = Setup ebuilds latest stable Nothing Nothing False
 
 runChannels :: Setup -> IO Run
 runChannels su =
@@ -176,7 +179,11 @@ runChannels su =
               { aeGitOps = gitOps,
                 aeFetcher = fetch,
                 aeGate = passThroughGate {ghGate = gate},
-                aeHold = \_ -> pure (Right "/held/claude-code-bin")
+                aeHold = \_ -> pure (Right "/held/claude-code-bin"),
+                aePublish =
+                  if suFailPush su
+                    then (aePublish env0) {pcPushOverlay = \_ _ _ -> pure (Left "remote refused")}
+                    else aePublish env0
               }
       seed <- git overlayRoot ["rev-parse", "HEAD"]
       outcomes <- applyPackagePhase1 env overlayRoot entry
@@ -197,9 +204,9 @@ runChannels su =
 
 successLines :: [ApplyOutcome] -> [(T.Text, T.Text, Maybe T.Text)]
 successLines outcomes =
-  [ (T.pack (show (slFrom l)), T.pack (show (slTo l)), slLabel l)
+  [ (T.pack (show from), T.pack (show to), label)
   | ApplySuccess _ ls _ <- outcomes,
-    l <- ls
+    SuccessLine {slFrom = from, slTo = to, slLabel = label} <- ls
   ]
 
 expectSuccess :: Run -> IO ()
@@ -301,6 +308,7 @@ testPruneCatchUp = do
   assertEq "deletes the old stable" [[deleted "2.1.352"]] (runChanges r)
   assertEq "files" [ebuild "2.1.356"] (runFiles r)
   assertEq "the retained version is gated as a prune" [GatePrune] (runGates r)
+  assertEq "prints the removal" ["dev-util/claude-code-bin 2.1.352 -> removed"] =<< printedLines (runOutcomes r)
 
 testPruneAfterBump :: IO ()
 testPruneAfterBump = do
@@ -315,6 +323,23 @@ testPruneAfterBump = do
   assertEq "prune deletes the leftover" [deleted "2.1.345"] (last (runChanges r))
   assertEq "files" [ebuild "2.1.352", ebuild "2.1.355"] (runFiles r)
   assertEq "gates" [GatePV "2.1.355", GatePrune] (runGates r)
+  assertEq
+    "removal line after the version line"
+    ["dev-util/claude-code-bin 2.1.354 -> 2.1.355 (latest)", "dev-util/claude-code-bin 2.1.345 -> removed"]
+    =<< printedLines (runOutcomes r)
+  assertEq "the package counts once" (OutcomeCounts 1 0 0) (outcomeCounts (runOutcomes r))
+
+-- | A held prune and one whose push fails print no removal, and leave the
+-- package's soft skip out.
+testPruneNotPublished :: IO ()
+testPruneNotPublished = do
+  let catchUp = setup [("2.1.356", claudeBody "356"), ("2.1.352", claudeBody "352")] "2.1.356" "2.1.356"
+      failsWithoutLine label su = do
+        r <- runChannels su
+        assertEq (label <> ": counts") (OutcomeCounts 0 0 1) (outcomeCounts (runOutcomes r))
+        assertEq (label <> ": no line") [] =<< printedLines (runOutcomes r)
+  failsWithoutLine "gate" catchUp {suFailGate = Just GatePrune}
+  failsWithoutLine "push" catchUp {suFailPush = True}
 
 testFailedGateNoPrune :: IO ()
 testFailedGateNoPrune = do
