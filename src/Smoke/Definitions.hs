@@ -200,7 +200,7 @@ grokBotDef =
           )
           [],
         electronFonts ["grok-bot", "--version"],
-        displayCheck "window" (displayStep "window" grokBotApp [] (const [windowStep grokBotApp, linkStep "grok-bot -- grokbot://" "origin=second-instance"])),
+        displayCheck "window" (displayStep "window" grokBotApp [] (const [windowStep grokBotApp, linkStep "grokbot://" "origin=second-instance"])),
         setuidSandbox grokBotApp,
         apparmorProfile grokBotApp
       ]
@@ -211,8 +211,7 @@ grokBotDef =
     `withUse` (["dev-util/grok-bot-bin apparmor suid", virtualDisplayUse] <> pulseaudioUse <> gtkStackUse <> xdgUtilsUse)
 
 -- | The app logs no line for its window, so the window is found by its
--- title. It logs to its output. The link in the @window@ check has no
--- target: the running app reports it and opens nothing.
+-- title. It logs to its output.
 grokBotApp :: DesktopApp
 grokBotApp =
   DesktopApp
@@ -222,20 +221,39 @@ grokBotApp =
       daWindow = "appears 90 'the window \"Grok Bot\"' sh -c 'xwininfo -root -tree 2>/dev/null | grep -qF \"\\\"Grok Bot\\\"\"'"
     }
 
--- | First line, a traced run that must read the installed update policy,
--- and a headless start. @--list-extensions@ reads the policy without a
--- display; @--version@ does not read it.
+-- | First line, a traced run that must read the installed update policy, a
+-- headless start, a window that takes a link, the setuid sandbox and the
+-- AppArmor profile. @--list-extensions@ reads the policy without a display;
+-- @--version@ does not read it.
 kiroIdeDef :: SmokeDef
 kiroIdeDef =
   ( smokeDef
       (exactFirstLine "kiro" "{PV}")
       [ check "policy" (step (const (shell kiroPolicyWorkload)) readsInstalledPolicy) [],
-        electronFonts ["kiro", "--verbose"]
+        electronFonts ["kiro", "--verbose"],
+        displayCheck "window" (displayStep "window" kiroIdeApp [] (const [windowStep kiroIdeApp, linkStep "kiro://smoke/" "handleProtocolUrl(): kiro://smoke/"])),
+        setuidSandbox kiroIdeApp,
+        apparmorProfile kiroIdeApp
       ]
   )
-    { sdExtraAtoms = ["dev-debug/strace"]
+    { sdExtraAtoms = ["dev-debug/strace", "x11-base/xorg-server"],
+      sdAcceptKeywords = apparmorKeywords
     }
-    `withUse` (pulseaudioUse <> gtkStackUse)
+    `withUse` (["dev-util/kiro-ide-bin apparmor suid", virtualDisplayUse] <> pulseaudioUse <> gtkStackUse <> xdgUtilsUse)
+
+-- | With @--verbose@ the command stays attached and logs to its output,
+-- which includes its environment, so a script must not export a text that it
+-- waits for. The window is ready when its editor has loaded. One window
+-- takes most of a container's 64 MB of @/dev/shm@, and a full one ends the
+-- app, so the app keeps that memory in @/tmp@.
+kiroIdeApp :: DesktopApp
+kiroIdeApp =
+  DesktopApp
+    { daName = "kiro",
+      daOptions = ["--verbose", "--disable-dev-shm-usage"],
+      daLog = "$d/app",
+      daWindow = "logged 90 'window reported ready'"
+    }
 
 -- | Trace Kiro's file calls, one file per thread so no call is split into
 -- @unfinished@ and @resumed@ lines, and print every line that names a Kiro
@@ -591,12 +609,14 @@ claudeDesktopApp =
     }
 
 -- | The window, the login page, the managed setting where the app reads it,
--- and a sign-in link that reaches the running app.
+-- and a link of the sign-in's scheme that reaches the running app. The app
+-- logs @second-instance@ for every second start, with a link or without
+-- one, so the step waits for its report on the link.
 claudeDesktopWindowSteps :: CheckCtx -> [DisplayStep]
 claudeDesktopWindowSteps ctx =
   [windowStep claudeDesktopApp, ("login", ["logged 30 'at the login page'"])]
     <> [("setting", ["logged 10 \"managedKeys: [ 'disableAutoUpdates' ]\""]) | readsManagedSettings ctx]
-    <> [linkStep "claude-desktop 'claude://claude.ai/new'" "second-instance"]
+    <> [linkStep "claude://cowork/smoke" "claudeURLHandler: unrecognized cowork path"]
 
 -- | A desktop app that checks start on a virtual display, without an
 -- account.
@@ -619,10 +639,11 @@ type DisplayStep = (Text, [Text])
 windowStep :: DesktopApp -> DisplayStep
 windowStep app = ("window", [daWindow app])
 
--- | Run the command with a link, and wait until the running app logs that it
--- got the link.
+-- | Open a link the way a browser does, through the installed menu entry for
+-- its scheme, until the running app logs a message that proves it got the
+-- link. The link has no target, so the app opens nothing.
 linkStep :: Text -> Text -> DisplayStep
-linkStep command message = ("link", ["opened " <> command, "logged 15 '" <> message <> "'"])
+linkStep link message = ("link", ["delivered '" <> link <> "' '" <> message <> "'"])
 
 -- | An X server that only has a virtual display.
 virtualDisplayUse :: Text
@@ -724,15 +745,25 @@ displayWorkload scratch app options steps =
       "logged() {",
       "  appears \"$1\" \"the message '$2'\" grep -aqsF -- \"$2\" \"$log\"",
       "}",
-      "# opened COMMAND...: the command with a link exits 0.",
+      "# opened LINK: the desktop's launcher finds a menu entry for LINK.",
       "opened() {",
-      "  timeout -k 2 30 \"$@\" > \"$d/link\" 2>&1",
+      "  timeout -k 2 30 gio open \"$1\" > \"$d/link\" 2>&1",
       "  rc=$?",
       "  if [ \"$rc\" -ne 0 ]; then",
       "    tail -n 5 \"$d/link\" >&2",
-      "    echo \"the command with the link exited $rc\" >&2",
+      "    echo \"the launcher exited $rc for $1: $(tail -n 1 \"$d/link\")\" >&2",
       "    return 1",
       "  fi",
+      "}",
+      "# delivered LINK TEXT: the running app writes TEXT to its log for LINK. An",
+      "# app may drop a link that arrives while its page loads, so open it again.",
+      "delivered() {",
+      "  for try in 1 2 3; do",
+      "    opened \"$1\" || return 1",
+      "    logged 15 \"$2\" && return 0",
+      "    kill -0 \"$app\" 2>/dev/null || return 1",
+      "  done",
+      "  return 1",
       "}",
       "steps() {"
     ]

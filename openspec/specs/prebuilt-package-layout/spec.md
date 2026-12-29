@@ -8,12 +8,12 @@ Define where the overlay's prebuilt packages install their files, so that packag
 
 ### Requirement: Prebuilt desktop apps install under /opt
 
-A prebuilt package that ships a desktop app as one self-contained directory SHALL install that directory at `${EPREFIX}/opt/<name>`, where `<name>` is the name of the app's command. `dev-util/kiro-ide-bin` is exempt: it installs at `/usr/share/kiro`.
+A prebuilt package that ships a desktop app as one self-contained directory SHALL install that directory at `${EPREFIX}/opt/<name>`, where `<name>` is the name of the app's command.
 
 #### Scenario: Native install
 
-- **WHEN** `dev-util/grok-bot-bin` or `dev-util/claude-desktop-bin` is installed natively
-- **THEN** the app's directory is `/opt/grok-bot` or `/opt/claude-desktop`
+- **WHEN** `dev-util/grok-bot-bin`, `dev-util/claude-desktop-bin` or `dev-util/kiro-ide-bin` is installed natively
+- **THEN** the app's directory is `/opt/grok-bot`, `/opt/claude-desktop` or `/opt/kiro`
 
 #### Scenario: Gentoo Prefix install
 

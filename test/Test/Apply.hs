@@ -1253,7 +1253,7 @@ kiroIdeEbuild =
       "\tarm64? ( https://prod.download.desktop.kiro.dev/releases/stable/linux-arm64/signed/${PV}/tar/kiro-ide-${PV}-stable-linux-arm64.tar.gz )",
       "\"",
       "src_install() {",
-      "\tinsinto /usr/share/kiro",
+      "\tcp -a . \"${ED}/opt/kiro/\" || die",
       "\tinsinto /etc/kiro/policy.json",
       "}"
     ]
@@ -1358,7 +1358,7 @@ testKiroIdeGitMv = do
     ("kiro-ide-${PV}-stable-linux-arm64.tar.gz" `T.isInfixOf` body)
   assertTrue "command-sandbox default preserved" ("+command-sandbox" `T.isInfixOf` body)
   assertTrue "microsoft-auth preserved" ("microsoft-auth" `T.isInfixOf` body)
-  assertTrue "share layout preserved" ("/usr/share/kiro" `T.isInfixOf` body)
+  assertTrue "install path preserved" ("/opt/kiro" `T.isInfixOf` body)
   assertTrue "policy file preserved" ("/etc/kiro/policy.json" `T.isInfixOf` body)
   assertEq "body was not rewritten" kiroIdeEbuild body
 

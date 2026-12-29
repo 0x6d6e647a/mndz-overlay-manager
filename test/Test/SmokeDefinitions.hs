@@ -107,6 +107,7 @@ tests =
       testCase "kiro-ide: first line is the PV" testKiroIde,
       testCase "kiro-ide: policy and fonts checks" testKiroIdeChecks,
       testCase "kiro-ide: the policy check reads the installed file" testKiroIdePolicy,
+      testCase "kiro-ide: window names the step that was not reached" testKiroIdeWindowReal,
       testCase "grok-bot: every check passes, natively and in a prefix" testGrokBot,
       testCase "grok-bot: each check fails on its own" testGrokBotFailures,
       testCase "grok-bot: window names the step that was not reached" testGrokBotWindowReal,
@@ -146,8 +147,8 @@ tests =
       testCase "claude-desktop-bin: every check passes, natively and in a prefix" testClaudeDesktop,
       testCase "claude-desktop-bin: version, loads and fonts fail on their own" testClaudeDesktopFailures,
       testCase "claude-desktop-bin: window names the step that was not reached" testClaudeDesktopWindowReal,
-      testCase "grok-bot and claude-desktop-bin: setuid-sandbox needs a running helper" testSetuidSandboxReal,
-      testCase "grok-bot and claude-desktop-bin: apparmor-profile checks the path, then the syntax" testApparmorProfileReal,
+      testCase "desktop apps: setuid-sandbox needs a running helper" testSetuidSandboxReal,
+      testCase "desktop apps: apparmor-profile checks the path, then the syntax" testApparmorProfileReal,
       testCase "claude-desktop-bin: cowork names the part that is missing" testClaudeDesktopCoworkReal,
       testCase "claude-desktop-bin: signed-index names the file that does not match" testClaudeDesktopSignedReal
     ]
@@ -362,19 +363,26 @@ testAutolithEarlier = do
 
 testKiroIde :: IO ()
 testKiroIde = do
-  let respond version = kiroRespond version (ok (policyOpen "/etc/kiro/policy.json" "26")) displayMissing
-  (rs, _, _) <- runDef "dev-util/kiro-ide-bin" "1.4.178" (respond "1.4.178\n5cce6a0\nx64")
+  let ctx = ctxFor kiroIdeKey "1.4.178"
+      respond version = kiroRespond ctx version (ok (policyOpen "/etc/kiro/policy.json" "26")) displayMissing
+  (rs, _, _) <- runDefIn ctx (respond "1.4.178\n5cce6a0\nx64")
   assertEq "passes" [] (failedCheckNames rs)
-  (rs', _, _) <- runDef "dev-util/kiro-ide-bin" "1.4.178" (respond "Kiro 1.4.178\n")
+  (rs', _, _) <- runDefIn ctx (respond "Kiro 1.4.178\n")
   assertEq "first line must equal PV" ["version"] (failedCheckNames rs')
+
+kiroIdeKey :: Text
+kiroIdeKey = "dev-util/kiro-ide-bin"
 
 -- | Fake Kiro: the version output, the policy check's printed trace lines,
 -- and the headless start.
-kiroRespond :: Text -> Outcome -> Outcome -> Command -> Outcome
-kiroRespond version policy fonts cmd = case cmdArgv cmd of
+kiroRespond :: CheckCtx -> Text -> Outcome -> Outcome -> Command -> Outcome
+kiroRespond ctx version policy fonts cmd = case cmdArgv cmd of
   ["kiro", "--version"] -> ok version
   ["kiro", "--verbose"] -> fonts
-  ["sh", "-c", script] | "strace" `T.isInfixOf` script -> policy
+  ["sh", "-c", script]
+    | "strace" `T.isInfixOf` script -> policy
+    | Just o <- desktopAppRespond ctx script -> o
+    | "Xvfb" `T.isInfixOf` script -> ok "window ok\nlink ok\n"
   _ -> ok ""
 
 -- | One strace line for an open of @path@ with @result@.
@@ -393,31 +401,87 @@ fontconfigError =
 
 testKiroIdeChecks :: IO ()
 testKiroIdeChecks = do
-  let d = def "dev-util/kiro-ide-bin"
-      respond = kiroRespond "1.6.8\n" (ok (policyOpen "/etc/kiro/policy.json" "26"))
-      run = runDef "dev-util/kiro-ide-bin" "1.6.8" . respond
-  assertEq "checks" ["version", "policy", "fonts"] (map ckName (NE.toList (sdChecks d)))
-  assertTrue "offline" (not (any ckNetwork (sdChecks d)))
-  assertEq "strace is the only extra atom" ["dev-debug/strace"] (sdExtraAtoms d)
-  (rs, cmds, net) <- run displayMissing
-  assertEq "passes" [] (failedCheckNames rs)
-  assertTrue "offline run" ("attach" `notElem` net)
-  assertTrue
-    "traces the CLI's file calls one file per thread"
-    (any (any ("strace -f -ff -qq -e trace=%file -e signal=none -o \"$d/t\" kiro --list-extensions" `T.isInfixOf`) . snd) cmds)
-  assertTrue "headless start" ((60, ["kiro", "--verbose"]) `elem` cmds)
-  assertTrue "any exit status" . null . failedCheckNames . fst3 =<< run displayMissing {oExit = 1}
-  (fontErr, _, _) <- run fontconfigError
-  assertEq "fontconfig error fails only fonts" ["fonts"] (failedCheckNames fontErr)
-  (early, _, _) <- run (Outcome 1 "" "Error: something else\n")
-  assertEq "stop before the display check fails only fonts" ["fonts"] (failedCheckNames early)
+  let d = def kiroIdeKey
+      checks = NE.toList (sdChecks d)
+      policyFor ctx = ok (policyOpen (ccEprefix ctx <> "/etc/kiro/policy.json") "26")
+      respond ctx = kiroRespond ctx "1.6.8\n" (policyFor ctx)
+  assertEq "checks" ["version", "policy", "fonts", "window", "setuid-sandbox", "apparmor-profile"] (map ckName checks)
+  assertTrue "offline" (not (any ckNetwork checks))
+  noEnvPairs kiroIdeKey
+  assertEq "a trace and a virtual display" ["dev-debug/strace", "x11-base/xorg-server"] (sdExtraAtoms d)
+  forM_ [ctxFor, prefixCtxFor] $ \ctxOf -> do
+    let ctx = ctxOf kiroIdeKey "1.6.8"
+        run = runDefIn ctx . respond ctx
+        failing needle outcome =
+          failedCheckNames . fst3
+            <$> runDefIn ctx (\cmd -> if needle `T.isInfixOf` T.unwords (cmdArgv cmd) then outcome else respond ctx displayMissing cmd)
+    (rs, cmds, net) <- run displayMissing
+    assertEq "passes" [] (failedCheckNames rs)
+    assertTrue "offline run" ("attach" `notElem` net)
+    let scripts = concatMap snd cmds
+    assertTrue
+      "traces the CLI's file calls one file per thread"
+      (any ("strace -f -ff -qq -e trace=%file -e signal=none -o \"$d/t\" kiro --list-extensions" `T.isInfixOf`) scripts)
+    assertTrue "headless start" ((60, ["kiro", "--verbose"]) `elem` cmds)
+    assertTrue "no command turns the app's sandbox off" (not (any ("--no-sandbox" `T.isInfixOf`) scripts))
+    assertTrue "any exit status" . null . failedCheckNames . fst3 =<< run displayMissing {oExit = 1}
+    (fontErr, _, _) <- run fontconfigError
+    assertEq "fontconfig error fails only fonts" ["fonts"] (failedCheckNames fontErr)
+    (early, _, _) <- run (Outcome 1 "" "Error: something else\n")
+    assertEq "stop before the display check fails only fonts" ["fonts"] (failedCheckNames early)
+    assertEq "no link fails only window" ["window"] =<< failing "handleProtocolUrl" (Outcome 1 "window ok\n" "")
+    assertEq "no helper fails only setuid-sandbox" ["setuid-sandbox"] =<< failing "/chrome-sandbox" (Outcome 1 "" "")
+    assertEq "a profile error fails only its check" ["apparmor-profile"] =<< failing "/etc/apparmor.d/" (Outcome 1 "" "AppArmor parser error")
+
+testKiroIdeWindowReal :: IO ()
+testKiroIdeWindowReal = withScratch $ \root -> do
+  desktopFakes root $
+    displayFakes
+      <> [ gioFake,
+           ( "bin/kiro",
+             -- The app prints its environment, as the real one does.
+             secondStart
+               "kiro"
+               [ "echo '[main] a second instance wants to open a window' >> \"$d/app\"",
+                 "case \"$*\" in *kiro://*) cat \"$EPREFIX/link.log\" >> \"$d/app\" ;; esac"
+               ]
+               <> [ "env",
+                    "[ ! -e \"$EPREFIX/app.exits\" ] || { echo 'no usable sandbox' >&2; exit 1; }",
+                    "cat \"$EPREFIX/app.log\"",
+                    "exec tail -f /dev/null"
+                  ]
+           )
+         ]
+  let native = ctxFor kiroIdeKey "1.6.8"
+      prefix = native {ccEprefix = T.pack root}
+      app = writeFile (root </> "app.log") . unlines
+      link = writeFile (root </> "link.log") . unlines
+      entry = writeFile (root </> "entry")
+  app ["[main] window reported ready (id: 1)"]
+  link ["[main] URLHandlerChannel#handleProtocolUrl(): kiro://smoke/"]
+  entry "kiro --open-url %U"
+  forM_ [native, prefix] $ \ctx ->
+    assertEq "passes" Nothing =<< realFailure root ctx kiroIdeKey "window"
+  started <- readFile (root </> "started")
+  assertEq
+    "both options and the sandbox, and only the entry gives the app the link"
+    (concat (replicate 2 ["kiro --verbose --disable-dev-shm-usage", "gio open kiro://smoke/", "kiro --open-url kiro://smoke/"]))
+    (lines started)
+  link ["[main] URLHandlerChannel#handleProtocolUrl(): file:///"]
+  failsNaming root prefix "window" ["not ok: link", "handleProtocolUrl(): kiro://smoke/", "within 15 seconds"]
+  link []
+  failsWithoutLink root [native, prefix] "kiro %F" "handleProtocolUrl(): kiro://smoke/"
+  app []
+  failsNaming root native "window" ["not ok: window, link", "window reported ready", "within 90 seconds"]
+  writeFile (root </> "app.exits") ""
+  failsNaming root native "window" ["not ok: window, link", "the app exited", "no usable sandbox"]
 
 testKiroIdePolicy :: IO ()
 testKiroIdePolicy = do
   let prefixed = prefixRoot <> "/etc/kiro/policy.json"
-      native = runDefIn (ctxFor "dev-util/kiro-ide-bin" "1.6.8") . policyRun
-      prefix = runDefIn (prefixCtxFor "dev-util/kiro-ide-bin" "1.6.8") . policyRun
-      policyRun policy = kiroRespond "1.6.8\n" policy displayMissing
+      native = policyRun (ctxFor kiroIdeKey "1.6.8")
+      prefix = policyRun (prefixCtxFor kiroIdeKey "1.6.8")
+      policyRun ctx policy = runDefIn ctx (kiroRespond ctx "1.6.8\n" policy displayMissing)
       failed run policy = failedCheckNames . fst3 <$> run policy
   assertEq "native reads /etc/kiro" [] =<< failed native (ok (policyOpen "/etc/kiro/policy.json" "26"))
   assertEq "prefix reads the prefix's policy" [] =<< failed prefix (ok (policyOpen prefixed "26"))
@@ -517,50 +581,95 @@ displayFakes =
     ("bin/dbus-run-session", ["shift", "printf \"display $DISPLAY\"", "exec \"$@\""])
   ]
 
+-- | A stand-in for GLib's launcher. It runs the command of the installed
+-- entry, @$EPREFIX/entry@, with the link in place of @%U@. @%F@ carries only
+-- files, so it drops the link. Without an entry it fails as the real one
+-- does.
+gioFake :: (FilePath, [String])
+gioFake =
+  ( "bin/gio",
+    [ "echo \"gio $*\" >> \"$EPREFIX/started\"",
+      "[ -e \"$EPREFIX/entry\" ] || { echo \"gio: $2: Operation not supported\" >&2; exit 2; }",
+      "link=$2",
+      "set --",
+      "for word in $(cat \"$EPREFIX/entry\"); do",
+      "  case \"$word\" in",
+      "    %U) set -- \"$@\" \"$link\" ;;",
+      "    %F) ;;",
+      "    *) set -- \"$@\" \"$word\" ;;",
+      "  esac",
+      "done",
+      "\"$@\"",
+      "exit 0"
+    ]
+  )
+
+-- | The start of a stand-in app: record the start. When the app runs
+-- already, report a second start with these commands and end.
+secondStart :: String -> [String] -> [String]
+secondStart name report =
+  ["echo \"" <> name <> " $*\" >> \"$EPREFIX/started\"", "if [ -e \"$d/running\" ]; then"]
+    <> map ("  " <>) report
+    <> ["  exit 0", "fi", "echo $$ > \"$d/running\""]
+
 testGrokBotWindowReal :: IO ()
 testGrokBotWindowReal = withScratch $ \root -> do
   desktopFakes root $
     displayFakes
-      <> [ ("bin/xwininfo", ["cat \"$HOME/windows\""]),
+      <> [ gioFake,
+           ("bin/xwininfo", ["cat \"$HOME/windows\""]),
            ( "bin/grok-bot",
-             [ "echo \"grok-bot $*\" >> \"$EPREFIX/started\"",
-               "case \"$*\" in",
-               "  *grokbot://*)",
-               "    cat \"$EPREFIX/link.log\" >> \"$d/app\"",
-               "    exit \"$(cat \"$EPREFIX/link.exit\")\"",
-               "    ;;",
-               "esac",
-               "[ ! -e \"$EPREFIX/app.exits\" ] || { echo 'no usable sandbox' >&2; exit 1; }",
-               "cp \"$EPREFIX/windows\" \"$HOME/windows\"",
-               "exec tail -f /dev/null"
-             ]
+             secondStart
+               "grok-bot"
+               [ "echo '[sand] second-instance: focusing the window' >> \"$d/app\"",
+                 "case \"$*\" in *grokbot://*) cat \"$EPREFIX/link.log\" >> \"$d/app\" ;; esac"
+               ]
+               <> [ "[ ! -e \"$EPREFIX/app.exits\" ] || { echo 'no usable sandbox' >&2; exit 1; }",
+                    "cp \"$EPREFIX/windows\" \"$HOME/windows\"",
+                    "exec tail -f /dev/null"
+                  ]
            )
          ]
   let native = ctxFor grokBotKey "1.6.0"
       prefix = native {ccEprefix = T.pack root}
       windows = writeFile (root </> "windows") . unlines
-      link code = (writeFile (root </> "link.exit") (show (code :: Int)) >>) . writeFile (root </> "link.log") . unlines
+      link = writeFile (root </> "link.log") . unlines
+      entry = writeFile (root </> "entry")
       other = "     0x400001 \"grok-bot\": (\"grok-bot\" \"Grok-bot\")  10x10+10+10  +10+10"
       window = "     0x200003 \"Grok Bot\": (\"grok-bot\" \"grok-bot\")  1040x760+120+20  +120+20"
       received = "[sand] deep-link: rejected reason=authority origin=second-instance"
   windows [other, window]
-  link 0 [received]
+  link [received]
+  entry "grok-bot -- %U"
   forM_ [native, prefix] $ \ctx ->
     assertEq "passes" Nothing =<< realFailure root ctx grokBotKey "window"
   started <- readFile (root </> "started")
-  assertEq "a plain start, then the link" (concat (replicate 2 ["grok-bot ", "grok-bot -- grokbot://"])) (lines started)
-  link 0 ["[sand] deep-link: rejected reason=authority origin=argv"]
+  assertEq
+    "only the entry gives the app the link"
+    (concat (replicate 2 ["grok-bot ", "gio open grokbot://", "grok-bot -- grokbot://"]))
+    (lines started)
+  link ["[sand] deep-link: rejected reason=authority origin=argv"]
   failsNaming root prefix "window" ["not ok: link", "origin=second-instance"]
-  link 124 [received]
-  failsNaming root prefix "window" ["not ok: link", "exited 124"]
+  link [received]
+  failsWithoutLink root [native, prefix] "grok-bot -- %F" "origin=second-instance"
   windows [other]
   failsNaming root native "window" ["not ok: window, link", "Grok Bot", "within 90 seconds"]
   writeFile (root </> "app.exits") ""
   failsNaming root native "window" ["not ok: window, link", "the app exited", "no usable sandbox"]
 
--- | Both desktop apps, with the name of their command and directory.
+-- | @window@ fails and names the link step when the entry drops the link,
+-- so that the app reports only a second start, and when no entry handles it.
+failsWithoutLink :: FilePath -> [CheckCtx] -> String -> Text -> IO ()
+failsWithoutLink root ctxs dropping message =
+  forM_ ctxs $ \ctx -> do
+    writeFile (root </> "entry") dropping
+    failsNaming root ctx "window" ["not ok: link", message, "within 15 seconds"]
+    removeFile (root </> "entry")
+    failsNaming root ctx "window" ["not ok: link", "the launcher exited 2", "Operation not supported"]
+
+-- | The desktop apps, with the name of their command and directory.
 desktopApps :: [(Text, FilePath)]
-desktopApps = [(grokBotKey, "grok-bot"), (desktopKey, "claude-desktop")]
+desktopApps = [(grokBotKey, "grok-bot"), (desktopKey, "claude-desktop"), (kiroIdeKey, "kiro")]
 
 testSetuidSandboxReal :: IO ()
 testSetuidSandboxReal =
@@ -569,13 +678,14 @@ testSetuidSandboxReal =
       displayFakes
         <> [ ("bin/ps", ["cat \"$EPREFIX/processes\""]),
              ("bin/xwininfo", ["cat \"$HOME/windows\""]),
-             -- Either app's window shows in the way that its check looks for.
+             -- Each app's window shows in the way that its check looks for.
              ( "bin" </> name,
                [ "echo \"$*\" >> \"$EPREFIX/started\"",
                  "[ ! -e \"$EPREFIX/app.exits\" ] || { echo 'the helper is not configured correctly' >&2; exit 1; }",
                  "mkdir -p \"$XDG_CONFIG_HOME/Claude/logs\"",
                  "echo 'main window shown 894 ms after launch' > \"$XDG_CONFIG_HOME/Claude/logs/main.log\"",
                  "echo '     0x200003 \"Grok Bot\": (\"grok-bot\" \"grok-bot\")' > \"$HOME/windows\"",
+                 "echo '[main] window reported ready (id: 1)'",
                  "exec tail -f /dev/null"
                ]
              )
@@ -1143,14 +1253,13 @@ testUseAndGroups = do
   let uses k = sdPackageUse (def k)
   assertTrue "craft apps" (all (\(c, n) -> "x11-libs/libxkbcommon X" `elem` uses (c <> "/" <> n)) craftApps)
   assertTrue "grok-bot pulseaudio" ("media-plugins/alsa-plugins pulseaudio" `elem` uses "dev-util/grok-bot-bin")
-  assertTrue "kiro-ide pulseaudio" ("media-libs/libpulse X" `elem` uses "dev-util/kiro-ide-bin")
+  assertTrue "kiro-ide pulseaudio" ("media-libs/libpulse X" `elem` uses kiroIdeKey)
   -- Flags the prefix needs when it builds from source what native takes
   -- from Gentoo's binary packages.
   assertTrue "craft apps xmlto" (all (\(c, n) -> "app-text/xmlto text" `elem` uses (c <> "/" <> n)) craftApps)
   let gtkStack = ["app-crypt/gcr:0 gtk", "x11-libs/cairo X", "media-libs/libglvnd X", "media-libs/freetype harfbuzz"]
-  forM_ ["dev-util/cargo-outdated", "dev-util/cargo-update", "dev-util/claude-desktop-bin", "dev-util/grok-bot-bin", "dev-util/kiro-ide-bin"] $ \k ->
+  forM_ ["dev-util/cargo-outdated", "dev-util/cargo-update", "dev-util/claude-desktop-bin", "dev-util/grok-bot-bin", kiroIdeKey] $ \k ->
     assertTrue (T.unpack k <> " GTK stack") (all (`elem` uses k) gtkStack)
-  assertTrue "grok-bot xmlto" ("app-text/xmlto text" `elem` uses "dev-util/grok-bot-bin")
   assertEq "autolith" ["dev-lisp/sbcl source"] (uses "dev-util/autolith")
   let claudeCpu = "dev-util/claude-code-bin cpu_flags_x86_popcnt cpu_flags_x86_sse3 cpu_flags_x86_ssse3 cpu_flags_x86_sse4_1 cpu_flags_x86_sse4_2"
   assertEq "claude-agent-acp: claude-code-bin's x86-64-v2 flags" [claudeCpu] (uses "dev-util/claude-agent-acp")
@@ -1158,7 +1267,9 @@ testUseAndGroups = do
   assertEq "claude-agent-acp traces with strace" ["dev-debug/strace"] (sdExtraAtoms (def "dev-util/claude-agent-acp"))
   assertTrue "claude-desktop-bin's flags" ("dev-util/claude-desktop-bin apparmor cowork suid" `elem` uses desktopKey)
   assertTrue "grok-bot's flags" ("dev-util/grok-bot-bin apparmor suid" `elem` uses grokBotKey)
-  forM_ [desktopKey, grokBotKey] $ \k -> do
+  assertTrue "kiro-ide's flags" ("dev-util/kiro-ide-bin apparmor suid" `elem` uses kiroIdeKey)
+  forM_ (map fst desktopApps) $ \k -> do
+    assertTrue (T.unpack k <> " xmlto") ("app-text/xmlto text" `elem` uses k)
     assertTrue (T.unpack k <> " virtual display") ("x11-base/xorg-server xvfb minimal -xorg -udev -elogind -systemd" `elem` uses k)
     assertEq (T.unpack k <> " accepts the profiles that have abi/4.0") ["sec-policy/apparmor-profiles"] (sdAcceptKeywords (def k))
   assertEq "grok-bot needs a virtual display and its windows" ["x11-base/xorg-server", "x11-apps/xwininfo"] (sdExtraAtoms (def grokBotKey))
@@ -1801,19 +1912,21 @@ testClaudeDesktopWindowReal :: IO ()
 testClaudeDesktopWindowReal = withScratch $ \root -> do
   desktopFakes root $
     displayFakes
-      <> [ ( "bin/claude-desktop",
-             [ "log=\"$XDG_CONFIG_HOME/Claude/logs/main.log\"",
-               "case \"$*\" in",
-               "  *claude://*)",
-               "    cat \"$EPREFIX/link.log\" >> \"$log\"",
-               "    exit \"$(cat \"$EPREFIX/link.exit\")\"",
-               "    ;;",
-               "esac",
-               "mkdir -p \"${log%/*}\"",
-               "cat \"$EPREFIX/app.log\" > \"$log\"",
-               "[ ! -e \"$EPREFIX/app.exits\" ] || { echo 'no usable sandbox' >&2; exit 1; }",
-               "exec tail -f /dev/null"
-             ]
+      <> [ gioFake,
+           ( "bin/claude-desktop",
+             "log=\"$XDG_CONFIG_HOME/Claude/logs/main.log\""
+               : secondStart
+                 "claude-desktop"
+                 [ "echo 'second-instance: the main window is made; it is shown now' >> \"$log\"",
+                   "[ ! -e \"$EPREFIX/link.ends\" ] || { kill \"$(cat \"$d/running\")\"; exit 0; }",
+                   "if [ -e \"$EPREFIX/link.lost\" ]; then rm \"$EPREFIX/link.lost\"; exit 0; fi",
+                   "case \"$*\" in *claude://*) cat \"$EPREFIX/link.log\" >> \"$log\" ;; esac"
+                 ]
+                 <> [ "mkdir -p \"${log%/*}\"",
+                      "cat \"$EPREFIX/app.log\" > \"$log\"",
+                      "[ ! -e \"$EPREFIX/app.exits\" ] || { echo 'no usable sandbox' >&2; exit 1; }",
+                      "exec tail -f /dev/null"
+                    ]
            )
          ]
   let native = ctxFor desktopKey "20.3155.1"
@@ -1822,18 +1935,29 @@ testClaudeDesktopWindowReal = withScratch $ \root -> do
       shown = "main window shown 894 ms after launch"
       login = "window 1 at the login page (stepUp: no)"
       app = writeFile (root </> "app.log") . unlines
-      link code = (writeFile (root </> "link.exit") (show (code :: Int)) >>) . writeFile (root </> "link.log") . unlines
-      instanceLine = "second-instance: the main window is made; it is shown now"
+      startsWithLink = ["claude-desktop --password-store=basic", "gio open claude://cowork/smoke", "claude-desktop claude://cowork/smoke"]
+  writeFile (root </> "link.log") "[warn] claudeURLHandler: unrecognized cowork path { pathname: '/smoke' }\n"
+  writeFile (root </> "entry") "claude-desktop %U"
   app [setting, shown, login]
-  link 0 [instanceLine]
   assertEq "native passes" Nothing =<< realFailure root native desktopKey "window"
   app [shown, login]
   assertEq "prefix passes without the setting" Nothing =<< realFailure root prefix desktopKey "window"
+  started <- readFile (root </> "started")
+  assertEq "only the entry gives the app the link" (startsWithLink <> startsWithLink) (lines started)
+  let opens = length . filter (== "gio open claude://cowork/smoke") . lines <$> readFile (root </> "started")
+      restart = writeFile (root </> "started") ""
+  restart
+  writeFile (root </> "link.lost") ""
+  assertEq "a link that the app drops while its page loads is opened again" Nothing =<< realFailure root prefix desktopKey "window"
+  assertEq "opened twice" 2 =<< opens
+  restart
+  writeFile (root </> "link.ends") ""
+  failsNaming root prefix "window" ["not ok: link", "the app exited"]
+  assertEq "not opened for an app that has ended" 1 =<< opens
+  removeFile (root </> "link.ends")
   failsNaming root native "window" ["setting", "disableAutoUpdates"]
-  link 0 []
-  failsNaming root prefix "window" ["not ok: link", "second-instance"]
-  link 124 [instanceLine]
-  failsNaming root prefix "window" ["not ok: link", "exited 124"]
+  app [setting, shown, login]
+  failsWithoutLink root [native, prefix] "claude-desktop %F" "unrecognized cowork path"
   app [shown]
   failsNaming root prefix "window" ["not ok: login", "at the login page"]
   app []
