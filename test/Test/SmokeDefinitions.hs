@@ -41,7 +41,7 @@ import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
-import System.Posix.Files (createDevice, setFileMode, socketMode, unionFileModes)
+import System.Posix.Files (createDevice, createSymbolicLink, setFileMode, socketMode, unionFileModes)
 import System.Posix.Types (FileMode)
 import System.Process (CreateProcess (..), callProcess, proc, readCreateProcessWithExitCode)
 import Test.Assert (assertEq, assertTrue)
@@ -104,6 +104,12 @@ tests =
       testCase "cmake-language-server: session messages are framed by their length" testCmakeServerFrames,
       testCase "cmake-language-server: no-stray-bytecode searches the Python directories" testCmakeServerBytecodeReal,
       testCase "USE lines and check groups where Gentoo defaults fall short" testUseAndGroups,
+      testCase "layout: every package named -bin has the check, and no other" testLayoutPackages,
+      testCase "layout: a misplaced program fails only layout" testLayoutAlone,
+      testCase "layout: packages that follow the rule pass" testLayoutPassesReal,
+      testCase "layout: each rule names the path at fault" testLayoutFailuresReal,
+      testCase "layout: at most five faults for one rule" testLayoutLimitReal,
+      testCase "layout: a missing or empty record fails" testLayoutRecordReal,
       testCase "kiro-ide: first line is the PV" testKiroIde,
       testCase "kiro-ide: policy and fonts checks" testKiroIdeChecks,
       testCase "kiro-ide: the policy check reads the installed file" testKiroIdePolicy,
@@ -361,6 +367,198 @@ testAutolithEarlier = do
       _ -> respond cmd
   assertEq "automatic recovery fails from 0.72.0" ["forced-failure"] (failedCheckNames limit)
 
+testLayoutPackages :: IO ()
+testLayoutPackages = do
+  let prebuilt = ["dev-lang/bun-bin", "dev-lang/deno-bin", "dev-util/claude-code-bin", "dev-util/claude-desktop-bin", "dev-util/grok-bot-bin", "dev-util/grok-build-bin", "dev-util/kiro-cli-bin", "dev-util/kiro-ide-bin", "net-analyzer/witen-warden-bin"]
+      names d = map ckName (NE.toList (sdChecks d))
+  assertEq "with the check" prebuilt [k | (PackageKey k, d) <- Map.toList smokeDefinitions, "layout" `elem` names d]
+  assertEq "named -bin" prebuilt [k | PackageKey k <- Map.keys smokeDefinitions, "-bin" `T.isSuffixOf` k]
+  forM_ prebuilt $ \k -> do
+    assertEq (T.unpack k <> " runs it last") "layout" (last (names (def k)))
+    assertTrue (T.unpack k <> " runs it offline") (not (ckNetwork (checkNamed k "layout")))
+
+testLayoutAlone :: IO ()
+testLayoutAlone = do
+  let k = "dev-lang/deno-bin"
+      fault = Outcome 1 "" "program file outside usr/bin and the folders under usr/lib, usr/libexec and opt: /usr/share/deno/deno\n"
+  forM_ [ctxFor k "2.9.8", prefixCtxFor k "2.9.8"] $ \ctx -> do
+    let healthy = denoRespond (ok "2.9.8\n") (ok "1\n") (ok (modeFor ctx <> "\n"))
+    (rs, _, _) <- runDefIn ctx (\cmd -> if isLayout (cmdArgv cmd) then fault else healthy cmd)
+    assertEq "only layout fails" ["layout"] (failedCheckNames rs)
+    assertTrue "the reason names the program" (any ("/usr/share/deno/deno" `T.isInfixOf`) [why | r <- rs, Just why <- [crFailure r]])
+
+-- | One file of a stand-in package, by its path under the root.
+data Installed
+  = -- | An ELF file.
+    Program FilePath
+  | -- | An executable script, which can name the root.
+    Script FilePath (FilePath -> String)
+  | -- | A file without the execute bit.
+    Plain FilePath
+  | -- | A link and its target.
+    Link FilePath FilePath
+  | -- | An empty directory.
+    Folder FilePath
+
+-- | Install a stand-in package under a root and record it as Portage does.
+-- The version has a revision, which is part of the record's path.
+installStandIn :: FilePath -> [Installed] -> IO ()
+installStandIn root files = do
+  entries <- mapM install files
+  writeRecord root (unlines entries)
+  where
+    install = \case
+      Program path -> do
+        place path $ \file -> BS.writeFile file "\DELELF\STX\SOH\SOH\NUL" >> setFileMode file 0o755
+        pure (obj path)
+      Script path body -> do
+        place path (\file -> installScript file (body root))
+        pure (obj path)
+      Plain path -> do
+        place path (`writeFile` "data\n")
+        pure (obj path)
+      Link path target -> do
+        place path (createSymbolicLink target)
+        pure ("sym " <> root </> path <> " -> " <> target <> " 1798021860")
+      Folder path -> do
+        createDirectoryIfMissing True (root </> path)
+        pure ("dir " <> root </> path)
+    place path create = do
+      createDirectoryIfMissing True (takeDirectory (root </> path))
+      create (root </> path)
+    obj path = "obj " <> root </> path <> " d02ccf9c146dfc20f5ce4cce9f243c8e 1798021860"
+
+layoutKey :: Text
+layoutKey = "dev-lang/deno-bin"
+
+layoutContexts :: [CheckCtx]
+layoutContexts = [ctxFor layoutKey "2.9.8-r1", prefixCtxFor layoutKey "2.9.8-r1"]
+
+writeRecord :: FilePath -> String -> IO ()
+writeRecord root content = do
+  let record = root </> layoutRecord
+  createDirectoryIfMissing True (takeDirectory record)
+  writeFile record content
+
+layoutRecord :: FilePath
+layoutRecord = "var/db/pkg/dev-lang/deno-bin-2.9.8-r1/CONTENTS"
+
+-- | The real script's faults, in each run type, for a tree that the action
+-- prepares. An empty list means that the check passed.
+layoutFaults :: (FilePath -> IO ()) -> (FilePath -> [Text] -> IO ()) -> IO ()
+layoutFaults prepare judge = withScratch $ \root -> do
+  prepare root
+  forM_ layoutContexts $ \ctx -> do
+    r <- realCheck root ctx layoutKey "layout"
+    let faults = filter (not . T.null) (drop 1 (dropWhile (/= "--- stderr") (T.lines (crLog r))))
+    assertEq ("the check fails exactly when it prints a fault: " <> show faults) (not (null faults)) (isJust (crFailure r))
+    judge root faults
+
+-- | A script that starts the program at a path under the root.
+starts :: FilePath -> FilePath -> String
+starts path root = "#!/bin/sh\nexport A=1\nexec \"" <> root </> path <> "\" \"$@\"\n"
+
+-- | An app in a folder under @opt@, without its command.
+appIn :: FilePath -> [Installed]
+appIn folder = [Program (folder </> "foo"), Program (folder </> "libffmpeg.so"), Plain (folder </> "resources/app data.pak")]
+
+testLayoutPassesReal :: IO ()
+testLayoutPassesReal =
+  forM_
+    [ ("a single program", [Program "usr/bin/foo", Folder "usr/share/doc/foo", Plain "usr/share/doc/foo/README"]),
+      ("a second name for it", [Program "usr/bin/bun-1.5.0", Link "usr/bin/bun" "bun-1.5.0", Link "usr/bin/bunx" "bun-1.5.0"]),
+      ("a program with a folder under usr/lib", [Program "usr/bin/foo", Program "usr/lib/foo/1.0-ab/node", Plain "usr/lib/foo/1.0-ab/tui.js"]),
+      ("a program with a folder under usr/libexec", [Program "usr/bin/foo", Program "usr/libexec/foo/prepare", Program "usr/libexec/foo/smoke", Plain "usr/lib/systemd/system/foo.service"]),
+      ("an app in opt", Link "usr/bin/foo" "../../opt/foo/foo" : Link "usr/share/foo/foo" "../../../opt/foo/foo" : appIn "opt/foo"),
+      ("an app in opt with a script of its own", Link "usr/bin/foo" "../../opt/foo/bin/foo" : Script "opt/foo/bin/foo" (const "#!/bin/sh\n") : appIn "opt/foo"),
+      ("a prefix script for a single program", [Script "usr/bin/foo" (starts "usr/libexec/foo-bin/foo"), Program "usr/libexec/foo-bin/foo"]),
+      ("a prefix script for an app in opt", Script "usr/bin/foo" (starts "opt/foo/foo") : appIn "opt/foo"),
+      ("no program file", [Script "usr/bin/foo" (starts "usr/share/foo/foo.jar"), Plain "usr/share/foo/foo.jar"])
+    ]
+    $ \(label, files) -> layoutFaults (`installStandIn` files) (\_ faults -> assertEq label [] faults)
+
+testLayoutFailuresReal :: IO ()
+testLayoutFailuresReal = do
+  let misplaced = "program file outside usr/bin and the folders under usr/lib, usr/libexec and opt: "
+      inUsr = "program file in usr, although the package has others in opt: "
+      folders = "program files in more than one folder: "
+      lone = "opt folder with fewer than two files, but a single program belongs in usr/bin: "
+      character = "opt folder with a character in its name that is not a letter, digit, '.', '_', '+' or '-': "
+      unnamed = "opt folder without a command of its name in usr/bin: "
+      broken = "command that leads to no executable file: "
+      astray = "script that does not name the folder with the package's program files: "
+      command = Program "usr/bin/foo"
+      app = Link "usr/bin/foo" "../../opt/foo/foo" : appIn "opt/foo"
+      wrapped script = Script "usr/bin/foo" script : appIn "opt/foo"
+  forM_
+    [ -- Rule 2: every program file has an allowed place.
+      ("a program under usr/share", [Link "usr/bin/foo" "../share/foo/foo", Program "usr/share/foo/foo"], [(misplaced, "usr/share/foo/foo")]),
+      ("a program in a folder under usr/bin", [command, Program "usr/bin/foo.d/helper"], [(misplaced, "usr/bin/foo.d/helper")]),
+      ("a library under usr/lib64", [command, Program "usr/lib64/foo/libfoo.so"], [(misplaced, "usr/lib64/foo/libfoo.so")]),
+      ("a library directly in usr/lib", [command, Program "usr/lib/libfoo.so"], [(misplaced, "usr/lib/libfoo.so")]),
+      ("a program directly in opt", [command, Program "opt/helper"], [(misplaced, "opt/helper")]),
+      ("a path with spaces", [command, Program "usr/share/Foo Bar/foo  2"], [(misplaced, "usr/share/Foo Bar/foo  2")]),
+      -- Rule 3: one folder, and none beside an app in opt.
+      ("two folders in usr", [command, Program "usr/lib/foo/a", Program "usr/libexec/foo/b"], [(folders, "usr/lib/foo"), (folders, "usr/libexec/foo")]),
+      ("an app in opt with a program in usr/bin", app <> [Program "usr/bin/foo-helper"], [(inUsr, "usr/bin/foo-helper")]),
+      ("an app in opt with a folder in usr", app <> [Program "usr/lib/foo/node"], [(inUsr, "usr/lib/foo/node")]),
+      ("two apps in opt", app <> [Link "usr/bin/bar" "../../opt/bar/foo"] <> appIn "opt/bar", [(folders, "opt/foo"), (folders, "opt/bar")]),
+      -- Rule 4: a folder in opt is needed and named after its command.
+      ("a lone program in opt", [Link "usr/bin/foo" "../../opt/foo/foo", Program "opt/foo/foo"], [(lone, "opt/foo")]),
+      ("a lone program with a second name in opt", [Link "usr/bin/foo" "../../opt/foo/foo", Program "opt/foo/foo", Link "opt/foo/bar" "foo"], [(lone, "opt/foo")]),
+      ("a program in opt/bin", [Link "usr/bin/foo" "../../opt/bin/foo", Program "opt/bin/foo"], [(lone, "opt/bin"), (unnamed, "opt/bin")]),
+      ("an empty folder in opt", [command, Folder "opt/foo"], [(lone, "opt/foo")]),
+      ("a folder with a space", Link "usr/bin/Foo Bar" "../../opt/Foo Bar/foo" : appIn "opt/Foo Bar", [(character, "opt/Foo Bar")]),
+      ("a folder with a letter outside ASCII", Link "usr/bin/fo\246" "../../opt/fo\246/foo" : appIn "opt/fo\246", [(character, "opt/fo\246")]),
+      ("a folder named otherwise", Link "usr/bin/foo" "../../opt/foo-desktop-bin/foo" : appIn "opt/foo-desktop-bin", [(unnamed, "opt/foo-desktop-bin")]),
+      -- Rule 5: links lead to a file that can be executed.
+      ("a broken link", app <> [Link "usr/bin/bar" "../../opt/foo/bar"], [(broken, "usr/bin/bar")]),
+      ("a link to a file without the execute bit", app <> [Link "usr/bin/bar" "../../opt/foo/resources/app data.pak"], [(broken, "usr/bin/bar")]),
+      ("a link to a folder", app <> [Link "usr/bin/bar" "../../opt/foo"], [(broken, "usr/bin/bar")]),
+      -- Rule 6: scripts name the folder that holds the program files.
+      ("a script for something else", wrapped (starts "usr/share/foo/foo"), [(astray, "usr/bin/foo")]),
+      ("a script for a folder with a longer name", wrapped (starts "opt/foobar/foo"), [(astray, "usr/bin/foo")]),
+      -- Rule 7: there is a command.
+      ("no command", [Program "usr/lib/foo/foo", Script "usr/sbin/foo" (starts "usr/lib/foo/foo")], [("no command in ", "usr/bin")])
+    ]
+    $ \(label, files, expected) ->
+      layoutFaults (`installStandIn` files) $ \root faults ->
+        assertEq label [text <> T.pack (root </> path) | (text, path) <- expected] faults
+  -- A program that can be run but not read still counts as a program.
+  layoutFaults
+    (\root -> installStandIn root [command, Program "usr/share/foo/helper"] >> setFileMode (root </> "usr/share/foo/helper") 0o111)
+    (\root faults -> assertEq "an unreadable program" [misplaced <> T.pack (root </> "usr/share/foo/helper")] faults)
+  -- A record without the prefix's root, as from an ebuild that ignores it.
+  withScratch $ \host -> layoutFaults
+    ( \root -> do
+        installStandIn host [Program "usr/bin/foo"]
+        writeRecord root =<< readFile (host </> layoutRecord)
+    )
+    $ \root faults ->
+      assertEq
+        "a program outside the prefix"
+        [misplaced <> T.pack (host </> "usr/bin/foo"), "no command in " <> T.pack (root </> "usr/bin")]
+        faults
+
+testLayoutLimitReal :: IO ()
+testLayoutLimitReal = do
+  let stray n = "usr/share/foo/lib" <> show n <> ".so"
+      links = [Link ("usr/bin/gone" <> show n) "nowhere" | n <- [1 .. 6 :: Int]]
+  layoutFaults (`installStandIn` (Program "usr/bin/foo" : map (Program . stray) [1 .. 7 :: Int] <> links)) $ \root faults -> do
+    let at path = T.pack (root </> path)
+        naming path = length (filter (at path `T.isSuffixOf`) faults)
+    assertEq "the first five programs" [1, 1, 1, 1, 1, 0, 0] (map (naming . stray) [1 .. 7 :: Int])
+    assertEq "the first five links, counted on their own" [1, 1, 1, 1, 1, 0] [naming ("usr/bin/gone" <> show n) | n <- [1 .. 6 :: Int]]
+    assertEq "the totals" ["7 faults of one kind, the first 5 are:", "6 faults of one kind, the first 5 are:"] (filter ("faults of one kind" `T.isInfixOf`) faults)
+    assertEq "no other line" 12 (length faults)
+
+testLayoutRecordReal :: IO ()
+testLayoutRecordReal = do
+  let noRecord root = assertEq "names the record" ["no record of installed files: " <> T.pack (root </> layoutRecord)]
+      installed root = installStandIn root [Program "usr/bin/foo"]
+  layoutFaults (\root -> installed root >> removeFile (root </> layoutRecord)) noRecord
+  layoutFaults (\root -> installed root >> writeRecord root "") noRecord
+
 testKiroIde :: IO ()
 testKiroIde = do
   let ctx = ctxFor kiroIdeKey "1.4.178"
@@ -405,7 +603,7 @@ testKiroIdeChecks = do
       checks = NE.toList (sdChecks d)
       policyFor ctx = ok (policyOpen (ccEprefix ctx <> "/etc/kiro/policy.json") "26")
       respond ctx = kiroRespond ctx "1.6.8\n" (policyFor ctx)
-  assertEq "checks" ["version", "policy", "fonts", "window", "setuid-sandbox", "apparmor-profile"] (map ckName checks)
+  assertEq "checks" ["version", "policy", "fonts", "window", "setuid-sandbox", "apparmor-profile", "layout"] (map ckName checks)
   assertTrue "offline" (not (any ckNetwork checks))
   noEnvPairs kiroIdeKey
   assertEq "a trace and a virtual display" ["dev-debug/strace", "x11-base/xorg-server"] (sdExtraAtoms d)
@@ -521,6 +719,10 @@ desktopAppRespond ctx script
   | "/etc/apparmor.d/" `T.isInfixOf` script = Just (ok "")
   | otherwise = Nothing
 
+-- | Whether a command is the @layout@ check's, by the record that it reads.
+isLayout :: [Text] -> Bool
+isLayout = any ("${EPREFIX}/var/db/pkg/" `T.isInfixOf`)
+
 cleanTrace :: Outcome
 cleanTrace =
   ok
@@ -534,7 +736,7 @@ cleanTrace =
 testGrokBot :: IO ()
 testGrokBot = do
   let checks = NE.toList (sdChecks (def grokBotKey))
-  assertEq "checks" ["files", "loads", "fonts", "window", "setuid-sandbox", "apparmor-profile"] (map ckName checks)
+  assertEq "checks" ["loads", "fonts", "window", "setuid-sandbox", "apparmor-profile", "layout"] (map ckName checks)
   assertTrue "offline" (not (any ckNetwork checks))
   noEnvPairs grokBotKey
   forM_ [ctxFor, prefixCtxFor] $ \ctxOf -> do
@@ -791,7 +993,7 @@ testDenoBin :: IO ()
 testDenoBin = do
   let k = "dev-lang/deno-bin"
       d = def k
-  assertEq "checks" ["version", "eval", "update-check", "upgrade-guard"] (map ckName (NE.toList (sdChecks d)))
+  assertEq "checks" ["version", "eval", "update-check", "upgrade-guard", "layout"] (map ckName (NE.toList (sdChecks d)))
   assertTrue "offline" (not (any ckNetwork (sdChecks d)))
   assertEq "completions build" ["dev-lang/deno-bin bash-completion"] (sdPackageUse d)
   noEnvPairs k
@@ -882,7 +1084,7 @@ testKiroCli = do
       checks = NE.toList (sdChecks d)
   assertEq
     "checks"
-    ["version", "runtime-loads", "v3-acp", "no-home", "auto-update", "runtime-lock"]
+    ["version", "runtime-loads", "v3-acp", "no-home", "auto-update", "runtime-lock", "layout"]
     (map ckName checks)
   assertTrue "offline" (not (any ckNetwork checks))
   assertEq "v3-acp limit" [120] [ckTimeout c | c <- checks, ckName c == "v3-acp"]
@@ -1164,7 +1366,7 @@ testBunBin :: IO ()
 testBunBin = do
   (rs, cmds, _) <- runDef "dev-lang/bun-bin" "1.4.2" (\_ -> ok "1.4.2")
   assertEq "passes" [] (failedCheckNames rs)
-  assertEq "slotted name" [["bun-1.4.2", "--version"]] (map snd cmds)
+  assertEq "slotted name" [["bun-1.4.2", "--version"]] [args | (_, args) <- cmds, take 1 args /= ["bash"]]
 
 testOpencode :: IO ()
 testOpencode = do
@@ -1311,6 +1513,7 @@ wardenRespond validate parser cmd = case cmdArgv cmd of
   ["warden", "version", "--json"] -> ok "{\"name\":\"warden\",\"version\":\"0.1.48\"}"
   ["warden", "validate"] -> Outcome 1 validate ""
   ["apparmor_parser", "-Q", "-K", "/etc/apparmor.d/usr.bin.warden"] -> parser
+  args | isLayout args -> ok ""
   other -> Outcome 127 "" ("unexpected command: " <> T.unwords other)
 
 testWarden :: IO ()
@@ -1517,6 +1720,7 @@ claudeRespond ctx cmd = case cmdArgv cmd of
   ["claude", "--version"] -> ok (ccPv ctx <> " (Claude Code)")
   ["claude", "doctor"] -> ok (claudeDoctorOut (ccEprefix ctx))
   args
+    | isLayout args -> ok ""
     | has "claude update" -> ok "Updates are disabled by your administrator"
     | has "LD_TRACE_LOADED_OBJECTS" -> ok (claudeLoaderTrace (ccEprefix ctx))
     | has "portageq" -> ok "installed: sec-keys/openpgp-keys-anthropic-claude-code-20260401"
@@ -1532,8 +1736,8 @@ testClaudeCode =
   forM_ claudeCtxs $ \ctx -> do
     (rs, cmds, net) <- runDefIn ctx (claudeRespond ctx)
     assertEq "passes" [] (failedCheckNames rs)
-    assertEq "checks" ["version", "doctor", "update-guard", "loads", "search", "key-current"] (map crName rs)
-    assertEq "network only around key-current" ["exec", "exec", "exec", "exec", "exec", "attach", "exec", "detach"] net
+    assertEq "checks" ["version", "doctor", "update-guard", "loads", "search", "key-current", "layout"] (map crName rs)
+    assertEq "network only around key-current" ["exec", "exec", "exec", "exec", "exec", "attach", "exec", "detach", "exec"] net
     let scripts = concatMap snd cmds
         wants = if T.null (ccEprefix ctx) then "/usr/libexec/claude-code-bin\"" else "/usr/libexec/claude-code-bin/claude\""
     assertTrue "loads names the installed ELF" (any (wants `T.isInfixOf`) scripts)
@@ -1835,6 +2039,7 @@ desktopRespond ctx cmd = case cmdArgv cmd of
   ["claude-desktop", "--version"] -> ok (ccPv ctx)
   ["claude-desktop", "--v=0"] -> displayMissing
   args
+    | isLayout args -> ok ""
     | has "LD_TRACE_LOADED_OBJECTS" -> ok (claudeLoaderTrace (ccEprefix ctx))
     | Just o <- desktopAppRespond ctx (T.unwords args) -> o
     | has "Xvfb" -> ok (T.unlines (["window ok", "login ok"] <> ["setting ok" | T.null (ccEprefix ctx)] <> ["link ok"]))
@@ -1849,13 +2054,13 @@ testClaudeDesktop =
   forM_ desktopCtxs $ \ctx -> do
     (rs, cmds, net) <- runDefIn ctx (desktopRespond ctx)
     assertEq "passes" [] (failedCheckNames rs)
-    assertEq "checks" ["version", "loads", "fonts", "window", "setuid-sandbox", "apparmor-profile", "cowork", "signed-index"] (map crName rs)
+    assertEq "checks" ["version", "loads", "fonts", "window", "setuid-sandbox", "apparmor-profile", "cowork", "signed-index", "layout"] (map crName rs)
     assertEq
       "network only around window, setuid-sandbox and signed-index"
       ( ["exec", "exec", "exec"]
           <> concat (replicate 2 ["attach", "exec", "detach"])
           <> ["exec", "exec"]
-          <> ["attach", "exec", "detach"]
+          <> ["attach", "exec", "detach", "exec"]
       )
       net
     let scripts = concatMap snd cmds

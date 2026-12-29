@@ -2,7 +2,8 @@
 
 -- | Smoke definitions for every overlay package with a hardcoded update
 -- policy, and for the account packages, which have none. A floor definition runs the program's version or help option;
--- packages whose seed spec describes a richer smoke carry that one.
+-- packages whose seed spec describes a richer smoke carry that one. Every
+-- prebuilt package also gets the @layout@ check, which no definition names.
 module Smoke.Definitions
   ( smokeDefinitions,
     lookupSmokeDef,
@@ -17,12 +18,13 @@ import Data.Aeson (Value (..), decodeStrict, encode, object, (.=))
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString.Lazy qualified as BL
 import Data.Char (isDigit, isSpace)
+import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
-import Overlay.Version (comparePV, parseEbuildVersion)
+import Overlay.Version (comparePV, parseEbuildVersion, renderPV)
 import Smoke.Check
   ( Check (..),
     CheckCtx (..),
@@ -51,7 +53,7 @@ import Smoke.Check
     versionCheck,
   )
 import Text.Read (readMaybe)
-import Update.Types (PackageKey (..), mkPackageKey)
+import Update.Types (PackageKey (..), mkPackageKey, packageKeyText)
 
 lookupSmokeDef :: PackageKey -> Maybe SmokeDef
 lookupSmokeDef = (`Map.lookup` smokeDefinitions)
@@ -66,7 +68,7 @@ definitionErrors =
 
 smokeDefinitions :: Map PackageKey SmokeDef
 smokeDefinitions =
-  Map.fromList $
+  Map.mapWithKey withLayout . Map.fromList $
     [ -- Floor definitions.
       floorVersion "dev-db/dolt" "dolt" ["version"],
       (PackageKey "dev-lang/bun-bin", bunBinDef),
@@ -112,6 +114,131 @@ smokeDefinitions =
       (PackageKey "acct-user/witen-warden", wardenUserDef)
     ]
       <> [(mkPackageKey cat name, craftAppDef name) | (cat, name) <- craftApps]
+
+-- | Add the @layout@ check, as the last one, to a package named @-bin@.
+withLayout :: PackageKey -> SmokeDef -> SmokeDef
+withLayout (PackageKey key) d
+  | "-bin" `T.isSuffixOf` key = d {sdChecks = sdChecks d <> (layoutCheck :| [])}
+  | otherwise = d
+
+-- | @layout@: the tested version follows the layout rule for prebuilt
+-- packages. The script reads Portage's record of its files, and prints a
+-- line with the path for every fault.
+layoutCheck :: Check
+layoutCheck = check "layout" (step (\ctx -> argv ["bash", "-c", layoutWorkload ctx]) (exitsWith 0)) []
+
+-- | The seven rules of the layout check, in order. Each prints at most five
+-- faults, so that a package with many misplaced files keeps a readable log.
+-- A program file is one that starts with the ELF magic; bash's own @read@
+-- finds it without a process per file, which matters for an app with
+-- thousands of files. A file that can be run but not read counts as one.
+layoutWorkload :: CheckCtx -> Text
+layoutWorkload ctx =
+  T.unlines
+    [ "export LC_ALL=C",
+      "record=\"${EPREFIX}/var/db/pkg/" <> packageKeyText (ccKey ctx) <> "-" <> renderPV (ccVersion ctx) <> "/CONTENTS\"",
+      "bin=\"${EPREFIX}/usr/bin\"",
+      "failed=0",
+      "report() {",
+      "  [[ $# -eq 0 ]] && return",
+      "  failed=1",
+      "  [[ $# -gt 5 ]] && echo \"$# faults of one kind, the first 5 are:\" >&2",
+      "  printf '%s\\n' \"${@:1:5}\" >&2",
+      "}",
+      "is_program() {",
+      "  local magic=",
+      "  if [[ ! -r $1 ]]; then [[ -x $1 ]]; return; fi",
+      "  read -r -N 4 magic < \"$1\"",
+      "  [[ $magic == $'\\177ELF' ]]",
+      "}",
+      -- Sets place to the bin folder, to a package's folder, or to nothing.
+      "find_place() {",
+      "  local root rest",
+      "  for root in \"${EPREFIX}/usr/lib\" \"${EPREFIX}/usr/libexec\" \"${EPREFIX}/opt\"; do",
+      "    rest=${1#\"$root\"/}",
+      "    if [[ $rest != \"$1\" && $rest == */* ]]; then place=$root/${rest%%/*}; return; fi",
+      "  done",
+      "  place=",
+      "  if [[ ${1%/*} == \"$bin\" ]]; then place=$bin; fi",
+      "}",
+      "if [[ ! -r $record || ! -s $record ]]; then",
+      "  report \"no record of installed files: $record\"",
+      "  exit 1",
+      "fi",
+      "declare -A seen commands opt_files",
+      "files=0 programs=0 in_opt=0 folders=() opt=() in_usr=() scripts=() links=()",
+      "misplaced=() split=() needless=() broken=() astray=()",
+      "while read -r kind entry; do",
+      "  case $kind in",
+      "    obj) path=${entry% * *} ;;",
+      "    sym) path=${entry%% -> *} ;;",
+      "    dir) path=$entry/ ;;",
+      "    *) continue ;;",
+      "  esac",
+      "  find_place \"$path\"",
+      "  if [[ $place == \"${EPREFIX}\"/opt/* && -z ${opt_files[$place]} ]]; then",
+      "    opt+=(\"$place\")",
+      "    opt_files[$place]=0",
+      "  fi",
+      "  if [[ $kind != dir && $place == \"$bin\" ]]; then commands[$path]=1; fi",
+      "  if [[ $kind == sym && $place == \"$bin\" ]]; then links+=(\"$path\"); fi",
+      "  [[ $kind == obj ]] || continue",
+      "  files=$((files + 1))",
+      "  if [[ $place == \"${EPREFIX}\"/opt/* ]]; then opt_files[$place]=$((${opt_files[$place]} + 1)); fi",
+      "  if ! is_program \"$path\"; then",
+      "    if [[ $place == \"$bin\" ]]; then scripts+=(\"$path\"); fi",
+      "    continue",
+      "  fi",
+      "  programs=$((programs + 1))",
+      "  case $place in",
+      "    '') misplaced+=(\"program file outside usr/bin and the folders under usr/lib, usr/libexec and opt: $path\"); continue ;;",
+      "    \"${EPREFIX}\"/opt/*) in_opt=1 ;;",
+      "    *) in_usr+=(\"program file in usr, although the package has others in opt: $path\") ;;",
+      "  esac",
+      "  if [[ $place != \"$bin\" && -z ${seen[$place]} ]]; then",
+      "    folders+=(\"$place\")",
+      "    seen[$place]=1",
+      "  fi",
+      "done < \"$record\"",
+      "echo \"$files files, $programs of them program files\"",
+      "if [[ $in_opt -eq 1 && ${#in_usr[@]} -gt 0 ]]; then",
+      "  split=(\"${in_usr[@]}\")",
+      "elif [[ ${#folders[@]} -gt 1 ]]; then",
+      "  split=(\"${folders[@]/#/program files in more than one folder: }\")",
+      "fi",
+      "for folder in \"${opt[@]}\"; do",
+      "  name=${folder##*/}",
+      "  if [[ ${opt_files[$folder]} -lt 2 ]]; then",
+      "    needless+=(\"opt folder with fewer than two files, but a single program belongs in usr/bin: $folder\")",
+      "  fi",
+      "  if [[ $name == *[!A-Za-z0-9._+-]* ]]; then",
+      "    needless+=(\"opt folder with a character in its name that is not a letter, digit, '.', '_', '+' or '-': $folder\")",
+      "  fi",
+      "  if [[ -z ${commands[$bin/$name]} ]]; then",
+      "    needless+=(\"opt folder without a command of its name in usr/bin: $folder\")",
+      "  fi",
+      "done",
+      "for link in \"${links[@]}\"; do",
+      "  if [[ ! -f $link || ! -x $link ]]; then broken+=(\"command that leads to no executable file: $link\"); fi",
+      "done",
+      "if [[ ${#folders[@]} -gt 0 ]]; then",
+      "  for script in \"${scripts[@]}\"; do",
+      "    { text=$(< \"$script\"); } 2>/dev/null",
+      "    named=0",
+      "    for folder in \"${folders[@]}\"; do",
+      "      if [[ $text == *\"$folder\" || $text == *\"$folder\"[!A-Za-z0-9._+-]* ]]; then named=1; fi",
+      "    done",
+      "    [[ $named -eq 1 ]] || astray+=(\"script that does not name the folder with the package's program files: $script\")",
+      "  done",
+      "fi",
+      "report \"${misplaced[@]}\"",
+      "report \"${split[@]}\"",
+      "report \"${needless[@]}\"",
+      "report \"${broken[@]}\"",
+      "report \"${astray[@]}\"",
+      "if [[ ${#commands[@]} -eq 0 ]]; then report \"no command in $bin\"; fi",
+      "exit \"$failed\""
+    ]
 
 -- | Every slot installs @bun-\<PV\>@; only slot 0 adds @bun@.
 bunBinDef :: SmokeDef
@@ -180,7 +307,7 @@ craftApps =
     ("media-video", "filmcraft")
   ]
 
--- | Files, a loader trace of the binary itself, a headless start, a window
+-- | A loader trace of the binary itself, a headless start, a window
 -- that takes a link, the setuid sandbox and the AppArmor profile. The trace
 -- runs the ELF, not the command, which may be a shell wrapper. The variable
 -- is set inside the script because a prefix run sets a command's
@@ -191,15 +318,15 @@ craftApps =
 grokBotDef :: SmokeDef
 grokBotDef =
   ( smokeDef
-      (filesExist ["/usr/bin/grok-bot", "/opt/grok-bot/grok-bot"])
-      [ check
+      ( check
           "loads"
           ( step
               (const (shell "LD_TRACE_LOADED_OBJECTS=1 \"${EPREFIX}/opt/grok-bot/grok-bot\""))
               (allOf [exitsWith 0, outputLacks "not found"])
           )
-          [],
-        electronFonts ["grok-bot", "--version"],
+          []
+      )
+      [ electronFonts ["grok-bot", "--version"],
         displayCheck "window" (displayStep "window" grokBotApp [] (const [windowStep grokBotApp, linkStep "grokbot://" "origin=second-instance"])),
         setuidSandbox grokBotApp,
         apparmorProfile grokBotApp

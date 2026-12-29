@@ -425,6 +425,31 @@ Product behavior is specified under OpenSpec:
 - When implementing a change: follow that change’s `tasks.md`; keep artifacts updated if design shifts.
 - **Documentation sync** (`project-docs`): when a change alters the operator CLI/config surface, quality pipeline/bootstrap, or agent process, update the relevant of `README.md` / `CONTRIBUTING.md` / `AGENTS.md` **in the same change**. Policy: `openspec/specs/project-docs/`.
 
+### Adding a prebuilt package
+
+A package that installs upstream's own binaries is named `-bin`. One rule decides where its files go:
+
+- **Split.** The programs go in `/usr/bin`. Their other files, if there are any, go in one folder of the package's own under `/usr/lib` or `/usr/libexec`. A package uses this layout if its programs start that way and find those files unmodified.
+- **Self-contained.** Otherwise the whole of it goes in `/opt/<name>`, with its commands in `/usr/bin`. `<name>` is the name of the app's command, in ASCII letters, digits, `.`, `_`, `+` and `-` only.
+
+"Unmodified" means without a patch, an option or a variable that tells the program where its files are. The number of files does not matter, but a program without other files never goes in `/opt`. In a Gentoo Prefix, all these paths are under `EPREFIX`. Setting the prefix's loader does not count as a modification.
+
+If a command needs a script that prepares the program's start, the script takes the command's name in `/usr/bin`. The program then stays in its `/opt` folder if it is self-contained, and otherwise goes in the package's own folder under `/usr/libexec`.
+
+To find out which layout applies, split the unpacked software by hand and start it:
+
+```bash
+root=$(mktemp -d)
+mkdir -p "$root"/usr/{bin,lib}
+cp -a path/to/unpacked/app "$root/usr/lib/<name>"   # the folder name that the program looks for, if it has one
+mv "$root/usr/lib/<name>/<program>" "$root/usr/bin/"
+"$root/usr/bin/<program>"                           # with arguments that make it use its other files
+```
+
+If it starts and uses its files, the package is split. If it stops, for example on a missing library of its own, the package is self-contained; check that it starts when its files are kept together. `--version` alone can pass without the other files. If the program looks for its files at a fixed path such as `/usr/lib/<name>`, do the same in a throwaway container, at the real paths.
+
+Then add the package to the scenarios of `openspec/specs/prebuilt-package-layout/spec.md` that name the layout of each package. Its smoke definition needs no entry for the layout: every package named `-bin` gets the `layout` check. The check cannot tell that software in `/opt` would also run split, so do the test above once, before you write the ebuild.
+
 ### Bumping the prefix bootstrap pin
 
 The [prefix smoke image](README.md#prefix-smoke-image) runs Gentoo's `bootstrap-prefix.sh` from a pinned upstream commit with local patches. Everything that defines the bootstrap lives under `data/prefix/` and is embedded at compile time:

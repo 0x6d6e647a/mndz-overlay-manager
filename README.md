@@ -723,6 +723,8 @@ just run smoke --type prefix --reset-prefix-image crush
 
 After installing dependencies, smoke checks the installed database in the same native or prefix root before building. This proves installation, not which executable each build invoked. Each run’s `runtime.log` records the target, accepts, probe output and timings, and queried versions. For example, finding only Node.js 26.13.1-r1 when the tilde lane expects 26.15.0 fails at `dependencies` and skips the build.
 
+**Install layout.** Every package named `-bin` is also checked for its install layout, natively and in the prefix. The `layout` check reads Portage's record of the files that the tested version installed. It fails, and names the files, when they do not follow the [rule for prebuilt packages](CONTRIBUTING.md#adding-a-prebuilt-package). There is no package list and no option to skip it.
+
 **Progress.** The smoke counter counts finished plan items, including every lane, planned skip, and planned failure. Each concurrent item has its own row with its atom, lane when present, `(languages off)` when it applies, and current stage.
 
 ```text
