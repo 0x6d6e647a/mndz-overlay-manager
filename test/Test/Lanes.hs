@@ -6,8 +6,6 @@ module Test.Lanes (unitTests, integrationTests) where
 import CLI.Jobs
   ( newWorkBudget,
   )
-import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (mapConcurrently)
 import Control.Concurrent.MVar (newMVar, readMVar)
 import Data.ByteString qualified as BS
 import Data.Foldable (for_)
@@ -101,7 +99,7 @@ import Update.Go.Lanes
     pattern LaneArm64Plain,
     pattern LaneArm64Tilde,
   )
-import Update.Go.ModFetch (GoModKey (..), withGoModCache)
+import Update.Go.ModFetch (GoModKey (..))
 import Update.Go.Plan
   ( PlanOps (..),
     PlanProgress (..),
@@ -136,7 +134,7 @@ import Update.Types
   )
 import Update.UpstreamFile (UpstreamFile (..))
 
--- | Pure / single-concern lane ceilings, filters, and cache helpers.
+-- | Pure / single-concern lane ceilings and filters.
 unitTests :: TestTree
 unitTests =
   testGroup
@@ -161,9 +159,7 @@ unitTests =
       testCase "Lane Arch Allowlist" testLaneArchAllowlist,
       testCase "claude-agent-acp has no riscv lane" testClaudeAgentAcpLanes,
       testCase "Go Gap Lines" testGoGapLines,
-      testCase "Go Strip And Parse List" testGoStripAndParseList,
-      testCase "Go Mod Cache Concurrent Distinct Keys" testGoModCacheConcurrentDistinctKeys,
-      testCase "Go Mod Cache Hit No Refetch" testGoModCacheHitNoRefetch
+      testCase "Go Strip And Parse List" testGoStripAndParseList
     ]
 
 -- | PlanOps-driven go plan / probe workflows (multi-phase planning).
@@ -2116,53 +2112,6 @@ testGoPlanProgressCoarseSteps = do
         (GitHub "o" "r" "v")
         Nothing
   pure ()
-
-------------------------------------------------------------------------
--- Richer activity progress / work budget / go.mod cache
-------------------------------------------------------------------------
-
-testGoModCacheConcurrentDistinctKeys :: IO ()
-testGoModCacheConcurrentDistinctKeys = do
-  inFlight <- newIORef (0 :: Int)
-  maxSeen <- newIORef (0 :: Int)
-  fetchCount <- newIORef (0 :: Int)
-  let base key = do
-        atomicModifyIORef' fetchCount (\n -> (n + 1, ()))
-        cur <-
-          atomicModifyIORef' inFlight $ \n ->
-            let n' = n + 1 in (n', n')
-        atomicModifyIORef' maxSeen $ \m -> (max m cur, ())
-        threadDelay 40_000
-        atomicModifyIORef' inFlight $ \n -> (n - 1, ())
-        pure (FileBody ("body-" <> gmkTag key))
-  cached <- withGoModCache base
-  let keys =
-        [ GoModKey "o" "r" "v1" Nothing,
-          GoModKey "o" "r" "v2" Nothing,
-          GoModKey "o" "r" "v3" Nothing,
-          GoModKey "o" "r" "v4" Nothing
-        ]
-  results <- mapConcurrently cached keys
-  peak <- readIORef maxSeen
-  fetches <- readIORef fetchCount
-  assertEq "four results" 4 (length results)
-  assertTrue "distinct keys overlap" (peak > 1)
-  assertEq "one fetch per key" 4 fetches
-
-testGoModCacheHitNoRefetch :: IO ()
-testGoModCacheHitNoRefetch = do
-  fetchCount <- newIORef (0 :: Int)
-  let key = GoModKey "o" "r" "v1" Nothing
-      base _ = do
-        atomicModifyIORef' fetchCount (\n -> (n + 1, ()))
-        pure (FileBody "mod")
-  cached <- withGoModCache base
-  r1 <- cached key
-  r2 <- cached key
-  fetches <- readIORef fetchCount
-  assertEq "first hit" (FileBody "mod") r1
-  assertEq "second hit" (FileBody "mod") r2
-  assertEq "single fetch on hit" 1 fetches
 
 -- | Empty-cache residual: a temp tree root supplies nodejs/rust; bun from overlay dir.
 testRuntimeCeilingDiscoverResidual :: IO ()

@@ -123,20 +123,6 @@ When building version candidates for Go tree-lane planning (resolving `go` direc
 - **WHEN** the same ceilings and the same go.mod contents per tag are available
 - **THEN** sequential newest-first early-exit probing produces the same lane targets as probing every listed version would
 
-### Requirement: go.mod cache does not serialize unrelated fetches
-
-A process-local go.mod cache, when used, SHALL NOT hold its mutual-exclusion lock across the network fetch of a cache miss for a key. Concurrent fetches for different cache keys SHALL be allowed to proceed in parallel (subject to the work budget). A cache hit SHALL return the stored result without re-fetching.
-
-#### Scenario: Distinct keys overlap
-
-- **WHEN** two go.mod fetches for different owner/repo/tag/subdir keys miss the cache at the same time
-- **THEN** both network fetches may proceed without one waiting for the other solely because of the cache lock
-
-#### Scenario: Cache hit avoids refetch
-
-- **WHEN** a go.mod key was successfully fetched earlier in the process
-- **THEN** a later request for the same key uses the cached body and does not perform another network fetch
-
 ### Requirement: Planning progress callbacks
 
 Go tree-lane planning used by `outdated` checks and by `update` apply planning SHALL be able to report progress to the caller for three coarse phases: when ceiling discovery starts and completes, when version listing starts and completes, and when go.mod probing (the full early-exit walk) starts and completes as a single phase. Callers that do not supply progress hooks SHALL still obtain correct plans. The caller SHALL NOT be required to treat each individual tag probe as a separate progress step.

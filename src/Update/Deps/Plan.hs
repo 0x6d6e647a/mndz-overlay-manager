@@ -15,7 +15,6 @@ module Update.Deps.Plan
     toGoPlanOps,
     discoverPythonSlots,
     withListVersionsSuccessCache,
-    withBunEnginesSuccessCache,
   )
 where
 
@@ -80,7 +79,6 @@ import Update.Go.ModFetch
     GoModKey (..),
     fetchGoModAtTag,
     fetchGoReq,
-    withGoModCache,
   )
 import Update.Go.Plan
   ( PassedOver,
@@ -219,22 +217,7 @@ toGoPlanOps d =
 withListVersionsSuccessCache ::
   (UpdateSource -> IO (Either Text [UpstreamVersion])) ->
   IO (UpdateSource -> IO (Either Text [UpstreamVersion]))
-withListVersionsSuccessCache = withSuccessCache
-
--- | Process-lifetime memo of bun engine probes, unreadable ones included.
--- Failures are not stored.
-withBunEnginesSuccessCache ::
-  (Text -> Text -> Text -> Text -> IO (Either Text (Requirement BunProbe))) ->
-  IO (Text -> Text -> Text -> Text -> IO (Either Text (Requirement BunProbe)))
-withBunEnginesSuccessCache base = do
-  cached <- withSuccessCache $ \(owner, repo, prefix, pv) -> base owner repo prefix pv
-  pure $ \owner repo prefix pv -> cached (owner, repo, prefix, pv)
-
-withSuccessCache ::
-  (Ord k) =>
-  (k -> IO (Either Text v)) ->
-  IO (k -> IO (Either Text v))
-withSuccessCache base = do
+withListVersionsSuccessCache base = do
   cacheVar <- newMVar Map.empty
   pure $ \key -> do
     mHit <- withMVar cacheVar (pure . Map.lookup key)
@@ -271,11 +254,9 @@ productionDepsPlanOpsWithLatch ::
 productionDepsPlanOpsWithLatch m http latch readRule store gentooTree mToken netJobs mOverlay = do
   files <- newUpstreamFiles m http latch mToken store
   let atVersion owner repo prefix = fetchFileAtTag files owner repo . versionTag prefix
-  cachedMod <- withGoModCache (fetchGoModAtTag files)
   cachedList <- withListVersionsSuccessCache $ \src -> do
     listed <- listUpstreamVersions latch http mToken src
     listed <$ for_ listed (noteListedTags files src)
-  cachedBun <- withBunEnginesSuccessCache (fetchBunEnginesAtTag atVersion)
   budget <- workBudgetWithMetrics m <$> newWorkBudget netJobs
   goCache <- newMVar Nothing
   nodeCache <- newMVar Nothing
@@ -293,9 +274,9 @@ productionDepsPlanOpsWithLatch m http latch readRule store gentooTree mToken net
         dpoOnSkippedEbuilds = \_ -> pure (),
         dpoUnreadableLocalFails = True,
         dpoReleases = slottedReleases budget (githubReleaseLookup latch http mToken),
-        dpoFetchGoMod = cachedMod,
+        dpoFetchGoMod = fetchGoModAtTag files,
         dpoFetchNpmEngines = fetchNpmEnginesNodeHttpLbs http,
-        dpoFetchBunEngines = cachedBun,
+        dpoFetchBunEngines = fetchBunEnginesAtTag atVersion,
         dpoFetchCargoToml = \owner repo prefix pv -> atVersion owner repo prefix pv . inSub "Cargo.toml",
         dpoFetchRustToolchain = \owner repo prefix pv -> atVersion owner repo prefix pv . inSub "rust-toolchain.toml",
         dpoFetchSbclVersion = \owner repo prefix pv -> atVersion owner repo prefix pv "sbcl.version",
@@ -561,7 +542,6 @@ planCargo ops progress src mLockSub mPkgSub locals allowlist =
   case src of
     GitHub owner repo prefix -> do
       snapsVar <- newMVar []
-      memoVar <- newMVar Map.empty
       result <-
         planWith
           ops
@@ -575,9 +555,8 @@ planCargo ops progress src mLockSub mPkgSub locals allowlist =
           )
           ( \pv -> do
               let pvText = renderPVNoRev pv
-                  fetchMemo = memoFetchCargo memoVar ops owner repo prefix pvText
               probed <-
-                probePolicyTagFloor mPkgSub mLockSub Nothing fetchMemo
+                probePolicyTagFloor mPkgSub mLockSub Nothing (dpoFetchCargoToml ops owner repo prefix pvText)
               case probed of
                 TagFloorFailed err -> pure (Left (PlanProbeFailed err))
                 TagFloorIncomplete reasons _ ->
@@ -587,7 +566,7 @@ planCargo ops progress src mLockSub mPkgSub locals allowlist =
                   applied <-
                     applyRustToolchainFloor
                       mLockSub
-                      (memoFetchToolchain memoVar ops owner repo prefix pvText)
+                      (dpoFetchRustToolchain ops owner repo prefix pvText)
                       mFloor
                   case applied of
                     Left err -> pure (Left (PlanProbeFailed err))
@@ -614,44 +593,6 @@ planCargo ops progress src mLockSub mPkgSub locals allowlist =
               policy = cargoFloorPolicyKey prefix mPkgSub mLockSub
           pure (Right (withCargoTagFloors selected policy plan))
     _ -> pure (Left (PlanFailed "DepsAndAssets Cargo requires a GitHub update source"))
-
-memoFetchCargo ::
-  MVar (Map.Map (Text, Maybe FilePath) UpstreamFile) ->
-  DepsPlanOps ->
-  Text ->
-  Text ->
-  Text ->
-  Text ->
-  Maybe FilePath ->
-  IO UpstreamFile
-memoFetchCargo memoVar ops owner repo prefix pvText mSub = do
-  let tag = versionTag prefix pvText
-      key = (tag, mSub)
-  modifyMVar memoVar $ \m ->
-    case Map.lookup key m of
-      Just v -> pure (m, v)
-      Nothing -> do
-        v <- dpoFetchCargoToml ops owner repo prefix pvText mSub
-        pure (Map.insert key v m, v)
-
-memoFetchToolchain ::
-  MVar (Map.Map (Text, Maybe FilePath) UpstreamFile) ->
-  DepsPlanOps ->
-  Text ->
-  Text ->
-  Text ->
-  Text ->
-  Maybe FilePath ->
-  IO UpstreamFile
-memoFetchToolchain memoVar ops owner repo prefix pvText mSub = do
-  let tag = versionTag prefix pvText
-      key = (tag <> "#rust-toolchain", mSub)
-  modifyMVar memoVar $ \m ->
-    case Map.lookup key m of
-      Just v -> pure (m, v)
-      Nothing -> do
-        v <- dpoFetchRustToolchain ops owner repo prefix pvText mSub
-        pure (Map.insert key v m, v)
 
 lookupSnap :: EbuildVersion -> [CargoTagFloorSnapshot] -> Maybe CargoTagFloorSnapshot
 lookupSnap pv snaps =

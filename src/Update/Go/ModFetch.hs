@@ -6,13 +6,9 @@ module Update.Go.ModFetch
     fetchGoModAtTag,
     parseGoReqFromMod,
     fetchGoReq,
-    withGoModCache,
   )
 where
 
-import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
-import Data.Map.Strict (Map)
-import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
 import System.FilePath (normalise)
@@ -20,14 +16,14 @@ import Update.Go.Version (parseGoModGoDirective)
 import Update.Requirement (Requirement (..))
 import Update.UpstreamFile (UpstreamFile (..), UpstreamFiles, fetchFileAtTag)
 
--- | Cache key for go.mod at a repository ref.
+-- | Which go.mod to read: the one in a subdirectory of a repository at a tag.
 data GoModKey = GoModKey
   { gmkOwner :: Text,
     gmkRepo :: Text,
     gmkTag :: Text,
     gmkSubdir :: Maybe FilePath
   }
-  deriving (Eq, Ord, Show)
+  deriving (Eq, Show)
 
 -- | Fetch a go.mod. Injectable for tests.
 type GoModFetcher = GoModKey -> IO UpstreamFile
@@ -54,31 +50,6 @@ goModPath key =
   case dropWhile (== '/') . normalise <$> gmkSubdir key of
     Just sub | not (null sub) -> sub <> "/go.mod"
     _ -> "go.mod"
-
--- | Process-local cache wrapper around a base fetcher.
---
--- The cache lock is not held across the network fetch on miss, so concurrent
--- fetches for distinct keys can proceed in parallel.
-withGoModCache :: GoModFetcher -> IO GoModFetcher
-withGoModCache base = do
-  cacheVar <- newMVar (Map.empty :: Map GoModKey UpstreamFile)
-  pure (cachedFetch cacheVar base)
-
-cachedFetch ::
-  MVar (Map GoModKey UpstreamFile) ->
-  GoModFetcher ->
-  GoModFetcher
-cachedFetch cacheVar base key = do
-  mHit <- withMVar cacheVar (pure . Map.lookup key)
-  case mHit of
-    Just hit -> pure hit
-    Nothing -> do
-      result <- base key
-      modifyMVar cacheVar $ \cache ->
-        case Map.lookup key cache of
-          -- First insert wins on same-key races (return cached value).
-          Just hit -> pure (cache, hit)
-          Nothing -> pure (Map.insert key result cache, result)
 
 -- | Read the go.mod of a tag.
 fetchGoModAtTag :: UpstreamFiles -> GoModFetcher

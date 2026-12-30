@@ -62,7 +62,6 @@ import Update.Deps.Plan
     planDepsPackageWithProgressDonor,
     readNpmDonorBody,
     toGoPlanOps,
-    withBunEnginesSuccessCache,
     withListVersionsSuccessCache,
   )
 import Update.EbuildEdit (ensureNodejsBdepend, nodejsBdependMatches)
@@ -140,8 +139,7 @@ unitTests =
         ],
       testGroup
         "deps plan success memos"
-        [ testCase "successful list is cached; Left is retried" testListVersionsSuccessCache,
-          testCase "successful bun probe is cached; Left is retried" testBunEnginesSuccessCache
+        [ testCase "successful list is cached; Left is retried" testListVersionsSuccessCache
         ]
     ]
 
@@ -3001,31 +2999,6 @@ testListVersionsSuccessCache = do
   assertEq "retry succeeds" (Right vers) r2
   assertEq "success is reused" (Right vers) r3
   assertEq "one retry after Left then cache hit" 2 fetches
-
-testBunEnginesSuccessCache :: IO ()
-testBunEnginesSuccessCache = do
-  fetchCount <- newIORef (0 :: Int)
-  let probe = minimumBunProbe "1.2.0"
-      unreadable = Unreadable "no minimum"
-      base _o _r _p pv = do
-        n <- atomicModifyIORef' fetchCount (\c -> (c + 1, c + 1))
-        if n == 1
-          then pure (Left "transient")
-          else pure (Right (if pv == "0.9.0" then unreadable else Readable probe))
-  cached <- withBunEnginesSuccessCache base
-  r1 <- cached "o" "r" "v" "1.0.0"
-  r2 <- cached "o" "r" "v" "1.0.0"
-  r3 <- cached "o" "r" "v" "1.0.0"
-  fetches <- readIORef fetchCount
-  assertEq "Left is not stored" (Left "transient") r1
-  assertEq "retry succeeds" (Right (Readable probe)) r2
-  assertEq "success is reused" (Right (Readable probe)) r3
-  assertEq "one retry after Left then cache hit" 2 fetches
-  r4 <- cached "o" "r" "v" "0.9.0"
-  r5 <- cached "o" "r" "v" "0.9.0"
-  assertEq "unreadable result" (Right unreadable) r4
-  assertEq "unreadable result is reused" (Right unreadable) r5
-  assertEq "an unreadable result is not requested twice" 3 =<< readIORef fetchCount
 
 ------------------------------------------------------------------------
 -- Release channels (dev-util/claude-code-bin)
