@@ -6,23 +6,26 @@ module Test.UpstreamFile
   )
 where
 
-import Control.Concurrent.Async (mapConcurrently)
+import Control.Concurrent (newEmptyMVar, putMVar, takeMVar, threadDelay)
+import Control.Concurrent.Async (Async, asyncThreadId, cancel, mapConcurrently, wait, withAsync)
 import Control.Exception (throwIO)
-import Control.Monad (forM_, replicateM_)
+import Control.Monad (forM_, replicateM_, unless, when)
 import Data.Aeson (Value (..))
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString.Lazy qualified as LBS
-import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (sort)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, isNothing)
 import Data.Text qualified as T
+import GHC.Conc (BlockReason (..), ThreadStatus (..), threadStatus)
 import Metrics.Core (Metrics, noopMetrics)
 import Network.HTTP.Client (Response, requestHeaders)
 import Overlay.Version (parseEbuildVersion)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
+import System.Timeout (timeout)
 import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.HttpFake (fakeClient, fakeGitHub, fakeResponse, fakeResponseHeaders)
 import Test.Metrics (Event, evKind, field, footerOf, withRecorded)
@@ -55,7 +58,9 @@ tests =
       testCase "Rate Limit" testRateLimit,
       testCase "Unusable Store" testUnusableStore,
       testCase "Events" testEvents,
-      testCase "Two Readers At Once" testTwoReaders
+      testCase "Two Readers At Once" testTwoReaders,
+      testCase "Second Reader Waits" testSecondReaderWaits,
+      testCase "Asking Reader Is Cancelled" testAskingReaderCancelled
     ]
   where
     hosts = [("api.github.com", Just "tok"), ("raw.githubusercontent.com", Nothing)]
@@ -350,15 +355,72 @@ testEvents = withStoreDir $ \dir -> do
   assertEq "the other host" [Just "raw.githubusercontent.com"] (map (textField "host") (fileEvents third))
   assertEq "a missing file is not counted" (Just (Number 0), Just (Number 0)) =<< totals third
 
--- | The first result is used and recorded, also when both were requested.
+-- | Many readers at once. Each file is requested, recorded and counted once.
 testTwoReaders :: IO ()
 testTwoReaders = withStoreDir $ \dir -> do
-  (client, _) <- withFiles [("o/r/" <> commitA <> "/" <> T.pack (show n), ok "body") | n <- [1 .. 20 :: Int]]
+  (client, urls) <- withFiles [("o/r/" <> commitA <> "/" <> T.pack (show n), ok "body") | n <- [1 .. 20 :: Int]]
   (results, evs) <- withRecorded $ \m -> do
     files <- newRun client m (Just "tok") dir
     noteListedTags files src [tagged "1.0" commitA]
     mapConcurrently (fetch files "v1.0" . show) (concat (replicate 4 [1 .. 20 :: Int]))
   assertEq "results" (replicate 80 (FileBody "body")) results
+  assertEq "one request for each file" 20 . length =<< urls
   assertEq "one event for each file" (sort [Just (T.pack (show n)) | n <- [1 .. 20 :: Int]]) (sort (map (textField "path") (fileEvents evs)))
   (fetched, reused) <- totals evs
   assertEq "counted once" (Just (Number 20), Just (Number 0)) (fetched, reused)
+
+testSecondReaderWaits :: IO ()
+testSecondReaderWaits = do
+  ((results, urls), evs) <- withRecorded $ \m -> withHeldRequest m $ \held -> do
+    hrRelease held
+    results <- mapM wait [hrFirst held, hrSecond held]
+    (results,) <$> hrUrls held
+  assertEq "the same result" [FileBody "body", FileBody "body"] results
+  assertEq "one request" [apiUrl "go.mod" commitA] urls
+  assertEq "one event" [Just "go.mod"] (map (textField "path") (fileEvents evs))
+  assertEq "counted once" (Just (Number 1), Just (Number 0)) =<< totals evs
+
+-- | Whoever waited for a cancelled reader reads the file itself.
+testAskingReaderCancelled :: IO ()
+testAskingReaderCancelled = withHeldRequest noopMetrics $ \held -> do
+  cancel (hrFirst held)
+  assertEq "the other reader goes on" (Just (FileBody "body")) =<< timeout 5000000 (wait (hrSecond held))
+  asked <- hrUrls held
+  assertEq "a later reader" (Just (FileBody "body")) =<< timeout 5000000 (hrRead held)
+  assertEq "sends no request" asked =<< hrUrls held
+
+-- | Two readers of one file, while the request of the first one is held.
+data HeldRequest = HeldRequest
+  { hrFirst :: Async UpstreamFile,
+    hrSecond :: Async UpstreamFile,
+    -- | Read the same file once more.
+    hrRead :: IO UpstreamFile,
+    -- | Answer the held request.
+    hrRelease :: IO (),
+    hrUrls :: IO [T.Text]
+  }
+
+-- | The action starts when the second reader waits for the first one or has
+-- sent its own request, which is answered at once.
+withHeldRequest :: Metrics -> (HeldRequest -> IO a) -> IO a
+withHeldRequest m act = withStoreDir $ \dir -> do
+  requests <- newIORef (0 :: Int)
+  arrived <- newEmptyMVar
+  release <- newEmptyMVar
+  let answer = do
+        earlier <- atomicModifyIORef' requests (\n -> (n + 1, n))
+        when (earlier == 0) $ putMVar arrived () >> takeMVar release
+        ok "body"
+  (client, urls) <- withFiles [("o/r/" <> commitA <> "/go.mod", answer)]
+  files <- newRun client m (Just "tok") dir
+  noteListedTags files src [tagged "1.0" commitA]
+  let reader = fetch files "v1.0" "go.mod"
+      settled second = do
+        status <- threadStatus (asyncThreadId second)
+        sent <- readIORef requests
+        unless (status == ThreadBlocked BlockedOnMVar || sent > 1) $ threadDelay 100 >> settled second
+  withAsync reader $ \first -> do
+    takeMVar arrived
+    withAsync reader $ \second -> do
+      settled second
+      act (HeldRequest first second reader (putMVar release ()) urls)

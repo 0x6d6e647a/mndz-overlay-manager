@@ -16,7 +16,8 @@ module Update.UpstreamFile
   )
 where
 
-import Control.Monad (join, mfilter, when)
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
+import Control.Monad (join, mfilter)
 import Data.Aeson ((.=))
 import Data.Aeson.Types (Pair)
 import Data.ByteString.Lazy qualified as LBS
@@ -59,7 +60,11 @@ data UpstreamFiles = UpstreamFiles
     ufToken :: Maybe Text,
     ufStore :: UpstreamStore,
     ufCommits :: IORef (Map TagKey Text),
-    ufResults :: IORef (Map FileKey UpstreamFile)
+    -- | The result of each file, or 'Nothing' until it was read. A reader
+    -- holds the 'MVar' of its file while it reads it, so that others wait for
+    -- the result. It must not read a second file meanwhile: two readers could
+    -- then wait for each other forever.
+    ufResults :: IORef (Map FileKey (MVar (Maybe UpstreamFile)))
   }
 
 newUpstreamFiles :: Metrics -> HttpLbs -> GitHubLatch -> Maybe Text -> UpstreamStore -> IO UpstreamFiles
@@ -98,29 +103,33 @@ fetchFileAtTag files owner repo tag path = do
   let ref = fromMaybe ("refs/tags/" <> tag) commit
       key = (owner, repo, ref, path)
       stored = (\c -> StoredFile owner repo c path) <$> commit
-  seen <- Map.lookup key <$> readIORef (ufResults files)
-  case seen of
-    Just file -> pure (nameTag file)
+  unread <- newMVar Nothing
+  result <- atomicModifyIORef' (ufResults files) $ \results ->
+    let mine = Map.findWithDefault unread key results in (Map.insert key mine results, mine)
+  modifyMVar result $ \case
+    Just file -> keep file
     Nothing -> do
       kept <- join <$> traverse (readStoredFile (ufStore files)) stored
       case kept of
-        Just bytes -> remember key (body bytes) (mBump metrics reusedCounter 1)
+        Just bytes -> mBump metrics reusedCounter 1 >> keep (body bytes)
         Nothing -> do
           fetched <- request ref (fromMaybe tag commit)
           case fetched of
-            -- Nothing was requested, so there is nothing to record. The
-            -- message stays as it is, because reports leave it out.
-            Left (GitHubErrAborted err) -> pure (FileFailed err)
-            Left (GitHubErrHttp e) | gheStatus e == 404 -> remember key FileMissing (record commit "missing" [])
+            -- Nothing was requested, so there is nothing to record or to
+            -- remember. The message stays as it is, because reports leave it
+            -- out.
+            Left (GitHubErrAborted err) -> pure (Nothing, FileFailed err)
+            Left (GitHubErrHttp e) | gheStatus e == 404 -> record commit "missing" [] >> keep FileMissing
             Left err -> do
               let reason = formatGitHubGetError err
-              remember key (FileFailed reason) (record commit "failed" ["reason" .= reason])
+              record commit "failed" ["reason" .= reason]
+              keep (FileFailed reason)
             Right received -> do
               let bytes = LBS.toStrict received
               for_ stored $ \file -> writeStoredFile (ufStore files) file bytes
-              remember key (body bytes) $ do
-                record commit "fetched" []
-                mBump metrics fetchedCounter 1
+              record commit "fetched" []
+              mBump metrics fetchedCounter 1
+              keep (body bytes)
   where
     metrics = ufMetrics files
     body = FileBody . decodeUtf8Lenient
@@ -129,15 +138,8 @@ fetchFileAtTag files owner repo tag path = do
       Just token -> fetchRepoFile (ufLatch files) (ufHttp files) (Just token) owner repo apiRef path
       Nothing -> fetchRawFile (ufHttp files) owner repo rawRef path
 
-    -- When two threads read a file at once, the first result is the one that
-    -- is used and recorded.
-    remember key file note = do
-      (new, first) <- atomicModifyIORef' (ufResults files) $ \results ->
-        case Map.lookup key results of
-          Just other -> (results, (False, other))
-          Nothing -> (Map.insert key file results, (True, file))
-      when new note
-      pure (nameTag first)
+    -- Remember a result without the tag, which another reader can differ in.
+    keep file = pure (Just file, nameTag file)
 
     -- The URL does not show which version failed.
     nameTag = \case

@@ -11,7 +11,7 @@ where
 
 import Data.Aeson (encode, object, (.=))
 import Data.ByteString.Lazy qualified as LBS
-import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8)
@@ -36,7 +36,7 @@ fakeGitHub ::
 fakeGitHub tagsOf file = do
   urls <- newIORef []
   client <- fakeClient $ \req -> do
-    modifyIORef' urls (requestUrl req <> decodeUtf8 (queryString req) :)
+    atomicModifyIORef' urls (\seen -> (requestUrl req <> decodeUtf8 (queryString req) : seen, ()))
     let segments = T.splitOn "/" (T.drop 1 (decodeUtf8 (urlDecode False (path req))))
         ref = maybe "main" decodeUtf8 (fromMaybe Nothing (lookup "ref" (parseQuery (queryString req))))
     case (host req, segments) of
