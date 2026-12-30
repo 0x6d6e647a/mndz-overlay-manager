@@ -11,7 +11,7 @@ import Control.Concurrent.MVar (modifyMVar_)
 import Control.Monad (forM, forM_, unless, when)
 import Data.ByteString qualified as BS
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
-import Data.List (sort)
+import Data.List (isInfixOf, sort)
 import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -24,12 +24,13 @@ import System.FilePath (takeBaseName, takeExtension, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
 import Test.Assert (assertEq, assertRight, assertTrue)
-import Test.Support (dualArchGoCeilings, fakeCommit, fakeTagArchive, mockEgencacheWriteMatching, writeMatchingCachesForPackage)
+import Test.Support (architecturesWithout, dualArchGoCeilings, everyArchitectureStays, fakeCommit, fakeTagArchive, mockEgencacheWriteMatching, printedLines, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Test.Waves (baseSpine, cleanGit, disabledProgress, initGitDir, mkWavePlanOps, preflightOk, recordingGate, releaseMissing)
 import Update.Apply (DepsWork (..), OutcomeCounts (..), PackagePlanResult (..), PlannedWork (..), outcomeCounts)
 import Update.Apply.Rebuild (planRebuild, selectRebuild)
+import Update.Architectures.Plan (ReadEbuildRule)
 import Update.Assets.Hash (FileDigests (..), hashBytes)
 import Update.Assets.Layout (AssetsPlan (..))
 import Update.Assets.Release (ReleaseAsset (..), ReleaseInfo (..), ReleaseMeta (..), ReleaseOps (..))
@@ -38,7 +39,7 @@ import Update.CheckCache (flushCheckCache, openCheckCacheAt)
 import Update.Deps.Plan (DepsPlanOps (..))
 import Update.EbuildEdit (ebuildAssetsRev)
 import Update.Git (GitOps (..))
-import Update.Go.Lanes (RuntimeLanePlan (..))
+import Update.Go.Lanes (PlannedEbuild (..), RuntimeLanePlan (..))
 import Update.Go.ModFetch (GoModKey (..))
 import Update.Manifest.Dist (removeDistRecords)
 import Update.OverlayTree (withNewTreeLock)
@@ -57,13 +58,15 @@ integrationTests =
       testCase "takes only the version whose tag moved" testOnlyMoved,
       testCase "takes every version when no tag moved" testAllVersions,
       testCase "a version no lane takes names its requirement" testNoLane,
+      testCase "a version without an architecture names what is missing" testNoArchitecture,
       testCase "a moved tag without a full release fails" testMovedUnreleased,
       testCase "a missing tag fails" testMissingTag,
       testCase "a version that fails does not hold back another" testPartialFailure,
       testCase "replaces a moved version and publishes new assets" testRebuildMoved,
       testCase "an unreadable version fails alone" testRebuildUnreadable,
       testCase "a taken release name fails before any change" testReleaseTaken,
-      testCase "a failed gate publishes nothing" testGateFails
+      testCase "a failed gate publishes nothing" testGateFails,
+      testCase "the rebuilt version gets its architectures" testRebuildArchitectures
     ]
 
 crush :: PackageKey
@@ -188,14 +191,23 @@ planCrush ::
   ReleaseLookup ->
   (PackagePlanResult -> IO a) ->
   IO a
-planCrush locals upstream releases k =
+planCrush = planCrushWith everyArchitectureStays
+
+planCrushWith ::
+  ReadEbuildRule ->
+  [(T.Text, T.Text)] ->
+  [(T.Text, T.Text)] ->
+  ReleaseLookup ->
+  (PackagePlanResult -> IO a) ->
+  IO a
+planCrushWith readRule locals upstream releases k =
   withSystemTempDirectory "om-rebuild-plan" $ \tmp -> do
     let overlay = tmp </> "ov"
     ebuilds <- seedCrush overlay locals
     ops <- crushPlanOps overlay upstream
     pcfg <- disabledProgress
     selection <- assertRight "selection" (selectRebuild (groupByPackage ebuilds) (groupNewest ebuilds))
-    planned <- planRebuild pcfg ops {dpoReleases = releases} 2 withNewTreeLock selection
+    planned <- planRebuild pcfg ops {dpoReleases = releases, dpoReadEbuildRule = readRule} 2 withNewTreeLock selection
     case planned of
       [one] -> k one
       _ -> assertFailure ("expected one plan, got " <> show (length planned))
@@ -261,6 +273,25 @@ testNoLane =
     why <- planFailure planned
     assertEq "names the requirement" "1.0.0: no runtime lane takes it (it needs dev-lang/go 1.99.0)" why
 
+-- | Only 1.0.0 needs a dependency that is missing everywhere.
+testNoArchitecture :: IO ()
+testNoArchitecture = do
+  let upstream = [("1.0.0", "1.26.3"), ("1.1.0", "1.26.5")]
+      readRule key path
+        | "1.0.0" `isInfixOf` path = architecturesWithout ["amd64", "arm64"] key path
+        | otherwise = architecturesWithout ["arm64"] key path
+      planBoth = planCrushWith readRule
+  planBoth [("1.0.0", oldCommit), ("1.1.0", oldCommit)] upstream (releasedExcept []) $ \planned -> do
+    (revisions, refused, lanes) <- plannedCrush planned
+    assertEq "the other one" [("1.1.0", "-r1")] revisions
+    assertEq "says why" ["1.0.0: no architecture has every dependency; missing: a/b"] refused
+    assertEq "lanes" ["1.1.0"] lanes
+    case planned of
+      PlanNeedsWork _ (PlannedDeps work) -> assertEq "keywords" [["~amd64"]] (map peKeywords (glpEbuilds (pdPlan work)))
+      _ -> assertFailure "expected planned dependency assets"
+  alone <- planBoth [("1.0.0", oldCommit)] (take 1 upstream) (releasedExcept []) planFailure
+  assertEq "alone" "1.0.0: no architecture has every dependency; missing: a/b" alone
+
 testMovedUnreleased :: IO ()
 testMovedUnreleased =
   planCrush [("1.0.0", oldCommit)] [("1.0.0", "1.26.3")] (releasedExcept ["v1.0.0"]) $ \planned -> do
@@ -310,7 +341,10 @@ runMovedCrush = runCrush ["1.1.0"] [("1.0.0", "1.26.3"), ("1.1.0", "1.26.5"), ("
 -- upstream versions and their Go requirements. The manager's distfiles still
 -- hold the archives of the old commits.
 runCrush :: [T.Text] -> [(T.Text, T.Text)] -> ReleaseOps -> [PackageKey] -> (Run -> IO a) -> IO a
-runCrush moved upstream releases gateFails k =
+runCrush = runCrushWith everyArchitectureStays
+
+runCrushWith :: ReadEbuildRule -> [T.Text] -> [(T.Text, T.Text)] -> ReleaseOps -> [PackageKey] -> (Run -> IO a) -> IO a
+runCrushWith readRule moved upstream releases gateFails k =
   withSystemTempDirectory "om-rebuild-spine" $ \tmp -> do
     let overlay = tmp </> "ov"
         assets = tmp </> "assets"
@@ -354,7 +388,7 @@ runCrush moved upstream releases gateFails k =
         settings =
           deps
             { usdCheckCache = cache,
-              usdDepsPlanOps = ops,
+              usdDepsPlanOps = ops {dpoReadEbuildRule = readRule},
               usdProgress = (usdProgress deps) {pcLogger = LogAction (\m -> when (msgSeverity m == Warning) (modifyIORef' warnings (<> [msgText m])))},
               usdEbuildRunner = const (portageManifest dist),
               usdEgencacheRunner = \req -> mockEgencacheWriteMatching req <* seedCaches overlay,
@@ -391,7 +425,7 @@ fakeContainer request = case prMode request of
   where
     result out = pure ProcessResult {prExitCode = ExitSuccess, prStdout = out, prStderr = ""}
 
--- | Like Portage: download what is missing, refuse a file that differs from
+-- | Like Portage: download what is missing and not recorded, refuse a file that differs from
 -- its record, and drop records that no ebuild uses.
 portageManifest :: FilePath -> FilePath -> FilePath -> IO (Either T.Text ())
 portageManifest dist pkgDir _ = do
@@ -402,7 +436,8 @@ portageManifest dist pkgDir _ = do
     forM files $ \file -> do
       let path = dist </> T.unpack file
       cached <- doesFileExist path
-      unless (cached || not (".tar.gz" `T.isSuffixOf` file)) $
+      let known = any ((== ["DIST", file]) . take 2 . T.words) old
+      unless (cached || known || not (".tar.gz" `T.isSuffixOf` file)) $
         BS.writeFile path (fakeTagArchive (Just (liveCommit (renderPVNoRev (fileVersion name)))))
       found <- doesFileExist path
       if not found
@@ -455,6 +490,18 @@ testRebuildMoved = runMovedCrush releaseMissing [] $ \run -> do
     (filter ("moved" `T.isInfixOf`) (runWarnings run))
   -- Its plan leaves out newer upstream versions, which outdated must see.
   assertTrue "the plan is not cached" (not ("dev-util/crush" `T.isInfixOf` runCache run))
+
+-- | The version that is not rebuilt keeps its own.
+testRebuildArchitectures :: IO ()
+testRebuildArchitectures =
+  runCrushWith (architecturesWithout ["arm64"]) ["1.1.0"] [("1.0.0", "1.26.3"), ("1.1.0", "1.26.5")] releaseMissing [] $ \run -> do
+    assertEq "no failure" [] [why | ApplyHardFail _ why _ _ <- runOutcomes run]
+    names <- sort . filter (/= "Manifest") <$> listDirectory (runPkgDir run)
+    assertEq "one new revision" ["crush-1.0.0.ebuild", "crush-1.1.0-r1.ebuild"] names
+    keywords <- mapM (fmap (filter ("KEYWORDS=" `T.isPrefixOf`) . T.lines) . TIO.readFile . (runPkgDir run </>)) names
+    assertEq "keywords" [["KEYWORDS=\"~amd64 ~arm64\""], ["KEYWORDS=\"~amd64\""]] keywords
+    printed <- printedLines (runOutcomes run)
+    assertTrue (show printed) (not (null printed) && not (any ("drops" `T.isInfixOf`) printed))
 
 -- | The @go@ line of 1.1.0 is empty.
 testRebuildUnreadable :: IO ()

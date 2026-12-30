@@ -102,8 +102,6 @@ The library SHALL fetch a latest version for a resolved source:
 
 Optional `GITHUB_TOKEN` from the environment MAY authenticate GitHub API requests. Fetch failures SHALL be reported per package without aborting other packages. For Go tree-lane planning, the library SHALL additionally support listing multiple comparable GitHub versions as specified in the list-comparable requirement; non-Go latest-only flows MAY continue to use only the single latest fetch.
 
-For `dev-util/grok-bot-bin`, the comparable version SHALL be the version from the linux-x64 feed only when the linux-arm64 feed reports the same version. Differing versions SHALL be a fetch error for that package.
-
 #### Scenario: GitHub releases latest
 
 - **WHEN** fetching a GitHub source whose repository has a latest release tag `v2.1.10` and prefix `v`
@@ -127,8 +125,7 @@ For `dev-util/grok-bot-bin`, the comparable version SHALL be the version from th
 #### Scenario: Grok Bot arches disagree
 
 - **WHEN** the linux-x64 feed version is `0.62.0` and the linux-arm64 feed version is `0.61.0`
-- **THEN** the `dev-util/grok-bot-bin` fetch is an error
-- **AND** no single version is reported for that package
+- **THEN** the fetched version of `dev-util/grok-bot-bin` is PV `0.61.0`
 
 #### Scenario: Per-package fetch error
 
@@ -186,9 +183,9 @@ For a GitHub update source, the library SHALL be able to list comparable package
 - **WHEN** the manifest is missing, is not a JSON object, or its `version` field is missing or not a string
 - **THEN** the `dev-util/kiro-cli-bin` fetch is an error
 
-### Requirement: Kiro IDE bin metadata source
+### Requirement: Kiro IDE bin metadata documents
 
-`dev-util/kiro-ide-bin` SHALL map to an HttpJson source whose URLs are `https://prod.download.desktop.kiro.dev/stable/metadata-linux-x64-stable.json` and `https://prod.download.desktop.kiro.dev/stable/metadata-linux-arm64-stable.json` and whose version field is `currentRelease`. The two documents MUST report the same value. No update source SHALL be inferred from the ebuild.
+`dev-util/kiro-ide-bin` SHALL map to an HttpJson source whose URLs are `https://prod.download.desktop.kiro.dev/stable/metadata-linux-x64-stable.json` for amd64 and `https://prod.download.desktop.kiro.dev/stable/metadata-linux-arm64-stable.json` for arm64, and whose version field is `currentRelease`. No update source SHALL be inferred from the ebuild.
 
 #### Scenario: Both stable metadata documents are the source
 
@@ -197,25 +194,19 @@ For a GitHub update source, the library SHALL be able to list comparable package
 - **AND** neither URL is an insider metadata document
 - **AND** no update source is inferred from the ebuild
 
-#### Scenario: Agreeing currentRelease values are the comparable version
+#### Scenario: Agreeing currentRelease values
 
 - **WHEN** both metadata documents have `currentRelease` `1.4.10`
 - **THEN** the comparable version for `dev-util/kiro-ide-bin` is PV `1.4.10`
 
-#### Scenario: Disagreeing currentRelease values fail the fetch
+#### Scenario: Different currentRelease values
 
 - **WHEN** the x64 document's `currentRelease` is `1.4.10` and the arm64 document's `currentRelease` is `1.4.5`
-- **THEN** the `dev-util/kiro-ide-bin` fetch is an error
-- **AND** no single version is reported for that package
+- **THEN** the comparable version for `dev-util/kiro-ide-bin` is PV `1.4.5`
 
-#### Scenario: A missing or non-string currentRelease fails the fetch
+#### Scenario: A currentRelease that is no version
 
-- **WHEN** either metadata document is missing, is not a JSON object, or its `currentRelease` field is missing or not a string
-- **THEN** the `dev-util/kiro-ide-bin` fetch is an error
-
-#### Scenario: A non-numeric currentRelease fails the fetch
-
-- **WHEN** both documents have `currentRelease` `latest`
+- **WHEN** either metadata document is missing or is not a JSON object, or its `currentRelease` is missing, is not a string, or is `latest`
 - **THEN** the `dev-util/kiro-ide-bin` fetch is an error
 
 ### Requirement: Claude Code bin channel feeds
@@ -296,3 +287,37 @@ A fetch from an apt package index source SHALL be an error for that package when
 - **WHEN** resolving an update source for `dev-util/claude-desktop-bin`
 - **THEN** the source is an apt package index for `claude-desktop` with those two URLs
 - **AND** no update source is inferred from the ebuild
+
+### Requirement: Feeds for different architectures
+
+When a source has one feed for each architecture, the fetched version SHALL be the newest version that every architecture has. A feed that reports only its current version SHALL count as having that version and every earlier one, so the lowest reported version is the fetched one. A feed that cannot be read SHALL still fail the fetch.
+
+#### Scenario: One architecture is behind
+
+- **WHEN** the amd64 feed reports `1.17.0`, the arm64 feed reports `1.16.0`, and the overlay has `1.15.1`
+- **THEN** the package is updated to `1.16.0`
+
+#### Scenario: The overlay already has the common version
+
+- **WHEN** the amd64 feed reports `1.17.0`, the arm64 feed reports `1.16.0`, and the overlay has `1.16.0`
+- **THEN** the package needs no work
+
+#### Scenario: One feed fails
+
+- **WHEN** the amd64 feed reports `1.17.0` and the arm64 feed answers with an HTTP error
+- **THEN** the fetch is an error
+
+### Requirement: A version that waits for an architecture is named
+
+When a feed reports a newer version than the fetched one, `outdated` and `update` SHALL log one warning for the package. It SHALL name the fetched version and the newest version of each architecture. The warning SHALL NOT make the check, the package or the run fail.
+
+#### Scenario: Waiting for arm64
+
+- **WHEN** `dev-util/grok-bot-bin` is at `1.16.0`, the amd64 feed reports `1.17.0` and the arm64 feed reports `1.16.0`
+- **THEN** the log has `dev-util/grok-bot-bin: using 1.16.0 until every architecture has a newer version (amd64 1.17.0, arm64 1.16.0)`
+- **AND** the exit status is the same as without the difference
+
+#### Scenario: Apt index
+
+- **WHEN** the amd64 index of `dev-util/claude-desktop-bin` lists `20.3156.0` and the arm64 index lists only up to `20.3155.2`
+- **THEN** the log has the same warning with these versions

@@ -3,6 +3,7 @@
 
 module Update.Types
   ( UpdateSource (..),
+    Feed (..),
     PackageKey (..),
     packageKeyText,
     mkPackageKey,
@@ -10,10 +11,14 @@ module Update.Types
     OutdatedLine (..),
     formatOutdatedLine,
     formatRemoval,
+    ArchitectureChange (..),
+    formatArchitectureChange,
     UpdateStatus (..),
     UpdateReport (..),
     reportNeedsWork,
     Fetcher,
+    Fetched (..),
+    fetched,
     EcosystemSpec (..),
     CargoSource (..),
     UpdateTechnique (..),
@@ -35,7 +40,7 @@ where
 
 import Data.Text (Text)
 import Data.Text qualified as T
-import Overlay.Version (EbuildVersion, prettyVersion, renderPVNoRev)
+import Overlay.Version (EbuildVersion, prettyVersion, renderPV, renderPVNoRev)
 
 -- | Where to fetch the latest upstream version.
 data UpdateSource
@@ -51,17 +56,25 @@ data UpdateSource
       { httpPrimary :: Text,
         httpFallback :: Maybe Text
       }
-  | -- | JSON object body. Every URL must yield the same version field.
+  | -- | A JSON object with the newest version in this field: one for all
+    -- architectures, or one for each.
     HttpJson
-      { httpJsonUrls :: [Text],
+      { httpJsonFeeds :: [Feed],
         httpJsonField :: Text
       }
-  | -- | Debian package name, and one @Packages@ index per architecture. The
-    -- version is the newest one that every index lists.
+  | -- | Debian package name, and one @Packages@ index per architecture.
     AptIndex
       { aptPackage :: Text,
-        aptIndexUrls :: [Text]
+        aptIndexFeeds :: [Feed]
       }
+  deriving (Eq, Ord, Show)
+
+-- | A document that says which versions there are.
+data Feed = Feed
+  { -- | 'Nothing' when it is for every architecture.
+    feedArch :: Maybe Text,
+    feedUrl :: Text
+  }
   deriving (Eq, Ord, Show)
 
 -- | @category/package@ key.
@@ -100,6 +113,7 @@ data OutdatedLine
     OutdatedRemoval
       { orPV :: EbuildVersion
       }
+  | OutdatedArchitectures ArchitectureChange
   | -- | Trailing note. The package prefix is added by 'formatOutdatedLine'.
     OutdatedNote
       { onNote :: Text
@@ -120,12 +134,28 @@ formatOutdatedLine key = \case
         Just lab -> " " <> lab
       <> if olAssetsReusable then " [assets reusable]" else ""
   OutdatedRemoval {orPV} -> formatRemoval key orPV
+  OutdatedArchitectures change -> formatArchitectureChange key change
   OutdatedNote {onNote} ->
     packageKeyText key <> ": " <> onNote
 
 -- | The stdout line for a version that is, or would be, removed.
 formatRemoval :: PackageKey -> EbuildVersion -> Text
 formatRemoval key pv = packageKeyText key <> " " <> renderPVNoRev pv <> " -> removed"
+
+-- | A new revision that differs from the one before it only in its
+-- architectures or in the flags that it refuses on one.
+data ArchitectureChange = ArchitectureChange
+  { acFrom :: EbuildVersion,
+    acTo :: EbuildVersion,
+    -- | What changes and why, such as @drops s390: no dev-lang/nasm@.
+    acChanges :: Text
+  }
+  deriving (Eq, Show)
+
+-- | The stdout line for a change that is, or would be, published.
+formatArchitectureChange :: PackageKey -> ArchitectureChange -> Text
+formatArchitectureChange key change =
+  T.unwords [packageKeyText key, renderPV (acFrom change), "->", renderPV (acTo change), "(" <> acChanges change <> ")"]
 
 data UpdateStatus
   = -- | One or more outdated transitions (non-deps: single unlabeled line).
@@ -170,10 +200,24 @@ data SuccessLine
       }
   | -- | A version that a prune unit removed.
     SuccessRemoval EbuildVersion
+  | SuccessArchitectures ArchitectureChange
   deriving (Eq, Show)
 
 -- | Injectable fetch function for tests and production.
-type Fetcher = UpdateSource -> IO (Either Text EbuildVersion)
+type Fetcher = UpdateSource -> IO (Either Text Fetched)
+
+-- | What a source has.
+data Fetched = Fetched
+  { -- | The newest version that every architecture has.
+    ftVersion :: EbuildVersion,
+    -- | The newest version of each architecture, when one of them is newer.
+    ftWaiting :: [(Text, EbuildVersion)]
+  }
+  deriving (Eq, Show)
+
+-- | A version that no architecture waits for.
+fetched :: EbuildVersion -> Fetched
+fetched version = Fetched version []
 
 -- | Language-deps ecosystem under 'DepsAndAssets'.
 data EcosystemSpec
@@ -263,9 +307,9 @@ data PackagePolicy = PackagePolicy
   { -- | For a channel package, the default (first) channel's source.
     policySource :: UpdateSource,
     policyTechnique :: UpdateTechnique,
-    -- | Runtime-lane arches that may participate. Empty means every arch
-    -- discovered on the runtime package (current default).
-    policyLaneArches :: [Text],
+    -- | The architectures that the package can have. A 'DepsAndAssets' package
+    -- with an empty list can have every one that its runtime package has.
+    policyArches :: [Text],
     -- | Ordered release channels, default first. Empty means one feed
     -- ('policySource').
     policyChannels :: [ReleaseChannel]

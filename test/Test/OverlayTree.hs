@@ -127,6 +127,7 @@ strictIo path =
     || path
       `elem` [ -- Only the annotated read and atomic replacement of the advice stamp.
                "src/Smoke/CompileCache.hs",
+               "src/Update/CacheEntry.hs",
                "src/Update/Check.hs",
                "src/Update/CheckCache.hs",
                "src/Update/Md5Cache.hs",

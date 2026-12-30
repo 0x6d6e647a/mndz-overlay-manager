@@ -26,6 +26,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.HttpFake (fakeClient, fakeGitHub, fakeResponse, fakeResponseHeaders)
 import Test.Metrics (Event, evKind, field, footerOf, withRecorded)
+import Test.Support (everyArchitectureStays)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.Deps.Plan (DepsPlanOps (..), productionDepsPlanOpsWithLatch)
@@ -166,11 +167,11 @@ testTagMoves = forM_ [(Just "tok", apiUrl), (Nothing, rawUrl)] $ \(token, url) -
       ok (if commitA `T.isInfixOf` file then "listed" else "moved")
   latch <- newGitHubLatch
   store <- openUpstreamStore (\_ -> pure ()) dir
-  ops <- productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch store "/nonexistent/gentoo-tree" token 1 Nothing
+  ops <- productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch everyArchitectureStays store "/nonexistent/gentoo-tree" token 1 Nothing
   listed <- assertRight "listing" =<< dpoListVersions ops src
   assertEq "commit" [Just commitA] (map upCommit listed)
   writeIORef tags [("v1.0", commitB)]
-  assertEq "uv.lock" (FileBody "listed") =<< dpoFetchUvFile ops "o" "r" "v1.0" "uv.lock"
+  assertEq "uv.lock" (FileBody "listed") =<< dpoFetchFile ops "o" "r" "v1.0" "uv.lock"
   assertEq "Cargo.toml" (FileBody "listed") =<< dpoFetchCargoToml ops "o" "r" "v" "1.0" (Just "crates/a")
   assertEq "file URLs" [url "uv.lock" commitA, url "crates/a/Cargo.toml" commitA] . filter (not . ("/tags" `T.isInfixOf`)) =<< urls
 

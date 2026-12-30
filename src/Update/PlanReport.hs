@@ -1,7 +1,8 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Collect what the plans of a command run found out about upstream tags and
--- unreadable versions, and report it once.
+-- | Collect what the plans of a command run found out about upstream tags,
+-- unreadable versions and versions that wait for an architecture, and report it
+-- once.
 module Update.PlanReport
   ( PlanNotes,
     newPlanNotes,
@@ -53,11 +54,12 @@ type Notes a = IORef (Map.Map PackageKey [Note a])
 -- package is also planned against the next bun-bin.
 data PlanNotes = PlanNotes
   { pnTags :: Notes UpstreamTags,
-    pnUnreadable :: Notes [UnreadableVersion]
+    pnUnreadable :: Notes [UnreadableVersion],
+    pnWaiting :: IORef (Map.Map PackageKey Text)
   }
 
 newPlanNotes :: IO PlanNotes
-newPlanNotes = PlanNotes <$> newIORef Map.empty <*> newIORef Map.empty
+newPlanNotes = PlanNotes <$> newIORef Map.empty <*> newIORef Map.empty <*> newIORef Map.empty
 
 noteUpstreamTags :: PlanNotes -> PackageKey -> Bool -> UpstreamTags -> IO ()
 noteUpstreamTags = addNote . pnTags
@@ -78,7 +80,8 @@ observePlans :: PlanNotes -> DepsPlanOps -> DepsPlanOps
 observePlans notes ops =
   ops
     { dpoOnUpstreamTags = noteUpstreamTags notes,
-      dpoOnUnreadable = noteUnreadable notes
+      dpoOnUnreadable = noteUnreadable notes,
+      dpoOnWaiting = \key note -> atomicModifyIORef' (pnWaiting notes) (\m -> (Map.insert key note m, ()))
     }
 
 -- | Findings at time @now@, one per package, version and tag. A listing wins
@@ -127,6 +130,10 @@ reportPlans ::
 reportPlans pcfg message notes byPkg = do
   reportTagFindings pcfg message notes byPkg
   reportUnreadable pcfg notes
+  waiting <- readIORef (pnWaiting notes)
+  usingLoggerT (pcLogger pcfg) $
+    for_ (Map.toAscList waiting) $ \(key, note) ->
+      logWarning (packageKeyText key <> ": " <> note)
 
 -- | A reporter for ebuilds of the managed Gentoo tree that were left out
 -- because they cannot be read. It warns about each file once, however often a

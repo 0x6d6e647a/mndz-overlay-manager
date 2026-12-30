@@ -26,7 +26,7 @@ import Data.Maybe (catMaybes, isJust, listToMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
-import Overlay.Version (EbuildVersion, comparePV, parseEbuildVersion, renderPV, samePV)
+import Overlay.Version (EbuildVersion, comparePV, parseEbuildVersion, renderPV, renderPVNoRev, samePV)
 import Update.Apply.Plan
   ( ChannelsWork (..),
     ClassifiedPvUnit (..),
@@ -37,6 +37,7 @@ import Update.Apply.Plan
     planResultKey,
   )
 import Update.Channels (ChannelPlan (..))
+import Update.Check (RenameWork (..))
 import Update.DiskSpace (MaterializeClass (..))
 import Update.Go.Lanes
   ( CargoTagFloorSnapshot (..),
@@ -243,8 +244,8 @@ withoutFailedProviders withheld failed classifyResults planResults =
 plannedGitMvVersion :: PackageKey -> [PackagePlanResult] -> Maybe Text
 plannedGitMvVersion key planResults =
   listToMaybe
-    [ renderPV remote
-    | PlanNeedsWork k (PlannedGitMv remote) <- planResults,
+    [ renderPVNoRev (rwTarget work)
+    | PlanNeedsWork k (PlannedGitMv work) <- planResults,
       k == key
     ]
 
@@ -259,7 +260,7 @@ plannedNewestVersion key planResults =
     ]
   where
     newest = \case
-      PlannedGitMv remote -> Just (renderPV remote)
+      PlannedGitMv work -> Just (renderPVNoRev (rwTarget work))
       PlannedDeps DepsWork {pdPlan = plan} -> newestOf (glpUniquePVs plan)
       PlannedChannels ChannelsWork {pchPlan = plan} -> newestOf (cpPlanned plan)
     newestOf = \case

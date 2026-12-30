@@ -64,6 +64,7 @@ import Overlay.Version
 import System.Directory (doesFileExist)
 import System.FilePath ((</>))
 import Update.Adequacy (requiredAssetBasenames)
+import Update.Architectures.Plan (withArchitectures)
 import Update.Assets.Layout
   ( AssetsPlan (..),
     assetVersion,
@@ -76,18 +77,24 @@ import Update.Assets.Release
     findAssetByName,
   )
 import Update.Assets.Verify (assetsDownloadPrefix)
-import Update.Channels (ChannelPlan, ChannelTarget)
+import Update.Channels (ChannelPlan, ChannelTarget, ChannelUnit)
 import Update.Check
   ( ChannelCheck (..),
     ChannelWork (..),
     ContentAssessment (..),
+    LatestCheck (..),
     PackageEntry (..),
+    RenameWork,
+    architectureChanges,
     assessOverlayContent,
     channelWork,
     checkChannels,
-    checkPackage,
+    checkErrorMessage,
+    checkLatest,
     contentFixPVs,
     findLeftovers,
+    statusFromCompare,
+    waitingNote,
   )
 import Update.CheckCache
   ( CheckCacheHandle,
@@ -129,7 +136,7 @@ import Update.Go.Lanes
     planNeedsWork,
   )
 import Update.Go.Plan (PlanProgress (..), localNonLivePVs)
-import Update.Hardcoded (lookupLaneArches, lookupPolicy)
+import Update.Hardcoded (lookupArches, lookupPolicy)
 import Update.Leftovers (LeftoverPlan, hasLeftoverRule)
 import Update.Manifest.Dist (exactDistSize)
 import Update.OverlayTree (ObserveOverlay, readEbuild)
@@ -151,13 +158,13 @@ import Update.Runtime.Ceilings
   )
 import Update.Types
   ( ApplyOutcome (..),
+    ArchitectureChange,
     EcosystemSpec (..),
+    Fetched (..),
     Fetcher,
-    OutdatedLine (..),
     PackageKey (..),
     PackagePolicy (..),
     ReleaseChannel,
-    UpdateReport (..),
     UpdateSource (..),
     UpdateStatus (..),
     UpdateTechnique (..),
@@ -179,8 +186,8 @@ data PackagePlanResult
 
 -- | Work that mutate will perform for a needs-work package.
 data PlannedWork
-  = -- | Move the package to this upstream version.
-    PlannedGitMv EbuildVersion
+  = -- | Rename the newest ebuild to a new version or revision.
+    PlannedGitMv RenameWork
   | PlannedDeps DepsWork
   | -- | A GitMvAndManifest package with release channels.
     PlannedChannels ChannelsWork
@@ -191,8 +198,13 @@ data DepsWork = DepsWork
   { pdEco :: EcosystemSpec,
     pdSource :: UpdateSource,
     pdPlan :: RuntimeLanePlan,
+    -- | The plan as the planner made it, before anything decided the
+    -- architectures. The check cache gets this one.
+    pdLanePlan :: RuntimeLanePlan,
     pdLocalPVs :: [EbuildVersion],
     pdContentFix :: [EbuildVersion],
+    -- | Those of 'pdContentFix' that only change architectures.
+    pdArchitectureChanges :: [ArchitectureChange],
     -- | PVs that must take the full path (no reuse-write floor).
     pdForceFull :: [EbuildVersion],
     pdAssets :: AssetsPlan,
@@ -208,6 +220,7 @@ data DepsWork = DepsWork
 data ChannelsWork = ChannelsWork
   { pchTargets :: [ChannelTarget],
     pchPlan :: ChannelPlan,
+    pchUnits :: [ChannelUnit],
     pchLocalPVs :: [EbuildVersion]
   }
   deriving (Eq, Show)
@@ -344,18 +357,17 @@ planGitMv env entry locals = do
   let key = peKey entry
       mh = peMulti env
   mhStatus mh key "fetching"
-  report <- checkPackage (peFetcher env) (peCheckCache env) entry locals
-  pure $ case reportStatus report of
-    FetchError err -> PlanHardFail key ("fetch failed: " <> err)
-    Unconfigured -> PlanSoftSkip key "no hardcoded policy for package"
-    SkippedUnsupported reason -> PlanSoftSkip key ("unsupported update technique: " <> reason)
-    Ok _ -> PlanSoftSkip key "already at latest upstream version"
-    Ahead _ _ -> PlanSoftSkip key "already at latest upstream version"
-    Outdated lines_ ->
-      case lines_ of
-        (OutdatedLine {olTo = to} : _) ->
-          PlanNeedsWork key (PlannedGitMv to)
-        _ -> PlanSoftSkip key "already at latest upstream version"
+  checkLatest (dpoReadEbuildRule (peDepsPlanOps env)) (peFetcher env) (peCheckCache env) entry locals >>= \case
+    LatestUnconfigured -> pure (PlanSoftSkip key "no hardcoded policy for package")
+    LatestUnfetched err -> pure (PlanHardFail key (checkErrorMessage err))
+    LatestChecked remote work -> do
+      let waiting = waitingNote remote
+          tell result = result <$ mapM_ (dpoOnWaiting (peDepsPlanOps env) key) waiting
+      case (work, statusFromCompare (peLocal entry) (ftVersion remote)) of
+        (Left err, _) -> tell (PlanHardFail key (checkErrorMessage err))
+        (Right (Just rename), _) -> tell (PlanNeedsWork key (PlannedGitMv rename))
+        (_, FetchError err) -> tell (PlanHardFail key err)
+        _ -> pure (PlanSoftSkip key (fromMaybe "already at latest upstream version" waiting))
 
 -- | Check every channel (check cache first). Needs work when the plan has
 -- a channel line or a removal.
@@ -366,6 +378,7 @@ planChannelPackage env entry locals chans = do
   checked <-
     checkChannels
       (peObserveTree env)
+      (dpoReadEbuildRule (peDepsPlanOps env))
       (peFetcher env)
       (dpoOverlayRoot (peDepsPlanOps env))
       (peCheckCache env)
@@ -373,7 +386,7 @@ planChannelPackage env entry locals chans = do
       locals
       chans
   pure $ case checked of
-    Left err -> PlanHardFail key ("fetch failed: " <> err)
+    Left err -> PlanHardFail key (checkErrorMessage err)
     Right chk -> case channelWork chk of
       ChannelsCurrent -> PlanSoftSkip key "already at every release channel's version"
       ChannelsKeepFailed err -> PlanHardFail key err
@@ -383,6 +396,7 @@ planChannelPackage env entry locals chans = do
             ChannelsWork
               { pchTargets = chkTargets chk,
                 pchPlan = chkPlan chk,
+                pchUnits = chkUnits chk,
                 pchLocalPVs = localNonLivePVs locals
               }
 
@@ -450,7 +464,7 @@ planDeps env entry locals src eco = do
                 eco
                 src
                 localPVs
-                (lookupLaneArches key)
+                (lookupArches key)
                 mDonor
       case planResult of
         Left err ->
@@ -458,16 +472,19 @@ planDeps env entry locals src eco = do
             PlanHardFail
               key
               ("runtime-lane plan failed: " <> planErrorMessage err)
-        Right plan -> do
+        Right lanePlan -> do
           case mCached of
-            Nothing -> storeDeps cache key fp mProvFp plan
+            Nothing -> storeDeps cache key fp mProvFp lanePlan
             Just _ -> pure ()
-          assessed <-
-            peObserveTree env $ \tree ->
-              assessOverlayContent tree eco key (pePN entry) locals plan
+          ruled <- entryArchitectures env entry locals lanePlan
+          assessed <- case ruled of
+            Left err -> pure (Left err)
+            Right plan ->
+              fmap (plan,)
+                <$> peObserveTree env (\tree -> assessOverlayContent tree eco key (pePN entry) locals plan)
           case assessed of
             Left err -> pure $ PlanHardFail key err
-            Right (ca, _, _) -> do
+            Right (plan, (ca, _, _)) -> do
               let missing = missingTargets localPVs plan
                   contentFix =
                     [ pv
@@ -476,7 +493,7 @@ planDeps env entry locals src eco = do
                     ]
                   forceFull = caForceFullPVs ca
                   onDiskNeed = planNeedsWork localPVs contentFix plan
-              refuse <- refuseUnselectedProvider env key eco src localPVs locals plan onDiskNeed
+              refuse <- refuseUnselectedProvider env entry eco src localPVs locals plan onDiskNeed
               case refuse of
                 Just failMsg -> pure $ PlanHardFail key failMsg
                 Nothing ->
@@ -490,8 +507,10 @@ planDeps env entry locals src eco = do
                               { pdEco = eco,
                                 pdSource = src,
                                 pdPlan = plan,
+                                pdLanePlan = lanePlan,
                                 pdLocalPVs = localPVs,
                                 pdContentFix = contentFix,
+                                pdArchitectureChanges = architectureChanges localPVs ca,
                                 pdForceFull = forceFull,
                                 pdAssets = localAssets (caAssetsRevs ca),
                                 pdRefused = [],
@@ -558,21 +577,19 @@ planDepsHypo env entry locals src eco localPVs =
               src
               localPVs
               hypoCeil
-              (lookupLaneArches key)
+              (lookupArches key)
           case hypoResult of
             Left err ->
               pure $
                 PlanHardFail
                   key
                   ("runtime-lane plan failed: " <> planErrorMessage err)
-            Right hypoPlan -> do
+            Right hypoLanePlan -> do
               -- Hypothetical-ceiling plans are not stored (check-cache option A).
-              fixes <-
-                peObserveTree env $ \tree ->
-                  contentFixPVs tree depsOps eco src locals hypoPlan
+              fixes <- ruledContentFixes env entry locals src eco hypoLanePlan
               pure $ case fixes of
                 Left err -> PlanHardFail key err
-                Right (contentFix, assets)
+                Right (hypoPlan, (contentFix, changes, assets))
                   | not (planNeedsWork localPVs contentFix hypoPlan) ->
                       PlanSoftSkip key "already matches runtime-lane plan"
                   | otherwise ->
@@ -582,8 +599,10 @@ planDepsHypo env entry locals src eco localPVs =
                             { pdEco = eco,
                               pdSource = src,
                               pdPlan = hypoPlan,
+                              pdLanePlan = hypoLanePlan,
                               pdLocalPVs = localPVs,
                               pdContentFix = contentFix,
+                              pdArchitectureChanges = changes,
                               pdForceFull = [],
                               pdAssets = assets,
                               pdRefused = [],
@@ -594,6 +613,27 @@ planDepsHypo env entry locals src eco localPVs =
           -- The provider's own GitMv plan will hard-fail and cascade.
           planDepsOnDiskFallback env entry locals src eco localPVs
     _ -> planDepsOnDiskFallback env entry locals src eco localPVs
+
+-- | A planner's versions with their architectures.
+entryArchitectures :: PlanEnv -> PackageEntry -> [Ebuild] -> RuntimeLanePlan -> IO (Either Text RuntimeLanePlan)
+entryArchitectures env entry =
+  withArchitectures (dpoReadEbuildRule (peDepsPlanOps env)) (peKey entry) (pePath entry)
+
+-- | 'entryArchitectures' with what 'contentFixPVs' finds for the result.
+ruledContentFixes ::
+  PlanEnv ->
+  PackageEntry ->
+  [Ebuild] ->
+  UpdateSource ->
+  EcosystemSpec ->
+  RuntimeLanePlan ->
+  IO (Either Text (RuntimeLanePlan, ([EbuildVersion], [ArchitectureChange], AssetsPlan)))
+ruledContentFixes env entry locals src eco lanePlan =
+  entryArchitectures env entry locals lanePlan >>= \case
+    Left err -> pure (Left err)
+    Right plan ->
+      fmap (plan,)
+        <$> peObserveTree env (\tree -> contentFixPVs tree (peDepsPlanOps env) eco src locals plan)
 
 -- | Highest non-live ebuild body for npm donor-floor planning.
 loadNpmDonor ::
@@ -637,7 +677,7 @@ planDepsOnDiskFallback env entry locals src eco localPVs = do
         eco
         src
         localPVs
-        (lookupLaneArches key)
+        (lookupArches key)
         mDonor
   case planResult of
     Left err ->
@@ -645,13 +685,11 @@ planDepsOnDiskFallback env entry locals src eco localPVs = do
         PlanHardFail
           key
           ("runtime-lane plan failed: " <> planErrorMessage err)
-    Right plan -> do
-      fixes <-
-        peObserveTree env $ \tree ->
-          contentFixPVs tree depsOps eco src locals plan
+    Right lanePlan -> do
+      fixes <- ruledContentFixes env entry locals src eco lanePlan
       pure $ case fixes of
         Left err -> PlanHardFail key err
-        Right (contentFix, assets)
+        Right (plan, (contentFix, changes, assets))
           | not (planNeedsWork localPVs contentFix plan) ->
               PlanSoftSkip key "already matches runtime-lane plan"
           | otherwise ->
@@ -661,8 +699,10 @@ planDepsOnDiskFallback env entry locals src eco localPVs = do
                     { pdEco = eco,
                       pdSource = src,
                       pdPlan = plan,
+                      pdLanePlan = lanePlan,
                       pdLocalPVs = localPVs,
                       pdContentFix = contentFix,
+                      pdArchitectureChanges = changes,
                       pdForceFull = [],
                       pdAssets = assets,
                       pdRefused = [],
@@ -673,7 +713,7 @@ planDepsOnDiskFallback env entry locals src eco localPVs = do
 -- plan-delta or fail-closed if its GitMv latest cannot be fetched.
 refuseUnselectedProvider ::
   PlanEnv ->
-  PackageKey ->
+  PackageEntry ->
   EcosystemSpec ->
   UpdateSource ->
   [EbuildVersion] ->
@@ -681,7 +721,7 @@ refuseUnselectedProvider ::
   RuntimeLanePlan ->
   Bool ->
   IO (Maybe Text)
-refuseUnselectedProvider env key eco src localPVs locals onDiskPlan onDiskNeed =
+refuseUnselectedProvider env entry eco src localPVs locals onDiskPlan onDiskNeed =
   case overlayCeilingProvider (DepsAndAssets eco) of
     Nothing -> pure Nothing
     Just provider
@@ -712,6 +752,7 @@ refuseUnselectedProvider env key eco src localPVs locals onDiskPlan onDiskNeed =
                         CeilingsUnchanged ->
                           pure Nothing
                         CeilingsChanged hypoCeil -> do
+                          let key = peKey entry
                           hypoResult <-
                             planDepsPackageWithCeilingsFor
                               (peDepsPlanOps env)
@@ -720,28 +761,20 @@ refuseUnselectedProvider env key eco src localPVs locals onDiskPlan onDiskNeed =
                               src
                               localPVs
                               hypoCeil
-                              (lookupLaneArches key)
-                          case hypoResult of
-                            Left _ ->
-                              pure $ Just (overlayFailClosedMessage provider)
-                            Right hypoPlan -> do
-                              hypoFix <-
-                                peObserveTree env $ \tree ->
-                                  contentFixPVs
-                                    tree
-                                    (peDepsPlanOps env)
-                                    eco
-                                    src
-                                    locals
-                                    hypoPlan
-                              let hypoNeed = planNeedsWork localPVs (either (const []) fst hypoFix) hypoPlan
-                              if planDeltaHolds
-                                (glpUniquePVs onDiskPlan)
-                                onDiskNeed
-                                (glpUniquePVs hypoPlan)
-                                hypoNeed
-                                then pure $ Just (overlayRefuseMessage provider)
-                                else pure Nothing
+                              (lookupArches key)
+                          hypoFix <- case hypoResult of
+                            Left err -> pure (Left (planErrorMessage err))
+                            Right hypoLanePlan -> ruledContentFixes env entry locals src eco hypoLanePlan
+                          pure $ case hypoFix of
+                            Left _ -> Just (overlayFailClosedMessage provider)
+                            Right (hypoPlan, (contentFix, _, _))
+                              | planDeltaHolds
+                                  (glpUniquePVs onDiskPlan)
+                                  onDiskNeed
+                                  (glpUniquePVs hypoPlan)
+                                  (planNeedsWork localPVs contentFix hypoPlan) ->
+                                  Just (overlayRefuseMessage provider)
+                              | otherwise -> Nothing
 
 planProgress :: MultiHandle PackageKey -> DepsPlanOps -> PackageKey -> EcosystemSpec -> PlanProgress
 planProgress mh depsOps key eco =

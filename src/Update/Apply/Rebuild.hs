@@ -31,6 +31,8 @@ import Update.Apply.Plan
     planEach,
     planProgress,
   )
+import Update.Architectures (noArchitectureError)
+import Update.Architectures.Plan (ruledPlan)
 import Update.Assets.Layout (AssetsPlan (..))
 import Update.Check (PackageEntry (..))
 import Update.Deps.Plan (DepsPlanOps (..), planDepsPackageWithProgressDonor)
@@ -39,7 +41,7 @@ import Update.EbuildSelection (InventoryFile (..), inventoryFromEbuild, selectCa
 import Update.EbuildText (ebuildAssetsRev)
 import Update.Go.Lanes (PlanError (..), RuntimeLanePlan (..), planErrorMessage)
 import Update.Go.Plan (PlanProgress (..), localNonLivePVs)
-import Update.Hardcoded (lookupLaneArches, lookupPolicy)
+import Update.Hardcoded (lookupArches, lookupPolicy)
 import Update.OverlayTree (ObserveOverlay, readEbuild)
 import Update.TagGuard (TagChange (..), collectUpstreamTags, ebuildTagChange, tagFindingMessage)
 import Update.Types
@@ -132,16 +134,18 @@ planOne depsOps observe mh RebuildPackage {rpEntry = entry, rpSource = src, rpEc
       let buildable = [ver | ver <- wanted, not (any (samePV ver . fst) laneless)]
           failures = [(ver, renderPV ver <> ": " <> why) | (ver, why) <- refused <> laneless]
       pure $ case lanes of
-        Just lanePlan
+        Just (lanePlan, ruled)
           | not (null buildable) ->
               PlanNeedsWork key $
                 PlannedDeps
                   DepsWork
                     { pdEco = eco,
                       pdSource = src,
-                      pdPlan = lanePlan,
+                      pdPlan = ruled,
+                      pdLanePlan = lanePlan,
                       pdLocalPVs = localPVs,
                       pdContentFix = buildable,
+                      pdArchitectureChanges = [],
                       pdForceFull = buildable,
                       pdAssets = AssetsPlan {aplRevisions = [(ver, newRevision ver) | ver <- buildable], aplRebuild = True},
                       pdRefused = failures,
@@ -215,7 +219,7 @@ planOne depsOps observe mh RebuildPackage {rpEntry = entry, rpSource = src, rpEc
             eco
             src
             candidates
-            (lookupLaneArches key)
+            (lookupArches key)
             donor
       reqs <- lift (readIORef requirements)
       let noLane ver = (ver, "no runtime lane takes it" <> laneReason ver)
@@ -226,11 +230,13 @@ planOne depsOps observe mh RebuildPackage {rpEntry = entry, rpSource = src, rpEc
       case result of
         Left PlanZeroPlannedPVs -> pure (Nothing, map noLane wanted)
         Left err -> ExceptT (pure (Left ("runtime-lane plan failed: " <> planErrorMessage err)))
-        Right lanePlan ->
-          pure
-            ( Just lanePlan,
-              mapMaybe (\ver -> if any (samePV ver) (glpUniquePVs lanePlan) then Nothing else Just (noLane ver)) wanted
-            )
+        Right lanePlan -> do
+          (ruled, without) <- ExceptT (ruledPlan (dpoReadEbuildRule depsOps) key (pePath entry) ebuilds lanePlan)
+          let refusalOf ver
+                | any (samePV ver) (glpUniquePVs ruled) = Nothing
+                | lost : _ <- [left | (pv, left) <- without, samePV pv ver] = Just (ver, noArchitectureError [lost])
+                | otherwise = Just (noLane ver)
+          pure (Just (lanePlan, ruled), mapMaybe refusalOf wanted)
 
     newRevision ver = case writeVersionForPlannedPV ver localPVs of
       written -> T.drop (T.length (renderPVNoRev ver)) (renderPV written)

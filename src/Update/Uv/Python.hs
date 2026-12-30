@@ -583,5 +583,6 @@ oneEbuild inv allowlist targets pv =
    in PlannedEbuild
         { pePV = pv,
           peKeywords = if null allowlist then toks else "-*" : toks,
-          peLanes = map ltLane lanes
+          peLanes = map ltLane lanes,
+          peArchitectures = Nothing
         }

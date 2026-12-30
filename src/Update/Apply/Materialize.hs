@@ -21,10 +21,12 @@ where
 import CLI.Progress (MultiHandle (..), mhStatus)
 import Control.Applicative ((<|>))
 import Control.Monad (mfilter, when)
-import Control.Monad.Trans.Except (ExceptT (..), runExceptT)
+import Control.Monad.Trans.Class (lift)
+import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE)
 import Data.Bifunctor (bimap, first)
 import Data.Containers.ListUtils (nubOrd)
 import Data.Either (fromRight)
+import Data.Foldable (for_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (isSuffixOf, sortOn)
 import Data.Map.Strict qualified as Map
@@ -70,6 +72,8 @@ import Update.Apply.OverlayWrite (CodexV8Overlay (..), WriteSource (..), findTem
 import Update.Apply.Plan (DepsWork (..))
 import Update.Apply.Prune (addPruneOutcome, runPruneUnit)
 import Update.Apply.Publish (AfterGateStop (..), UnitTail (..), publicationStages)
+import Update.Architectures (EbuildArchitectures)
+import Update.Architectures.Plan (withArchitectures)
 import Update.Assets.Hash (FileDigests (..), hashFile, writeSidecars)
 import Update.Assets.Layout
   ( AssetsPlan (..),
@@ -121,6 +125,7 @@ import Update.Cargo.V8Deps
 import Update.Check
   ( ContentAssessment (..),
     PackageEntry (..),
+    architectureChanges,
     assessOverlayContent,
   )
 import Update.CheckCache
@@ -152,7 +157,7 @@ import Update.EbuildEdit
     writeVersionForPlannedPV,
   )
 import Update.EbuildText (ebuildRustMinVer, inEbuild, readVariable)
-import Update.Gastown.Gates (isGastownKey)
+import Update.Gastown.Gates (gateFiles, isGastownKey)
 import Update.Git (GitOps (..))
 import Update.Go.Lanes
   ( GapLine (..),
@@ -166,6 +171,7 @@ import Update.Go.Lanes
     planErrorMessage,
     planFromTargets,
     planNeedsWork,
+    plannedArchitectures,
   )
 import Update.Go.ModFetch (GoModKey (..), fetchGoReq)
 import Update.Go.Plan
@@ -177,11 +183,10 @@ import Update.Go.Vendor
     VendorProgress (..),
     VendorResult (..),
     buildVendorTarball,
-    githubCloneUrl,
     mkVendorOps,
     versionTag,
   )
-import Update.Hardcoded (isStorytoldCraftApp, lookupLaneArches)
+import Update.Hardcoded (isStorytoldCraftApp, lookupArches)
 import Update.Held (ReleaseRecord (..))
 import Update.Npm.Cache
   ( NpmCacheProgress (..),
@@ -230,6 +235,7 @@ import Update.TempWorkspace
   )
 import Update.Types
   ( ApplyOutcome (..),
+    ArchitectureChange (..),
     CargoSource (..),
     EcosystemSpec (..),
     PackageKey (..),
@@ -239,6 +245,7 @@ import Update.Types
     packageKeyText,
     splitPackageKey,
   )
+import Update.UpstreamFile (UpstreamFile (..))
 import Update.UpstreamTag (UpstreamTags)
 import Update.Uv.Deps
   ( UvDepsOps (..),
@@ -293,7 +300,7 @@ applyDepsAndAssets env overlayRoot entry src eco = do
                 eco
                 src
                 localPVs
-                (lookupLaneArches key)
+                (lookupArches key)
                 mDonor
       case planResult of
         Left err ->
@@ -304,22 +311,25 @@ applyDepsAndAssets env overlayRoot entry src eco = do
                 False
                 False
             ]
-        Right plan -> do
+        Right lanePlan -> do
           -- Persist successful live plans; cache hits leave the existing entry.
           case mCached of
-            Nothing -> storeDeps cache key fp mProvFp plan
+            Nothing -> storeDeps cache key fp mProvFp lanePlan
             Just _ -> pure ()
           locals <- listLocalEbuilds key pn pkgDir
-          eAssessed <-
-            underTree env $ \tree ->
-              assessOverlayContent tree eco key pn locals plan
+          ruled <- withArchitectures (dpoReadEbuildRule (aeDepsPlanOps env)) key (pePath entry) locals lanePlan
+          eAssessed <- case ruled of
+            Left err -> pure (Left err)
+            Right plan ->
+              fmap (fmap (plan,))
+                <$> underTree env (\tree -> assessOverlayContent tree eco key pn locals plan)
           case eAssessed of
             Left err -> pure [ApplyHardFail key err False False]
             Right assessed ->
               case assessed of
                 Left err ->
                   pure [ApplyHardFail key err False False]
-                Right (ca, _, _) -> do
+                Right (plan, (ca, _, _)) -> do
                   let missing = missingTargets localPVs plan
                       contentFix =
                         [ pv
@@ -338,8 +348,10 @@ applyDepsAndAssets env overlayRoot entry src eco = do
                           { pdEco = eco,
                             pdSource = src,
                             pdPlan = plan,
+                            pdLanePlan = lanePlan,
                             pdLocalPVs = localPVs,
                             pdContentFix = contentFix,
+                            pdArchitectureChanges = architectureChanges localPVs ca,
                             pdForceFull = forceFull,
                             pdAssets = localAssets (caAssetsRevs ca),
                             pdRefused = [],
@@ -364,8 +376,10 @@ applyDepsAndAssetsFromPlan
     { pdEco = eco,
       pdSource = src,
       pdPlan = plan,
+      pdLanePlan = lanePlan,
       pdLocalPVs = localPVs,
       pdContentFix = contentFix,
+      pdArchitectureChanges = changes,
       pdForceFull = forceFull,
       pdAssets = assets,
       pdHypoProvider = mHypo
@@ -404,6 +418,7 @@ applyDepsAndAssetsFromPlan
                         plan
                         localPVs
                         contentFix
+                        changes
                         forceFull
                         assets
                         planDone
@@ -421,7 +436,7 @@ applyDepsAndAssetsFromPlan
                       case eFp' of
                         Left _ -> pure ()
                         Right (fp', mProvFp') ->
-                          storeDeps (aeCheckCache env) key fp' mProvFp' plan
+                          storeDeps (aeCheckCache env) key fp' mProvFp' lanePlan
                     pure outcomes
     where
       isApplySuccess ApplySuccess {} = True
@@ -699,11 +714,12 @@ materializeDepsPlan ::
   RuntimeLanePlan ->
   [EbuildVersion] ->
   [EbuildVersion] ->
+  [ArchitectureChange] ->
   [EbuildVersion] ->
   AssetsPlan ->
   Int ->
   IO [ApplyOutcome]
-materializeDepsPlan env overlayRoot entry src eco plan localPVs contentFix forceFull assets planDone = do
+materializeDepsPlan env overlayRoot entry src eco plan localPVs contentFix changes forceFull assets planDone = do
   let key = peKey entry
       mh = aeMulti env
       needPVs =
@@ -750,6 +766,7 @@ materializeDepsPlan env overlayRoot entry src eco plan localPVs contentFix force
             eco
             localPVs
             plan
+            changes
             forceFull
             assets
             pe
@@ -805,6 +822,7 @@ materializePlan env overlayRoot entry owner repo prefix mSub plan localPVs conte
     localPVs
     contentFix
     []
+    []
     (localAssets [])
 
 gapSuccessLines :: [EbuildVersion] -> [EbuildVersion] -> RuntimeLanePlan -> [SuccessLine]
@@ -832,21 +850,24 @@ materializeOneDeps ::
   EcosystemSpec ->
   [EbuildVersion] ->
   RuntimeLanePlan ->
+  [ArchitectureChange] ->
   [EbuildVersion] ->
   AssetsPlan ->
   PlannedEbuild ->
   IORef Int ->
   Int ->
   IO ApplyOutcome
-materializeOneDeps env overlayRoot entry src eco localPVs plan forceFull assets pe stepsDoneRef remainingPVs = do
+materializeOneDeps env overlayRoot entry src eco localPVs plan changes forceFull assets pe stepsDoneRef remainingPVs = do
   let targetVer = plannedTargetVersion pe
       writeVer = plannedWriteVersion localPVs pe
       forced = any (samePV targetVer) forceFull
-      lines_ =
-        [ sl
-        | sl@SuccessLine {slTo = to} <- gapSuccessLines localPVs [targetVer] plan,
-          samePV to targetVer
-        ]
+      lines_ = case [change | change <- changes, samePV (acFrom change) targetVer] of
+        change : _ -> [SuccessArchitectures change]
+        [] ->
+          [ sl
+          | sl@SuccessLine {slTo = to} <- gapSuccessLines localPVs [targetVer] plan,
+            samePV to targetVer
+          ]
   -- A new revision would publish whatever the tag names now. A rebuild was
   -- asked to do that.
   changed <- if aplRebuild assets then pure (Right Nothing) else localTagChange env entry localPVs plan targetVer
@@ -864,7 +885,7 @@ materializeOneDeps env overlayRoot entry src eco localPVs plan forceFull assets 
         plan
         forced
         assets
-        (peKeywords pe)
+        (plannedArchitectures pe)
         lines_
         writeVer
         stepsDoneRef
@@ -1022,13 +1043,13 @@ depsPublishAndOverlay ::
   RuntimeLanePlan ->
   Bool ->
   AssetsPlan ->
-  [Text] ->
+  EbuildArchitectures ->
   [SuccessLine] ->
   EbuildVersion ->
   IORef Int ->
   Int ->
   IO ApplyOutcome
-depsPublishAndOverlay env overlayRoot entry src eco plan forced assets keywords lines_ targetVer stepsDoneRef remainingPVs = do
+depsPublishAndOverlay env overlayRoot entry src eco plan forced assets architectures lines_ targetVer stepsDoneRef remainingPVs = do
   let key = peKey entry
       pn = pePN entry
       pvNoRev = renderPVNoRev targetVer
@@ -1104,7 +1125,7 @@ depsPublishAndOverlay env overlayRoot entry src eco plan forced assets keywords 
                 eco
                 plan
                 assets
-                keywords
+                architectures
                 lines_
                 targetVer
                 assetsRoot
@@ -1131,7 +1152,7 @@ depsPublishAndOverlay env overlayRoot entry src eco plan forced assets keywords 
                 eco
                 plan
                 assets
-                keywords
+                architectures
                 lines_
                 targetVer
                 assetsRoot
@@ -1155,7 +1176,7 @@ goPublishAndOverlay ::
   Text ->
   Text ->
   Maybe FilePath ->
-  [Text] ->
+  EbuildArchitectures ->
   [SuccessLine] ->
   EbuildVersion ->
   IORef Int ->
@@ -1180,7 +1201,7 @@ fullDepsPublishAndOverlay ::
   EcosystemSpec ->
   RuntimeLanePlan ->
   AssetsPlan ->
-  [Text] ->
+  EbuildArchitectures ->
   [SuccessLine] ->
   EbuildVersion ->
   FilePath ->
@@ -1200,7 +1221,7 @@ fullDepsPublishAndOverlay
   eco
   plan
   assets
-  keywords
+  architectures
   lines_
   targetVer
   assetsRoot
@@ -1373,7 +1394,7 @@ fullDepsPublishAndOverlay
                       overlayRoot
                       entry
                       eco
-                      keywords
+                      architectures
                       lines_
                       targetVer
                       distDigests
@@ -1941,7 +1962,7 @@ reuseDepsReleaseAsset ::
   EcosystemSpec ->
   RuntimeLanePlan ->
   AssetsPlan ->
-  [Text] ->
+  EbuildArchitectures ->
   [SuccessLine] ->
   EbuildVersion ->
   FilePath ->
@@ -1960,7 +1981,7 @@ reuseDepsReleaseAsset
   eco
   plan
   assets
-  keywords
+  architectures
   lines_
   targetVer
   assetsRoot
@@ -2097,7 +2118,7 @@ reuseDepsReleaseAsset
                             overlayRoot
                             entry
                             eco
-                            keywords
+                            architectures
                             reusedLines
                             targetVer
                             distDigests
@@ -2209,7 +2230,8 @@ gastownCheckout key dir
   | isGastownKey key = Just dir
   | otherwise = Nothing
 
--- | Reuse path has no vendor clone. Gas Town still needs the tag tree.
+-- | The reuse path opens no container, so it has no clone. Gas Town's version
+-- gates are fetched as single files into a directory of the unit.
 gastownReuseCheckout ::
   ApplyEnv ->
   UpdateSource ->
@@ -2221,24 +2243,23 @@ gastownReuseCheckout env src key pv workDir
   | not (isGastownKey key) = pure (Right Nothing)
   | otherwise =
       case src of
-        GitHub owner repo prefix -> do
-          let dest = workDir </> "gate"
-          cloned <-
-            voClone (aeVendorOps env) (githubCloneUrl owner repo) (versionTag prefix pv) dest
-          pure $ case cloned of
-            Left err ->
-              Left
-                ( "dev-util/gastown: could not check out "
-                    <> versionTag prefix pv
-                    <> " to read dependency gates: "
-                    <> err
-                )
-            Right () -> Right (Just dest)
+        GitHub owner repo prefix -> runExceptT $ do
+          for_ gateFiles $ \path ->
+            lift (dpoFetchFile (aeDepsPlanOps env) owner repo (versionTag prefix pv) path) >>= \case
+              FileBody body -> lift $ do
+                createDirectoryIfMissing True (takeDirectory (dest </> path))
+                TIO.writeFile (dest </> path) body -- allow-non-ebuild: gastown tag source
+                -- The gate parser reports a file that is not there.
+              FileMissing -> pure ()
+              FileFailed err -> throwE ("dev-util/gastown: could not read the dependency gates: " <> err)
+          pure (Just dest)
         _ ->
           pure
             ( Left
                 "dev-util/gastown: GitHub source is required to read MinDoltVersion and the Beads version gate"
             )
+  where
+    dest = workDir </> "gate"
 
 -- | go.mod @go@ directive for BDEPEND without a vendor clone (reuse path).
 fetchGoModVersion ::

@@ -978,3 +978,12 @@ The run metrics section of `README.md` SHALL describe the `upstream_file` event 
 
 - **WHEN** `outdated` prints `dev-lang/bun-bin 1.3.14 -> removed` and the operator reads the `outdated` and `update` sections of `README.md`
 - **THEN** the text explains why the version is listed, when `update` removes it, and what keeps a version in the overlay
+
+### Requirement: README documents ebuild architectures
+
+`README.md` SHALL state that an ebuild names only architectures on which its default dependencies exist, that the manager refuses a USE flag on an architecture where it cannot work, and that a change to either is published as a new revision. It SHALL show the line that `outdated` and `update` print for it and explain its parts. It SHALL also show the warning for a version that waits for an architecture, and say that it is not an error.
+
+#### Scenario: Operator sees a dropped architecture
+
+- **WHEN** `outdated` prints `app-office/gridcraft 0.20.0 -> 0.20.0-r1 (drops s390, sparc: no media-libs/vulkan-loader)` and the operator reads the `outdated` section of `README.md`
+- **THEN** the text explains why the architectures go, and what brings them back

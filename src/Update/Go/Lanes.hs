@@ -16,6 +16,7 @@ module Update.Go.Lanes
     laneCeilingLane,
     LaneTarget (..),
     PlannedEbuild (..),
+    plannedArchitectures,
     RuntimeLanePlan (..),
     GapLine (..),
     VersionCandidate (..),
@@ -51,9 +52,11 @@ import Data.List (sort, sortBy)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion, samePV)
+import Update.Architectures (Architectures (..), EbuildArchitectures (..))
 import Update.Go.Version (compareGoVersions)
 import Update.Requirement (UnreadableVersion)
 import Update.Runtime.Ceilings
@@ -165,9 +168,17 @@ data LaneTarget = LaneTarget
 data PlannedEbuild = PlannedEbuild
   { pePV :: EbuildVersion,
     peKeywords :: [Text],
-    peLanes :: [LaneId]
+    peLanes :: [LaneId],
+    -- | What "Update.Architectures.Plan" left of the lanes' architectures.
+    -- 'Nothing' as the planner made it, and in the check cache.
+    peArchitectures :: Maybe Architectures
   }
   deriving (Eq, Show)
+
+-- | What the ebuild has to say about its architectures.
+plannedArchitectures :: PlannedEbuild -> EbuildArchitectures
+plannedArchitectures pe =
+  EbuildArchitectures {eaKeywords = peKeywords pe, eaRules = maybe Set.empty arRules (peArchitectures pe)}
 
 -- | Full plan for one DepsAndAssets package (runtime lanes).
 data RuntimeLanePlan = RuntimeLanePlan
@@ -301,7 +312,8 @@ collapsePlannedEbuildsFor allowlist targets =
        in PlannedEbuild
             { pePV = pv,
               peKeywords = assembleKeywordsFor allowlist lanes,
-              peLanes = lanes
+              peLanes = lanes,
+              peArchitectures = Nothing
             }
 
 planFromTargets :: [LaneTarget] -> RuntimeLanePlan

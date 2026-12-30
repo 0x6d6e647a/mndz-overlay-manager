@@ -8,7 +8,6 @@
 module Update.Apply.TestSupport
   ( applyDepsAndAssetsFromPlan,
     applyPackagePhase1,
-    newEbuildFileName,
     renderPVNoRev,
     contentFixNeeded,
     goPublishAndOverlay,
@@ -53,13 +52,34 @@ module Update.Apply.TestSupport
     mkAtomClosureSession,
     recordAtomClosureTerminal,
     wireAtomClosureDiskWait,
+    PortageVersion,
+    parsePortageVersion,
+    AtomParts (..),
+    atomParts,
+    CacheEntry (..),
+    parseCacheEntry,
+    readCacheEntry,
+    PackageVersion (..),
+    parsePackageVersion,
+    newPackageVersions,
+    versionsOf,
+    satisfiesAtom,
+    Architectures (..),
+    FlagRule (..),
+    architecturesOf,
+    neededPackages,
+    withoutDownload,
+    EbuildArchitectures (..),
+    ebuildArchitectures,
+    setEbuildArchitectures,
+    describeChanges,
   )
 where
 
+import Overlay.PortageVersion (PortageVersion, parsePortageVersion)
 import Overlay.Version (renderPVNoRev)
 import Update.Apply (applyPackagePhase1)
 import Update.Apply.Commit (signedOverlayCommit)
-import Update.Apply.GitMv (newEbuildFileName)
 import Update.Apply.Materialize
   ( applyDepsAndAssetsFromPlan,
     contentFixNeeded,
@@ -75,6 +95,8 @@ import Update.Apply.Materialize
   )
 import Update.Apply.OverlayWrite (WriteSource (..), overlayAfterAssets)
 import Update.Apply.Publish (UnitTail (..), mkHold, noPublish)
+import Update.Architectures (Architectures (..), EbuildArchitectures (..), FlagRule (..), describeChanges, ebuildArchitectures, setEbuildArchitectures)
+import Update.Architectures.Rule (architecturesOf, neededPackages, withoutDownload)
 import Update.AtomClosure
   ( AtomClosureTerminal (..),
     DepNeed (..),
@@ -104,6 +126,17 @@ import Update.AtomClosure
     waitCycleWithEdge,
     wireAtomClosureDiskWait,
   )
+import Update.CacheEntry
+  ( CacheEntry (..),
+    PackageVersion (..),
+    newPackageVersions,
+    parseCacheEntry,
+    parsePackageVersion,
+    readCacheEntry,
+    satisfiesAtom,
+    versionsOf,
+  )
+import Update.DependText (AtomParts (..), atomParts)
 
 -- | A reuse-path tail: assets already published, nothing to publish after
 -- the gate.

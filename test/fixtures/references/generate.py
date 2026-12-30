@@ -128,12 +128,41 @@ def versions():
         "18446744073709551615",
         "18446744073709551616.1",
     ]
+    suffixed = [
+        "1",
+        "1a",
+        "1b",
+        "1.0",
+        "1.0a",
+        "1.0a_p1",
+        "1.0_alpha",
+        "1.0_alpha1",
+        "1.0_alpha1_beta2",
+        "1.0_beta",
+        "1.0_pre2",
+        "1.0_pre10",
+        "1.0_rc1",
+        "1.0_rc1_p2",
+        "1.0_rc1-r1",
+        "1.0_p",
+        "1.0_p0",
+        "1.0_p1",
+        "1.0_p1_p2",
+        "1.0_p1-r3",
+        "1.0-r1",
+        "1.01",
+        "1.010",
+        "1.1_rc1",
+        "6.0",
+        "6.0_p29",
+    ]
     order = {-1: "<", 0: "=", 1: ">"}
-    rows = []
-    for a, b in combinations(names, 2):
-        result = vercmp(a, b)
-        rows.append([a, order[(result > 0) - (result < 0)], b])
-    write("versions.tsv", ["left", "order", "right"], rows)
+    for table, versions_ in [("versions.tsv", names), ("suffixes.tsv", suffixed)]:
+        rows = []
+        for a, b in combinations(versions_, 2):
+            result = vercmp(a, b)
+            rows.append([a, order[(result > 0) - (result < 0)], b])
+        write(table, ["left", "order", "right"], rows)
 
 
 # pyproject.tsv: tomllib
@@ -373,6 +402,32 @@ def atoms():
             answer = bool(match_from_list(atom, ["a/b-" + version]))
             rows.append(["matches " + version, json.dumps(atom), boolean(answer)])
     write("atoms.tsv", ["question", "text", "answer"], rows)
+
+    # Which versions provide an atom, with the slot of each version.
+    provided = [
+        ("1", "0"),
+        ("1.2", "0"),
+        ("1.2-r1", "0/1.2"),
+        ("1.2-r10", "0"),
+        ("1.2_p1", "0"),
+        ("1.2_rc3", "1"),
+        ("1.2a", "0"),
+        ("1.2.0", "0"),
+        ("1.2.1", "1"),
+        ("1.20", "1/5"),
+        ("6.0_p29", "0"),
+        ("6.0_p29-r2", "6/0"),
+    ]
+    wanted = ["a/b", "a/b:0", "a/b:0=", "a/b:=", "a/b:*", "a/b:1", "a/b:1/5", "a/b:1/5=", "a/b:1/1", "a/b:0/1.2", "a/b:6/0="]
+    wanted += [op + "a/b-1.2" for op in [">=", "<=", ">", "<", "=", "~"]]
+    wanted += [">=a/b-1.2_rc3", "<a/b-1.2_rc3", "~a/b-1.2_p1", "=a/b-1.2-r1", ">=a/b-1.2-r1", ">=a/b-6.0", "<a/b-6.0_p30", "=a/b-6.0_p29", "~a/b-6.0_p29"]
+    wanted += ["=a/b-1*", "=a/b-1.2*", "=a/b-1.2-r1*", "=a/b-1.2_p*", "=a/b-6*", "=a/b-6.0_p2*", "=a/b-1.2*:1", ">=a/b-1.2:0=", ">=a/b-1.2:1/5="]
+    rows = []
+    for atom in wanted:
+        for version, slot in provided:
+            answer = bool(match_from_list(atom, [f"a/b-{version}:{slot}"]))
+            rows.append([atom, version, slot, boolean(answer)])
+    write("provides.tsv", ["atom", "version", "slot", "answer"], rows)
 
 
 # cfg.tsv: rustc

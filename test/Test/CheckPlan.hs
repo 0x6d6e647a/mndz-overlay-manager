@@ -33,7 +33,7 @@ import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.Git (withSignedRepo)
 import Test.HttpFake (fakeResponse)
 import Test.Metrics (spanStarts, withRecorded)
-import Test.Support (dualArchGoCeilings, fullyReleased, listTagged, peakFetcher, taggedVersions)
+import Test.Support (dualArchGoCeilings, everyArchitectureStays, fetching, fullyReleased, listTagged, peakFetcher, taggedVersions, withEbuildOf)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
@@ -83,18 +83,7 @@ import Update.OverlayWaves (bunBinPackageKey, overlayRefuseMessage)
 import Update.Requirement (Requirement (..))
 import Update.Runtime.Ceilings (RuntimeCeilings (..))
 import Update.Targets (resolveTargets)
-import Update.Types
-  ( CargoSource (..),
-    EcosystemSpec (..),
-    OutdatedLine (..),
-    PackageKey (..),
-    UpdateReport (..),
-    UpdateSource (..),
-    UpdateStatus (..),
-    formatOutdatedLine,
-    mkPackageKey,
-    reportNeedsWork,
-  )
+import Update.Types (CargoSource (..), EcosystemSpec (..), Fetched (..), OutdatedLine (..), PackageKey (..), UpdateReport (..), UpdateSource (..), UpdateStatus (..), fetched, formatOutdatedLine, mkPackageKey, reportNeedsWork)
 import Update.UpstreamFile (UpstreamFile (..))
 
 unitTests :: TestTree
@@ -281,6 +270,7 @@ mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
         dpoOnUpstreamTags = \_ _ _ -> pure (),
         dpoOnCachedTags = \_ _ -> pure (),
         dpoOnUnreadable = \_ _ _ -> pure (),
+        dpoOnWaiting = \_ _ -> pure (),
         dpoOnSkippedEbuilds = \_ -> pure (),
         dpoUnreadableLocalFails = True,
         dpoFetchGoMod = fetchGo,
@@ -296,7 +286,8 @@ mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
         dpoRustCeilingsCache = rustCache,
         dpoSbclCeilingsCache = sbclCache,
         dpoOverlayRoot = mOverlay,
-        dpoFetchUvFile = \_ _ _ _ -> pure FileMissing,
+        dpoReadEbuildRule = everyArchitectureStays,
+        dpoFetchFile = \_ _ _ _ -> pure FileMissing,
         dpoProbeUvSync = \_ _ _ _ _ -> pure (Left "uv sync probe unused")
       }
 
@@ -341,7 +332,7 @@ testCheckPackageOutdated = do
   let e = entry "dev-lang" "deno-bin" "0.1.0"
       fetch _ = pure (Right (parseEbuildVersion "0.2.0"))
   cache <- disabledCache
-  report <- checkPackage fetch cache e []
+  report <- withEbuildOf e "-* ~amd64 ~arm64" $ \ebuild -> checkPackage everyArchitectureStays (fetching fetch) cache ebuild []
   case reportStatus report of
     Outdated [OutdatedLine {olFrom = from, olTo = to}] -> do
       assertEq "from" (parseEbuildVersion "0.1.0") from
@@ -353,7 +344,7 @@ testCheckPackageOk = do
   let e = entry "dev-lang" "deno-bin" "1.0.0"
       fetch _ = pure (Right (parseEbuildVersion "1.0.0"))
   cache <- disabledCache
-  report <- checkPackage fetch cache e []
+  report <- withEbuildOf e "-* ~amd64 ~arm64" $ \ebuild -> checkPackage everyArchitectureStays (fetching fetch) cache ebuild []
   case reportStatus report of
     Ok v -> assertEq "ok" (parseEbuildVersion "1.0.0") v
     other -> assertFailure $ "expected Ok, got " <> show other
@@ -363,7 +354,7 @@ testCheckPackageAhead = do
   let e = entry "dev-lang" "bun-bin" "2.0.0"
       fetch _ = pure (Right (parseEbuildVersion "1.5.0"))
   cache <- disabledCache
-  report <- checkPackage fetch cache e []
+  report <- checkPackage everyArchitectureStays (fetching fetch) cache e []
   case reportStatus report of
     Ahead local remote -> do
       assertEq "local" (parseEbuildVersion "2.0.0") local
@@ -375,7 +366,7 @@ testCheckPackageFetchError = do
   let e = entry "dev-lang" "deno-bin" "1.0.0"
       fetch _ = pure (Left "network down")
   cache <- disabledCache
-  report <- checkPackage fetch cache e []
+  report <- checkPackage everyArchitectureStays fetch cache e []
   case reportStatus report of
     FetchError msg -> assertTrue "error text" ("network down" `T.isInfixOf` msg)
     other -> assertFailure $ "expected FetchError, got " <> show other
@@ -388,7 +379,7 @@ testCheckPackageQlotOutdated = do
           pure (Right (parseEbuildVersion "1.8.5"))
         _ -> pure (Left "unexpected qlot source")
   cache <- disabledCache
-  report <- checkPackage fetch cache e []
+  report <- withEbuildOf e "~amd64" $ \ebuild -> checkPackage everyArchitectureStays (fetching fetch) cache ebuild []
   case reportStatus report of
     Outdated [OutdatedLine {olFrom = from, olTo = to}] -> do
       assertEq "from" (parseEbuildVersion "1.8.4") from
@@ -400,7 +391,7 @@ testCheckPackageUnconfigured = do
   let e = entry "dev-lang" "haskell" "9.6.1"
       fetch _ = pure (Left "should not be called")
   cache <- disabledCache
-  report <- checkPackage fetch cache e []
+  report <- checkPackage everyArchitectureStays fetch cache e []
   assertEq "unconfigured" Unconfigured (reportStatus report)
 
 ------------------------------------------------------------------------
@@ -433,7 +424,7 @@ testCheckPackageDepsGoOutdated = do
       src = GitHub "gastownhall" "beads" "v"
   cache <- disabledCache
   report <-
-    checkPackageDeps noopMultiHandle unusedFetch ops cache e locals src (Go Nothing) Set.empty
+    checkPackageDeps noopMultiHandle (fetching unusedFetch) ops cache e locals src (Go Nothing) Set.empty
   assertTrue "outdated gaps" (isOutdated (reportStatus report))
   assertEq "key" (PackageKey "dev-util/beads") (reportKey report)
 
@@ -464,7 +455,7 @@ testCheckPackageDepsSbclOutdated = do
       src = GitHub "luciusmagn" "autolith" "v"
   cache <- disabledCache
   report <-
-    checkPackageDeps noopMultiHandle unusedFetch ops cache e locals src Sbcl Set.empty
+    checkPackageDeps noopMultiHandle (fetching unusedFetch) ops cache e locals src Sbcl Set.empty
   case reportStatus report of
     Outdated lines_ -> do
       let gaps = [ol | ol@OutdatedLine {} <- lines_]
@@ -492,7 +483,7 @@ testCheckPackageDepsPlanFail = do
       src = Npm "@fission-ai/openspec"
   cache <- disabledCache
   report <-
-    checkPackageDeps noopMultiHandle unusedFetch ops cache e locals src NpmEco Set.empty
+    checkPackageDeps noopMultiHandle (fetching unusedFetch) ops cache e locals src NpmEco Set.empty
   case reportStatus report of
     FetchError msg ->
       assertTrue
@@ -1064,7 +1055,7 @@ testNetJobsBoundChecks = do
   cache <- disabledCache
   let peakFor netJobs = do
         ref <- newIORef (0, 0)
-        reports <- checkOverlayWithDepsPlan netJobs noopMultiHandle (peakFetcher ref) ops cache netJobsEbuilds
+        reports <- checkOverlayWithDepsPlan netJobs noopMultiHandle (fetching (peakFetcher ref)) ops cache netJobsEbuilds
         (_, peak) <- readIORef ref
         pure (length reports, peak)
   assertEq "net jobs 1 never overlaps checks" (3, 1) =<< peakFor 1
@@ -1076,7 +1067,7 @@ testCheckSlotWaitKindNet = do
   cache <- disabledCache
   ref <- newIORef (0, 0)
   (_, evs) <- withRecorded $ \m ->
-    void $ checkOverlayWithDepsPlan 2 noopMultiHandle {mhMetrics = m} (peakFetcher ref) ops cache netJobsEbuilds
+    void $ checkOverlayWithDepsPlan 2 noopMultiHandle {mhMetrics = m} (fetching (peakFetcher ref)) ops cache netJobsEbuilds
   let waits = [attrs | (_, _, "slot.wait", attrs) <- spanStarts evs]
   assertEq "one wait per package" 3 (length waits)
   assertTrue
@@ -1097,7 +1088,7 @@ testNetJobsBoundPlan = do
       planWith netJobs = do
         ref <- newIORef (0, 0)
         (results, evs) <- withRecorded $ \m ->
-          planPackages pcfg {pcMetrics = m} (peakFetcher ref) ops cache netJobs withNewTreeLock entries byPkg
+          planPackages pcfg {pcMetrics = m} (fetching (peakFetcher ref)) ops cache netJobs withNewTreeLock entries byPkg
         (_, peak) <- readIORef ref
         pure (length results, peak, [attrs | (_, _, "slot.wait", attrs) <- spanStarts evs])
   (planned1, peak1, waits1) <- planWith 1
@@ -1130,7 +1121,7 @@ testUnlistableDirectory =
     cache <- disabledCache
     let ebuilds = [Ebuild "dev-util" "beads" "0.1.0" "/tmp/beads-0.1.0.ebuild", Ebuild "dev-util" "openspec" "0.1.0" "/tmp/openspec-0.1.0.ebuild"]
     reports <-
-      checkOverlayWithDepsPlan 2 noopMultiHandle unusedFetch ops {dpoGentooTree = gentoo, dpoGoCeilingsCache = noCeilings} cache ebuilds
+      checkOverlayWithDepsPlan 2 noopMultiHandle (fetching unusedFetch) ops {dpoGentooTree = gentoo, dpoGoCeilingsCache = noCeilings} cache ebuilds
         `finally` setPermissions goDir (setOwnerReadable True (setOwnerWritable True (setOwnerSearchable True emptyPermissions)))
     case [(reportKey r, reportStatus r) | r <- reports] of
       [(PackageKey "dev-util/beads", FetchError err), (PackageKey "dev-util/openspec", status)] -> do
@@ -1139,7 +1130,7 @@ testUnlistableDirectory =
       other -> assertFailure (show other)
 
 testCheckOverlayWithDepsPlanMulti :: IO ()
-testCheckOverlayWithDepsPlanMulti = do
+testCheckOverlayWithDepsPlanMulti = withEbuildOf (entry "dev-lang" "deno-bin" "0.1.0") "-* ~amd64 ~arm64" $ \deno -> do
   ops <-
     mkDepsPlanOps
       ( \src -> pure $ case src of
@@ -1185,7 +1176,7 @@ testCheckOverlayWithDepsPlanMulti = do
             "dev-lang"
             "deno-bin"
             "0.1.0"
-            "/tmp/deno-bin-0.1.0.ebuild",
+            (pePath deno),
           -- DepsAndAssets Go: plan gaps
           Ebuild
             "dev-util"
@@ -1207,7 +1198,7 @@ testCheckOverlayWithDepsPlanMulti = do
         ]
   cache <- disabledCache
   reports <-
-    checkOverlayWithDepsPlan 2 noopMultiHandle fetch ops cache ebuilds
+    checkOverlayWithDepsPlan 2 noopMultiHandle (fetching fetch) ops cache ebuilds
   let statuses = map reportStatus reports
   assertEq "four packages" 4 (length reports)
   assertTrue "has outdated" (any isOutdated statuses)
@@ -1297,14 +1288,14 @@ testContentFixGoReusable =
         src = GitHub "charmbracelet" "crush" "v"
     cache <- disabledCache
     report <-
-      checkPackageDeps noopMultiHandle unusedFetch ops cache e locals src (Go Nothing) Set.empty
+      checkPackageDeps noopMultiHandle (fetching unusedFetch) ops cache e locals src (Go Nothing) Set.empty
     assertContentOnlyReusable "go content-fix" (reportStatus report)
     -- Complete Manifest + good BDEPEND → Ok
     TIO.writeFile
       (pkgDir </> "Manifest")
       "DIST crush-0.84.0-vendor.tar.xz 1 BLAKE2B aa SHA512 abcdef0123456789\n"
     reportOk <-
-      checkPackageDeps noopMultiHandle unusedFetch ops cache e locals src (Go Nothing) Set.empty
+      checkPackageDeps noopMultiHandle (fetching unusedFetch) ops cache e locals src (Go Nothing) Set.empty
     assertOkStatus "go content ok" (reportStatus reportOk)
 
 -- | Npm: wrong nodejs BDEPEND on present PV → content-only reusable.
@@ -1346,7 +1337,7 @@ testContentFixNpmReusable =
         src = Npm "@fission-ai/openspec"
     cache <- disabledCache
     report <-
-      checkPackageDeps noopMultiHandle unusedFetch ops cache e locals src NpmEco Set.empty
+      checkPackageDeps noopMultiHandle (fetching unusedFetch) ops cache e locals src NpmEco Set.empty
     assertContentOnlyReusable "npm content-fix" (reportStatus report)
     TIO.writeFile
       ebuildPath
@@ -1356,7 +1347,7 @@ testContentFixNpmReusable =
           body
       )
     reportOk <-
-      checkPackageDeps noopMultiHandle unusedFetch ops cache e locals src NpmEco Set.empty
+      checkPackageDeps noopMultiHandle (fetching unusedFetch) ops cache e locals src NpmEco Set.empty
     assertOkStatus "npm content ok" (reportStatus reportOk)
 
 -- | Bun: missing Manifest deps DIST on present PV → content-only reusable.
@@ -1401,13 +1392,13 @@ testContentFixBunReusable =
             pure (Right (parseEbuildVersion "1.2.0"))
           _ -> unusedFetch src0
     report <-
-      checkPackageDeps noopMultiHandle fetchBunLatest ops cache e locals src Bun Set.empty
+      checkPackageDeps noopMultiHandle (fetching fetchBunLatest) ops cache e locals src Bun Set.empty
     assertContentOnlyReusable "bun content-fix" (reportStatus report)
     TIO.writeFile
       (pkgDir </> "Manifest")
       "DIST ralph-tui-1.5.0-deps.tar.xz 1 SHA512 deadbeef\n"
     reportOk <-
-      checkPackageDeps noopMultiHandle fetchBunLatest ops cache e locals src Bun Set.empty
+      checkPackageDeps noopMultiHandle (fetching fetchBunLatest) ops cache e locals src Bun Set.empty
     assertOkStatus "bun content ok" (reportStatus reportOk)
 
 -- | Cargo: wrong RUST_MIN_VER on present PV → content-only reusable.
@@ -1460,7 +1451,7 @@ testContentFixCargoReusable =
     report <-
       checkPackageDeps
         noopMultiHandle
-        unusedFetch
+        (fetching unusedFetch)
         ops
         cache
         e
@@ -1473,7 +1464,7 @@ testContentFixCargoReusable =
     reportOk <-
       checkPackageDeps
         noopMultiHandle
-        unusedFetch
+        (fetching unusedFetch)
         ops
         cache
         e
@@ -1531,7 +1522,7 @@ testCargoWrittenAboveTagAdequate =
     report <-
       checkPackageDeps
         noopMultiHandle
-        unusedFetch
+        (fetching unusedFetch)
         ops
         cache
         e
@@ -1605,7 +1596,7 @@ testCodexRustyV8UrlAdequate =
     report <-
       checkPackageDeps
         noopMultiHandle
-        unusedFetch
+        (fetching unusedFetch)
         ops
         cache
         e
@@ -1683,7 +1674,7 @@ testUsagePathClosureAdequacy =
     report <-
       checkPackageDeps
         noopMultiHandle
-        unusedFetch
+        (fetching unusedFetch)
         ops
         cache
         e
@@ -1745,7 +1736,7 @@ testIncompleteNotZeroFloorGap =
     report <-
       checkPackageDeps
         noopMultiHandle
-        unusedFetch
+        (fetching unusedFetch)
         ops
         cache
         e
@@ -1857,7 +1848,7 @@ mkRalphPlanEnv ::
   PlanEnv
 mkRalphPlanEnv fetch ops cache selected =
   PlanEnv
-    { peFetcher = fetch,
+    { peFetcher = fetching fetch,
       peDepsPlanOps = ops,
       peCheckCache = cache,
       peNetJobs = 1,
@@ -2093,7 +2084,7 @@ testOutdatedBlockedOn =
     report <-
       checkPackageDeps
         noopMultiHandle
-        fetchBun
+        (fetching fetchBun)
         ops
         cache
         e
@@ -2195,7 +2186,7 @@ testOutdatedBunBinOwnLine =
             ralphEbuild ralphPath "1.0.0"
           ]
     reports <-
-      checkOverlayWithDepsPlan 2 noopMultiHandle fetch ops cache ebuilds
+      checkOverlayWithDepsPlan 2 noopMultiHandle (fetching fetch) ops cache ebuilds
     let bunRep =
           [ r
           | r <- reports,
@@ -2263,7 +2254,7 @@ testOutdatedEqualCeilingsSkip =
     report <-
       checkPackageDeps
         (recordingListStatuses statuses)
-        fetchBun
+        (fetching fetchBun)
         ops
         cache
         e
@@ -2430,7 +2421,7 @@ testOutdatedTwoHypoLanes =
     report <-
       checkPackageDeps
         noopMultiHandle
-        fetch
+        (fetching fetch)
         ops
         cache
         e
@@ -2517,7 +2508,7 @@ testOutdatedSatisfiedHypoSilent =
         splitBunEngines
     cache <- disabledCache
     reports <-
-      checkOverlayWithDepsPlan 2 noopMultiHandle fetchBun14 ops cache ebuilds
+      checkOverlayWithDepsPlan 2 noopMultiHandle (fetching fetchBun14) ops cache ebuilds
     let bunRep = headReport (mkPackageKey "dev-lang" "bun-bin") reports
         ralphRep = headReport (mkPackageKey "dev-util" "ralph-tui") reports
     case reportStatus ralphRep of
@@ -2558,7 +2549,7 @@ testOutdatedLeftOutRefuseOnly =
     report <-
       checkPackageDeps
         noopMultiHandle
-        fetchBun14
+        (fetching fetchBun14)
         ops
         cache
         entryR
@@ -2601,7 +2592,7 @@ testOutdatedProviderNotOutdated =
     report <-
       checkPackageDeps
         noopMultiHandle
-        fetch
+        (fetching fetch)
         ops
         cache
         e
@@ -2675,7 +2666,7 @@ testOutdatedPruneOnly =
     report <-
       checkPackageDeps
         noopMultiHandle
-        unusedFetch
+        (fetching unusedFetch)
         ops
         cache
         e
@@ -2728,7 +2719,7 @@ testOutdatedPinnedNotRemoved =
     report <-
       checkPackageDeps
         noopMultiHandle
-        unusedFetch
+        (fetching unusedFetch)
         ops
         cache
         e
@@ -2782,7 +2773,7 @@ testOutdatedKeepFailure =
     report <-
       checkPackageDeps
         noopMultiHandle
-        unusedFetch
+        (fetching unusedFetch)
         ops
         cache
         e
@@ -2820,7 +2811,7 @@ writeOverlayEbuild root (cat, pn, pv, body) = do
 
 bunVersion, denoVersion :: T.Text -> (T.Text, T.Text, T.Text, T.Text)
 bunVersion pv = ("dev-lang", "bun-bin", pv, "EAPI=8\nKEYWORDS=\"~amd64 ~arm64\"\n")
-denoVersion pv = ("dev-lang", "deno-bin", pv, "EAPI=8\nKEYWORDS=\"~amd64\"\n")
+denoVersion pv = ("dev-lang", "deno-bin", pv, "EAPI=8\nKEYWORDS=\"~amd64 ~arm64\"\n")
 
 -- | An ebuild of another package with this dependency.
 requiring :: T.Text -> T.Text -> (T.Text, T.Text, T.Text, T.Text)
@@ -2846,9 +2837,9 @@ runLeftoverOutdated ::
 runLeftoverOutdated root upstream selected others = do
   ebuilds <- mapM (writeOverlayEbuild root) selected
   mapM_ (writeOverlayEbuild root) others
-  outdatedAt root (Right (parseEbuildVersion upstream)) ebuilds
+  outdatedAt root (Right (fetched (parseEbuildVersion upstream))) ebuilds
 
-outdatedAt :: FilePath -> Either T.Text EbuildVersion -> [Ebuild] -> IO OutdatedRun
+outdatedAt :: FilePath -> Either T.Text Fetched -> [Ebuild] -> IO OutdatedRun
 outdatedAt root upstream ebuilds = do
   printed <- newIORef []
   logged <- newIORef []
@@ -2857,7 +2848,7 @@ outdatedAt root upstream ebuilds = do
   cache <- disabledCache
   ops <- mkDepsPlanOps (listFixed []) unusedGoMod unusedNpm unusedBun unusedCargo (Just root)
   let add ref x = atomicModifyIORef' ref (\xs -> (xs <> [x], ()))
-      mh = noopMultiHandle {mhSuccess = \_ -> add rows "success", mhFail = \_ reason -> add rows reason}
+      mh = noopMultiHandle {mhSuccess = \_ -> add rows "success", mhFail = \_ reason -> add rows reason, mhSkip = \_ reason -> add rows ("skipped: " <> reason)}
   reports <- checkOverlayWithDepsPlan 2 mh (\_ -> pure upstream) ops cache ebuilds
   failure <-
     usingLoggerT (LogAction (\m -> add logged (msgSeverity m, msgText m))) $
@@ -2884,7 +2875,7 @@ testLeftoverPinnedStays =
     assertTrue "the package has work" (reportNeedsWork (orReport run))
     -- In a Git work tree the committed ebuilds decide.
     ebuilds <- mapM (writeOverlayEbuild tmp) versions
-    committed <- withSignedRepo tmp $ \_ -> outdatedAt tmp (Right (parseEbuildVersion "1.5.0")) ebuilds
+    committed <- withSignedRepo tmp $ \_ -> outdatedAt tmp (Right (fetched (parseEbuildVersion "1.5.0"))) ebuilds
     assertEq "same from the committed tree" expected (orPrinted committed)
 
 testLeftoverMinimumKeepsNothing :: IO ()
@@ -3075,7 +3066,7 @@ runClaudeOutdated pvs latest stable =
     fetch <- claudeFeeds latest stable
     ops <- mkDepsPlanOps (listFixed []) unusedGoMod unusedNpm unusedBun unusedCargo (Just tmp)
     cache <- disabledCache
-    reports <- checkOverlayWithDepsPlan 2 noopMultiHandle fetch ops cache ebuilds
+    reports <- checkOverlayWithDepsPlan 2 noopMultiHandle (fetching fetch) ops cache ebuilds
     pure (headReport claudeKey reports)
 
 testChannelOutdatedBothBehind :: IO ()
@@ -3193,7 +3184,7 @@ claudeEntryAt locals =
 channelPlanEnv :: (UpdateSource -> IO (Either T.Text EbuildVersion)) -> DepsPlanOps -> CheckCacheHandle -> PlanEnv
 channelPlanEnv fetch ops cache =
   PlanEnv
-    { peFetcher = fetch,
+    { peFetcher = fetching fetch,
       peDepsPlanOps = ops,
       peCheckCache = cache,
       peNetJobs = 1,

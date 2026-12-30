@@ -65,7 +65,7 @@ import Control.Concurrent.MVar
     tryReadMVar,
   )
 import Control.Exception (bracket_)
-import Control.Monad (join, unless, void, when)
+import Control.Monad (join, void, when)
 import Control.Monad.Trans.Except (ExceptT (..), except, runExceptT, throwE)
 import Data.Bifunctor (first)
 import Data.Containers.ListUtils (nubOrd)
@@ -91,7 +91,7 @@ import System.Directory (doesDirectoryExist)
 import System.Exit (ExitCode (..))
 import System.FilePath (splitDirectories, (</>))
 import System.IO.Error (tryIOError)
-import Update.DependText (AtomParts (..), DependToken (..), atomParts, dependTokens, expandDependFamily)
+import Update.DependText (AtomParts (..), Depend (..), atomParts, dependTree, expandDependFamily)
 import Update.EbuildText (inEbuild, parseEbuildSlot)
 import Update.Git (OverlayCandidate (..), gitRevParseHead)
 import Update.Go.Plan (isLivePackageVersion)
@@ -425,67 +425,17 @@ parseDepString ::
   PackageKey ->
   Text ->
   Either Text [DepNeed]
-parseDepString overlayKeys consumer txt = do
-  -- A flag or @||@ and its group have white space between them.
-  (items, rest) <- parseSeq overlayKeys consumer [t | t <- dependTokens txt, not (isGap t)]
-  unless (null rest) $
-    Left "unparseable DEPEND-family (unbalanced group)"
-  pure (concat items)
+parseDepString overlayKeys consumer txt = dependTree txt >>= needsIn
   where
-    isGap = \case
-      DependGap _ -> True
-      _ -> False
-
--- | Sequence of items until RParen or end. Each item yields zero or more needs.
-parseSeq ::
-  Set PackageKey ->
-  PackageKey ->
-  [DependToken] ->
-  Either Text ([[DepNeed]], [DependToken])
-parseSeq overlayKeys consumer = go []
-  where
-    go acc [] = Right (reverse acc, [])
-    go acc (DependClose : rest) = Right (reverse acc, DependClose : rest)
-    go acc toks = do
-      (item, rest) <- parseItem overlayKeys consumer toks
-      go (item : acc) rest
-
-parseItem ::
-  Set PackageKey ->
-  PackageKey ->
-  [DependToken] ->
-  Either Text ([DepNeed], [DependToken])
-parseItem overlayKeys consumer = \case
-  [] -> Left "unparseable DEPEND-family (unexpected end)"
-  (DependGap _ : rest) -> Right ([], rest)
-  (DependAny : DependOpen : rest) -> do
-    (inner, rest') <- parseSeq overlayKeys consumer rest
-    case rest' of
-      (DependClose : more) -> do
-        let atoms = concatMap needAtoms (concat inner)
-        if null atoms
-          then Right ([], more)
-          else Right ([NeedOr atoms], more)
-      _ -> Left "unparseable DEPEND-family (unterminated || group)"
-  (DependUse _ : DependOpen : rest) -> do
-    -- USE over-approx: still required.
-    (inner, rest') <- parseSeq overlayKeys consumer rest
-    case rest' of
-      (DependClose : more) -> Right (concat inner, more)
-      _ -> Left "unparseable DEPEND-family (unterminated USE group)"
-  (DependUse _ : rest) ->
-    -- Flag token without a group; ignore.
-    Right ([], rest)
-  (DependOpen : rest) -> do
-    (inner, rest') <- parseSeq overlayKeys consumer rest
-    case rest' of
-      (DependClose : more) -> Right (concat inner, more)
-      _ -> Left "unparseable DEPEND-family (unterminated group)"
-  (DependClose : _) -> Left "unparseable DEPEND-family (unexpected )"
-  (DependWord w : rest) -> do
-    mNeed <- classifyWord overlayKeys consumer w
-    Right (maybeToList mNeed, rest)
-  (DependAny : _) -> Left "unparseable DEPEND-family (|| without group)"
+    needsIn = fmap concat . traverse needs
+    needs = \case
+      DependsOn w -> maybeToList <$> classifyWord overlayKeys consumer w
+      AllOf inner -> needsIn inner
+      -- USE over-approx: still required.
+      WhenUse _ inner -> needsIn inner
+      AnyOf inner -> do
+        atoms <- concatMap needAtoms <$> needsIn inner
+        pure [NeedOr atoms | not (null atoms)]
 
 needAtoms :: DepNeed -> [OverlayAtom]
 needAtoms = \case

@@ -175,15 +175,13 @@ The share SHALL contain every file of the release except the packaging and compi
 
 ### Requirement: KEYWORDS and bubblewrap
 
-The ebuild SHALL set  
-`KEYWORDS="~amd64 ~ppc ~ppc64 ~riscv ~x86"`  
-and SHALL runtime-depend on `sys-apps/bubblewrap` (unconditional for those keywords). The seed SHALL NOT keyword `arm64`, `sparc`, or `x64-macos`.
+`KEYWORDS` SHALL follow `ebuild-architectures`, in tilde form and without a `-*` token. The ebuild SHALL runtime-depend on `sys-apps/bubblewrap` without a condition, so an architecture without that package SHALL NOT be listed.
 
 #### Scenario: Keyword set
 
-- **WHEN** the ebuild is inspected
-- **THEN** KEYWORDS are exactly the tilde set above (order may vary)
-- **AND** bubblewrap is in RDEPEND
+- **WHEN** the sbcl lanes cover `amd64`, `ppc`, `ppc64`, `riscv`, `sparc`, `x86` and `x64-macos`, and `sys-apps/bubblewrap` names neither `sparc` nor `x64-macos`
+- **THEN** `KEYWORDS` is `~amd64 ~ppc ~ppc64 ~riscv ~x86`
+- **AND** bubblewrap is in `RDEPEND`
 
 ### Requirement: test USE gate
 

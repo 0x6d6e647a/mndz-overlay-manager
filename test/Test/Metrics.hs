@@ -176,6 +176,7 @@ import System.Posix.Unistd (SysVar (ClockTick), getSysVar)
 import System.Process (readProcessWithExitCode)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertRight, assertTrue)
+import Test.Support (everyArchitectureStays, fetching)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Check (PackageEntry (..), checkPackage)
@@ -2609,7 +2610,7 @@ testCacheCounters =
         outdatedRun = withRecorded $ \m -> do
           now <- getCurrentTime
           (cache, _) <- openCheckCacheAt (pure now) (Just cacheDir) (CacheTtl (5 * 60)) False overlay
-          _ <- checkPackage fetch cache e []
+          _ <- checkPackage everyArchitectureStays (fetching fetch) cache e []
           flushCheckCache cache
           recordCacheCounters m cache
         counters evs = do

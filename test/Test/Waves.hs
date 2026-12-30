@@ -79,19 +79,7 @@ import System.Process (callProcess)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertTrue)
 import Test.Metrics (Event, evKind, field, footerOf, recordRun, spanStarts, withRecorded)
-import Test.Support
-  ( dualArchGoCeilings,
-    fakeCommit,
-    fakeTagArchive,
-    fullyReleased,
-    listTagged,
-    mockEgencacheWriteMatching,
-    peakFetcher,
-    sidecarsDirty,
-    taggedVersions,
-    testOverlayTarget,
-    writeMatchingCachesForPackage,
-  )
+import Test.Support (dualArchGoCeilings, everyArchitectureStays, fakeCommit, fakeTagArchive, fetching, fullyReleased, listTagged, mockEgencacheWriteMatching, peakFetcher, sidecarsDirty, taggedVersions, testOverlayTarget, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply (OutcomeCounts (..), failureReason, outcomeCounts)
@@ -155,15 +143,7 @@ import Update.Spine
   )
 import Update.SshAgent (SshAgentOps (..))
 import Update.TempWorkspace (newRunId, runRootPath)
-import Update.Types
-  ( ApplyOutcome (..),
-    PackageKey (..),
-    SuccessLine (..),
-    UpdateSource (..),
-    UpdateTechnique (GitMvAndManifest),
-    mkPackageKey,
-    packageKeyText,
-  )
+import Update.Types (ApplyOutcome (..), ArchitectureChange (..), PackageKey (..), SuccessLine (..), UpdateSource (..), UpdateTechnique (GitMvAndManifest), fetched, mkPackageKey, packageKeyText)
 import Update.UpstreamFile (UpstreamFile (..))
 
 waveSbclCeilings :: RuntimeCeilings
@@ -450,6 +430,7 @@ mkWavePlanOps listVers fetchBun overlay = do
         dpoOnUpstreamTags = \_ _ _ -> pure (),
         dpoOnCachedTags = \_ _ -> pure (),
         dpoOnUnreadable = \_ _ _ -> pure (),
+        dpoOnWaiting = \_ _ -> pure (),
         dpoOnSkippedEbuilds = \_ -> pure (),
         dpoUnreadableLocalFails = True,
         dpoFetchGoMod = \_ -> pure (FileFailed "go.mod unused"),
@@ -465,7 +446,8 @@ mkWavePlanOps listVers fetchBun overlay = do
         dpoRustCeilingsCache = rustCache,
         dpoSbclCeilingsCache = sbclCache,
         dpoOverlayRoot = Just overlay,
-        dpoFetchUvFile = \_ _ _ _ -> pure FileMissing,
+        dpoReadEbuildRule = everyArchitectureStays,
+        dpoFetchFile = \_ _ _ _ -> pure FileMissing,
         dpoProbeUvSync = \_ _ _ _ _ -> pure (Left "uv sync probe unused")
       }
 
@@ -584,7 +566,7 @@ baseSpine overlay assets dist gitOps releaseOps jobs preflight = do
         usdProgress = pcfg,
         usdHttp = \_ -> pure (Left "unexpected request"),
         usdHostWarnings = \_ -> pure [],
-        usdFetcher = fetchBunLatest,
+        usdFetcher = fetching fetchBunLatest,
         usdFetchCargoLock = \_ _ _ _ -> pure (Left "unexpected Cargo.lock fetch"),
         usdHasRepoFile = \_ _ _ _ -> pure (Left "unexpected repository file fetch"),
         usdDepsPlanOps = depsOps,
@@ -643,6 +625,7 @@ baseSpine overlay assets dist gitOps releaseOps jobs preflight = do
 reaches :: SuccessLine -> T.Text -> Bool
 reaches line pv = case line of
   SuccessLine {slTo = to} -> prettyVersion to == pv
+  SuccessArchitectures change -> prettyVersion (acTo change) == pv
   SuccessRemoval _ -> False
 
 outcomeKey :: ApplyOutcome -> PackageKey
@@ -692,7 +675,7 @@ testProviderHardFailCascade =
             { usdEbuildRunner = \key ->
                 if key == pdfKey then \_ _ -> fail "rejected Cargo work reached Manifest" else failBunManifest,
               usdFetcher = \src -> case src of
-                GitHub "jdx" "hk" _ -> pure (Right pdfLatest)
+                GitHub "jdx" "hk" _ -> pure (Right (fetched pdfLatest))
                 _ -> usdFetcher deps0 src,
               usdFetchCargoLock = \_ _ _ _ -> pure (Right (T.replicate 40 "a", pdfLock)),
               usdDepsPlanOps =
@@ -745,28 +728,28 @@ runWithAccountPackage keys =
         entries = groupNewest ebuilds
     forM_ ebuilds $ \e -> do
       createDirectoryIfMissing True (takeDirectory (ebuildPath e))
-      TIO.writeFile (ebuildPath e) "EAPI=8\nKEYWORDS=\"~amd64\"\n"
+      TIO.writeFile (ebuildPath e) "EAPI=8\nKEYWORDS=\"~amd64 ~arm64\"\n"
     initGitDir assets
     createDirectoryIfMissing True dist
     logged <- newIORef []
-    fetched <- newIORef []
+    asked <- newIORef []
     deps0 <- baseSpine overlay assets dist cleanGit releaseMissing 1 preflightOk
     let deps =
           deps0
             { usdProgress = (usdProgress deps0) {pcLogger = LogAction (\m -> modifyIORef' logged (<> [msgText m]))},
-              usdFetcher = \src -> modifyIORef' fetched (<> [src]) >> pure (Right (parseEbuildVersion "0.1.0"))
+              usdFetcher = \src -> modifyIORef' asked (<> [src]) >> pure (Right (fetched (parseEbuildVersion "0.1.0")))
             }
     result <- runUpdatePhases deps entries ebuilds [e | e <- entries, peKey e `elem` keys]
     case result of
       Left err -> assertFailure ("spine failed: " <> T.unpack err)
-      Right res -> (usrOutcomes res,,) <$> readIORef fetched <*> readIORef logged
+      Right res -> (usrOutcomes res,,) <$> readIORef asked <*> readIORef logged
 
 testAccountPackagesMixed :: IO ()
 testAccountPackagesMixed = do
   let account = mkPackageKey "acct-user" "witen-warden"
       deno = mkPackageKey "dev-lang" "deno-bin"
-  (outs, fetched, logged) <- runWithAccountPackage [account, deno]
-  assertEq "only deno-bin is planned" [GitHub "denoland" "deno" "v"] fetched
+  (outs, asked, logged) <- runWithAccountPackage [account, deno]
+  assertEq "only deno-bin is planned" [GitHub "denoland" "deno" "v"] asked
   case outs of
     [ApplySoftSkip key _] -> assertEq "only deno-bin has an outcome" deno key
     other -> assertFailure ("expected one deno-bin soft skip, got " <> show other)
@@ -774,9 +757,9 @@ testAccountPackagesMixed = do
 
 testAccountPackagesOnly :: IO ()
 testAccountPackagesOnly = do
-  (outs, fetched, logged) <- runWithAccountPackage [mkPackageKey "acct-user" "witen-warden"]
+  (outs, asked, logged) <- runWithAccountPackage [mkPackageKey "acct-user" "witen-warden"]
   assertTrue "no outcome" (null outs)
-  assertTrue "no fetch" (null fetched)
+  assertTrue "no fetch" (null asked)
   assertEq "no log line" [] logged
 
 -- | Plan concurrency at the update entry point follows net jobs; jobs only
@@ -802,7 +785,7 @@ testPlanConcurrencyFollowsNetJobs =
           ref <- newIORef (0, 0)
           result <-
             runUpdatePhases
-              deps0 {usdJobs = jobs, usdNetJobs = netJobs, usdFetcher = peakFetcher ref}
+              deps0 {usdJobs = jobs, usdNetJobs = netJobs, usdFetcher = fetching (peakFetcher ref)}
               entries
               ebuilds
               entries
@@ -1046,7 +1029,7 @@ testUnreadableEbuildFailsAlone =
           ]
         entries = groupNewest ebuilds
     deps <- baseSpine overlay assets dist cleanGit releaseRalphReuse 2 preflightOk
-    result <- runUpdatePhases deps {usdFetcher = fetch, usdEbuildRunner = const fakeEbuildRun} entries ebuilds entries
+    result <- runUpdatePhases deps {usdFetcher = fetching fetch, usdEbuildRunner = const fakeEbuildRun} entries ebuilds entries
     outs <- either (assertFailure . ("spine failed: " <>) . T.unpack) (pure . usrOutcomes) result
     case [(k, err) | ApplyHardFail k err _ _ <- outs] of
       [(k, err)] -> do
@@ -1438,7 +1421,7 @@ testInterruptHolds =
           Http {} -> pure (Right (parseEbuildVersion "0.2.101"))
           _ -> fetchBunLatest src
     deps0 <- baseSpine overlay assets dist (commitRecorder ev) releaseMissing 2 preflightOk
-    let deps = deps0 {usdRunId = runId, usdFetcher = fetch, usdWithGate = \_ _ k -> k blocking (pure Nothing), usdHeldRoot = held}
+    let deps = deps0 {usdRunId = runId, usdFetcher = fetching fetch, usdWithGate = \_ _ k -> k blocking (pure Nothing), usdHeldRoot = held}
     withAsync (runUpdatePhases deps entries ebuilds entries) $ \running -> do
       starts <- timeout 5000000 ((,) <$> readChan started <*> readChan started)
       case starts of
@@ -1551,7 +1534,7 @@ testContainerRemovedOutside =
         fetch src = case src of
           Http {} -> pure (Right (parseEbuildVersion "0.2.101"))
           _ -> fetchBunLatest src
-        deps = deps0 {usdRunId = runId, usdFetcher = fetch, usdWithGate = withGateSession session, usdHeldRoot = held}
+        deps = deps0 {usdRunId = runId, usdFetcher = fetching fetch, usdWithGate = withGateSession session, usdHeldRoot = held}
     result <- runUpdatePhases deps entries ebuilds entries
     outcomes <- either (assertFailure . ("spine failed: " <>) . T.unpack) (pure . usrOutcomes) result
     case [m | ApplyHardFail k m _ _ <- outcomes, k == bunKey] of
@@ -1784,8 +1767,8 @@ testGatePrereqsFailPruneOnly =
     let deps =
           deps0
             { usdFetcher = \case
-                GitHub "oven-sh" "bun" _ -> pure (Right (parseEbuildVersion "1.1.0"))
-                _ -> pure (Right (parseEbuildVersion "1.0.0")),
+                GitHub "oven-sh" "bun" _ -> pure (Right (fetched (parseEbuildVersion "1.1.0")))
+                _ -> pure (Right (fetched (parseEbuildVersion "1.0.0"))),
               usdGatePrereqs = pure (Left "smoke needs Docker Engine 28.0 or newer (image mounts); this engine is 27.5.1")
             }
     result <- runUpdatePhases deps entries ebuilds entries
@@ -2406,7 +2389,7 @@ testDirtyBunBinFailsUpdateDolt =
     let deps =
           deps0
             { usdEnsureImage = const (countingEnsure nEnsure),
-              usdFetcher = \_ -> pure (Right (parseEbuildVersion "1.0.1"))
+              usdFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "1.0.1")))
             }
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
@@ -2620,7 +2603,7 @@ testGrokBuildBinOverlapsEnsure =
       baseSpine overlay assets dist cleanGit releaseMissing 2 preflightOk
     let deps =
           deps0
-            { usdFetcher = fetchMix,
+            { usdFetcher = fetching fetchMix,
               usdEbuildRunner = const blockGrok,
               usdEnsureImage = const overlappingEnsure
             }
@@ -2676,7 +2659,7 @@ testT0EnsureHypoBunFloor =
     let ops14 = ops {dpoFetchBunEngines = bunEngines14}
         deps =
           deps0
-            { usdFetcher = fetch14,
+            { usdFetcher = fetching fetch14,
               usdDepsPlanOps = ops14,
               usdEnsureImage = const recordFloors
             }
@@ -2915,7 +2898,7 @@ testDirtyQlotFailsAutolith =
     let deps =
           deps0
             { usdEnsureImage = const (countingEnsure nEnsure),
-              usdFetcher = fetchAutolithAndQlot,
+              usdFetcher = fetching fetchAutolithAndQlot,
               usdDepsPlanOps = ops
             }
     result <- runUpdatePhases deps entries ebuilds entries
@@ -2947,7 +2930,7 @@ testQlotOnlyNeverEnsure =
     let deps =
           deps0
             { usdEnsureImage = const (countingEnsure nEnsure),
-              usdFetcher = fetchAutolithAndQlot,
+              usdFetcher = fetching fetchAutolithAndQlot,
               usdProgress = (usdProgress deps0) {pcMetrics = metrics}
             }
     result <- runUpdatePhases deps entries ebuilds entries
@@ -3012,7 +2995,7 @@ testEnsureWaitsForQlotManifestCommitNotDelayed =
           deps0
             { usdEbuildRunner = const delayedQlot,
               usdEnsureImage = const gatedEnsure,
-              usdFetcher = fetchAutolithAndQlot,
+              usdFetcher = fetching fetchAutolithAndQlot,
               usdDepsPlanOps = ops
             }
     result <- runUpdatePhases deps entries ebuilds entries
@@ -3088,7 +3071,7 @@ testNodeGypImageStages jobs finalImage = withSystemTempDirectory "om-node-gyp-bo
   let settings =
         deps
           { usdRunId = runId,
-            usdFetcher = \_ -> pure (Right (parseEbuildVersion new)),
+            usdFetcher = \_ -> pure (Right (fetched (parseEbuildVersion new))),
             usdDepsPlanOps =
               plan
                 { dpoListVersions = listTagged (\_ -> pure (Right (map parseEbuildVersion [old, new]))),
@@ -3303,7 +3286,7 @@ testBootstrapDiskAdmission scenario = withSystemTempDirectory "om-bootstrap-disk
                   pcLogger = LogAction (\m -> modifyIORef' warnings (<> [msgText m]))
                 },
             usdDiskProbe = disk,
-            usdFetcher = \_ -> pure (Right (parseEbuildVersion new)),
+            usdFetcher = \_ -> pure (Right (fetched (parseEbuildVersion new))),
             usdDepsPlanOps =
               plan
                 { dpoListVersions = listTagged (\_ -> pure (Right (map parseEbuildVersion [old, new]))),
@@ -3437,7 +3420,7 @@ testDirtyNodeGypFailsRalph =
     let deps =
           deps0
             { usdEnsureImage = const (countingEnsure nEnsure),
-              usdFetcher = fetchRalphLatest,
+              usdFetcher = fetching fetchRalphLatest,
               usdDepsPlanOps = ops
             }
     result <- runUpdatePhases deps entries ebuilds entries
@@ -3556,7 +3539,7 @@ testOverlapCommitSkipsPrompt =
       baseSpine overlay assets dist gitOps releaseMissing 2 preflightOk
     let deps =
           deps0
-            { usdFetcher = fetchMix,
+            { usdFetcher = fetching fetchMix,
               usdEbuildRunner = const gateGrok,
               usdEnsureImage = const overlappingEnsure,
               usdPrepareSigning = \runRoot mayAssets ov mAssets -> do
@@ -3620,7 +3603,7 @@ testNothingToSignSkipsSession =
       baseSpine overlay assets dist cleanGit releaseMissing 1 preflightNoDocker
     let deps =
           deps0
-            { usdFetcher = fetchLatest,
+            { usdFetcher = fetching fetchLatest,
               usdPrepareSigning = \_ _ _ _ -> do
                 atomicModifyIORef' prompts (\n -> (n + 1, ()))
                 atomicModifyIORef' supers (\n -> (n + 1, ()))
@@ -3665,7 +3648,7 @@ testCargoLockPreflight =
     modifyMVar_ (dpoRustCeilingsCache ops) (const (pure (Just rustLimits)))
     let deps =
           base
-            { usdFetcher = const (pure (Right latest)),
+            { usdFetcher = const (pure (Right (fetched latest))),
               usdDepsPlanOps =
                 ops
                   { dpoListVersions = listTagged (const (pure (Right [latest]))),

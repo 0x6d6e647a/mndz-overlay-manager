@@ -24,7 +24,7 @@ import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse)
-import Test.Support (filesOver, fullyReleased, listTagged, mkTestApplyEnv, plentyOfSpace, reusedReleases, scratchStore, taggedVersions, writeMatchingCachesForPackage)
+import Test.Support (everyArchitectureStays, filesOver, fullyReleased, listTagged, mkTestApplyEnv, onlyKeywords, plentyOfSpace, reusedReleases, scratchStore, taggedVersions, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Test.Tasty.QuickCheck (Property, forAll, sublistOf, testProperty)
@@ -67,7 +67,7 @@ import Update.Go.ModFetch
   )
 import Update.Go.Plan (PlanOps (..), noopPlanProgress)
 import Update.Go.Vendor (VendorOps (..))
-import Update.Hardcoded (lookupLaneArches, lookupPolicy)
+import Update.Hardcoded (lookupArches, lookupPolicy)
 import Update.Md5Cache (cacheFilePath)
 import Update.Process (ProcessRequest (..), ProcessResult (..), plainTeardown)
 import Update.Process.Docker (MaterializeDockerCfg (..), defaultMaterializeImage)
@@ -270,7 +270,7 @@ threeArchCeilings goVer =
 
 testLanes :: IO ()
 testLanes = do
-  let arches = lookupLaneArches caddyKey
+  let arches = lookupArches caddyKey
       versions =
         [ parseEbuildVersion "0.6.0",
           parseEbuildVersion "0.7.4",
@@ -335,7 +335,7 @@ planWithCeilings ::
   IO RuntimeLanePlan
 planWithCeilings ceilings arches versions locals fetchReq = do
   store <- scratchStore
-  base <- productionDepsPlanOps store "/nonexistent/gentoo-tree" (Just "tok") 2 Nothing
+  base <- productionDepsPlanOps everyArchitectureStays store "/nonexistent/gentoo-tree" (Just "tok") 2 Nothing
   cache <- newMVar (Just ceilings)
   budget <- newWorkBudget 4
   probed <- newIORef ([] :: [GoModKey])
@@ -485,7 +485,7 @@ planEither ::
   IO (Either PlanError RuntimeLanePlan)
 planEither list fetch = do
   store <- scratchStore
-  base <- productionDepsPlanOps store "/nonexistent/gentoo-tree" (Just "tok") 2 Nothing
+  base <- productionDepsPlanOps everyArchitectureStays store "/nonexistent/gentoo-tree" (Just "tok") 2 Nothing
   cache <- newMVar (Just (threeArchCeilings "1.26.5"))
   budget <- newWorkBudget 4
   let ops =
@@ -502,7 +502,7 @@ planEither list fetch = do
     (Go Nothing)
     caddySource
     [parseEbuildVersion "0.7.4"]
-    (lookupLaneArches caddyKey)
+    (lookupArches caddyKey)
     Nothing
 
 testPolicyRegressions :: IO ()
@@ -514,7 +514,7 @@ testPolicyRegressions = do
   assertTrue
     "GitMvAndManifest is the wrong technique"
     (policyTechnique pol /= GitMvAndManifest)
-  assertEq "allowlist" allowlist (policyLaneArches pol)
+  assertEq "allowlist" allowlist (policyArches pol)
   let lanes = [LaneId arch Tilde | arch <- allowlist]
       removed = assembleKeywordsFor [] lanes
   assertTrue "removed allowlist drops -*" ("-*" `notElem` removed)
@@ -706,7 +706,7 @@ publish overlayRoot assetsRoot ent probe releaseOps vendorOps dockerArmed manife
     "caddy-analyzer"
     "v"
     Nothing
-    keywords
+    (onlyKeywords keywords)
     [ SuccessLine
         { slFrom = parseEbuildVersion "0.7.4",
           slTo = targetPV,

@@ -25,7 +25,7 @@ import System.Exit (exitFailure)
 import System.IO (hPutStrLn, stderr)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse)
-import Test.Support (filesOver, scratchStore)
+import Test.Support (everyArchitectureStays, fetching, filesOver, scratchStore, withEbuildOf)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
@@ -61,7 +61,7 @@ import Update.Go.ModFetch
   ( GoModKey (..),
     fetchGoModAtTag,
   )
-import Update.Hardcoded (isAccountPackage, lookupHardcoded, lookupLaneArches, lookupPolicy)
+import Update.Hardcoded (hardcodedPolicies, isAccountPackage, lookupArches, lookupHardcoded, lookupPolicy)
 import Update.Http (HttpLbs, aptIndexVersions, fetchAptIndexWithHttp, fetchHttpJsonWithHttp, fetchHttpWithHttp, newestCommonVersion)
 import Update.Npm (fetchNpmWithHttp)
 import Update.Npm.Cache
@@ -74,29 +74,7 @@ import Update.OverlayTree (withNewTreeLock)
 import Update.Requirement (Requirement (..))
 import Update.Resolve (resolveSource)
 import Update.Targets (TargetError (..), resolveTargets)
-import Update.Types
-  ( CargoSource (..),
-    EcosystemSpec (..),
-    OutdatedLine (..),
-    PackageKey (..),
-    PackagePolicy (..),
-    ReleaseChannel (..),
-    UpdateReport (..),
-    UpdateSource (..),
-    UpdateStatus (..),
-    UpdateTechnique (..),
-    ecosystemIsBun,
-    ecosystemIsCargo,
-    ecosystemIsGo,
-    ecosystemIsNpm,
-    ecosystemIsPdm,
-    ecosystemIsSbcl,
-    ecosystemIsUv,
-    mkPackageKey,
-    packageKeyText,
-    splitPackageKey,
-    techniqueNeedsAssets,
-  )
+import Update.Types (CargoSource (..), EcosystemSpec (..), Feed (..), Fetched (..), OutdatedLine (..), PackageKey (..), PackagePolicy (..), ReleaseChannel (..), UpdateReport (..), UpdateSource (..), UpdateStatus (..), UpdateTechnique (..), ecosystemIsBun, ecosystemIsCargo, ecosystemIsGo, ecosystemIsNpm, ecosystemIsPdm, ecosystemIsSbcl, ecosystemIsUv, fetched, mkPackageKey, packageKeyText, splitPackageKey, techniqueNeedsAssets)
 import Update.UpstreamFile (UpstreamFile (..))
 import Update.UpstreamTag (UpstreamVersion (..))
 
@@ -128,7 +106,9 @@ tests =
       testCase "Fetch Http Wrong Source" testFetchHttpWrongSource,
       testCase "Fetch Http With Fake" testFetchHttpWithFake,
       testCase "Fetch HttpJson With Fake" testFetchHttpJsonWithFake,
+      testCase "every renamed package lists its architectures" testRenamedArchitectures,
       testCase "Fetch Grok Bot Feeds Agree" testFetchGrokBotFeedsAgree,
+      testCase "Kiro IDE feeds" testFetchKiroIdeFeeds,
       testCase "Apt index versions" testAptIndexVersions,
       testCase "Apt index newest common version" testAptIndexNewestCommon,
       testCase "Fetch Apt index" testFetchAptIndex,
@@ -218,7 +198,7 @@ testCraftAppTargets = do
       assertEq
         (T.unpack pn <> " arches")
         arches
-        (lookupLaneArches key)
+        (lookupArches key)
       assertTrue (T.unpack pn <> " ppc absent") ("ppc" `notElem` arches)
       assertTrue (T.unpack pn <> " mips absent") ("mips" `notElem` arches)
       assertTrue
@@ -301,8 +281,8 @@ testHardcodedGrokBot = do
       x64 = "https://api2.cursor.sh/updates/api/download/stable/linux-x64/sand"
       arm = "https://api2.cursor.sh/updates/api/download/stable/linux-arm64/sand"
   case lookupPolicy key of
-    Just (PackagePolicy (HttpJson urls "version") GitMvAndManifest [] []) ->
-      assertEq "feeds" [x64, arm] urls
+    Just (PackagePolicy (HttpJson feeds "version") GitMvAndManifest ["amd64", "arm64"] []) ->
+      assertEq "feeds" [Feed (Just "amd64") x64, Feed (Just "arm64") arm] feeds
     other -> do
       hPutStrLn stderr $ "grok-bot policy: " <> show other
       exitFailure
@@ -321,7 +301,7 @@ testHardcodedWarden = do
   let key = PackageKey "net-analyzer/witen-warden-bin"
       primary = "https://www.witenlabs.com/api/releases/warden/version"
   case lookupPolicy key of
-    Just (PackagePolicy (Http url Nothing) GitMvAndManifest [] []) ->
+    Just (PackagePolicy (Http url Nothing) GitMvAndManifest ["amd64"] []) ->
       assertEq "primary" primary url
     other -> do
       hPutStrLn stderr $ "warden policy: " <> show other
@@ -333,12 +313,12 @@ testHardcodedKiro = do
   let key = PackageKey "dev-util/kiro-cli-bin"
       url = "https://desktop-release.q.us-east-1.amazonaws.com/latest/manifest.json"
   case lookupPolicy key of
-    Just (PackagePolicy (HttpJson [gotUrl] "version") GitMvAndManifest [] []) ->
+    Just (PackagePolicy (HttpJson [Feed Nothing gotUrl] "version") GitMvAndManifest ["amd64", "arm64"] []) ->
       assertEq "manifest" url gotUrl
     other -> do
       hPutStrLn stderr $ "kiro policy: " <> show other
       exitFailure
-  assertEq "allowlist" [] (lookupLaneArches key)
+  assertEq "allowlist" ["amd64", "arm64"] (lookupArches key)
   assertEq "resolve map only" (lookupHardcoded key) (resolveSource key)
   let entry =
         PackageEntry
@@ -396,21 +376,21 @@ testHardcodedClaudeCode = do
         [ReleaseChannel "latest" latest, ReleaseChannel "stable" stable]
         (policyChannels policy)
       assertEq "default source is latest" latest (policySource policy)
-      assertEq "allowlist" [] (policyLaneArches policy)
+      assertEq "allowlist" ["amd64", "arm64"] (policyArches policy)
     Nothing -> assertFailure "claude-code-bin has no policy"
-  assertEq "allowlist lookup" [] (lookupLaneArches key)
+  assertEq "allowlist lookup" ["amd64", "arm64"] (lookupArches key)
   assertEq "resolve map only" (lookupHardcoded key) (resolveSource key)
   assertSelectsWithoutVersion key "claude-code-bin" "2.1.355"
 
 testHardcodedClaudeDesktop :: IO ()
 testHardcodedClaudeDesktop = do
   let key = PackageKey "dev-util/claude-desktop-bin"
-      index arch = "https://downloads.claude.ai/claude-desktop/apt/stable/dists/stable/main/binary-" <> arch <> "/Packages"
+      index arch = Feed (Just arch) ("https://downloads.claude.ai/claude-desktop/apt/stable/dists/stable/main/binary-" <> arch <> "/Packages")
   case lookupPolicy key of
-    Just (PackagePolicy src GitMvAndManifest [] []) ->
+    Just (PackagePolicy src GitMvAndManifest ["amd64", "arm64"] []) ->
       assertEq "both indexes" (AptIndex "claude-desktop" [index "amd64", index "arm64"]) src
     other -> assertFailure ("claude-desktop-bin policy: " <> show other)
-  assertEq "allowlist" [] (lookupLaneArches key)
+  assertEq "allowlist" ["amd64", "arm64"] (lookupArches key)
   assertEq "resolve map only" (lookupHardcoded key) (resolveSource key)
   assertSelectsWithoutVersion key "claude-desktop-bin" "20.3155.1"
 
@@ -431,12 +411,12 @@ testHardcodedKiroIde = do
       x64 = "https://prod.download.desktop.kiro.dev/stable/metadata-linux-x64-stable.json"
       arm = "https://prod.download.desktop.kiro.dev/stable/metadata-linux-arm64-stable.json"
   case lookupPolicy key of
-    Just (PackagePolicy (HttpJson urls "currentRelease") GitMvAndManifest [] []) ->
-      assertEq "feeds" [x64, arm] urls
+    Just (PackagePolicy (HttpJson feeds "currentRelease") GitMvAndManifest ["amd64", "arm64"] []) ->
+      assertEq "feeds" [Feed (Just "amd64") x64, Feed (Just "arm64") arm] feeds
     other -> do
       hPutStrLn stderr $ "kiro ide policy: " <> show other
       exitFailure
-  assertEq "allowlist" [] (lookupLaneArches key)
+  assertEq "allowlist" ["amd64", "arm64"] (lookupArches key)
   assertEq "resolve map only" (lookupHardcoded key) (resolveSource key)
   let entry =
         PackageEntry
@@ -521,7 +501,7 @@ testPolicyClassification = do
   assertEq
     "cargo-llvm-cov arches"
     []
-    (lookupLaneArches (PackageKey "dev-util/cargo-llvm-cov"))
+    (lookupArches (PackageKey "dev-util/cargo-llvm-cov"))
   case lookupPolicy (PackageKey "dev-util/cargo-outdated") of
     Just
       ( PackagePolicy
@@ -537,7 +517,7 @@ testPolicyClassification = do
   assertEq
     "cargo-outdated arches"
     []
-    (lookupLaneArches (PackageKey "dev-util/cargo-outdated"))
+    (lookupArches (PackageKey "dev-util/cargo-outdated"))
   case lookupPolicy (PackageKey "dev-util/cargo-update") of
     Just
       ( PackagePolicy
@@ -553,7 +533,7 @@ testPolicyClassification = do
   assertEq
     "cargo-update arches"
     []
-    (lookupLaneArches (PackageKey "dev-util/cargo-update"))
+    (lookupArches (PackageKey "dev-util/cargo-update"))
   case lookupPolicy (PackageKey "dev-util/sccache") of
     Just
       ( PackagePolicy
@@ -569,7 +549,7 @@ testPolicyClassification = do
   assertEq
     "sccache arches"
     ["amd64", "arm64", "ppc64", "loong"]
-    (lookupLaneArches (PackageKey "dev-util/sccache"))
+    (lookupArches (PackageKey "dev-util/sccache"))
   case lookupPolicy (PackageKey "dev-util/codex") of
     Just
       ( PackagePolicy
@@ -599,7 +579,7 @@ testPolicyClassification = do
       ( PackagePolicy
           (GitHub "fukamachi" "qlot" "")
           GitMvAndManifest
-          []
+          ["amd64", "ppc", "ppc64", "riscv", "sparc", "x86", "x64-macos"]
           []
         ) ->
         pure ()
@@ -620,7 +600,7 @@ testPolicyClassification = do
       exitFailure
   assertEq "unmapped" Nothing (lookupPolicy (PackageKey "dev-lang/haskell"))
   case lookupPolicy (PackageKey "dev-lang/bun-bin") of
-    Just (PackagePolicy (GitHub "oven-sh" "bun" "bun-v") GitMvAndManifest [] []) -> pure ()
+    Just (PackagePolicy (GitHub "oven-sh" "bun" "bun-v") GitMvAndManifest ["amd64", "arm64"] []) -> pure ()
     other -> do
       hPutStrLn stderr $ "bun policy: " <> show other
       exitFailure
@@ -677,7 +657,7 @@ testPolicyClassification = do
   assertEq
     "caddy-analyzer arches"
     ["amd64", "arm", "arm64"]
-    (lookupLaneArches (PackageKey "net-analyzer/caddy-analyzer"))
+    (lookupArches (PackageKey "net-analyzer/caddy-analyzer"))
   let photocraftArches =
         ["amd64", "x86", "arm", "arm64", "ppc64", "loong", "riscv", "sparc", "s390"]
   case lookupPolicy (PackageKey "media-gfx/photocraft") of
@@ -700,7 +680,7 @@ testPolicyClassification = do
   assertEq
     "photocraft arches"
     photocraftArches
-    (lookupLaneArches (PackageKey "media-gfx/photocraft"))
+    (lookupArches (PackageKey "media-gfx/photocraft"))
   assertTrue "photocraft allowlist is not empty" (not (null photocraftArches))
   assertTrue "ppc absent" ("ppc" `notElem` photocraftArches)
   assertTrue "mips absent" ("mips" `notElem` photocraftArches)
@@ -723,13 +703,13 @@ testPolicyClassification = do
     "craft-fonts source"
     (Just (GitHub "storytold" "craft-fonts" "v"))
     (resolveSource fontsKey)
-  assertEq "craft-fonts arches" [] (lookupLaneArches fontsKey)
+  assertEq "craft-fonts arches" [] (lookupArches fontsKey)
   assertTrue
     "craft-fonts needs no assets publish"
     (not (techniqueNeedsAssets (Unsupported fontsReason)))
   cache <- fst <$> openCheckCache CacheDisabled False "/tmp"
   store <- scratchStore
-  depsOps <- productionDepsPlanOps store "/nonexistent/gentoo-tree" Nothing 1 Nothing
+  depsOps <- productionDepsPlanOps everyArchitectureStays store "/nonexistent/gentoo-tree" Nothing 1 Nothing
   let fontsEntry =
         PackageEntry
           { peKey = fontsKey,
@@ -771,7 +751,7 @@ testPolicyClassification = do
       ( PackagePolicy
           (Npm "@agentclientprotocol/claude-agent-acp")
           (DepsAndAssets NpmEco)
-          ["amd64"]
+          ["amd64", "arm64"]
           []
         ) ->
         pure ()
@@ -811,7 +791,7 @@ testCodexAsMcpPolicy = do
     "codex-as-mcp source"
     (Just (GitHub "kky42" "codex-as-mcp" "v"))
     (resolveSource key)
-  assertEq "codex-as-mcp arches" [] (lookupLaneArches key)
+  assertEq "codex-as-mcp arches" [] (lookupArches key)
   assertTrue "codex-as-mcp publishes assets" (techniqueNeedsAssets tech)
   let entry =
         PackageEntry
@@ -855,7 +835,7 @@ testCmakeLanguageServerPolicy = do
     "cmake-language-server source"
     (Just (GitHub "regen100" "cmake-language-server" "v"))
     (resolveSource key)
-  assertEq "cmake-language-server arches" [] (lookupLaneArches key)
+  assertEq "cmake-language-server arches" [] (lookupArches key)
   assertTrue "cmake-language-server publishes assets" (techniqueNeedsAssets tech)
   let entry =
         PackageEntry
@@ -970,11 +950,11 @@ testCheckPackageProductStatuses = do
       fetchFail _ = pure (Left "network down")
       fetchUnused _ = pure (Left "should not fetch")
   (cache, _) <- openCheckCache CacheDisabled False "/tmp"
-  outdated <- checkPackage fetchOutdated cache (mk "dev-lang" "deno-bin" "2.1.6") []
-  ok <- checkPackage fetchOk cache (mk "dev-lang" "deno-bin" "1.0.0") []
-  ahead <- checkPackage fetchAhead cache (mk "dev-lang" "bun-bin" "2.0.0") []
-  unconf <- checkPackage fetchUnused cache (mk "dev-lang" "haskell" "9.6.1") []
-  err <- checkPackage fetchFail cache (mk "dev-lang" "deno-bin" "1.0.0") []
+  outdated <- withEbuildOf (mk "dev-lang" "deno-bin" "2.1.6") "-* ~amd64 ~arm64" (\e -> check (fetching fetchOutdated) cache e [])
+  ok <- withEbuildOf (mk "dev-lang" "deno-bin" "1.0.0") "-* ~amd64 ~arm64" (\e -> check (fetching fetchOk) cache e [])
+  ahead <- check (fetching fetchAhead) cache (mk "dev-lang" "bun-bin" "2.0.0") []
+  unconf <- check fetchUnused cache (mk "dev-lang" "haskell" "9.6.1") []
+  err <- check fetchFail cache (mk "dev-lang" "deno-bin" "1.0.0") []
   let statuses = map reportStatus [outdated, ok, ahead, unconf, err]
   assertTrue "has outdated" (any isOutdated statuses)
   assertTrue "has ok" (any isOk statuses)
@@ -982,6 +962,7 @@ testCheckPackageProductStatuses = do
   assertTrue "has unconfigured" (Unconfigured `elem` statuses)
   assertTrue "has error" (any isErr statuses)
   where
+    check = checkPackage everyArchitectureStays
     isOutdated (Outdated _) = True
     isOutdated _ = False
     isOk (Ok _) = True
@@ -1124,9 +1105,9 @@ testFetchHttpJsonWithFake = do
   let body =
         "{\"version\":\"0.61.0\",\"commitSha\":\"47a9d1df3a7d37aaa53d206ab2d1f9159a336223\"}"
       http _ = pure (Right (fakeResponse 200 body))
-      src = HttpJson ["https://example.com/feed"] "version"
+      src = HttpJson [Feed Nothing "https://example.com/feed"] "version"
   ver <- assertRight "httpjson" =<< fetchHttpJsonWithHttp http src
-  assertEq "pv" (parseEbuildVersion "0.61.0") ver
+  assertEq "pv" (fetched (parseEbuildVersion "0.61.0")) ver
   plain <-
     assertRight "plain http"
       =<< fetchHttpWithHttp http (Http "https://example.com/feed" Nothing)
@@ -1163,11 +1144,50 @@ testFetchGrokBotFeedsAgree = do
   ver <-
     assertRight "agree"
       =<< fetchHttpJsonWithHttp (http (json "0.62.0", json "0.62.0")) src
-  assertEq "shared pv" (parseEbuildVersion "0.62.0") ver
-  err <-
-    assertLeft "disagree"
-      =<< fetchHttpJsonWithHttp (http (json "0.62.0", json "0.61.0")) src
-  assertTrue "versions disagree" ("disagree" `T.isInfixOf` err)
+  assertEq "shared pv" (fetched (parseEbuildVersion "0.62.0")) ver
+  let fetches label bodies expected =
+        assertEq label expected =<< assertRight label =<< fetchHttpJsonWithHttp (http bodies) src
+  fetches "arm64 is behind" (json "0.62.0", json "0.61.0") (heldAt "0.61.0" "0.62.0" "0.61.0")
+  fetches "amd64 is behind" (json "0.61.0", json "0.62.0") (heldAt "0.61.0" "0.61.0" "0.62.0")
+  fetches "numbers are not compared as text" (json "0.9.0", json "0.10.0") (heldAt "0.9.0" "0.9.0" "0.10.0")
+  let oneDown req
+        | "linux-arm64" `BSC.isInfixOf` path req = pure (Right (fakeResponse 503 "down"))
+        | otherwise = pure (Right (fakeResponse 200 (json "0.62.0")))
+  down <- assertLeft "one feed fails" =<< fetchHttpJsonWithHttp oneDown src
+  assertTrue ("names the status: " <> T.unpack down) ("HTTP 503" `T.isInfixOf` down)
+
+testRenamedArchitectures :: IO ()
+testRenamedArchitectures = do
+  let listed = Map.fromList [(key, policyArches policy) | (key, policy) <- Map.toList hardcodedPolicies, policyTechnique policy == GitMvAndManifest]
+      own = Map.fromList [(PackageKey "net-analyzer/witen-warden-bin", ["amd64"]), (PackageKey "dev-lisp/qlot", ["amd64", "ppc", "ppc64", "riscv", "sparc", "x86", "x64-macos"])]
+  assertTrue "there are such packages" (Map.size listed > Map.size own)
+  assertEq "lists" (Map.union own (["amd64", "arm64"] <$ listed)) listed
+
+-- | A version that waits, with the newest one of amd64 and of arm64.
+heldAt :: T.Text -> T.Text -> T.Text -> Fetched
+heldAt common amd64 arm64 =
+  Fetched (parseEbuildVersion common) [("amd64", parseEbuildVersion amd64), ("arm64", parseEbuildVersion arm64)]
+
+-- | Kiro IDE names its version in another field than the other JSON feeds.
+testFetchKiroIdeFeeds :: IO ()
+testFetchKiroIdeFeeds = do
+  src <- maybe (fail "kiro-ide-bin has no source") pure (lookupHardcoded (PackageKey "dev-util/kiro-ide-bin"))
+  let doc v = "{\"currentRelease\":" <> v <> "}"
+      serve x64 arm req = pure (Right (if "linux-arm64" `BSC.isInfixOf` path req then arm else x64))
+      ok = fakeResponse 200 . doc
+      good = ok "\"1.4.10\""
+      failing label arm expected = do
+        err <- assertLeft label =<< fetchHttpJsonWithHttp (serve good arm) src
+        assertTrue (label <> ": " <> T.unpack err) (expected `T.isInfixOf` err)
+  same <- assertRight "same" =<< fetchHttpJsonWithHttp (serve good good) src
+  assertEq "both have it" (fetched (parseEbuildVersion "1.4.10")) same
+  behind <- assertRight "behind" =<< fetchHttpJsonWithHttp (serve good (ok "\"1.4.5\"")) src
+  assertEq "arm64 is behind" (heldAt "1.4.5" "1.4.10" "1.4.5") behind
+  failing "no document" (fakeResponse 404 "") "HTTP 404"
+  failing "not an object" (fakeResponse 200 "[]") "not a JSON object"
+  failing "no field" (fakeResponse 200 "{\"version\":\"1.4.10\"}") "missing field"
+  failing "not a string" (ok "1") "not a version string"
+  failing "not a version" (ok "\"latest\"") "not a version string"
 
 -- | An apt index with one entry per (package, version).
 aptIndex :: [(T.Text, T.Text)] -> T.Text
@@ -1238,7 +1258,7 @@ testFetchAptIndex :: IO ()
 testFetchAptIndex = do
   let amd64 = "https://example.com/dists/stable/main/binary-amd64/Packages"
       arm64 = "https://example.com/dists/stable/main/binary-arm64/Packages"
-      src = AptIndex "claude-desktop" [amd64, arm64]
+      src = AptIndex "claude-desktop" [Feed (Just "amd64") amd64, Feed (Just "arm64") arm64]
       index = fakeResponse 200 . L8.fromStrict . encodeUtf8 . claudeIndex
       serve amd arm req = pure (Right (if "binary-arm64" `BSC.isInfixOf` path req then arm else amd))
       good = index ["20.3155.1", "20.3155.2"]
@@ -1246,9 +1266,11 @@ testFetchAptIndex = do
         err <- assertLeft label =<< fetchAptIndexWithHttp http src
         for_ expected $ \part -> assertTrue (label <> " says " <> T.unpack part <> ": " <> T.unpack err) (part `T.isInfixOf` err)
   version <- assertRight "two good indexes" =<< fetchAptIndexWithHttp (serve good good) src
-  assertEq "newest" (parseEbuildVersion "20.3155.2") version
+  assertEq "newest" (fetched (parseEbuildVersion "20.3155.2")) version
   late <- assertRight "arm64 is late" =<< fetchAptIndexWithHttp (serve (index ["20.3155.2", "20.3156.0"]) good) src
-  assertEq "newest common" (parseEbuildVersion "20.3155.2") late
+  assertEq "newest common" (heldAt "20.3155.2" "20.3156.0" "20.3155.2") late
+  ahead <- assertRight "amd64 is late" =<< fetchAptIndexWithHttp (serve good (index ["20.3155.2", "20.3156.0"])) src
+  assertEq "the other way round" (heldAt "20.3155.2" "20.3155.2" "20.3156.0") ahead
   failsWith "arm64 is down" ["HTTP 503", arm64] (serve good (fakeResponse 503 "down"))
   failsWith "arm64 is a page" [arm64] (serve good (fakeResponse 200 "<!DOCTYPE html><html></html>"))
   failsWith "amd64 is a page" [amd64] (serve (fakeResponse 200 "<!DOCTYPE html><html></html>") good)
@@ -1623,8 +1645,8 @@ testFetchGoModAtTagWithFake = do
         key {gmkSubdir = Just "cmd/tool"}
       body = "module example.com/r\n\ngo 1.22.0\n"
       httpOk _ = pure (Right (fakeResponse 200 (L8.pack body)))
-  fetched <- overHttp httpOk Nothing key
-  assertEq "body" (FileBody (T.pack body)) fetched
+  got <- overHttp httpOk Nothing key
+  assertEq "body" (FileBody (T.pack body)) got
 
   -- Subdir path is requested
   pathRef <- newIORef ("" :: BSC.ByteString)

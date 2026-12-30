@@ -36,6 +36,7 @@ where
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (modifyMVar, newMVar)
 import Control.Exception (SomeAsyncException (..), SomeException, fromException, tryJust)
+import Control.Monad (unless, (<=<))
 import Data.Aeson (Value (..), eitherDecode, withObject, (.:), (.:?))
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KeyMap
@@ -43,6 +44,7 @@ import Data.Aeson.Types (parseMaybe)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy.Char8 qualified as L8
+import Data.Containers.ListUtils (nubOrd)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (maximumBy)
 import Data.Map.Strict (Map)
@@ -86,7 +88,7 @@ import Overlay.Version
     renderPVNoRev,
   )
 import Text.Read (readMaybe)
-import Update.Types (PackageKey, UpdateSource (..))
+import Update.Types (Feed (..), Fetched (..), PackageKey, UpdateSource (..), fetched)
 
 ------------------------------------------------------------------------
 -- Client
@@ -432,18 +434,25 @@ getUrlBody http urlText = do
             then Right (responseBody resp)
             else Left (httpErrorText req resp)
 
--- | Read @httpJsonField@ from each URL. Differing values are a fetch error.
-fetchHttpJsonWithHttp :: HttpLbs -> UpdateSource -> IO (Either Text EbuildVersion)
+-- | Read @httpJsonField@ of each feed. A feed only names its current version
+-- and has every earlier one too, so the lowest of them is common to all.
+fetchHttpJsonWithHttp :: HttpLbs -> UpdateSource -> IO (Either Text Fetched)
 fetchHttpJsonWithHttp http = \case
-  HttpJson urls field
-    | null urls -> pure (Left "HttpJson: no feed URL")
-    | otherwise -> do
-        eVers <- mapM (fetchJsonVersion http field) urls
-        pure $ case sequence eVers of
-          Left err -> Left err
-          Right vers -> agreeVersions vers
+  HttpJson feeds field ->
+    (common <=< sequence) <$> mapM (\feed -> fmap ((feed,) . parseEbuildVersion) <$> fetchJsonVersion http field (feedUrl feed)) feeds
   other ->
     pure (Left ("Update.Http: not an HttpJson source: " <> T.pack (show other)))
+  where
+    common = \case
+      [] -> Left "HttpJson: no feed URL"
+      versions@((_, v) : _) -> Right (heldBack (foldl' lower v (map snd versions)) versions)
+    lower a b = if comparePV b a == Just LT then b else a
+
+-- | The version that every feed has, given the newest one of each.
+heldBack :: EbuildVersion -> [(Feed, EbuildVersion)] -> Fetched
+heldBack version newest
+  | all ((/= Just GT) . (`comparePV` version) . snd) newest = fetched version
+  | otherwise = Fetched version [(arch, v) | (Feed (Just arch) _, v) <- newest]
 
 fetchJsonVersion :: HttpLbs -> Text -> Text -> IO (Either Text Text)
 fetchJsonVersion http field url = do
@@ -470,26 +479,18 @@ jsonVersionField url field body =
                     <> url
                 )
 
-agreeVersions :: [Text] -> Either Text EbuildVersion
-agreeVersions vers =
-  case vers of
-    [] -> Left "HttpJson: no feed URL"
-    (v : rest)
-      | all (== v) rest -> Right (parseEbuildVersion v)
-      | otherwise -> Left "HttpJson: feed versions disagree"
-
 -- | Read every index and take the newest version that all of them list. An
 -- architecture that is published late therefore holds the version back.
-fetchAptIndexWithHttp :: HttpLbs -> UpdateSource -> IO (Either Text EbuildVersion)
+fetchAptIndexWithHttp :: HttpLbs -> UpdateSource -> IO (Either Text Fetched)
 fetchAptIndexWithHttp http = \case
-  AptIndex package urls
-    | null urls -> pure (Left "AptIndex: no index URL")
+  AptIndex package feeds
+    | null feeds -> pure (Left "AptIndex: no index URL")
     | otherwise -> do
-        eListed <- mapM (fetchAptVersions http package) urls
+        eListed <- mapM (fetchAptVersions http package . feedUrl) feeds
         pure $ do
           listed <- sequence eListed
           case newestCommonVersion listed of
-            Just version -> Right version
+            Just version -> Right (heldBack version [(feed, newest) | (feed, versions) <- zip feeds listed, Just newest <- [newestCommonVersion [versions]]])
             Nothing -> Left ("AptIndex: no version of " <> package <> " is common to all indexes")
   other ->
     pure (Left ("Update.Http: not an AptIndex source: " <> T.pack (show other)))
@@ -532,15 +533,15 @@ newestCommonVersion = \case
 
 -- | One stable-feed document used to pin @GROK_BOT_COMMIT@.
 data GrokBotFeed = GrokBotFeed
-  { gbfUrl :: Text,
+  { gbfFeed :: Feed,
     gbfVersion :: Text,
     gbfCommit :: Text,
     gbfDebUrl :: Text
   }
 
--- | GET both feeds again and return the shared @commitSha@.
--- The planned remote PV, both versions, both commits, and each @debUrl@
--- template must agree. This does not trust a version cached earlier.
+-- | GET both feeds again and return the @commitSha@ of those that report the
+-- planned version. An architecture that is ahead reports the commit of its own
+-- newer version. This does not trust a version cached earlier.
 resolveGrokBotCommit ::
   HttpLbs ->
   UpdateSource ->
@@ -548,11 +549,8 @@ resolveGrokBotCommit ::
   IO (Either Text Text)
 resolveGrokBotCommit http src planned =
   case src of
-    HttpJson urls field -> do
-      eFeeds <- mapM (fetchGrokBotFeed http field) urls
-      pure $ case sequence eFeeds of
-        Left err -> Left err
-        Right feeds -> validateGrokBotFeeds feeds planned
+    HttpJson feeds field ->
+      ((`plannedCommit` planned) <=< sequence) <$> mapM (fetchGrokBotFeed http field) feeds
     other ->
       pure
         ( Left
@@ -561,22 +559,19 @@ resolveGrokBotCommit http src planned =
             )
         )
 
-fetchGrokBotFeed :: HttpLbs -> Text -> Text -> IO (Either Text GrokBotFeed)
-fetchGrokBotFeed http field url = do
-  ebody <- getUrlBody http url
-  pure $ case ebody of
-    Left err -> Left err
-    Right body -> parseGrokBotFeed url field body
+fetchGrokBotFeed :: HttpLbs -> Text -> Feed -> IO (Either Text GrokBotFeed)
+fetchGrokBotFeed http field feed = (>>= parseGrokBotFeed feed field) <$> getUrlBody http (feedUrl feed)
 
-parseGrokBotFeed :: Text -> Text -> L8.ByteString -> Either Text GrokBotFeed
-parseGrokBotFeed url field body = do
+parseGrokBotFeed :: Feed -> Text -> L8.ByteString -> Either Text GrokBotFeed
+parseGrokBotFeed feed field body = do
+  let url = feedUrl feed
   obj <- decodeObject url body
   version <- jsonVersionField url field body
   commit <- lookupStringField url "commitSha" obj
   debUrl <- lookupStringField url "debUrl" obj
   pure
     GrokBotFeed
-      { gbfUrl = url,
+      { gbfFeed = feed,
         gbfVersion = version,
         gbfCommit = commit,
         gbfDebUrl = debUrl
@@ -601,73 +596,37 @@ lookupStringField url field obj =
             <> url
         )
 
-validateGrokBotFeeds :: [GrokBotFeed] -> EbuildVersion -> Either Text Text
-validateGrokBotFeeds feeds planned = do
-  let plannedText = renderPVNoRev planned
-      x64s = [f | f <- feeds, archOf (gbfUrl f) == Just FeedX64]
-      arms = [f | f <- feeds, archOf (gbfUrl f) == Just FeedArm64]
-      other = [gbfUrl f | f <- feeds, isNothing (archOf (gbfUrl f))]
-  case (x64s, arms, other) of
-    ([x64], [arm], []) -> do
-      mapM_ (checkVersion plannedText) [x64, arm]
-      commit <- sharedCommit x64 arm
-      mapM_ (checkDebUrl commit) [x64, arm]
-      pure commit
-    _ ->
-      Left "grok-bot-bin: expected one linux-x64 feed and one linux-arm64 feed"
-
-checkVersion :: Text -> GrokBotFeed -> Either Text ()
-checkVersion planned feed
-  | gbfVersion feed == planned = Right ()
-  | otherwise =
+plannedCommit :: [GrokBotFeed] -> EbuildVersion -> Either Text Text
+plannedCommit feeds planned =
+  case [f | f <- feeds, gbfVersion f == renderPVNoRev planned] of
+    [] ->
       Left
-        ( "grok-bot-bin: feed version "
-            <> gbfVersion feed
-            <> " does not match planned PV "
-            <> planned
+        ( "grok-bot-bin: no feed reports the planned PV "
+            <> renderPVNoRev planned
+            <> " (they report "
+            <> T.intercalate ", " (nubOrd (map gbfVersion feeds))
+            <> ")"
         )
+    reporting@(f : _)
+      | T.null (gbfCommit f) -> Left "grok-bot-bin: feed commitSha is empty"
+      | any ((/= gbfCommit f) . gbfCommit) reporting -> Left "grok-bot-bin: feed commitSha values differ"
+      | otherwise -> gbfCommit f <$ mapM_ checkDebUrl reporting
 
-sharedCommit :: GrokBotFeed -> GrokBotFeed -> Either Text Text
-sharedCommit x64 arm
-  | T.null (gbfCommit x64) || T.null (gbfCommit arm) =
-      Left "grok-bot-bin: feed commitSha is empty"
-  | gbfCommit x64 /= gbfCommit arm =
-      Left "grok-bot-bin: feed commitSha values differ"
-  | otherwise = Right (gbfCommit x64)
-
-checkDebUrl :: Text -> GrokBotFeed -> Either Text ()
-checkDebUrl commit feed =
-  case archOf (gbfUrl feed) of
-    Nothing ->
-      Left "grok-bot-bin: expected one linux-x64 feed and one linux-arm64 feed"
-    Just arch ->
-      let expected = expectedDebUrl commit arch (gbfVersion feed)
-       in if gbfDebUrl feed == expected
-            then Right ()
-            else
-              Left
-                ("grok-bot-bin: debUrl does not match " <> expected)
-
-data FeedArch = FeedX64 | FeedArm64
-  deriving (Eq, Show)
-
-archOf :: Text -> Maybe FeedArch
-archOf url
-  | "linux-arm64" `T.isInfixOf` url = Just FeedArm64
-  | "linux-x64" `T.isInfixOf` url = Just FeedX64
-  | otherwise = Nothing
-
-expectedDebUrl :: Text -> FeedArch -> Text -> Text
-expectedDebUrl commit arch version =
-  let (linuxArch, debArch) = case arch of
-        FeedX64 -> ("x64", "amd64")
-        FeedArm64 -> ("arm64", "arm64")
-   in "https://downloads.cursor.com/grokbot/stable/"
-        <> commit
-        <> "/linux/"
-        <> linuxArch
-        <> "/grok-bot_"
-        <> version
-        <> "_"
-        <> debArch
-        <> ".deb"
+checkDebUrl :: GrokBotFeed -> Either Text ()
+checkDebUrl feed = do
+  (linuxArch, debArch) <- case feedArch (gbfFeed feed) of
+    Just "amd64" -> Right ("x64", "amd64")
+    Just "arm64" -> Right ("arm64", "arm64")
+    _ -> Left ("grok-bot-bin: no known architecture for " <> feedUrl (gbfFeed feed))
+  let expected =
+        "https://downloads.cursor.com/grokbot/stable/"
+          <> gbfCommit feed
+          <> "/linux/"
+          <> linuxArch
+          <> "/grok-bot_"
+          <> gbfVersion feed
+          <> "_"
+          <> debArch
+          <> ".deb"
+  unless (gbfDebUrl feed == expected) $
+    Left ("grok-bot-bin: debUrl does not match " <> expected)

@@ -48,20 +48,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess, readProcess)
 import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.Git (withSigningRepo)
-import Test.Support
-  ( dualArchGoCeilings,
-    fullyReleased,
-    listTagged,
-    mkTestApplyEnv,
-    nearlyFull,
-    plentyOfSpace,
-    printedLines,
-    reusedReleases,
-    sidecarsDirty,
-    unusedReleaseOps,
-    unusedVendorOps,
-    writeMatchingCachesForPackage,
-  )
+import Test.Support (dualArchGoCeilings, everyArchitectureStays, fullyReleased, listTagged, mkTestApplyEnv, nearlyFull, onlyKeywords, plentyOfSpace, printedLines, reusedReleases, sidecarsDirty, unusedReleaseOps, unusedVendorOps, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
@@ -119,13 +106,7 @@ import Update.Npm.Cache (NpmCacheOps (..), NpmEngines (..))
 import Update.Process (productionCommandRunner)
 import Update.Requirement (Requirement (..))
 import Update.Runtime.Ceilings (RuntimeCeilings (..))
-import Update.Types
-  ( ApplyOutcome (..),
-    EcosystemSpec (..),
-    PackageKey,
-    UpdateSource (..),
-    mkPackageKey,
-  )
+import Update.Types (ApplyOutcome (..), ArchitectureChange (..), EcosystemSpec (..), PackageKey, SuccessLine (..), UpdateSource (..), fetched, mkPackageKey)
 import Update.UpstreamFile (UpstreamFile (..))
 
 unitTests :: TestTree
@@ -254,6 +235,7 @@ mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
         dpoOnUpstreamTags = \_ _ _ -> pure (),
         dpoOnCachedTags = \_ _ -> pure (),
         dpoOnUnreadable = \_ _ _ -> pure (),
+        dpoOnWaiting = \_ _ -> pure (),
         dpoOnSkippedEbuilds = \_ -> pure (),
         dpoUnreadableLocalFails = True,
         dpoFetchGoMod = fetchGo,
@@ -269,7 +251,8 @@ mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
         dpoRustCeilingsCache = rustCache,
         dpoSbclCeilingsCache = sbclCache,
         dpoOverlayRoot = mOverlay,
-        dpoFetchUvFile = \_ _ _ _ -> pure FileMissing,
+        dpoReadEbuildRule = everyArchitectureStays,
+        dpoFetchFile = \_ _ _ _ -> pure FileMissing,
         dpoProbeUvSync = \_ _ _ _ _ -> pure (Left "uv sync probe unused")
       }
 
@@ -565,7 +548,7 @@ expectHardFail label needle outcomes =
 ------------------------------------------------------------------------
 
 planned :: EbuildVersion -> PlannedEbuild
-planned pv = PlannedEbuild {pePV = pv, peKeywords = ["~amd64"], peLanes = []}
+planned pv = PlannedEbuild {pePV = pv, peKeywords = ["~amd64"], peLanes = [], peArchitectures = Nothing}
 
 -- | Missing newer PV before content-fix of older local PV.
 testOrderNeedMissingBeforeContentFix :: IO ()
@@ -643,7 +626,7 @@ testMissingTemplateHardFail =
         overlayRoot
         entry
         (Go Nothing)
-        ["~amd64"]
+        (onlyKeywords ["~amd64"])
         []
         targetVer
         [("crush-0.88.0-vendor.tar.xz", digests)]
@@ -1303,8 +1286,10 @@ testUnreadableNotBuilt =
                   { pdEco = eco,
                     pdSource = src,
                     pdPlan = (planFromTargets []) {glpEbuilds = [planned next], glpUniquePVs = [next]},
+                    pdLanePlan = (planFromTargets []) {glpEbuilds = [planned next], glpUniquePVs = [next]},
                     pdLocalPVs = [local],
                     pdContentFix = [],
+                    pdArchitectureChanges = [],
                     pdForceFull = [],
                     pdAssets = localAssets [],
                     pdRefused = [],
@@ -1684,7 +1669,11 @@ testAssetsRevKept :: IO ()
 testAssetsRevKept = do
   (outcomes, tags, ebuilds) <- updateRevisedOpencode "opencode-2.0.0-r1.ebuild" "-r1" "~amd64" ["opencode-2.0.0-r1"]
   case outcomes of
-    [ApplySuccess _ sls _] -> assertEq "reused release" [Just "opencode-2.0.0-r1"] (nubOrd (reusedReleases sls))
+    [ApplySuccess _ sls _] ->
+      assertEq
+        "one line"
+        [SuccessArchitectures (ArchitectureChange (parseEbuildVersion "2.0.0-r1") (parseEbuildVersion "2.0.0-r2") "adds arm64")]
+        sls
     other -> assertFailure ("expected success, got " <> show other)
   assertEq "only that release was looked up" ["opencode-2.0.0-r1"] (nubOrd tags)
   case Map.toList ebuilds of
@@ -2676,7 +2665,7 @@ testMaterializePruneKeepsExactPin scenario =
             env
               { aeGitOps = gitOps,
                 aePublish = publish,
-                aeFetcher = const (pure (Right (parseEbuildVersion "1.1"))),
+                aeFetcher = const (pure (Right (fetched (parseEbuildVersion "1.1")))),
                 aeEbuildRunner = \key dir name ->
                   if key /= consumerKey
                     then aeEbuildRunner env key dir name
@@ -2899,7 +2888,7 @@ testMaterializePruneGate mode =
             env
               { aeGitOps = gitOps,
                 aePublish = publish,
-                aeFetcher = const (pure (Right (parseEbuildVersion "1.1"))),
+                aeFetcher = const (pure (Right (fetched (parseEbuildVersion "1.1")))),
                 aeGate = passThroughGate {ghGate = gate},
                 aeHold = \req -> modifyIORef' held (++ [req]) >> pure (Right "/held/openspec/prune"),
                 aeMulti = noopMultiHandle {mhStatusAt = \_ v status -> modifyIORef' rowStatuses (++ [(v, status)])}

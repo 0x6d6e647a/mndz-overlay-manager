@@ -15,6 +15,7 @@ import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef,
 import Data.List (sortBy)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
+import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
@@ -108,6 +109,7 @@ import Update.Go.Plan
     planGoPackage,
     planGoPackageWithProgress,
   )
+import Update.Hardcoded (lookupArches)
 import Update.OverlayTree (withNewTreeLock)
 import Update.PlanReport (newSkippedEbuildReport)
 import Update.Runtime.Ceilings
@@ -129,7 +131,8 @@ import Update.Runtime.Ceilings
     parseRuntimeEbuildMeta,
   )
 import Update.Types
-  ( UpdateSource (..),
+  ( PackageKey (..),
+    UpdateSource (..),
   )
 import Update.UpstreamFile (UpstreamFile (..))
 
@@ -156,6 +159,7 @@ unitTests =
       testCase "Go Lane Selection" testGoLaneSelection,
       testCase "Go Lane Collapse" testGoLaneCollapse,
       testCase "Lane Arch Allowlist" testLaneArchAllowlist,
+      testCase "claude-agent-acp has no riscv lane" testClaudeAgentAcpLanes,
       testCase "Go Gap Lines" testGoGapLines,
       testCase "Go Strip And Parse List" testGoStripAndParseList,
       testCase "Go Mod Cache Concurrent Distinct Keys" testGoModCacheConcurrentDistinctKeys,
@@ -1434,6 +1438,18 @@ testCanonicalEbuildRevision = do
   case selectHighestNonLive [mk "1.0.0" "a.ebuild", mk "foo" "raw.ebuild"] of
     Left _ -> pure ()
     other -> assertFailure ("incomparable should fail, got " <> show other)
+
+-- | Gentoo's nodejs also runs on riscv, which has no Claude CLI.
+testClaudeAgentAcpLanes :: IO ()
+testClaudeAgentAcpLanes = do
+  let arches = lookupArches (PackageKey "dev-util/claude-agent-acp")
+      node = Just (parseEbuildVersion "24.12.0")
+      base = dualArchGoCeilings (Just "24.12.0") (Just "24.12.0")
+      ceilings = base {rcByArch = Map.insert "riscv" (ArchCeilings node node) (rcByArch base)}
+      plan = planFromTargetsWithAtomFor arches "net-libs/nodejs" (selectAllLaneTargetsFor arches ceilings [VersionCandidate (parseEbuildVersion "0.120.1") (Just "22")])
+  assertTrue "nodejs has riscv" (any ((== "riscv") . liArch . ltLane) (selectAllLaneTargets ceilings []))
+  assertEq "lanes" (Set.fromList ["amd64", "arm64"]) (Set.fromList (map (liArch . ltLane) (glpLanes plan)))
+  assertEq "keywords" [["-*", "~amd64", "~arm64"]] (map peKeywords (glpEbuilds plan))
 
 testLaneArchAllowlist :: IO ()
 testLaneArchAllowlist = do

@@ -162,14 +162,19 @@ When `CODEX_PATH` is set and its basename is not `codex`, the wrapper SHALL fail
 - **WHEN** `pkg_postinst` runs
 - **THEN** the warning states that Codex is launched with approvals and the sandbox bypassed
 
-### Requirement: KEYWORDS follow the Python 3.13 arch set
+### Requirement: KEYWORDS follow Codex and Python
 
-The seed ebuild SHALL set `KEYWORDS` to the tilde form of every architecture keyworded on `dev-lang/python` slot `3.13` that a targeting tilde lane includes, with no `-*` token and no bare arch token. It SHALL NOT be `-* ~amd64`.
+`KEYWORDS` SHALL be the tilde form of the architectures that `ebuild-architectures` leaves of those that `dev-lang/python` slot `3.13` keywords, with no `-*` token and no bare arch token.
 
-#### Scenario: Full tilde arch set
+#### Scenario: Codex exists only on amd64
 
-- **WHEN** slot `3.13` keywords `alpha`, `amd64`, `arm`, `arm64`, `hppa`, `loong`, `m68k`, `mips`, `ppc`, `ppc64`, `riscv`, `s390`, `sparc`, and `x86`
-- **THEN** `KEYWORDS` is `~alpha ~amd64 ~arm ~arm64 ~hppa ~loong ~m68k ~mips ~ppc ~ppc64 ~riscv ~s390 ~sparc ~x86`
+- **WHEN** `dev-util/codex` names only `amd64`, and `external-codex` is off by default
+- **THEN** `KEYWORDS` is `~amd64`
+
+#### Scenario: Codex gains an architecture
+
+- **WHEN** `dev-util/codex` gains `~arm64` and every other default dependency names `arm64`
+- **THEN** the next run adds `~arm64`
 
 ### Requirement: Seed smoke is the wrapper
 

@@ -66,15 +66,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
 import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse)
-import Test.Support
-  ( fullyReleased,
-    mkTestApplyEnv,
-    plentyOfSpace,
-    reusedReleases,
-    unusedReleaseOps,
-    unusedVendorOps,
-    writeMatchingCachesForPackage,
-  )
+import Test.Support (fullyReleased, grokBotFeed, mkTestApplyEnv, onlyKeywords, plentyOfSpace, renameTo, reusedReleases, unusedReleaseOps, unusedVendorOps, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.Apply
@@ -83,7 +75,6 @@ import Update.Apply
     MutateEnsure (..),
     OutcomeCounts (..),
     PackagePlanResult (..),
-    PlannedWork (..),
     applyOverlay,
     applyOverlayFromPlan,
     failureReason,
@@ -98,7 +89,6 @@ import Update.Apply.TestSupport
     markSuccessLinesReused,
     materializePlan,
     materializeStepTotalUpper,
-    newEbuildFileName,
     renderPVNoRev,
     reusePathMaterializeSteps,
     reviseMaterializeStepTotal,
@@ -116,7 +106,8 @@ import Update.Check (PackageEntry (..))
 import Update.Deps.Plan (DepsPlanOps (..))
 import Update.DiskSpace (DiskSpaceProbe (..), MaterializeClass (..), newDiskAdmission, unitPlan)
 import Update.EbuildEdit
-  ( ebuildHasDevLangGoBdepend,
+  ( ebuildFileNameWithRev,
+    ebuildHasDevLangGoBdepend,
     ebuildNeedsContentFix,
     ensureGoBdepend,
     goBdependMatches,
@@ -147,13 +138,7 @@ import Update.Process.Docker
   ( MaterializeDockerCfg (..),
     defaultMaterializeImage,
   )
-import Update.Types
-  ( ApplyOutcome (..),
-    PackageKey (..),
-    SuccessLine (..),
-    UpdateSource (..),
-    mkPackageKey,
-  )
+import Update.Types (ApplyOutcome (..), PackageKey (..), SuccessLine (..), UpdateSource (..), fetched, mkPackageKey)
 import Update.UpstreamFile (UpstreamFile (..))
 
 -- | Single-concern helpers (pure apply math / vendor event order).
@@ -218,7 +203,7 @@ unitTests =
   testGroup
     "Apply"
     [ testCase "Apply grant pressure" testApplyPressure,
-      testCase "New Ebuild File Name" testNewEbuildFileName,
+      testCase "New Ebuild File Name" testEbuildFileName,
       testCase "Fold Exit Hard Fail" testFoldExitHardFail,
       testCase "Failure reason and outcome counts" testFailureReason,
       testCase "Mark Success Lines Reused" testMarkSuccessLinesReused,
@@ -275,12 +260,12 @@ integrationTests =
       testCase "Atom-closure: GitMv rename-away >= succeeds" testAtomClosureRenameAwayGe
     ]
 
-testNewEbuildFileName :: IO ()
-testNewEbuildFileName = do
+testEbuildFileName :: IO ()
+testEbuildFileName = do
   assertEq
     "filename"
     "deno-bin-1.17.20.ebuild"
-    (newEbuildFileName "deno-bin" (parseEbuildVersion "1.17.20"))
+    (ebuildFileNameWithRev "deno-bin" (parseEbuildVersion "1.17.20"))
   assertEq
     "render strips rev for filename base"
     "0.2.99"
@@ -352,7 +337,8 @@ testContentFixManifest =
                 [ PlannedEbuild
                     { pePV = pv,
                       peKeywords = ["~amd64"],
-                      peLanes = []
+                      peLanes = [],
+                      peArchitectures = Nothing
                     }
                 ],
               glpUniquePVs = [pv],
@@ -583,7 +569,7 @@ testReuseVsFullPublish =
         "crush"
         "v"
         Nothing
-        ["~amd64"]
+        (onlyKeywords ["~amd64"])
         lines_
         pv
         stepsDoneReuse
@@ -609,7 +595,7 @@ testReuseVsFullPublish =
         "crush"
         "v"
         Nothing
-        ["~amd64"]
+        (onlyKeywords ["~amd64"])
         lines_
         pv
         stepsDoneBad
@@ -637,7 +623,7 @@ testReuseVsFullPublish =
         "crush"
         "v"
         Nothing
-        ["~amd64"]
+        (onlyKeywords ["~amd64"])
         lines_
         pv
         stepsDoneDown
@@ -676,7 +662,7 @@ testReuseVsFullPublish =
         "crush"
         "v"
         Nothing
-        ["~amd64"]
+        (onlyKeywords ["~amd64"])
         lines_
         pv
         stepsDoneFull
@@ -780,7 +766,7 @@ testGitMvCommitsOnSuccess =
             }
         env =
           env0
-            { aeFetcher = \_ -> pure (Right remote),
+            { aeFetcher = \_ -> pure (Right (fetched remote)),
               aeMaterializeDocker = Just (dockerCfg, dockerRun)
             }
     outcomes <- applyPackagePhase1 env overlayRoot entry
@@ -818,28 +804,6 @@ grokBotEbuild mCommit =
            "\t# install /opt/grok-bot",
            "}"
          ]
-
-grokBotFeed :: T.Text -> T.Text -> T.Text -> T.Text -> LBS.ByteString
-grokBotFeed ver commit linux debArch =
-  let deb =
-        "https://downloads.cursor.com/grokbot/stable/"
-          <> commit
-          <> "/linux/"
-          <> linux
-          <> "/grok-bot_"
-          <> ver
-          <> "_"
-          <> debArch
-          <> ".deb"
-      obj =
-        "{\"version\":\""
-          <> ver
-          <> "\",\"commitSha\":\""
-          <> commit
-          <> "\",\"debUrl\":\""
-          <> deb
-          <> "\"}"
-   in LBS.fromStrict (encodeUtf8 obj)
 
 -- | Bump grok-bot-bin and report whether manifest ran and the ebuild was renamed.
 runGrokBotGitMv ::
@@ -916,7 +880,7 @@ runGrokBotGitMv label body x64Body armBody =
         overlayLock
     let env =
           env0
-            { aeFetcher = \_ -> pure (Right (parseEbuildVersion "0.62.0")),
+            { aeFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "0.62.0"))),
               aeHttpLbs = http
             }
     outcomes <- applyPackagePhase1 env overlayRoot entry
@@ -953,6 +917,21 @@ testGrokBotGitMvCommitRewrite = do
   assertTrue "IUSE preserved" (grokBotIuse `T.isInfixOf` body)
   assertTrue "install layout preserved" ("/opt/grok-bot" `T.isInfixOf` body)
   assertTrue "old commit replaced" (not ("oldsha" `T.isInfixOf` body))
+  -- amd64 is one version ahead, with the commit of that version.
+  (ahead, nAhead, oldAhead, newAhead, aheadBody) <-
+    runGrokBotGitMv "mndz-grok-bot-ahead-" (grokBotEbuild (Just "oldsha")) (grokBotFeed "0.63.0" "def456" "x64" "amd64") okA
+  case ahead of
+    ApplySuccess {} -> pure ()
+    other -> do
+      hPutStrLn stderr ("expected success while amd64 is ahead, got: " <> show other)
+      exitFailure
+  assertEq "manifest ran once" 1 nAhead
+  assertTrue "renamed" (newAhead && not oldAhead)
+  assertTrue "the commit of the planned version" ("GROK_BOT_COMMIT=\"abc123\"" `T.isInfixOf` aheadBody)
+  -- The feed that reports the planned version has another file name.
+  (aheadDrift, nAheadDrift, oldAheadDrift, newAheadDrift, _) <-
+    runGrokBotGitMv "mndz-grok-bot-ahead-url-" (grokBotEbuild (Just "oldsha")) (grokBotFeed "0.63.0" "def456" "x64" "amd64") (grokBotFeed "0.62.0" "abc123" "arm64" "aarch64")
+  assertHardNoRename "debUrl of the planned version" aheadDrift nAheadDrift oldAheadDrift newAheadDrift
   let mismatchX = grokBotFeed "0.63.0" "abc123" "x64" "amd64"
       mismatchA = grokBotFeed "0.63.0" "abc123" "arm64" "arm64"
   (mismatch, nMis, oldMis, newMis, _) <-
@@ -996,6 +975,7 @@ wardenEbuild :: T.Text
 wardenEbuild =
   T.unlines
     [ "EAPI=8",
+      "KEYWORDS=\"-* ~amd64\"",
       "SRC_URI=\"https://www.witenlabs.com/api/releases/warden/artifacts/witen-warden-${PV}-linux-amd64-glibc.tar.gz\"",
       "SRC_URI+=\" https://www.witenlabs.com/api/releases/warden/artifacts/witen-warden_${PV}-1_amd64.deb\"",
       wardenIuse,
@@ -1068,7 +1048,7 @@ runWardenGitMv label body =
         overlayLock
     let env =
           env0
-            { aeFetcher = \_ -> pure (Right (parseEbuildVersion "0.1.19")),
+            { aeFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "0.1.19"))),
               aeHttpLbs = \_ -> do
                 hPutStrLn stderr "warden GitMv must not fetch a commit feed"
                 exitFailure
@@ -1111,6 +1091,7 @@ kiroEbuild :: T.Text
 kiroEbuild =
   T.unlines
     [ "EAPI=8",
+      "KEYWORDS=\"-* ~amd64 ~arm64\"",
       "SRC_URI=\"",
       "\tamd64? (",
       "\t\telibc_glibc? ( https://desktop-release.q.us-east-1.amazonaws.com/${PV}/kirocli-x86_64-linux.tar.xz )",
@@ -1190,7 +1171,7 @@ runKiroGitMv label body =
         overlayLock
     let env =
           env0
-            { aeFetcher = \_ -> pure (Right (parseEbuildVersion "2.32.0")),
+            { aeFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "2.32.0"))),
               aeHttpLbs = \_ -> do
                 hPutStrLn stderr "kiro GitMv must not fetch the grok-bot commit feed"
                 exitFailure
@@ -1240,6 +1221,7 @@ kiroIdeEbuild :: T.Text
 kiroIdeEbuild =
   T.unlines
     [ "EAPI=8",
+      "KEYWORDS=\"-* ~amd64 ~arm64\"",
       "IUSE=\"+command-sandbox microsoft-auth\"",
       "SRC_URI=\"",
       "\tamd64? ( https://prod.download.desktop.kiro.dev/releases/stable/linux-x64/signed/${PV}/tar/kiro-ide-${PV}-stable-linux-x64.tar.gz )",
@@ -1314,7 +1296,7 @@ runPlainGitMv pn from to body =
         overlayLock
     let env =
           env0
-            { aeFetcher = \_ -> pure (Right (parseEbuildVersion to)),
+            { aeFetcher = \_ -> pure (Right (fetched (parseEbuildVersion to))),
               aeHttpLbs = \_ -> do
                 hPutStrLn stderr (T.unpack pn <> " GitMv must not fetch the grok-bot commit feed")
                 exitFailure
@@ -1359,6 +1341,7 @@ claudeDesktopEbuild :: T.Text
 claudeDesktopEbuild =
   T.unlines
     [ "EAPI=8",
+      "KEYWORDS=\"-* ~amd64 ~arm64\"",
       "inherit mndz-prefix-loader prefix unpacker xdg",
       "APT_POOL=\"https://downloads.claude.ai/claude-desktop/apt/stable/pool/main/c/claude-desktop\"",
       "SRC_URI=\"",
@@ -1428,8 +1411,8 @@ testGoMultiPvSequentialCommits =
           RuntimeLanePlan
             { glpLanes = [],
               glpEbuilds =
-                [ PlannedEbuild {pePV = pv1, peKeywords = ["~amd64"], peLanes = []},
-                  PlannedEbuild {pePV = pv2, peKeywords = ["~amd64"], peLanes = []}
+                [ PlannedEbuild {pePV = pv1, peKeywords = ["~amd64"], peLanes = [], peArchitectures = Nothing},
+                  PlannedEbuild {pePV = pv2, peKeywords = ["~amd64"], peLanes = [], peArchitectures = Nothing}
                 ],
               -- Include tip so prune does not add a third commit in this test.
               glpUniquePVs = [tip, pv1, pv2],
@@ -1603,9 +1586,9 @@ testGoMultiPvStopOnHardFail =
           RuntimeLanePlan
             { glpLanes = [],
               glpEbuilds =
-                [ PlannedEbuild {pePV = pv1, peKeywords = ["~amd64"], peLanes = []},
-                  PlannedEbuild {pePV = pv2, peKeywords = ["~amd64"], peLanes = []},
-                  PlannedEbuild {pePV = pv3, peKeywords = ["~amd64"], peLanes = []}
+                [ PlannedEbuild {pePV = pv1, peKeywords = ["~amd64"], peLanes = [], peArchitectures = Nothing},
+                  PlannedEbuild {pePV = pv2, peKeywords = ["~amd64"], peLanes = [], peArchitectures = Nothing},
+                  PlannedEbuild {pePV = pv3, peKeywords = ["~amd64"], peLanes = [], peArchitectures = Nothing}
                 ],
               glpUniquePVs = [pv1, pv2, pv3],
               glpRuntimeAtom = "dev-lang/go",
@@ -1933,7 +1916,7 @@ testFullPathApplyProgressSequence =
         "crush"
         "v"
         Nothing
-        ["~amd64"]
+        (onlyKeywords ["~amd64"])
         lines_
         pv
         stepsDone
@@ -2151,7 +2134,7 @@ testReusePathApplyProgressSequence =
         "crush"
         "v"
         Nothing
-        ["~amd64"]
+        (onlyKeywords ["~amd64"])
         lines_
         pv
         stepsDone
@@ -2379,7 +2362,7 @@ seedGitMvPkg overlayRoot cat pn ver = do
   let pkgDir = overlayRoot </> T.unpack cat </> T.unpack pn
       name = T.unpack pn <> "-" <> T.unpack ver <> ".ebuild"
   createDirectoryIfMissing True pkgDir
-  TIO.writeFile (pkgDir </> name) "EAPI=8\n"
+  TIO.writeFile (pkgDir </> name) "EAPI=8\nKEYWORDS=\"~amd64 ~arm64\"\n"
   TIO.writeFile (pkgDir </> "Manifest") "DIST x 1\n"
   writeMatchingCachesForPackage overlayRoot cat pn pkgDir
   pure (pkgDir </> name)
@@ -2471,13 +2454,13 @@ testApplyOverlayJobs1SoftHardMix =
             { aeJobs = 1,
               aeFetcher = \src -> pure $ case src of
                 -- grok-build-bin: outdated → success
-                Http {} -> Right (parseEbuildVersion "0.2.101")
+                Http {} -> Right (fetched (parseEbuildVersion "0.2.101"))
                 -- deno-bin: already at latest → soft skip
                 GitHub "denoland" "deno" _ ->
-                  Right (parseEbuildVersion "1.0.0")
+                  Right (fetched (parseEbuildVersion "1.0.0"))
                 -- bun-bin: outdated but dirty → hard fail
                 GitHub "oven-sh" "bun" _ ->
-                  Right (parseEbuildVersion "1.1.0")
+                  Right (fetched (parseEbuildVersion "1.1.0"))
                 _ -> Left "unexpected source"
             }
     cfg <- mkDisabledProgressConfig
@@ -2571,9 +2554,9 @@ testApplyOverlayJobsConcurrent =
           env0
             { aeJobs = 2,
               aeFetcher = \src -> pure $ case src of
-                Http {} -> Right (parseEbuildVersion "0.2.101")
+                Http {} -> Right (fetched (parseEbuildVersion "0.2.101"))
                 GitHub "denoland" "deno" _ ->
-                  Right (parseEbuildVersion "1.0.0")
+                  Right (fetched (parseEbuildVersion "1.0.0"))
                 _ -> Left "unexpected"
             }
     cfg <- mkDisabledProgressConfig
@@ -2628,7 +2611,7 @@ testGitMvResidualSoftHardDirty =
         overlayLock
     let envEq =
           envEq0
-            { aeFetcher = \_ -> pure (Right (parseEbuildVersion "1.0.0"))
+            { aeFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "1.0.0")))
             }
         entryEq =
           PackageEntry
@@ -2647,7 +2630,7 @@ testGitMvResidualSoftHardDirty =
     -- Soft skip: local ahead of upstream (GT)
     let envGt =
           envEq0
-            { aeFetcher = \_ -> pure (Right (parseEbuildVersion "0.9.0"))
+            { aeFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "0.9.0")))
             }
     outGt <- applyPackagePhase1 envGt overlayRoot entryEq
     case outGt of
@@ -2686,7 +2669,7 @@ testGitMvResidualSoftHardDirty =
         overlayLock
     let envDirty =
           envDirty0
-            { aeFetcher = \_ -> pure (Right (parseEbuildVersion "0.2.101"))
+            { aeFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "0.2.101")))
             }
         entryDirty =
           PackageEntry
@@ -2722,7 +2705,7 @@ testGitMvResidualSoftHardDirty =
         overlayLock
     let envExists =
           envExists0
-            { aeFetcher = \_ -> pure (Right (parseEbuildVersion "1.1.0"))
+            { aeFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "1.1.0")))
             }
         entryExists =
           PackageEntry
@@ -2967,7 +2950,7 @@ runImageStall blocker withRelease = withSystemTempDirectory "mndz-image-stall" $
             goLastCommit = \_ _ -> pure (Right "test-head"),
             goCandidate = Nothing
           }
-      plans = [PlanNeedsWork key (PlannedGitMv (parseEbuildVersion "1.1.0")) | key <- keys]
+      plans = [PlanNeedsWork key (renameTo "1.1.0") | key <- keys]
   prerequisiteFailures <- newIORef []
   ensures <- newIORef []
   lock <- newMVar ()
@@ -3195,7 +3178,7 @@ runProviderSettle sc = withSystemTempDirectory "mndz-provider-settle" $ \overlay
           if stuck
             then Left "could not save held entry; changes remain in the overlay"
             else Right ("/held/" <> T.unpack (unPackageKey (hrKey req)))
-      plans = [PlanNeedsWork key (PlannedGitMv (parseEbuildVersion "1.1.0")) | key <- keys]
+      plans = [PlanNeedsWork key (renameTo "1.1.0") | key <- keys]
   lock <- newMVar ()
   env <- mkClosureEnv git noopMultiHandle (scJobs sc) lock
   cfg <- mkDisabledProgressConfig
@@ -3362,7 +3345,7 @@ testQueuedWriter = withSystemTempDirectory "mndz-queued-write" $ \overlay -> do
         n <- atomicModifyIORef' manifests (\count -> (count + 1, count + 1))
         when (n == 2) (putMVar lock ())
         fakeManifestRun dir name
-      plans = [PlanNeedsWork (peKey entry) (PlannedGitMv (parseEbuildVersion "1.1.0")) | entry <- entries]
+      plans = [PlanNeedsWork (peKey entry) (renameTo "1.1.0") | entry <- entries]
   env <- mkClosureEnv git noopMultiHandle 1 lock
   result <- race (threadDelay 5_000_000) (runClosureApply env {aeEbuildRunner = const manifest} overlay entries plans)
   case result of
@@ -3393,7 +3376,7 @@ testKnownProviderDiskOrder = withSystemTempDirectory "mndz-disk-provider" $ \ove
         modifyIORef' manifests (name :)
         fakeManifestRun dir name
       entries = [consumer, provider]
-      plans = [PlanNeedsWork (peKey entry) (PlannedGitMv (parseEbuildVersion "1.1.0")) | entry <- entries]
+      plans = [PlanNeedsWork (peKey entry) (renameTo "1.1.0") | entry <- entries]
       diskPlans = [unitPlan (peKey entry) GitMvFetch 0 60 | entry <- entries]
       probe = DiskSpaceProbe (const (pure (Right 100))) (const (pure (Right 1)))
   admitted <- assertRight "disk admission" =<< newDiskAdmission probe noopMetrics overlay overlay overlay diskPlans
@@ -3442,8 +3425,8 @@ testAtomClosureWaitUsageBeforeHk =
             entryOf hkKeyA "hk" "1.0.0" hkPath
           ]
         plans =
-          [ PlanNeedsWork hkKeyA (PlannedGitMv (parseEbuildVersion "1.1.0")),
-            PlanNeedsWork usageKeyA (PlannedGitMv (parseEbuildVersion "6.8.0"))
+          [ PlanNeedsWork hkKeyA (renameTo "1.1.0"),
+            PlanNeedsWork usageKeyA (renameTo "6.8.0")
           ]
     raced <-
       race
@@ -3502,7 +3485,7 @@ testAtomClosureRefuseNoExpand =
             }
     env <- mkClosureEnv gitOps noopMultiHandle 1 overlayLock
     let entries = [entryOf hkKeyA "hk" "1.0.0" hkPath]
-        plans = [PlanNeedsWork hkKeyA (PlannedGitMv (parseEbuildVersion "1.1.0"))]
+        plans = [PlanNeedsWork hkKeyA (renameTo "1.1.0")]
     outcomes <- runClosureApply env overlayRoot entries plans
     case [m | ApplyHardFail k m _ _ <- outcomes, k == hkKeyA] of
       (msg : _) -> do
@@ -3556,8 +3539,8 @@ testAtomClosureUnversionedNoWait =
             entryOf hkKeyA "hk" "1.0.0" hkPath
           ]
         plans =
-          [ PlanNeedsWork hkKeyA (PlannedGitMv (parseEbuildVersion "1.1.0")),
-            PlanNeedsWork usageKeyA (PlannedGitMv (parseEbuildVersion "6.8.0"))
+          [ PlanNeedsWork hkKeyA (renameTo "1.1.0"),
+            PlanNeedsWork usageKeyA (renameTo "6.8.0")
           ]
     outcomes <- runClosureApply env overlayRoot entries plans
     waited <- readIORef waits
@@ -3601,8 +3584,8 @@ testAtomClosureProviderFail =
             entryOf hkKeyA "hk" "1.0.0" hkPath
           ]
         plans =
-          [ PlanNeedsWork hkKeyA (PlannedGitMv (parseEbuildVersion "1.1.0")),
-            PlanNeedsWork usageKeyA (PlannedGitMv (parseEbuildVersion "6.8.0"))
+          [ PlanNeedsWork hkKeyA (renameTo "1.1.0"),
+            PlanNeedsWork usageKeyA (renameTo "6.8.0")
           ]
     raced <-
       race
@@ -3658,8 +3641,8 @@ testAtomClosureWaitCycle =
             entryOf hkKeyA "hk" "1.0.0" hkPath
           ]
         plans =
-          [ PlanNeedsWork hkKeyA (PlannedGitMv (parseEbuildVersion "1.1.0")),
-            PlanNeedsWork usageKeyA (PlannedGitMv (parseEbuildVersion "6.8.0"))
+          [ PlanNeedsWork hkKeyA (renameTo "1.1.0"),
+            PlanNeedsWork usageKeyA (renameTo "6.8.0")
           ]
     raced <-
       race
@@ -3707,7 +3690,7 @@ testAtomClosureBunBinAddKeepPin =
             }
     env <- mkClosureEnv gitOps noopMultiHandle 1 overlayLock
     let entries = [entryOf bunKeyA "bun-bin" "1.3.14" bunPath]
-        plans = [PlanNeedsWork bunKeyA (PlannedGitMv (parseEbuildVersion "1.4.2"))]
+        plans = [PlanNeedsWork bunKeyA (renameTo "1.4.2")]
     outcomes <- runClosureApply env overlayRoot entries plans
     assertTrue "no hard fail" (not (foldExitHardFail outcomes))
     oldStill <- doesFileExist bunPath
@@ -3747,7 +3730,7 @@ testAtomClosureRenameAwayPin =
             }
     env <- mkClosureEnv gitOps noopMultiHandle 1 overlayLock
     let entries = [entryOf usageKeyA "usage" "6.6.1" usagePath]
-        plans = [PlanNeedsWork usageKeyA (PlannedGitMv (parseEbuildVersion "6.8.0"))]
+        plans = [PlanNeedsWork usageKeyA (renameTo "6.8.0")]
     outcomes <- runClosureApply env overlayRoot entries plans
     case [m | ApplyHardFail k m _ _ <- outcomes, k == usageKeyA] of
       (msg : _) ->
@@ -3789,7 +3772,7 @@ testAtomClosureUnreadableConsumer =
             }
     env <- mkClosureEnv gitOps noopMultiHandle 1 overlayLock
     let entries = [entryOf usageKeyA "usage" "6.6.1" usagePath]
-        plans = [PlanNeedsWork usageKeyA (PlannedGitMv (parseEbuildVersion "6.8.0"))]
+        plans = [PlanNeedsWork usageKeyA (renameTo "6.8.0")]
     outcomes <- runClosureApply env overlayRoot entries plans
     case [m | ApplyHardFail k m _ _ <- outcomes, k == usageKeyA] of
       (msg : _) ->
@@ -3828,7 +3811,7 @@ testAtomClosureRenameAwayGe =
             }
     env <- mkClosureEnv gitOps noopMultiHandle 1 overlayLock
     let entries = [entryOf bunKeyA "bun-bin" "1.1.0" bunPath]
-        plans = [PlanNeedsWork bunKeyA (PlannedGitMv (parseEbuildVersion "1.2.0"))]
+        plans = [PlanNeedsWork bunKeyA (renameTo "1.2.0")]
     outcomes <- runClosureApply env overlayRoot entries plans
     assertTrue "no hard fail" (not (foldExitHardFail outcomes))
     newExists <-

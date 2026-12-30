@@ -2,8 +2,8 @@
 -- Raise them by hand when the gate asks. Lowering a floor or adding an
 -- entry below needs an explicit decision.
 
-expressions:        87.0
-alternatives:       77.5
+expressions:        87.5
+alternatives:       78.0
 module-expressions: 60.0
 
 -- Below the per-module floor.

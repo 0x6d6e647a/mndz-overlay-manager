@@ -39,7 +39,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse, fakeResponseHeaders)
 import Test.Metrics (Event, evKind, field, footerOf, withRecorded)
-import Test.Support (dualArchGoCeilings, fakeCommit, fakeTagArchive, fullyReleased, scratchStore, taggedVersions)
+import Test.Support (dualArchGoCeilings, everyArchitectureStays, fakeCommit, fakeTagArchive, fullyReleased, scratchStore, taggedVersions)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.Apply (PlanEnv (..), planPackage)
@@ -312,7 +312,7 @@ runWalkNeeds walk listed locals released =
     TIO.writeFile (pyDir </> "python-3.13.1.ebuild") "SLOT=\"3.13\"\nKEYWORDS=\"amd64 ~arm64\"\n"
     TIO.writeFile (pyDir </> "python-3.14.0.ebuild") "SLOT=\"3.14\"\nKEYWORDS=\"~amd64 ~arm64\"\n"
     store <- scratchStore
-    base <- productionDepsPlanOps store tree Nothing 2 Nothing
+    base <- productionDepsPlanOps everyArchitectureStays store tree Nothing 2 Nothing
     budget <- newWorkBudget 2
     goCache <- newMVar (Just (dualArchGoCeilings (Just "1.26.3") (Just "1.26.5")))
     lookups <- newIORef []
@@ -335,7 +335,7 @@ runWalkNeeds walk listed locals released =
               dpoFetchGoMod = \key -> do
                 modifyIORef' readTags (<> [gmkTag key])
                 pure (goModOf (fromMaybe Any (needOf (gmkTag key)))),
-              dpoFetchUvFile = \_ _ tag file -> do
+              dpoFetchFile = \_ _ tag file -> do
                 modifyIORef' readTags (<> [tag])
                 pure $ case (file, needOf tag) of
                   ("uv.lock", Just need) -> FileBody ("version = 1\n" <> foldMap (T.append "requires-python = ") (python need))
@@ -715,7 +715,7 @@ runCrush tmp listed act = do
   createDirectoryIfMissing True pkgDir
   for_ ebuilds $ \e -> TIO.writeFile (ebuildPath e) (taggedBody Nothing)
   store <- scratchStore
-  base <- productionDepsPlanOps store (tmp </> "tree") Nothing 2 (Just overlay)
+  base <- productionDepsPlanOps everyArchitectureStays store (tmp </> "tree") Nothing 2 (Just overlay)
   goCache <- newMVar (Just (dualArchGoCeilings (Just "1.26.3") (Just "1.26.5")))
   (cache, _) <- openCheckCacheAt getCurrentTime (Just (tmp </> "cache")) (CacheTtl 300) False overlay
   readTags <- newIORef []
@@ -826,7 +826,7 @@ testOutdatedFindings = withSystemTempDirectory "om-outdated-tags-" $ \tmp -> do
         createDirectoryIfMissing True pkgDir
         TIO.writeFile file (taggedBody mCommit)
         store <- scratchStore
-        base <- productionDepsPlanOps store (tmp </> "tree") Nothing 2 (Just overlay)
+        base <- productionDepsPlanOps everyArchitectureStays store (tmp </> "tree") Nothing 2 (Just overlay)
         goCache <- newMVar (Just (dualArchGoCeilings (Just "1.26.3") (Just "1.26.5")))
         (cache, _) <- openCheckCacheAt getCurrentTime (Just (tmp </> "cache")) (CacheTtl 300) False overlay
         lists <- newIORef (0 :: Int)

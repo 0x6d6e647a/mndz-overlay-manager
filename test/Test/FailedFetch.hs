@@ -35,7 +35,7 @@ import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeClient, fakeResponse)
-import Test.Support (dualArchGoCeilings, filesOver, fullyReleased, scratchStore, taggedVersions, writeMatchingCachesForPackage)
+import Test.Support (dualArchGoCeilings, everyArchitectureStays, filesOver, fullyReleased, scratchStore, taggedVersions, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Test.Waves (baseSpine, cleanGit, initGitDir, preflightOk, releaseMissing)
@@ -50,7 +50,7 @@ import Update.Http (HttpClient, hostWarnings, httpLbsEither, requestUrl)
 import Update.Requirement (UnreadableVersion (..))
 import Update.Runtime.Ceilings (RuntimeCeilings (..))
 import Update.Spine (UpdateSpineDeps (..), UpdateSpineResult (..), runUpdatePhases)
-import Update.Types (ApplyOutcome (..), CargoSource (..), EcosystemSpec (..), PackageKey, UpdateSource (..), mkPackageKey)
+import Update.Types (ApplyOutcome (..), CargoSource (..), EcosystemSpec (..), PackageKey, UpdateSource (..), fetched, mkPackageKey)
 import Update.UpstreamFile (UpstreamFile (..), fetchFileAtTag)
 
 unitTests :: TestTree
@@ -190,7 +190,7 @@ runCase c site = withSystemTempDirectory "om-failed-fetch-" $ \tree -> do
   (client, readUrls) <- serve site
   latch <- newGitHubLatch
   store <- scratchStore
-  base <- productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch store tree Nothing 2 (Just tree)
+  base <- productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch everyArchitectureStays store tree Nothing 2 (Just tree)
   ops <- planTree tree base {dpoListVersions = \src -> pure (Right (taggedVersions src (map parseEbuildVersion ["1.4.2", "1.0.4"])))}
   result <- pcPlan c ops (pcSource c) [parseEbuildVersion "1.0.4"]
   (result,) <$> readUrls
@@ -322,12 +322,12 @@ runUpdate site git k = withSystemTempDirectory "om-failed-fetch-update-" $ \tmp 
   (client, readUrls) <- serve (Map.insert (raw "gastownhall/beads/v1.0.4/go.mod") (200, "module x\ngo 1.25.0\n") site)
   latch <- newGitHubLatch
   store <- scratchStore
-  base <- productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch store (tmp </> "tree") Nothing 2 (Just overlay)
+  base <- productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch everyArchitectureStays store (tmp </> "tree") Nothing 2 (Just overlay)
   go <- newMVar (Just (dualArchGoCeilings (Just "1.26.0") (Just "1.26.0")))
   let settings =
         deps
           { usdCheckCache = cache,
-            usdFetcher = \_ -> pure (Right (parseEbuildVersion "0.2.0")),
+            usdFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "0.2.0"))),
             usdHostWarnings = hostWarnings client,
             usdProgress = (usdProgress deps) {pcLogger = LogAction (\m -> modifyIORef' logged (<> [msgText m]))},
             usdDepsPlanOps =

@@ -2,7 +2,33 @@
 
 -- | Whole @update@ runs that remove leftover versions, over a real Git
 -- overlay: the committed ebuilds decide what is still needed.
-module Test.LeftoverRuns (integrationTests) where
+module Test.LeftoverRuns
+  ( integrationTests,
+
+    -- * A whole run
+    World (..),
+    Fixture,
+    withWorld,
+    with,
+    bun,
+    deno,
+    opencodePinning,
+    bunBin,
+    denoBin,
+    opencode,
+    upstream,
+    gating,
+    note,
+    writeManifest,
+    Done (..),
+    update,
+    assertNoFailure,
+    failures,
+    subjects,
+    versions,
+    pruneSubject,
+  )
+where
 
 import CLI.Jobs (SmokeSetup)
 import CLI.Progress (ProgressConfig (..))
@@ -12,6 +38,7 @@ import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Monad (forM_)
 import Data.Aeson (Value (..))
 import Data.Aeson.KeyMap qualified as KM
+import Data.Bifunctor (bimap)
 import Data.ByteString qualified as BS
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (nub, sort)
@@ -20,9 +47,9 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time.Clock (getCurrentTime)
 import Metrics.Core (Metrics (..), noopMetrics)
-import Overlay.Discovery (collectEbuilds)
+import Overlay.Discovery (collectEbuilds, parseEbuildFileName)
 import Overlay.Types (Ebuild (..))
-import Overlay.Version (EbuildVersion, parseEbuildVersion)
+import Overlay.Version (parseEbuildVersion, renderPVNoRev)
 import System.Directory (createDirectoryIfMissing, listDirectory)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
@@ -32,7 +59,7 @@ import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.Git (withSigningRepo)
 import Test.Materialize (opencodeEbuildBody, releaseDepsOnlyOpencode)
 import Test.Metrics (spanStarts, withRecorded)
-import Test.Support (fakeCommit, fakeTagArchive, printedLines, writeMatchingCachesForPackage)
+import Test.Support (everyArchitectureStays, fakeCommit, fakeTagArchive, printedLines, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Test.Waves (baseSpine, cleanGit, initGitDir, mkWavePlanOps, preflightOk, releaseMissing)
@@ -97,7 +124,7 @@ bun :: T.Text -> Fixture
 bun pv = (bunBin, pv, "EAPI=8\nSLOT=\"0\"\nKEYWORDS=\"~amd64 ~arm64\"\n")
 
 deno :: T.Text -> Fixture
-deno pv = (denoBin, pv, "EAPI=8\nSLOT=\"0\"\nKEYWORDS=\"~amd64\"\n")
+deno pv = (denoBin, pv, "EAPI=8\nSLOT=\"0\"\nKEYWORDS=\"~amd64 ~arm64\"\n")
 
 -- | An opencode version whose compile pin names this Bun version.
 opencodePinning :: T.Text -> T.Text -> Fixture
@@ -165,12 +192,12 @@ writeManifest pkgDir = do
   names <- listDirectory pkgDir
   let digest = digestSHA512 (hashBytes assetBytes)
   TIO.writeFile (pkgDir </> "Manifest") $
-    T.unlines ["DIST " <> atom <> "-deps.tar.xz 1 SHA512 " <> digest | n <- sort names, Just atom <- [T.stripSuffix ".ebuild" (T.pack n)]]
+    T.unlines ["DIST " <> pn <> "-" <> renderPVNoRev (parseEbuildVersion pv) <> "-deps.tar.xz 1 SHA512 " <> digest | n <- sort names, Just (pn, pv) <- [bimap T.pack T.pack <$> parseEbuildFileName n]]
   pure (Right ())
 
 -- | The Bun and Deno versions that upstream has.
-upstream :: T.Text -> T.Text -> UpdateSource -> IO (Either T.Text EbuildVersion)
-upstream bunPV denoPV src = pure $ case src of
+upstream :: T.Text -> T.Text -> Fetcher
+upstream bunPV denoPV src = pure . fmap fetched $ case src of
   GitHub "oven-sh" _ _ -> Right (parseEbuildVersion bunPV)
   GitHub "denoland" _ _ -> Right (parseEbuildVersion denoPV)
   other -> Left ("unexpected fetch " <> T.pack (show other))
@@ -179,7 +206,7 @@ opencodePlanOps :: [T.Text] -> FilePath -> IO DepsPlanOps
 opencodePlanOps pvs =
   mkWavePlanOps
     (\_ -> pure (Right (map parseEbuildVersion pvs)))
-    (\_ _ _ pv -> pure (Right (Readable (BunProbe "1.1.0" (Just (if pv == "2.0.0" then "1.5.0" else "1.4.4"))))))
+    (\_ _ _ pv -> let pin = if pv == "2.0.0" then "1.5.0" else "1.4.4" in pure (Right (Readable (BunProbe pin (Just pin)))))
 
 -- | A gate session that records the packages other units may wait for, and
 -- each gate. The function names the units that fail.
@@ -229,8 +256,12 @@ phases w selection = do
 
 assertNoFailure :: Done -> IO ()
 assertNoFailure done = do
-  assertEq "no failed package" [] [msg | ApplyHardFail _ msg _ _ <- dnOutcomes done]
+  assertEq "no failed package" [] (failures done)
   assertEq "exit status 0" Nothing (dnFailure done)
+
+-- | Why packages failed.
+failures :: Done -> [T.Text]
+failures done = [msg | ApplyHardFail _ msg _ _ <- dnOutcomes done]
 
 -- | The world with other injected effects.
 with :: World -> (UpdateSpineDeps -> UpdateSpineDeps) -> World
@@ -506,6 +537,6 @@ testCheckCacheKept =
       assertEq "removed" [removed bunBin "1.3.14"] (dnPrinted done)
       assertEq "one fetch" 1 =<< readIORef fetches
       ebuilds <- either (assertFailure . show) pure =<< collectEbuilds (wOverlay w)
-      reports <- mapM (\entry -> checkPackage fetch cache entry [e | e <- ebuilds, ebuildPackage e == pePN entry]) (groupNewest ebuilds)
+      reports <- mapM (\entry -> checkPackage everyArchitectureStays fetch cache entry [e | e <- ebuilds, ebuildPackage e == pePN entry]) (groupNewest ebuilds)
       assertEq "current" [Ok (parseEbuildVersion "1.5.0")] (map reportStatus reports)
       assertEq "the stored entry answers" 1 =<< readIORef fetches

@@ -14,7 +14,6 @@ import Update.Channels
     ChannelPlan (..),
     ChannelTarget (..),
     channelNeedsWork,
-    channelOutdatedLines,
     channelRemovals,
     planChannels,
   )
@@ -88,12 +87,6 @@ testBothBehind = do
     "lines"
     [line "latest" "2.1.354" "2.1.355" True, line "stable" "2.1.345" "2.1.352" True]
     (cpLines p)
-  assertEq
-    "outdated lines in policy order"
-    [ ("(latest)", v "2.1.354", v "2.1.355"),
-      ("(stable)", v "2.1.345", v "2.1.352")
-    ]
-    (channelOutdatedLines p)
   assertEq "no removals" [] (channelRemovals p [])
 
 testUpToDate :: IO ()

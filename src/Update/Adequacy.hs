@@ -16,10 +16,14 @@ module Update.Adequacy
   )
 where
 
+import Control.Monad (mfilter)
 import Data.Bifunctor (first)
 import Data.Either (fromRight)
+import Data.Set qualified as Set
 import Data.Text (Text)
+import Data.Text qualified as T
 import Overlay.Version (EbuildVersion, samePV)
+import Update.Architectures (Architectures (..), EbuildArchitectures (..), describeChanges, ebuildArchitectures)
 import Update.Assets.Layout
   ( assetVersion,
     distfileKindForEcosystem,
@@ -58,6 +62,9 @@ import Update.Types (EcosystemSpec (..), PackageKey (..))
 data ContentAssessment = ContentAssessment
   { caNeedsWorkPVs :: [EbuildVersion],
     caForceFullPVs :: [EbuildVersion],
+    -- | The versions among 'caNeedsWorkPVs' that need nothing but other
+    -- architectures or flag rules, with what changes.
+    caArchitectureChanges :: [(EbuildVersion, Text)],
     -- | @ASSETS_REV@ of the planned versions whose ebuild has one.
     caAssetsRevs :: [(EbuildVersion, Text)]
   }
@@ -74,6 +81,8 @@ data PresentPvOutcome
 data PlannedPvFacts = PlannedPvFacts
   { ppfPV :: EbuildVersion,
     ppfKeywords :: [Text],
+    -- | Unknown when nothing decided the architectures of the plan.
+    ppfArchitectures :: Maybe Architectures,
     -- | Path and body of the canonical same-PV ebuild when the PV is present.
     ppfPresent :: Maybe (FilePath, Text),
     ppfManifest :: Maybe Text,
@@ -123,19 +132,30 @@ assessPlannedFacts ::
   Text ->
   [PlannedPvFacts] ->
   Either Text ContentAssessment
-assessPlannedFacts key eco pn facts =
-  case traverse (assessPresentFacts key eco pn) facts of
-    Left err -> Left err
-    Right outcomes ->
-      Right
-        ContentAssessment
-          { caNeedsWorkPVs =
-              [ppfPV f | (f, o) <- zip facts outcomes, o /= Adequate],
-            caForceFullPVs =
-              [ppfPV f | (f, o) <- zip facts outcomes, o == NeedsFull],
-            caAssetsRevs =
-              [(ppfPV f, rev) | f <- facts, Just rev <- [factsAssetsRev f]]
-          }
+assessPlannedFacts key eco pn facts = do
+  outcomes <- traverse (assessPresentFacts key eco pn) facts
+  changes <- traverse (uncurry (architecturesOnly key eco pn)) (zip facts outcomes)
+  pure
+    ContentAssessment
+      { caNeedsWorkPVs =
+          [ppfPV f | (f, o) <- zip facts outcomes, o /= Adequate],
+        caForceFullPVs =
+          [ppfPV f | (f, o) <- zip facts outcomes, o == NeedsFull],
+        caArchitectureChanges =
+          [(ppfPV f, change) | (f, Just change) <- zip facts changes],
+        caAssetsRevs =
+          [(ppfPV f, rev) | f <- facts, Just rev <- [factsAssetsRev f]]
+      }
+
+-- | What changes in an ebuild that is adequate with the architectures and flag
+-- rules that it has.
+architecturesOnly :: PackageKey -> EcosystemSpec -> Text -> PlannedPvFacts -> PresentPvOutcome -> Either Text (Maybe Text)
+architecturesOnly key eco pn facts outcome = case (ppfPresent facts, ppfArchitectures facts) of
+  (Just (path, content), Just planned) | outcome == NeedsRewrite -> do
+    own <- first (inEbuild path) (ebuildArchitectures content)
+    unchanged <- assessPresentFacts key eco pn facts {ppfKeywords = eaKeywords own, ppfArchitectures = Just planned {arRules = eaRules own}}
+    pure (mfilter (\_ -> unchanged == Adequate) (mfilter (not . T.null) (Just (describeChanges planned own))))
+  _ -> Right Nothing
 
 assessPresentFacts ::
   PackageKey ->
@@ -177,7 +197,11 @@ assessPresent ::
   Text ->
   Either Text PresentPvOutcome
 assessPresent key eco pn facts content = do
-  bodyBad <- ebuildBodyNeedsWork key eco pn facts content
+  bodyBad <-
+    anyNeeded
+      [ ebuildBodyNeedsWork key eco pn facts content,
+        (/= maybe Set.empty arRules (ppfArchitectures facts)) . eaRules <$> ebuildArchitectures content
+      ]
   let plain = if manifestNeedsWork key eco pn facts || bodyBad then NeedsRewrite else Adequate
       withFloor = \case
         Adequate -> plain

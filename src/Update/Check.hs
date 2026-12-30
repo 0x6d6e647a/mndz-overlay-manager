@@ -16,6 +16,14 @@ module Update.Check
     checkChannels,
     readKeepPVs,
     contentFixPVs,
+    architectureChanges,
+    RenameWork (..),
+    checkRename,
+    CheckError (..),
+    checkErrorMessage,
+    LatestCheck (..),
+    checkLatest,
+    waitingNote,
     assessOverlayContent,
     productionFetcherWithLatch,
     LiveGitHubMode (..),
@@ -35,17 +43,19 @@ where
 
 import CLI.Jobs (mapConcurrentlyKind)
 import CLI.Progress (MultiHandle (..), mhStatus)
+import Control.Monad.Trans.Except (ExceptT (..), except, runExceptT, throwE)
 import Data.Bifunctor (first)
 import Data.Functor ((<&>))
-import Data.List (sortOn)
+import Data.List (sortBy, sortOn)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing, maybeToList)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
+import Data.Traversable (for)
 import Overlay.Types (Ebuild (..))
-import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion, renderPVNoRev, samePV)
+import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion, prettyVersion, renderPVNoRev, samePV)
 import System.Directory (doesDirectoryExist, doesFileExist)
 import System.FilePath (takeDirectory, (</>))
 import Update.Adequacy
@@ -57,15 +67,21 @@ import Update.Adequacy
     plannedRuntimeReq,
     requiredAssetBasenames,
   )
+import Update.Architectures (EbuildArchitectures)
+import Update.Architectures.Plan (ListedArchitectures (..), ReadEbuildRule, listedArchitectures, withArchitectures)
 import Update.Assets.Layout (AssetsPlan, localAssets)
 import Update.AtomClosure (committedKeepPVs, keepPVsForProvider)
 import Update.Channels
-  ( ChannelPlan (..),
+  ( ChannelLine (..),
+    ChannelPlan (..),
     ChannelTarget (..),
+    ChannelUnit (..),
     channelAheadWarning,
-    channelOutdatedLines,
+    channelLabelText,
     channelRemovals,
+    newestLocalFirst,
     planChannels,
+    presentVersions,
   )
 import Update.CheckCache
   ( CheckCacheHandle,
@@ -73,6 +89,7 @@ import Update.CheckCache
     computeChannelsFingerprint,
     computeFingerprint,
     computeFingerprintFromDir,
+    latestUpstream,
     lookupChannelTargets,
     lookupDeps,
     lookupLatest,
@@ -80,7 +97,6 @@ import Update.CheckCache
     recordHit,
     storeChannelTargets,
     storeDeps,
-    storeLatest,
   )
 import Update.Deps.Plan
   ( DepsPlanOps (..),
@@ -88,7 +104,7 @@ import Update.Deps.Plan
     planDepsPackageWithProgressDonor,
     readNpmDonorBody,
   )
-import Update.EbuildEdit (defaultAssetsHost)
+import Update.EbuildEdit (defaultAssetsHost, nextRevisionVersion, writeVersionForPlannedPV)
 import Update.EbuildSelection
   ( InventoryFile (..),
     inventoryFromEbuild,
@@ -120,11 +136,11 @@ import Update.Go.Plan
   ( PlanProgress (..),
     localNonLivePVs,
   )
-import Update.Hardcoded (isAccountPackage, lookupLaneArches, lookupPolicy)
+import Update.Hardcoded (isAccountPackage, lookupArches, lookupPolicy)
 import Update.Http (HttpLbs, fetchAptIndexWithHttp, fetchHttpJsonWithHttp, fetchHttpWithHttp)
 import Update.Leftovers (ascendingPVs, beyondKeep, hasLeftoverRule, newestOfSeveral)
 import Update.Npm (fetchNpmWithHttp)
-import Update.OverlayTree (InTree, ObserveOverlay, readEbuild, withNewTreeLock)
+import Update.OverlayTree (InTree, ObserveOverlay, readEbuild, readEbuildEither, withNewTreeLock)
 import Update.OverlayWaves
   ( OverlayCeilingPlan (..),
     computeOverlayProviderFingerprint,
@@ -144,7 +160,9 @@ import Update.Runtime.Ceilings
     discoverBunBinMetas,
   )
 import Update.Types
-  ( EcosystemSpec (..),
+  ( ArchitectureChange (..),
+    EcosystemSpec (..),
+    Fetched (..),
     Fetcher,
     OutdatedLine (..),
     PackageKey (..),
@@ -154,6 +172,7 @@ import Update.Types
     UpdateSource (..),
     UpdateStatus (..),
     UpdateTechnique (..),
+    fetched,
     mkPackageKey,
     packageKeyText,
     splitPackageKey,
@@ -251,16 +270,17 @@ checkOne mh fetch depsOps cache byPkg checkSet entry = do
     Just PackagePolicy {policyTechnique = GitMvAndManifest, policyChannels = chans@(_ : _)} -> do
       mhStatus mh key "fetching"
       reportFromChannelCheck key
-        <$> checkChannels withNewTreeLock fetch (dpoOverlayRoot depsOps) cache entry locals chans
+        <$> checkChannels withNewTreeLock (dpoReadEbuildRule depsOps) fetch (dpoOverlayRoot depsOps) cache entry locals chans
     _ -> do
       mhStatus mh key "fetching"
-      report <- checkPackage fetch cache entry locals
+      report <- checkPackage (dpoReadEbuildRule depsOps) fetch cache entry locals
       reportWithLeftovers report <$> findLeftovers (dpoOverlayRoot depsOps) key locals
   case reportStatus report of
     Outdated _ -> mhSuccess mh key
     Ok _
       | null (reportWarnings report) -> mhSuccess mh key
-      | otherwise -> mhFail mh key "ahead of upstream"
+      | Just policy <- lookupPolicy key, not (null (policyChannels policy)) -> mhFail mh key "ahead of upstream"
+      | otherwise -> mhSkip mh key "waiting for an architecture"
     Ahead _ _ -> mhFail mh key "ahead of upstream"
     Unconfigured -> mhFail mh key "unconfigured"
     SkippedUnsupported _ -> mhSkip mh key "unsupported"
@@ -290,51 +310,128 @@ reportWithLeftovers report = \case
     | Ok _ <- reportStatus report -> report {reportStatus = FetchError err}
     | otherwise -> report {reportWarnings = reportWarnings report <> [err]}
 
+-- | The ebuild that @update@ writes for a renamed package.
+data RenameWork = RenameWork
+  { -- | With its revision.
+    rwTarget :: EbuildVersion,
+    rwArchitectures :: EbuildArchitectures,
+    -- | For the next revision of the version that the overlay has.
+    rwChange :: Maybe ArchitectureChange,
+    -- | An architecture already has a newer version.
+    rwWaits :: Bool
+  }
+  deriving (Eq, Show)
+
+-- | What a renamed package needs when upstream has this version. 'Nothing'
+-- when the overlay has it as it should be, has a newer one, or cannot tell.
+checkRename :: ReadEbuildRule -> PackageEntry -> Fetched -> IO (Either Text (Maybe RenameWork))
+checkRename readRule entry remote = case comparePV local (ftVersion remote) of
+  Just LT -> fmap (Just . rename (ftVersion remote) Nothing) <$> listedInEbuild readRule key (pePath entry)
+  Just EQ -> fmap (\listed -> (\change -> rename (acTo change) (Just change) listed) <$> listedChange local listed) <$> listedInEbuild readRule key (pePath entry)
+  _ -> pure (Right Nothing)
+  where
+    key = peKey entry
+    local = peLocal entry
+    rename target change listed = RenameWork target (laWanted listed) change (not (null (ftWaiting remote)))
+
+-- | What the ebuild of a renamed package has to say about its architectures.
+listedInEbuild :: ReadEbuildRule -> PackageKey -> FilePath -> IO (Either Text ListedArchitectures)
+listedInEbuild readRule key path =
+  withNewTreeLock (`readEbuildEither` path) >>= \case
+    Left err -> pure (Left err)
+    Right content -> listedArchitectures readRule key (lookupArches key) path content
+
+-- | The next revision of a version, when its architectures change.
+listedChange :: EbuildVersion -> ListedArchitectures -> Maybe ArchitectureChange
+listedChange local listed
+  | T.null (laChanges listed) = Nothing
+  | otherwise = Just (ArchitectureChange local (nextRevisionVersion local) (laChanges listed))
+
+-- | Why a check has no answer.
+data CheckError
+  = -- | Upstream did not give a version.
+    FetchFailed Text
+  | -- | The overlay's ebuilds cannot follow upstream.
+    CheckFailed Text
+  deriving (Eq, Show)
+
+checkErrorReason :: CheckError -> Text
+checkErrorReason = \case
+  FetchFailed err -> err
+  CheckFailed err -> err
+
+-- | As @update@ words it.
+checkErrorMessage :: CheckError -> Text
+checkErrorMessage = \case
+  FetchFailed err -> "fetch failed: " <> err
+  CheckFailed err -> err
+
+-- | What the check of a package with one latest version found.
+data LatestCheck
+  = LatestUnconfigured
+  | LatestUnfetched CheckError
+  | -- | The version, and what the package needs.
+    LatestChecked Fetched (Either CheckError (Maybe RenameWork))
+
 -- | Resolve, fetch, and compare one package (latest-only path).
+checkLatest ::
+  ReadEbuildRule ->
+  Fetcher ->
+  CheckCacheHandle ->
+  PackageEntry ->
+  [Ebuild] ->
+  IO LatestCheck
+checkLatest readRule fetch cache entry locals =
+  case resolveSource key of
+    Nothing -> pure LatestUnconfigured
+    Just src -> do
+      let ebuilds = if null locals then syntheticLocals entry else locals
+      fp <- withNewTreeLock $ \tree -> computeFingerprint tree src ebuilds
+      latestUpstream fetch cache key fp src >>= \case
+        Left err -> pure (LatestUnfetched (FetchFailed err))
+        Right remote -> LatestChecked remote . first CheckFailed <$> checkRename readRule entry remote
+  where
+    key = peKey entry
+
+-- | 'checkLatest' as @outdated@ reports it.
 checkPackage ::
+  ReadEbuildRule ->
   Fetcher ->
   CheckCacheHandle ->
   PackageEntry ->
   [Ebuild] ->
   IO UpdateReport
-checkPackage fetch cache entry locals = do
-  let key = peKey entry
-      local = peLocal entry
-  case resolveSource key of
-    Nothing ->
-      pure (mkReport key Unconfigured)
-    Just src -> do
-      let ebuilds =
-            if null locals
-              then
-                [ Ebuild
-                    { ebuildCategory = "",
-                      ebuildPackage = pePN entry,
-                      ebuildVersion = renderPVNoRev (peLocal entry),
-                      ebuildPath = pePath entry
-                    }
-                ]
-              else locals
-      fp <- withNewTreeLock $ \tree -> computeFingerprint tree src ebuilds
-      mCached <- lookupLatest cache key fp
-      case mCached of
-        Just remote -> do
-          recordHit cache
-          pure (mkReport key (statusFromCompare local remote))
-        Nothing -> do
-          recordFetch cache
-          result <- fetch src
-          case result of
-            Left err ->
-              pure (mkReport key (FetchError err))
-            Right remote -> do
-              storeLatest cache key fp remote
-              pure (mkReport key (statusFromCompare local remote))
+checkPackage readRule fetch cache entry locals =
+  checkLatest readRule fetch cache entry locals <&> \case
+    LatestUnconfigured -> mkReport key Unconfigured
+    LatestUnfetched err -> mkReport key (FetchError (checkErrorReason err))
+    LatestChecked remote work ->
+      let status = case work of
+            Left err -> FetchError (checkErrorReason err)
+            Right (Just RenameWork {rwChange = Just change}) -> Outdated [OutdatedArchitectures change]
+            Right _ -> statusFromCompare (peLocal entry) (ftVersion remote)
+       in (mkReport key status) {reportWarnings = maybe [] pure (waitingNote remote)}
+  where
+    key = peKey entry
+
+-- | Why a package does not get the newest version that an architecture has.
+waitingNote :: Fetched -> Maybe Text
+waitingNote remote
+  | null (ftWaiting remote) = Nothing
+  | otherwise =
+      Just $
+        "using "
+          <> prettyVersion (ftVersion remote)
+          <> " until every architecture has a newer version ("
+          <> T.intercalate ", " [arch <> " " <> prettyVersion newest | (arch, newest) <- ftWaiting remote]
+          <> ")"
 
 -- | A channel package's fetched targets, plan and removal versions.
 data ChannelCheck = ChannelCheck
   { chkTargets :: [ChannelTarget],
     chkPlan :: ChannelPlan,
+    -- | New versions in policy order, then new revisions.
+    chkUnits :: [ChannelUnit],
     -- | Extras the overlay keep-set does not hold, ascending.
     chkRemovals :: [EbuildVersion],
     -- | The keep-set could not be read; no removal is listed.
@@ -346,13 +443,13 @@ data ChannelWork
   = ChannelsCurrent
   | -- | Nothing else to do and the keep-set could not be read.
     ChannelsKeepFailed Text
-  | -- | A channel line or a removal.
+  | -- | A unit or a removal.
     ChannelsNeedWork
   deriving (Eq, Show)
 
 channelWork :: ChannelCheck -> ChannelWork
 channelWork chk
-  | not (null (cpLines (chkPlan chk))) || not (null (chkRemovals chk)) = ChannelsNeedWork
+  | not (null (chkUnits chk)) || not (null (chkRemovals chk)) = ChannelsNeedWork
   | Just err <- chkKeepError chk = ChannelsKeepFailed err
   | otherwise = ChannelsCurrent
 
@@ -361,6 +458,7 @@ channelWork chk
 -- stored then.
 checkChannels ::
   ObserveOverlay ->
+  ReadEbuildRule ->
   Fetcher ->
   -- | Overlay root for the keep-set read.
   Maybe FilePath ->
@@ -368,8 +466,8 @@ checkChannels ::
   PackageEntry ->
   [Ebuild] ->
   [ReleaseChannel] ->
-  IO (Either Text ChannelCheck)
-checkChannels observe fetch mOverlayRoot cache entry locals chans = do
+  IO (Either CheckError ChannelCheck)
+checkChannels observe readRule fetch mOverlayRoot cache entry locals chans = do
   let key = peKey entry
       ebuilds = if null locals then syntheticLocals entry else locals
   fp <- observe $ \tree -> computeChannelsFingerprint tree chans ebuilds
@@ -381,45 +479,70 @@ checkChannels observe fetch mOverlayRoot cache entry locals chans = do
           pure (Right [ChannelTarget lab pv | (lab, pv) <- pvs])
     _ -> do
       recordFetch cache
-      fetched <- mapM fetchOne chans
-      case sequence fetched of
+      results <- mapM fetchOne chans
+      case sequence results of
         Left err -> pure (Left err)
         Right ts -> do
           storeChannelTargets cache key fp [(ctLabel t, ctTarget t) | t <- ts]
           pure (Right ts)
   case eTargets of
-    Left err -> pure (Left err)
+    Left err -> pure (Left (FetchFailed err))
     Right ts ->
       case planChannels ts (localNonLivePVs ebuilds) of
-        Left err -> pure (Left err)
-        Right plan
-          | null (cpExtras plan) -> pure (Right (ChannelCheck ts plan [] Nothing))
-          | otherwise -> do
-              eKeep <- readKeepPVs mOverlayRoot key (cpPlanned plan)
-              pure . Right $ case eKeep of
-                Left err -> ChannelCheck ts plan [] (Just err)
-                Right keep -> ChannelCheck ts plan (channelRemovals plan keep) Nothing
+        Left err -> pure (Left (CheckFailed err))
+        Right plan ->
+          channelUnits readRule key ebuilds plan >>= \case
+            Left err -> pure (Left (CheckFailed err))
+            Right units
+              | null (cpExtras plan) -> pure (Right (ChannelCheck ts plan units [] Nothing))
+              | otherwise -> do
+                  eKeep <- readKeepPVs mOverlayRoot key (cpPlanned plan)
+                  pure . Right $ case eKeep of
+                    Left err -> ChannelCheck ts plan units [] (Just err)
+                    Right keep -> ChannelCheck ts plan units (channelRemovals plan keep) Nothing
   where
     fetchOne c = do
       r <- fetch (rcSource c)
       pure $ case r of
         Left err -> Left (rcLabel c <> " channel: " <> err)
-        Right pv -> Right (ChannelTarget (rcLabel c) pv)
+        Right found -> Right (ChannelTarget (rcLabel c) (ftVersion found))
+
+-- | A unit for each channel line, whose ebuild is made from the newest local
+-- one, and for each planned version whose architectures change.
+channelUnits :: ReadEbuildRule -> PackageKey -> [Ebuild] -> ChannelPlan -> IO (Either Text [ChannelUnit])
+channelUnits readRule key ebuilds plan = runExceptT $ do
+  newest <- except (selectHighestNonLive inventory)
+  versions <- case (cpLines plan, newest) of
+    ([], _) -> pure []
+    (lines_, Just template) -> do
+      listed <- listedIn template
+      pure [ChannelVersion line (laWanted listed) | line <- lines_]
+    (_, Nothing) -> throwE "no non-live ebuild to copy"
+  revisions <- for [file | pv <- presentVersions plan (map invVersion inventory), file <- inventory, invVersion file == pv] $ \file -> do
+    listed <- listedIn file
+    pure [ChannelRevision change (laWanted listed) | change <- maybeToList (listedChange (invVersion file) listed)]
+  pure (versions <> concat revisions)
+  where
+    inventory = map inventoryFromEbuild ebuilds
+    listedIn = ExceptT . listedInEbuild readRule key . invPath
 
 -- | Labelled lines, then removal lines; one warning per ahead channel.
-reportFromChannelCheck :: PackageKey -> Either Text ChannelCheck -> UpdateReport
+reportFromChannelCheck :: PackageKey -> Either CheckError ChannelCheck -> UpdateReport
 reportFromChannelCheck key = \case
-  Left err -> mkReport key (FetchError err)
+  Left err -> mkReport key (FetchError (checkErrorReason err))
   Right chk ->
     let plan = chkPlan chk
         gaps =
-          [ OutdatedLine
-              { olFrom = from,
-                olTo = to,
-                olLabel = Just lab,
-                olAssetsReusable = False
-              }
-          | (lab, from, to) <- channelOutdatedLines plan
+          [ case unit of
+              ChannelVersion line _ ->
+                OutdatedLine
+                  { olFrom = clFrom line,
+                    olTo = clTo line,
+                    olLabel = Just (channelLabelText (clLabel line)),
+                    olAssetsReusable = False
+                  }
+              ChannelRevision change _ -> OutdatedArchitectures change
+          | unit <- chkUnits chk
           ]
         lines_ = gaps <> map OutdatedRemoval (chkRemovals chk)
         warnings = map channelAheadWarning (cpAhead plan)
@@ -485,7 +608,7 @@ checkPackageDeps mh fetch depsOps cache entry locals src eco checkSet = do
               eco
               src
               localPVs
-              (lookupLaneArches key)
+              (lookupArches key)
               mDonor
           case planResult of
             Left err ->
@@ -521,12 +644,12 @@ reportFromDepsPlan ::
   RuntimeLanePlan ->
   Set.Set PackageKey ->
   IO UpdateReport
-reportFromDepsPlan mh fetch depsOps cache eco src entry locals localPVs plan checkSet = do
-  displayed <- displayForPlan eco entry locals localPVs plan
+reportFromDepsPlan mh fetch depsOps cache eco src entry locals localPVs lanePlan checkSet = do
+  displayed <- displayForPlan depsOps eco entry locals localPVs lanePlan
   case displayed of
     Left err ->
       pure (mkReport (peKey entry) (FetchError err))
-    Right (gaps, onDiskNeed) -> do
+    Right (plan, gaps, onDiskNeed) -> do
       let base = reportFromGaps (peKey entry) localPVs (peLocal entry) gaps
       applyOverlayBlockIndication
         mh
@@ -543,23 +666,28 @@ reportFromDepsPlan mh fetch depsOps cache eco src entry locals localPVs plan che
         checkSet
         base
 
--- | Lane gaps for one plan, without re-entering overlay plan-delta.
+-- | A planner's versions with their architectures, and the lane gaps, without
+-- re-entering overlay plan-delta.
 displayForPlan ::
+  DepsPlanOps ->
   EcosystemSpec ->
   PackageEntry ->
   [Ebuild] ->
   [EbuildVersion] ->
   RuntimeLanePlan ->
-  IO (Either Text ([OutdatedLine], Bool))
-displayForPlan eco entry locals localPVs plan = do
+  IO (Either Text (RuntimeLanePlan, [OutdatedLine], Bool))
+displayForPlan depsOps eco entry locals localPVs lanePlan = do
   let key = peKey entry
       pn = pePN entry
-  assessed <-
-    withNewTreeLock $ \tree ->
-      assessOverlayContent tree eco key pn locals plan
+  ruled <- withArchitectures (dpoReadEbuildRule depsOps) key (pePath entry) locals lanePlan
+  assessed <- case ruled of
+    Left err -> pure (Left err)
+    Right plan ->
+      fmap (plan,)
+        <$> withNewTreeLock (\tree -> assessOverlayContent tree eco key pn locals plan)
   pure $ case assessed of
     Left err -> Left err
-    Right (ca, _, _) ->
+    Right (plan, (ca, _, _)) ->
       let missing = missingTargets localPVs plan
           contentFix =
             [ pv
@@ -568,7 +696,8 @@ displayForPlan eco entry locals localPVs plan = do
             ]
           forceFull = caForceFullPVs ca
           need = planNeedsWork localPVs contentFix plan
-          needsWork = missing <> contentFix
+          changes = architectureChanges localPVs ca
+          needsWork = missing <> filter (\pv -> not (any (samePV pv . acFrom) changes)) contentFix
           gapLines =
             if need
               then buildGapLines localPVs needsWork plan
@@ -589,7 +718,7 @@ displayForPlan eco entry locals localPVs plan = do
                 }
             | g <- gapLines
             ]
-       in Right (lines_, need)
+       in Right (plan, lines_ <> map OutdatedArchitectures changes, need)
 
 -- | Overlay wait-edge consumers: hypothetical preview or refuse, else on-disk.
 applyOverlayBlockIndication ::
@@ -698,14 +827,14 @@ previewHypothetical mh depsOps eco src entry locals localPVs onDiskPlan onDiskNe
       src
       localPVs
       hypoCeil
-      (lookupLaneArches key)
+      (lookupArches key)
   case hypoResult of
     Left _ -> pure (failClosed key provider)
-    Right hypoPlan -> do
-      displayed <- displayForPlan eco entry locals localPVs hypoPlan
+    Right hypoLanePlan -> do
+      displayed <- displayForPlan depsOps eco entry locals localPVs hypoLanePlan
       case displayed of
         Left _ -> pure (failClosed key provider)
-        Right (gaps, hypoNeed) ->
+        Right (hypoPlan, gaps, hypoNeed) ->
           if not
             ( planDeltaHolds
                 (glpUniquePVs onDiskPlan)
@@ -847,8 +976,17 @@ depsPlanProgress depsOps mh key eco =
           ppOnRequirement = \_ _ -> pure ()
         }
 
--- | Present PVs that need a content fix (missing PVs are excluded), and the
--- assets revisions of the planned versions.
+-- | The new revisions that only change architectures or flag rules.
+architectureChanges :: [EbuildVersion] -> ContentAssessment -> [ArchitectureChange]
+architectureChanges localPVs ca =
+  [ ArchitectureChange local (writeVersionForPlannedPV pv localPVs) changes
+  | (pv, changes) <- caArchitectureChanges ca,
+    local <- take 1 (sortBy newestLocalFirst (filter (samePV pv) localPVs))
+  ]
+
+-- | Present PVs that need a content fix (missing PVs are excluded), those of
+-- them that only change architectures, and the assets revisions of the planned
+-- versions.
 contentFixPVs ::
   InTree ->
   DepsPlanOps ->
@@ -856,7 +994,7 @@ contentFixPVs ::
   UpdateSource ->
   [Ebuild] ->
   RuntimeLanePlan ->
-  IO (Either Text ([EbuildVersion], AssetsPlan))
+  IO (Either Text ([EbuildVersion], [ArchitectureChange], AssetsPlan))
 contentFixPVs tree _depsOps eco _src locals plan = do
   let pn =
         case locals of
@@ -876,6 +1014,7 @@ contentFixPVs tree _depsOps eco _src locals plan = do
               | pv <- caNeedsWorkPVs ca,
                 not (any (samePV pv) missing)
               ],
+              architectureChanges (localNonLivePVs locals) ca,
               localAssets (caAssetsRevs ca)
             )
 
@@ -970,6 +1109,7 @@ assessOverlayContent tree eco key pn locals plan = do
           PlannedPvFacts
             { ppfPV = pePV pe,
               ppfKeywords = peKeywords pe,
+              ppfArchitectures = peArchitectures pe,
               ppfPresent = mPresent,
               ppfManifest = mMan,
               ppfTagFloor = mTag,
@@ -1004,11 +1144,11 @@ statusFromCompare local remote =
 -- | Production fetcher dispatching to Http / GitHub / npm clients.
 productionFetcherWithLatch :: HttpLbs -> GitHubLatch -> Maybe T.Text -> Fetcher
 productionFetcherWithLatch http latch mToken src = case src of
-  Http {} -> fetchHttpWithHttp http src
+  Http {} -> fmap fetched <$> fetchHttpWithHttp http src
   HttpJson {} -> fetchHttpJsonWithHttp http src
   AptIndex {} -> fetchAptIndexWithHttp http src
-  GitHub {} -> fetchGitHubWithHttpLbsOn latch http mToken src
-  Npm {} -> fetchNpmWithHttp http src
+  GitHub {} -> fmap fetched <$> fetchGitHubWithHttpLbsOn latch http mToken src
+  Npm {} -> fmap fetched <$> fetchNpmWithHttp http src
 
 -- | Which command is deciding whether this run calls @api.github.com@.
 --
@@ -1027,22 +1167,24 @@ data LiveGitHubMode
 
 -- | True when selected GitHub sources will live-call @api.github.com@.
 needsLiveGitHubApi ::
+  ReadEbuildRule ->
   LiveGitHubMode ->
   CheckCacheHandle ->
   FilePath ->
   [PackageEntry] ->
   Map.Map PackageKey [Ebuild] ->
   IO Bool
-needsLiveGitHubApi mode cache overlayRoot entries byPkg =
+needsLiveGitHubApi readRule mode cache overlayRoot entries byPkg =
   go entries
   where
     checkSet = Set.fromList (map peKey entries)
     go [] = pure False
     go (e : es) = do
-      live <- packageNeedsLiveGitHub mode cache overlayRoot byPkg checkSet e
+      live <- packageNeedsLiveGitHub readRule mode cache overlayRoot byPkg checkSet e
       if live then pure True else go es
 
 packageNeedsLiveGitHub ::
+  ReadEbuildRule ->
   LiveGitHubMode ->
   CheckCacheHandle ->
   FilePath ->
@@ -1050,7 +1192,7 @@ packageNeedsLiveGitHub ::
   Set.Set PackageKey ->
   PackageEntry ->
   IO Bool
-packageNeedsLiveGitHub mode cache overlayRoot byPkg checkSet entry =
+packageNeedsLiveGitHub readRule mode cache overlayRoot byPkg checkSet entry =
   case lookupPolicy (peKey entry) of
     Nothing -> pure False
     Just policy ->
@@ -1061,6 +1203,7 @@ packageNeedsLiveGitHub mode cache overlayRoot byPkg checkSet entry =
                 GitMvAndManifest -> gitMvNeedsLive cache entry locals (policySource policy)
                 DepsAndAssets eco ->
                   depsNeedsLive
+                    readRule
                     mode
                     cache
                     overlayRoot
@@ -1085,6 +1228,7 @@ gitMvNeedsLive cache entry locals src = do
   pure (isNothing mCached)
 
 depsNeedsLive ::
+  ReadEbuildRule ->
   LiveGitHubMode ->
   CheckCacheHandle ->
   FilePath ->
@@ -1094,7 +1238,7 @@ depsNeedsLive ::
   EcosystemSpec ->
   Set.Set PackageKey ->
   IO Bool
-depsNeedsLive mode cache overlayRoot entry locals src eco checkSet = do
+depsNeedsLive readRule mode cache overlayRoot entry locals src eco checkSet = do
   let tech = DepsAndAssets eco
       localPVs = localNonLivePVs locals
   fp <- withNewTreeLock $ \tree -> computeFingerprint tree src locals
@@ -1112,13 +1256,16 @@ depsNeedsLive mode cache overlayRoot entry locals src eco checkSet = do
   planLive <- case (mode, usablePlan) of
     (LiveForOutdated, Just _) -> pure False
     (_, Nothing) -> pure True
-    (LiveForUpdate, Just plan) -> do
-      assessed <-
-        withNewTreeLock $ \tree ->
-          assessOverlayContent tree eco (peKey entry) (pePN entry) locals plan
+    (LiveForUpdate, Just lanePlan) -> do
+      ruled <- withArchitectures readRule (peKey entry) (pePath entry) locals lanePlan
+      assessed <- case ruled of
+        Left err -> pure (Left err)
+        Right plan ->
+          fmap (plan,)
+            <$> withNewTreeLock (\tree -> assessOverlayContent tree eco (peKey entry) (pePN entry) locals plan)
       pure $ case assessed of
         Left _ -> True
-        Right (ca, _, _) ->
+        Right (plan, (ca, _, _)) ->
           let missing = missingTargets localPVs plan
               contentFix =
                 [ pv

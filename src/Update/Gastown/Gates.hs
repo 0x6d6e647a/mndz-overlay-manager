@@ -4,6 +4,7 @@
 -- applied before overlay mutation.
 module Update.Gastown.Gates
   ( prepareGastownEbuild,
+    gateFiles,
     alignDolt,
     isGastownKey,
   )
@@ -65,18 +66,28 @@ qualify = first ("dev-util/gastown: " <>)
 -- Checkout parse
 ------------------------------------------------------------------------
 
+-- | The files of the upstream repository that the gates are read from.
+gateFiles :: [FilePath]
+gateFiles = [doltFile, beadsFile, beadsCommandFile, rootCommandFile]
+
+doltFile, beadsFile, beadsCommandFile, rootCommandFile :: FilePath
+doltFile = "internal/deps/dolt.go"
+beadsFile = "internal/deps/beads.go"
+beadsCommandFile = "internal/cmd/beads_version.go"
+rootCommandFile = "internal/cmd/root.go"
+
 parseCheckout :: FilePath -> IO (Either Text ParsedGates)
 parseCheckout root = do
-  eDolt <- readSource root "internal/deps/dolt.go"
-  eBeads <- readSource root "internal/deps/beads.go"
-  eCmd <- readSource root "internal/cmd/beads_version.go"
-  eRoot <- readSource root "internal/cmd/root.go"
+  eDolt <- readSource root doltFile
+  eBeads <- readSource root beadsFile
+  eCmd <- readSource root beadsCommandFile
+  eRoot <- readSource root rootCommandFile
   pure $ do
-    doltBody <- missingFile "internal/deps/dolt.go" eDolt
+    doltBody <- missingFile doltFile eDolt
     dolt <- parseMinDolt doltBody
-    beadsBody <- missingGateFile "internal/deps/beads.go" eBeads
-    cmdBody <- missingGateFile "internal/cmd/beads_version.go" eCmd
-    rootBody <- missingGateFile "internal/cmd/root.go" eRoot
+    beadsBody <- missingGateFile beadsFile eBeads
+    cmdBody <- missingGateFile beadsCommandFile eCmd
+    rootBody <- missingGateFile rootCommandFile eRoot
     shape <- parseBeadsShape beadsBody cmdBody rootBody
     pure ParsedGates {pgDolt = dolt, pgShape = shape}
 

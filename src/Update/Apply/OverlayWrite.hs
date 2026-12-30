@@ -34,6 +34,7 @@ import Update.Apply.Errors
     applyUnitHardFail,
   )
 import Update.Apply.Publish (UnitCtx (..), UnitTail (..), finishUnit)
+import Update.Architectures (EbuildArchitectures, setEbuildArchitectures)
 import Update.Assets.Hash (FileDigests (..))
 import Update.Assets.Layout (AssetsPlan (..), assetsRevision)
 import Update.Assets.Verify (assetsDownloadPrefix)
@@ -74,11 +75,11 @@ import Update.EbuildSelection
   ( InventoryFile (..),
     selectCanonicalSamePV,
   )
-import Update.EbuildText (ensureEmptyCrates, ensureRustMinVer, inEbuild, setKeywords)
+import Update.EbuildText (ensureEmptyCrates, ensureRustMinVer, inEbuild)
 import Update.Gastown.Gates (isGastownKey, prepareGastownEbuild)
 import Update.Gate (GateIdentity (..))
 import Update.Git (CandidateOps (..), GitOps (..), relativeOverlayPath)
-import Update.Manifest.Dist (exactDistSHA512, removeDistRecords)
+import Update.Manifest.Dist (DistLookup (..), exactDistSHA512, lookupExactDist, removeDistRecords)
 import Update.Md5Cache (listPackageMd5CacheRelPaths)
 import Update.OverlayTree
   ( InTree,
@@ -96,6 +97,7 @@ import Update.Types
     PackageKey (..),
     SuccessLine,
     cargoSource,
+    packageKeyText,
     splitPackageKey,
   )
 import Update.UpstreamTag (UpstreamTags, lookupTagCommit)
@@ -119,7 +121,7 @@ overlayAfterAssets ::
   FilePath ->
   PackageEntry ->
   EcosystemSpec ->
-  [Text] ->
+  EbuildArchitectures ->
   [SuccessLine] ->
   EbuildVersion ->
   -- | Distfile basename + digests pairs (primary first; may include companions).
@@ -137,7 +139,7 @@ overlayAfterAssets ::
   -- | Gate, publish, and verification around the commit.
   UnitTail ->
   IO ApplyOutcome
-overlayAfterAssets env overlayRoot entry eco keywords lines_ targetVer distDigests mReqVer source mEbuildBody craftLangs mCodexV8 mGastownSrc unitTail = do
+overlayAfterAssets env overlayRoot entry eco architectures lines_ targetVer distDigests mReqVer source mEbuildBody craftLangs mCodexV8 mGastownSrc unitTail = do
   let key = peKey entry
       oldPath = pePath entry
       pkgDir = takeDirectory oldPath
@@ -190,7 +192,7 @@ overlayAfterAssets env overlayRoot entry eco keywords lines_ targetVer distDiges
                     ebuildRel
                     orphan
                     eco
-                    keywords
+                    architectures
                     lines_
                     targetVer
                     distDigests
@@ -216,7 +218,7 @@ publishPrepared ::
   FilePath ->
   Bool ->
   EcosystemSpec ->
-  [Text] ->
+  EbuildArchitectures ->
   [SuccessLine] ->
   EbuildVersion ->
   [(FilePath, FileDigests)] ->
@@ -241,7 +243,7 @@ publishPrepared
   ebuildRel
   orphan
   eco
-  keywords
+  architectures
   lines_
   targetVer
   distDigests
@@ -308,7 +310,7 @@ publishPrepared
                 >>= inTemplate
                   . ( withAssetsFor
                         >=> setAssetsRev assetsHost pn (assetsRevision (wsAssets source) targetVer)
-                        >=> setKeywords keywords
+                        >=> setEbuildArchitectures architectures
                     )
             withAssetsFor hooked = case eco of
               Cargo {} ->
@@ -394,7 +396,7 @@ publishPrepared
                           body
                           mNotice
                           ( (if aplRebuild (wsAssets source) then freshManifestRun env overlayRoot key targetVer else id)
-                              (checkedManifestRun (aeSourceArchives env) mArchive ebuildRun)
+                              (checkedManifestRun (aeSourceArchives env) key mArchive ebuildRun)
                           )
                           unitTail
                           Set.empty
@@ -452,13 +454,35 @@ freshManifestRun env overlayRoot key targetVer run pkgDir ebuildName = runExcept
 
 -- | Regenerate the Manifest with a source archive of the planned commit only:
 -- an older cached one is dropped first, and what was recorded is checked.
-checkedManifestRun :: SourceArchiveOps -> Maybe (Text, FilePath) -> ManifestRun -> ManifestRun
-checkedManifestRun _ Nothing run pkgDir ebuildName = run pkgDir ebuildName
-checkedManifestRun archives (Just (commit, name)) run pkgDir ebuildName =
+--
+-- Portage does not download a file that the Manifest records already, as it
+-- does for a new revision of a version. So when the archive is not cached, its
+-- record is taken out, and the new record has to be the same.
+checkedManifestRun :: SourceArchiveOps -> PackageKey -> Maybe (Text, FilePath) -> ManifestRun -> ManifestRun
+checkedManifestRun _ _ Nothing run pkgDir ebuildName = run pkgDir ebuildName
+checkedManifestRun archives key (Just (commit, name)) run pkgDir ebuildName =
   runExceptT $ do
-    ExceptT (saDiscardStale archives commit name)
+    cached <- ExceptT (saDiscardStale archives commit name)
+    before <- lift readManifest
+    let published = recorded before
+    when (not cached && published /= DistAbsent) $
+      lift (TIO.writeFile (pkgDir </> "Manifest") (removeDistRecords [T.pack name] before))
     ExceptT (run pkgDir ebuildName)
     ExceptT (saVerify archives commit name)
+    now <- recorded <$> lift readManifest
+    when (published /= DistAbsent && now /= published) $
+      throwE
+        ( "source archive "
+            <> T.pack name
+            <> " is not the one that the Manifest records, although it was made from the same commit; run `rebuild "
+            <> packageKeyText key
+            <> "` to accept it"
+        )
+  where
+    recorded = (`lookupExactDist` name)
+    readManifest = do
+      exists <- doesFileExist (pkgDir </> "Manifest")
+      if exists then TIO.readFile (pkgDir </> "Manifest") else pure ""
 
 -- | Rewrite Gas Town's Dolt atom and Beads window before any overlay write.
 applyGastownIfNeeded ::

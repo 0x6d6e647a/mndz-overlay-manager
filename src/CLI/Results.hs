@@ -139,3 +139,4 @@ formatSuccessLine key = \case
         Just lab -> " " <> lab
       <> if isJust slAssetsReused then " [assets reused]" else ""
   SuccessRemoval pv -> formatRemoval key pv
+  SuccessArchitectures change -> formatArchitectureChange key change

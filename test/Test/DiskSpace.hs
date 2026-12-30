@@ -1295,32 +1295,37 @@ mkDepsWorkWith assets forced eco needPVs =
   DepsWork
     { pdEco = eco,
       pdSource = GitHub "o" "r" "v",
-      pdPlan =
-        RuntimeLanePlan
-          { glpLanes = [],
-            glpEbuilds =
-              [ PlannedEbuild
-                  { pePV = pv,
-                    peKeywords = [],
-                    peLanes = []
-                  }
-              | pv <- needPVs
-              ],
-            glpUniquePVs = needPVs,
-            glpRuntimeAtom = "dev-lang/go",
-            glpDirectTagFloors = [],
-            glpFloorPolicy = Nothing,
-            glpUvTags = [],
-            glpUpstreamTags = Nothing,
-            glpUnreadable = Just []
-          },
+      pdPlan = plan,
+      pdLanePlan = plan,
       pdLocalPVs = [],
       pdContentFix = [],
+      pdArchitectureChanges = [],
       pdForceFull = forced,
       pdAssets = assets,
       pdRefused = [],
       pdHypoProvider = Nothing
     }
+  where
+    plan =
+      RuntimeLanePlan
+        { glpLanes = [],
+          glpEbuilds =
+            [ PlannedEbuild
+                { pePV = pv,
+                  peKeywords = [],
+                  peLanes = [],
+                  peArchitectures = Nothing
+                }
+            | pv <- needPVs
+            ],
+          glpUniquePVs = needPVs,
+          glpRuntimeAtom = "dev-lang/go",
+          glpDirectTagFloors = [],
+          glpFloorPolicy = Nothing,
+          glpUvTags = [],
+          glpUpstreamTags = Nothing,
+          glpUnreadable = Just []
+        }
 
 testClassifyReuseWithSize :: IO ()
 testClassifyReuseWithSize =

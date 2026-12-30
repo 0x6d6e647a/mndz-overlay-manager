@@ -4,6 +4,9 @@ import Control.Monad (unless)
 import System.Environment (setEnv)
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Apply qualified as Apply
+import Test.ArchitecturePlans qualified as ArchitecturePlans
+import Test.ArchitectureRuns qualified as ArchitectureRuns
+import Test.Architectures qualified as Architectures
 import Test.Arm64Check qualified as Arm64Check
 import Test.Assets qualified as Assets
 import Test.AtomClosure qualified as AtomClosure
@@ -165,6 +168,7 @@ main = do
                   OverlayTree.tests,
                   OverlayWaves.tests,
                   Owner.tests,
+                  Architectures.unitTests,
                   AtomClosure.unitTests,
                   Config.tests,
                   CheckCache.tests,
@@ -225,7 +229,10 @@ main = do
                   Engines.tests
                 ],
               afterEnvironment . testGroup "Integration" $
-                [ Lanes.integrationTests,
+                [ Architectures.integrationTests,
+                  ArchitecturePlans.integrationTests,
+                  ArchitectureRuns.integrationTests,
+                  Lanes.integrationTests,
                   Progress.integrationTests,
                   Apply.integrationTests,
                   Materialize.integrationTests,

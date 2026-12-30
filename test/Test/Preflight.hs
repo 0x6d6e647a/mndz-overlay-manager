@@ -5,6 +5,7 @@ module Test.Preflight (tests) where
 import Data.Text qualified as T
 import Overlay.Version (parseEbuildVersion)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
+import Test.Support (renameTo)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.Apply
@@ -333,7 +334,7 @@ testAssetsPfBinaryOnly = do
         [ PlanSoftSkip (PackageKey "dev-util/crush") "already matches runtime-lane plan",
           PlanNeedsWork
             (PackageKey "dev-util/grok-build-bin")
-            (PlannedGitMv (parseEbuildVersion "1.2.3"))
+            (renameTo "1.2.3")
         ]
       classify = [ClassifyOk (PackageKey "dev-util/crush") []]
       pf = assetsPreflightFromPlan plans classify
@@ -353,8 +354,10 @@ testAssetsPfReuseOnlyGo = do
                 { pdEco = Go Nothing,
                   pdSource = GitHub "o" "r" "v",
                   pdPlan = emptyDepsPlan,
+                  pdLanePlan = emptyDepsPlan,
                   pdLocalPVs = [],
                   pdContentFix = [pv],
+                  pdArchitectureChanges = [],
                   pdForceFull = [],
                   pdAssets = localAssets [],
                   pdRefused = [],
@@ -392,8 +395,10 @@ testAssetsPfCargo = do
                 { pdEco = Cargo Nothing Nothing CargoGitTag,
                   pdSource = GitHub "o" "r" "v",
                   pdPlan = emptyDepsPlan,
+                  pdLanePlan = emptyDepsPlan,
                   pdLocalPVs = [],
                   pdContentFix = [pv],
+                  pdArchitectureChanges = [],
                   pdForceFull = [],
                   pdAssets = localAssets [],
                   pdRefused = [],
@@ -462,8 +467,10 @@ testReuseCargoWithoutPycargo = do
                   { pdEco = Cargo Nothing Nothing CargoGitTag,
                     pdSource = GitHub "o" "r" "v",
                     pdPlan = emptyDepsPlan,
+                    pdLanePlan = emptyDepsPlan,
                     pdLocalPVs = [],
                     pdContentFix = [pv],
+                    pdArchitectureChanges = [],
                     pdForceFull = [],
                     pdAssets = localAssets [],
                     pdRefused = [],

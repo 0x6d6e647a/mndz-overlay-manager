@@ -27,8 +27,9 @@ import Update.Cargo.Lock (isGitCommit)
 -- | Checks on the source archive in the manager distfiles, by file name.
 data SourceArchiveOps = SourceArchiveOps
   { -- | Before the Manifest is regenerated: remove a cached archive that was
-    -- not made from the given commit, so that it is downloaded again.
-    saDiscardStale :: Text -> FilePath -> IO (Either Text ()),
+    -- not made from the given commit, so that it is downloaded again. Says
+    -- whether an archive of that commit is there.
+    saDiscardStale :: Text -> FilePath -> IO (Either Text Bool),
     -- | Remove a cached upstream file, so that it is downloaded again.
     saDiscard :: FilePath -> IO (Either Text ()),
     -- | After it was regenerated: the archive must be made from the commit.
@@ -42,8 +43,11 @@ managerSourceArchives distDir =
     { saDiscardStale = \commit name -> do
         let path = distDir </> name
         exists <- doesFileExist path
-        found <- if exists then readArchiveCommit path else pure (Right commit)
-        if found == Right commit then pure (Right ()) else remove path,
+        found <- if exists then Just <$> readArchiveCommit path else pure Nothing
+        case found of
+          Nothing -> pure (Right False)
+          Just (Right got) | got == commit -> pure (Right True)
+          Just _ -> fmap (const False) <$> remove path,
       saDiscard = \name -> do
         let path = distDir </> name
         exists <- doesFileExist path

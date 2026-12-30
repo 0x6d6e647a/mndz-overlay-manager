@@ -2,15 +2,16 @@
 
 What other implementations answer for the inputs in the first columns. The tests compare the program with these tables, so the suite needs none of the tools. `generate.py` writes every table. Do not edit one by hand.
 
-Written on 2026-12-26 with Python 3.14.10.
+Written on 2026-12-28 with Python 3.14.10.
 
 | Table | Reference | Question | Command for one row |
 |-------|-----------|----------|---------------------|
 | `requires-python.tsv` | `packaging` 26.3 | Does the specifier contain the version? `invalid` when the specifier is refused | `SpecifierSet(specifier).contains(version, prereleases=True)` |
-| `versions.tsv` | Portage 3.0.83 | How does Portage order the two versions? | `portage.versions.vercmp(left, right)` |
+| `versions.tsv`, `suffixes.tsv` | Portage 3.0.83 | How does Portage order the two versions? | `portage.versions.vercmp(left, right)` |
 | `pyproject.tsv` | `tomllib` of Python 3.14.10 | What does `build-system.requires` hold? `null` without the table, `"error"` for a broken document or a table without a list of strings | `tomllib.loads(document)` |
 | `assignments.tsv` | bash 5.3.20 | Which value does the variable have in the end? | `eval "$text"; printf %s "${!variable}"` |
 | `atoms.tsv` | Portage 3.0.83 | Which packages does the dependency string name, with every USE flag on? Does the atom match the version? | `portage.dep.use_reduce(text, matchall=True, flat=True)` and `portage.dep.match_from_list(text, ["a/b-version"])` |
+| `provides.tsv` | Portage 3.0.83 | Does the version with this slot match the atom? | `portage.dep.match_from_list(atom, ["a/b-version:slot"])` |
 | `cfg.tsv` | rustc 1.99.1 | On which targets does the condition hold? | `RUSTC_BOOTSTRAP=1 rustc -Zunpretty=expanded --crate-type=lib --target <target> -` |
 | `engines.tsv` | `semver` 7.8.6 of npm 11.21.3, on Node 26.15.1 | What is the lowest version in the range? | `semver.minVersion(range)` |
 

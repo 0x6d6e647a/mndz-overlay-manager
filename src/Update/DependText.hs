@@ -14,6 +14,12 @@ module Update.DependText
     AtomParts (..),
     atomParts,
     renderAtomParts,
+    slotParts,
+
+    -- * Groups
+    Depend (..),
+    dependTree,
+    cachedTree,
 
     -- * Values
     dependVars,
@@ -31,13 +37,15 @@ module Update.DependText
 where
 
 import Control.Monad (guard)
-import Data.Char (isAlphaNum, isAsciiLower, isDigit, isSpace)
+import Data.Bifunctor (first)
+import Data.Char (isAlphaNum, isDigit, isSpace)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Overlay.PortageVersion (parsePortageVersion)
 import Update.EbuildText
   ( AssignOp (..),
     Assignment (..),
@@ -193,18 +201,64 @@ withoutReferences t = case T.breakOn "$" t of
 
 -- | The version syntax of the Package Manager Specification.
 isVersion :: Text -> Bool
-isVersion t = case T.splitOn "_" base of
-  [] -> False
-  numbers : suffixes -> all number (T.splitOn "." (withoutLetter numbers)) && all suffix suffixes
+isVersion = isJust . parsePortageVersion
+
+------------------------------------------------------------------------
+-- Groups
+------------------------------------------------------------------------
+
+-- | A dependency value as Portage reads it.
+data Depend
+  = -- | An atom, or a word that is none.
+    DependsOn Text
+  | -- | The flag of @flag?@, with the @!@ of @!flag?@, and its group.
+    WhenUse Text [Depend]
+  | AnyOf [Depend]
+  | AllOf [Depend]
+  deriving (Eq, Show)
+
+-- | The groups of a dependency value. A flag without a group is left out.
+dependTree :: Text -> Either Text [Depend]
+dependTree text = tokenTree [t | t <- dependTokens text, not (isGap t)]
   where
-    base = case T.breakOnEnd "-r" t of
-      (before, revision) | Just start <- T.stripSuffix "-r" before, number revision -> start
-      _ -> t
-    withoutLetter numbers = case T.unsnoc numbers of
-      Just (rest, c) | isAsciiLower c -> rest
-      _ -> numbers
-    number n = not (T.null n) && T.all isDigit n
-    suffix s = or [T.all isDigit rest | kind <- ["alpha", "beta", "pre", "rc", "p"], Just rest <- [T.stripPrefix kind s]]
+    -- A flag or @||@ and its group have white space between them.
+    isGap = \case
+      DependGap _ -> True
+      _ -> False
+
+-- | The groups of a value from the metadata cache, dependencies or downloads.
+-- White space is between all of its words.
+cachedTree :: Text -> Either Text [Depend]
+cachedTree = tokenTree . map token . T.words
+  where
+    token = \case
+      "(" -> DependOpen
+      ")" -> DependClose
+      "||" -> DependAny
+      w -> maybe (DependWord w) DependUse (T.stripSuffix "?" w)
+
+tokenTree :: [DependToken] -> Either Text [Depend]
+tokenTree tokens = do
+  (items, rest) <- dependItems tokens
+  if null rest then Right items else Left "unparseable DEPEND-family (unbalanced group)"
+
+-- | The items up to the end or an unmatched closing parenthesis.
+dependItems :: [DependToken] -> Either Text ([Depend], [DependToken])
+dependItems = \case
+  DependAny : DependOpen : rest -> group "|| group" AnyOf rest
+  DependAny : _ -> Left "unparseable DEPEND-family (|| without group)"
+  DependUse flag : DependOpen : rest -> group "USE group" (WhenUse flag) rest
+  DependUse _ : rest -> dependItems rest
+  DependOpen : rest -> group "group" AllOf rest
+  DependWord w : rest -> first (DependsOn w :) <$> dependItems rest
+  DependGap _ : rest -> dependItems rest
+  rest -> Right ([], rest)
+  where
+    group what item rest = do
+      (inner, after) <- dependItems rest
+      case after of
+        DependClose : more -> first (item inner :) <$> dependItems more
+        _ -> Left ("unparseable DEPEND-family (unterminated " <> what <> ")")
 
 ------------------------------------------------------------------------
 -- Values

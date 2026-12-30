@@ -37,7 +37,7 @@ import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.FailedFetch (PlanCase (..), cases, planTree, raw)
 import Test.HttpFake (fakeGitHub, fakeResponse, fakeResponseHeaders)
 import Test.Metrics (evKind, field, footerOf, withRecorded)
-import Test.Support (dualArchGoCeilings, fakeCommit, fakeTagArchive, fullyReleased, writeMatchingCachesForPackage)
+import Test.Support (dualArchGoCeilings, everyArchitectureStays, fakeCommit, fakeTagArchive, fullyReleased, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Test.Waves (baseSpine, cleanGit, initGitDir, preflightOk)
@@ -122,7 +122,7 @@ planCase dir client requested token c = do
   latch <- newGitHubLatch
   store <- openUpstreamStore (fail . T.unpack) (dir </> "store")
   let tree = dir </> "tree"
-  ops <- planTree tree =<< productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch store tree token 2 (Just tree)
+  ops <- planTree tree =<< productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch everyArchitectureStays store tree token 2 (Just tree)
   result <- pcPlan c ops (pcSource c) [parseEbuildVersion "1.0.4"]
   (result,) . drop before <$> requested
 
@@ -197,7 +197,7 @@ crushVersions = ["1.4.2", "1.0.0"]
 openRun :: FilePath -> Metrics -> HttpClient -> GitHubLatch -> Maybe T.Text -> CheckCacheTtl -> Bool -> IO (DepsPlanOps, CheckCacheHandle)
 openRun tmp m client latch token ttl refresh = do
   store <- openUpstreamStore (fail . T.unpack) (tmp </> "store")
-  base <- productionDepsPlanOpsWithLatch m (httpLbsEither client) latch store (tmp </> "tree") token 2 (Just (tmp </> "ov"))
+  base <- productionDepsPlanOpsWithLatch m (httpLbsEither client) latch everyArchitectureStays store (tmp </> "tree") token 2 (Just (tmp </> "ov"))
   go <- newMVar (Just (dualArchGoCeilings (Just "1.26.0") (Just "1.26.0")))
   (cache, _) <- openCheckCacheAt getCurrentTime (Just (tmp </> "cache")) ttl refresh (tmp </> "ov")
   pure (base {dpoReleases = fullyReleased, dpoGoCeilingsCache = go}, cache)

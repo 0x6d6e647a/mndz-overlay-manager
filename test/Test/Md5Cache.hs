@@ -61,10 +61,7 @@ import Update.Md5Cache
     readCacheMd5Field,
   )
 import Update.OverlayTree (withNewTreeLock)
-import Update.Types
-  ( ApplyOutcome (..),
-    mkPackageKey,
-  )
+import Update.Types (ApplyOutcome (..), fetched, mkPackageKey)
 import Update.UpstreamFile (UpstreamFile (..))
 
 -- | Single-module md5-cache layout/status helpers and pure decisions.
@@ -294,7 +291,7 @@ testMd5CacheGateBlocksGitMv =
         overlayLock
     let env =
           env0
-            { aeFetcher = \_ -> pure (Right (parseEbuildVersion "1.1")),
+            { aeFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "1.1"))),
               aeEgencacheRunner = \_ -> pure (Left "egencache should not run")
             }
     outcomes <- applyPackagePhase1 env overlayRoot entry

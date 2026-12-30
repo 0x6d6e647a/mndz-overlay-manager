@@ -29,6 +29,13 @@ module Test.Support
     waitGone,
     printedLines,
     reusedReleases,
+    everyArchitectureStays,
+    architecturesWithout,
+    onlyKeywords,
+    fetching,
+    grokBotFeed,
+    renameTo,
+    withEbuildOf,
   )
 where
 
@@ -52,6 +59,7 @@ import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (isSuffixOf)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
+import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
@@ -59,26 +67,32 @@ import Metrics.Core (noopMetrics)
 import Overlay.Version
   ( EbuildVersion (..),
     parseEbuildVersion,
+    renderPV,
   )
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath (takeDirectory, (</>))
-import System.IO.Temp (createTempDirectory, getCanonicalTemporaryDirectory)
+import System.IO.Temp (createTempDirectory, getCanonicalTemporaryDirectory, withSystemTempDirectory)
 import System.Process (readProcess)
 import Text.Printf (printf)
 import Update.Apply
   ( ApplyEnv (..),
     ManifestRun,
+    PlannedWork (..),
     newPublishControl,
   )
 import Update.Apply.TestSupport
-  ( renderPVNoRev,
+  ( Architectures (..),
+    EbuildArchitectures (..),
+    renderPVNoRev,
   )
+import Update.Architectures.Plan (EbuildRule (..), ReadEbuildRule)
 import Update.Assets.Release
   ( ReleaseFailure (..),
     ReleaseOps (..),
   )
 import Update.Bun.Cache (BunCacheOps (..), productionBunCacheOps)
 import Update.Cargo.Crates (CargoOps (..), productionCargoOps)
+import Update.Check (PackageEntry (..), RenameWork (..))
 import Update.CheckCache (openCheckCache)
 import Update.Deps.Plan (DepsPlanOps (..), productionDepsPlanOps)
 import Update.DiskSpace (ReadFreeBytes)
@@ -103,7 +117,8 @@ import Update.Npm.Cache (productionNpmCacheOps)
 import Update.OverlayTree (newTreeLock, withNewTreeLock)
 import Update.Pdm.Deps (PdmDepsOps (..), productionPdmDepsOps)
 import Update.Runtime.Ceilings
-  ( ArchCeilings (..),
+  ( Arch,
+    ArchCeilings (..),
     RuntimeCeilings (..),
   )
 import Update.Sbcl.Deps (SbclDepsOps (..), productionSbclDepsOps)
@@ -112,8 +127,10 @@ import Update.SourceArchive (SourceArchiveOps (..))
 import Update.TempWorkspace (newRunId, openRunRootWith)
 import Update.Types
   ( ApplyOutcome,
+    Fetcher,
     SuccessLine (..),
     UpdateSource (..),
+    fetched,
   )
 import Update.UpstreamFile (UpstreamFiles, newUpstreamFiles)
 import Update.UpstreamStore (UpstreamStore, openUpstreamStore)
@@ -232,6 +249,24 @@ filesOver http token = do
   latch <- newGitHubLatch
   newUpstreamFiles noopMetrics http latch token =<< scratchStore
 
+-- | An answer for tests that are not about architectures.
+everyArchitectureStays :: ReadEbuildRule
+everyArchitectureStays = architecturesWithout []
+
+-- | A dependency @a/b@ of every ebuild is missing on these architectures.
+architecturesWithout :: [Arch] -> ReadEbuildRule
+architecturesWithout gone _ _ =
+  pure . Right $
+    EbuildRule
+      { erArchitectures = \arches ->
+          Architectures
+            { arStaying = arches `Set.difference` Set.fromList gone,
+              arMissing = Map.fromSet (const (Set.singleton "a/b")) (arches `Set.intersection` Set.fromList gone),
+              arRules = Set.empty
+            },
+        erWithoutDownload = const Set.empty
+      }
+
 -- | Minimal ApplyEnv for content-fix / unit-apply tests.
 mkTestApplyEnv ::
   GitOps ->
@@ -246,7 +281,7 @@ mkTestApplyEnv ::
 mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLock overlayLock = do
   treeLock <- newTreeLock
   store <- scratchStore
-  depsBase <- productionDepsPlanOps store "/nonexistent/gentoo-tree" (Just "tok") 1 Nothing
+  depsBase <- productionDepsPlanOps everyArchitectureStays store "/nonexistent/gentoo-tree" (Just "tok") 1 Nothing
   tempRun <- newRunId >>= openRunRootWith
   let depsOps =
         depsBase
@@ -255,6 +290,7 @@ mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLo
             dpoReleases = poReleases planOps,
             dpoOnUpstreamTags = \_ _ _ -> pure (),
             dpoOnUnreadable = \_ _ _ -> pure (),
+            dpoOnWaiting = \_ _ -> pure (),
             dpoOnSkippedEbuilds = \_ -> pure (),
             dpoUnreadableLocalFails = True,
             dpoFetchGoMod = poFetchGoMod planOps,
@@ -284,7 +320,7 @@ mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLo
         aeUvDepsOps = (productionUvDepsOps compressSlot) {udoFreeBytes = plentyOfSpace},
         aePdmDepsOps = (productionPdmDepsOps compressSlot) {pdoFreeBytes = plentyOfSpace},
         aeSeedDistfiles = \_ _ _ -> pure (Right ()),
-        aeSourceArchives = SourceArchiveOps (\_ _ -> pure (Right ())) (\_ -> pure (Right ())) (\_ _ -> pure (Right ())),
+        aeSourceArchives = SourceArchiveOps (\_ _ -> pure (Right True)) (\_ -> pure (Right ())) (\_ _ -> pure (Right ())),
         aeReleaseOps = releaseOps,
         aeAssetsRoot = assetsRoot,
         aeGitHubToken = Just "tok",
@@ -440,3 +476,55 @@ waitGone budgetMs pid = do
   if gone || budgetMs <= 0
     then pure gone
     else threadDelay 100_000 >> waitGone (budgetMs - 100) pid
+
+-- | Grok Bot's stable feed: version, commit, and the two names of an
+-- architecture in the download URL.
+grokBotFeed :: T.Text -> T.Text -> T.Text -> T.Text -> BL.ByteString
+grokBotFeed ver commit linux debArch =
+  let deb =
+        "https://downloads.cursor.com/grokbot/stable/"
+          <> commit
+          <> "/linux/"
+          <> linux
+          <> "/grok-bot_"
+          <> ver
+          <> "_"
+          <> debArch
+          <> ".deb"
+      obj =
+        "{\"version\":\""
+          <> ver
+          <> "\",\"commitSha\":\""
+          <> commit
+          <> "\",\"debUrl\":\""
+          <> deb
+          <> "\"}"
+   in BL.fromStrict (encodeUtf8 obj)
+
+-- | A fetch whose versions exist for every architecture.
+fetching :: (UpdateSource -> IO (Either T.Text EbuildVersion)) -> Fetcher
+fetching = (fmap (fmap fetched) .)
+
+-- | An ebuild with these @KEYWORDS@ and no flag rules.
+onlyKeywords :: [T.Text] -> EbuildArchitectures
+onlyKeywords keywords = EbuildArchitectures keywords Set.empty
+
+-- | Planned work that renames a package to this version, for ebuilds that have
+-- @KEYWORDS="~amd64"@.
+renameTo :: T.Text -> PlannedWork
+renameTo version =
+  PlannedGitMv
+    RenameWork
+      { rwTarget = parseEbuildVersion version,
+        rwArchitectures = onlyKeywords ["~amd64"],
+        rwChange = Nothing,
+        rwWaits = False
+      }
+
+-- | Put a package's ebuild on disk with these @KEYWORDS@.
+withEbuildOf :: PackageEntry -> T.Text -> (PackageEntry -> IO a) -> IO a
+withEbuildOf entry keywords use =
+  withSystemTempDirectory "om-ebuild" $ \tmp -> do
+    let path = tmp </> (T.unpack (pePN entry <> "-" <> renderPV (peLocal entry)) <> ".ebuild")
+    TIO.writeFile path ("EAPI=8\nKEYWORDS=\"" <> keywords <> "\"\n")
+    use entry {pePath = path}

@@ -40,6 +40,7 @@ module Update.CheckCache
     lookupDeps,
     withCheckCacheTreeCommit,
     cachedDepsPlanUsable,
+    latestUpstream,
     storeLatest,
     storeChannelTargets,
     storeDeps,
@@ -118,9 +119,13 @@ import Update.Requirement (UnreadableVersion (..))
 import Update.Runtime.Ceilings (KeywordTier (..))
 import Update.Types
   ( EcosystemSpec (..),
+    Feed (..),
+    Fetched (..),
+    Fetcher,
     PackageKey (..),
     ReleaseChannel (..),
     UpdateSource (..),
+    fetched,
     packageKeyText,
   )
 import Update.UpstreamTag
@@ -200,10 +205,10 @@ updateSourceId = \case
   GitHub owner repo _prefix -> "github:" <> owner <> "/" <> repo
   Npm pkg -> "npm:" <> pkg
   Http primary _fb -> "http:" <> primary
-  HttpJson urls field ->
-    "httpjson:" <> field <> ":" <> T.intercalate "," urls
-  AptIndex package urls ->
-    "apt:" <> package <> ":" <> T.intercalate "," urls
+  HttpJson feeds field ->
+    "httpjson:" <> field <> ":" <> T.intercalate "," (map feedUrl feeds)
+  AptIndex package feeds ->
+    "apt:" <> package <> ":" <> T.intercalate "," (map feedUrl feeds)
 
 -- | Stable identifier of a package's release channels: every channel's
 -- label and source, in policy order.
@@ -699,7 +704,8 @@ plannedEbuildFromJSON = withObject "PlannedEbuild" $ \o -> do
     PlannedEbuild
       { pePV = parseEbuildVersion pvTxt,
         peKeywords = kws,
-        peLanes = lanes
+        peLanes = lanes,
+        peArchitectures = Nothing
       }
 
 laneIdToJSON :: LaneId -> Value
@@ -987,6 +993,20 @@ recordHit = bumpHit
 -- | Record a live fetch/plan (miss, refresh, or disabled path that still did work).
 recordFetch :: CheckCacheHandle -> IO ()
 recordFetch = bumpFetch
+
+-- | A source's newest version: the stored one, or else a fetched one, which is
+-- stored. A version that waits for an architecture is not, because the others
+-- usually follow within minutes.
+latestUpstream :: Fetcher -> CheckCacheHandle -> PackageKey -> CacheFingerprint -> UpdateSource -> IO (Either Text Fetched)
+latestUpstream fetch h key fp src =
+  lookupLatest h key fp >>= \case
+    Just remote -> Right (fetched remote) <$ recordHit h
+    Nothing -> do
+      recordFetch h
+      result <- fetch src
+      result <$ case result of
+        Right (Fetched remote []) -> storeLatest h key fp remote
+        _ -> pure ()
 
 storeLatest ::
   CheckCacheHandle ->

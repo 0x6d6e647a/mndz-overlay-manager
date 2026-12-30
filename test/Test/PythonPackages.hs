@@ -18,11 +18,11 @@ import Overlay.Version (EbuildVersion, parseEbuildVersion, renderPVNoRev)
 import System.Directory (copyFile, createDirectoryIfMissing, listDirectory)
 import System.FilePath (takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory)
-import Test.Assert (assertEq, assertRight)
+import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.FakeTools (Fake (..), Tool, archiveFiles, fixture, newFake)
 import Test.Materialize
 import Test.PdmBuilder (wheelTools)
-import Test.Support (fakeCommit, plentyOfSpace, unusedVendorOps, writeMatchingCachesForPackage)
+import Test.Support (architecturesWithout, fakeCommit, plentyOfSpace, unusedVendorOps, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Test.UvBuilder (plainTools)
@@ -34,10 +34,11 @@ import Update.Assets.Release (ReleaseMeta (..), ReleaseOps (..))
 import Update.Check (PackageEntry (..), checkPackageDeps)
 import Update.CheckCache (openCheckCache)
 import Update.Deps.Plan (DepsPlanOps (..), planDepsPackageWithProgressDonor)
+import Update.EbuildEdit (ebuildKeywords)
 import Update.Go.Lanes (LaneTarget (..), PlanError (..), RuntimeLanePlan (..))
 import Update.Go.Plan (noopPlanProgress)
 import Update.Pdm.Deps (PdmDepsOps (..), mkPdmDepsOps)
-import Update.Types (EcosystemSpec (..), OutdatedLine (..), UpdateReport (..), UpdateSource (..), UpdateStatus (..), mkPackageKey)
+import Update.Types (ApplyOutcome (..), EcosystemSpec (..), OutdatedLine (..), SuccessLine (..), UpdateReport (..), UpdateSource (..), UpdateStatus (..), mkPackageKey)
 import Update.UpstreamFile (UpstreamFile (..))
 import Update.UpstreamTag (UpstreamVersion (..))
 import Update.Uv.Deps (UvDepsOps (..), mkUvDepsOps)
@@ -55,6 +56,7 @@ tests =
           testCase "full path up to the published release" (testFullPath python),
           testCase "an array with another kind of word is refused" (testRefusedArray python),
           testCase "a slot that is only in a comment needs work" (testOnlyInComment python "=( python3_13 )" "=( python3_12 )"),
+          testCase "an architecture without a dependency has no lane" (testDroppedArchitecture python),
           testCase "a tag that is only in a comment needs work" (testOnlyInComment python "/archive/refs/tags/release-0.1.10.tar.gz" "/archive/refs/tags/0.1.10.tar.gz"),
           testCase "a plan or source that cannot be built runs nothing" (testDispatchErrors python)
         ]
@@ -152,7 +154,7 @@ plan python source sub lock =
         ops =
           base
             { dpoListVersions = \_ -> pure (Right [UpstreamVersion version (Just (rawTag version)) Nothing | version <- [newVersion, oldVersion]]),
-              dpoFetchUvFile = fetch,
+              dpoFetchFile = fetch,
               dpoProbeUvSync = \_ _ _ probed slots -> do
                 modifyIORef' probes (<> [probed])
                 pure (Right (Set.fromList slots))
@@ -251,7 +253,7 @@ withScene python use =
         planOps =
           base
             { dpoListVersions = \_ -> pure (Right (map tagged [newVersion, oldVersion])),
-              dpoFetchUvFile = \_ _ tag file ->
+              dpoFetchFile = \_ _ tag file ->
                 pure . FileBody $
                   if file == "pyproject.toml"
                     then "[project]\nrequires-python = \"" <> requires tag <> "\"\n"
@@ -385,7 +387,7 @@ testOnlyInComment python wanted other =
     let ops =
           base
             { dpoListVersions = \_ -> pure (Right [UpstreamVersion oldVersion (Just (rawTag oldVersion)) (Just (fakeCommit oldVersion))]),
-              dpoFetchUvFile = \_ _ _ file ->
+              dpoFetchFile = \_ _ _ file ->
                 pure (FileBody (if file == "pyproject.toml" then "[project]\nrequires-python = \">=3.13,<3.14\"\n" else "version = 1\n[metadata]\n")),
               dpoProbeUvSync = \_ _ _ _ slots -> pure (Right (Set.fromList slots))
             }
@@ -399,6 +401,27 @@ testOnlyInComment python wanted other =
       status -> assertFailure ("expected work that needs no new files, got " <> show status)
   where
     pn = pyPackage python
+
+-- | Applying a new version when only @amd64@ has every dependency.
+testDroppedArchitecture :: Python -> IO ()
+testDroppedArchitecture python =
+  withScene python $ \scene -> do
+    let env = scEnv scene
+        ops gone = env {aeDepsPlanOps = (aeDepsPlanOps env) {dpoReadEbuildRule = architecturesWithout gone}}
+        apply gone = applyPackagePhase1 (ops gone) (scOverlay scene) (scEntry scene)
+        old = pePath (scEntry scene)
+    -- The stable lane keeps the old version, which needs no change then.
+    TIO.writeFile old . T.replace " ~arm64" "" =<< TIO.readFile old
+    writeMatchingCachesForPackage (scOverlay scene) "dev-util" (pyPackage python) (scPackageDir scene)
+    before <- listDirectory (scPackageDir scene)
+    expectHardFail "none left" "no architecture has every dependency; missing: a/b" =<< apply ["amd64", "arm64"]
+    assertEq "nothing written" before =<< listDirectory (scPackageDir scene)
+    outcomes <- apply ["arm64"]
+    expectSuccess "amd64 is left" outcomes
+    let labels = [label | ApplySuccess _ lines_ _ <- outcomes, SuccessLine {slLabel = Just label} <- lines_]
+    assertTrue ("lines: " <> show labels) (not (null labels) && not (any ("arm64" `T.isInfixOf`) labels))
+    body <- TIO.readFile (scPackageDir scene </> (T.unpack (pyPackage python) <> "-0.1.11.ebuild"))
+    assertEq "keywords" (Right ["~amd64"]) (ebuildKeywords body)
 
 testDispatchErrors :: Python -> IO ()
 testDispatchErrors python =
@@ -414,8 +437,10 @@ testDispatchErrors python =
               { pdEco = eco,
                 pdSource = source,
                 pdPlan = change runtimePlan,
+                pdLanePlan = change runtimePlan,
                 pdLocalPVs = [oldVersion],
                 pdContentFix = [],
+                pdArchitectureChanges = [],
                 pdForceFull = [],
                 pdAssets = localAssets [],
                 pdRefused = [],

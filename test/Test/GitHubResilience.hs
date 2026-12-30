@@ -28,7 +28,7 @@ import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse, fakeResponseHeaders)
-import Test.Support (mockEgencacheWriteMatching, scratchStore)
+import Test.Support (everyArchitectureStays, fetching, mockEgencacheWriteMatching, scratchStore)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.Auth
@@ -815,9 +815,9 @@ assertModes ::
   IO ()
 assertModes label outdatedLive updateLive cache overlay entries ebuilds = do
   gotOutdated <-
-    needsLiveGitHubApi LiveForOutdated cache overlay entries (groupByPackage ebuilds)
+    needsLiveGitHubApi everyArchitectureStays LiveForOutdated cache overlay entries (groupByPackage ebuilds)
   gotUpdate <-
-    needsLiveGitHubApi LiveForUpdate cache overlay entries (groupByPackage ebuilds)
+    needsLiveGitHubApi everyArchitectureStays LiveForUpdate cache overlay entries (groupByPackage ebuilds)
   assertEq (label <> " / outdated") outdatedLive gotOutdated
   assertEq (label <> " / update") updateLive gotUpdate
 
@@ -998,9 +998,9 @@ testOutdatedAbortEmitsLines =
             fetchGitHubWithHttpLbsOn latch http403 Nothing src
           _ -> pure (Left "unexpected source")
     store <- scratchStore
-    depsOps <- productionDepsPlanOps store "/nonexistent/gentoo-tree" Nothing 1 Nothing
+    depsOps <- productionDepsPlanOps everyArchitectureStays store "/nonexistent/gentoo-tree" Nothing 1 Nothing
     reports <-
-      checkOverlayWithDepsPlan 1 noopMultiHandle fetch depsOps cache ebuilds
+      checkOverlayWithDepsPlan 1 noopMultiHandle (fetching fetch) depsOps cache ebuilds
     (keep, mAbort) <- finishOutdatedReports latch reports
     abort <- case mAbort of
       Just t -> pure t

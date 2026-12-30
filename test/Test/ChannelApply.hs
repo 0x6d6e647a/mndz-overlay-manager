@@ -17,14 +17,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Process (readProcess)
 import Test.Assert (assertEq, assertTrue)
 import Test.Git (withSigningRepo)
-import Test.Support
-  ( fullyReleased,
-    mkTestApplyEnv,
-    printedLines,
-    unusedReleaseOps,
-    unusedVendorOps,
-    writeMatchingCachesForPackage,
-  )
+import Test.Support (fetching, fullyReleased, mkTestApplyEnv, printedLines, unusedReleaseOps, unusedVendorOps, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply (ApplyEnv (..), OutcomeCounts (..), PublishControl (..), outcomeCounts)
@@ -48,6 +41,9 @@ integrationTests =
       testCase "a revision body reaches both new versions" testRevisionReachesBoth,
       testCase "dirty template hard-fails without writing" testDirtyTemplate,
       testCase "second unit's dirty check passes after the first commits" testSecondUnitClean,
+      testCase "an architecture change is a revision of each version" testArchitectureRevisions,
+      testCase "a new version carries an architecture change" testArchitectureWithVersion,
+      testCase "a held revision ends the package's work" testArchitectureHeld,
       testGroup
         "Claude channels prune"
         [ testCase "catch-up prunes the old stable version" testPruneCatchUp,
@@ -177,7 +173,7 @@ runChannels su =
           env =
             env0
               { aeGitOps = gitOps,
-                aeFetcher = fetch,
+                aeFetcher = fetching fetch,
                 aeGate = passThroughGate {ghGate = gate},
                 aeHold = \_ -> pure (Right "/held/claude-code-bin"),
                 aePublish =
@@ -295,6 +291,49 @@ testSecondUnitClean = do
     (map sort (runChanges r))
   assertEq "files" [ebuild "2.1.352", ebuild "2.1.355"] (runFiles r)
   assertEq "stable body from the newest local" (Just (claudeBody "354")) (lookup (ebuild "2.1.352") (runBodies r))
+
+------------------------------------------------------------------------
+-- Architectures
+------------------------------------------------------------------------
+
+-- | An ebuild that names only one of the two listed architectures.
+amd64Body :: T.Text -> T.Text
+amd64Body = T.replace " ~arm64" "" . claudeBody
+
+testArchitectureRevisions :: IO ()
+testArchitectureRevisions = do
+  r <- runChannels (setup [("2.1.355", amd64Body "355"), ("2.1.352", amd64Body "352")] "2.1.355" "2.1.352")
+  expectSuccess r
+  assertEq "one commit for each version" ["dev-util/claude-code-bin: 2.1.355-r1", "dev-util/claude-code-bin: 2.1.352-r1"] (runSubjects r)
+  assertEq
+    "each replaces its version"
+    [sort [added "2.1.355-r1", deleted "2.1.355"], sort [added "2.1.352-r1", deleted "2.1.352"]]
+    (map sort (runChanges r))
+  assertEq "gates" [GatePV "2.1.355-r1", GatePV "2.1.352-r1"] (runGates r)
+  assertEq "the bodies differ only in the architectures" [(ebuild "2.1.352-r1", claudeBody "352"), (ebuild "2.1.355-r1", claudeBody "355")] (runBodies r)
+  assertEq
+    "lines"
+    ["dev-util/claude-code-bin 2.1.355 -> 2.1.355-r1 (adds arm64)", "dev-util/claude-code-bin 2.1.352 -> 2.1.352-r1 (adds arm64)"]
+    =<< printedLines (runOutcomes r)
+
+testArchitectureWithVersion :: IO ()
+testArchitectureWithVersion = do
+  r <- runChannels (setup [("2.1.354", amd64Body "354"), ("2.1.345", amd64Body "345")] "2.1.355" "2.1.345")
+  expectSuccess r
+  assertEq "no revision of the replaced version" ["dev-util/claude-code-bin: 2.1.355", "dev-util/claude-code-bin: 2.1.345-r1"] (runSubjects r)
+  assertEq "bodies" [(ebuild "2.1.345-r1", claudeBody "345"), (ebuild "2.1.355", claudeBody "354")] (runBodies r)
+  assertEq
+    "lines"
+    ["dev-util/claude-code-bin 2.1.354 -> 2.1.355 (latest)", "dev-util/claude-code-bin 2.1.345 -> 2.1.345-r1 (adds arm64)"]
+    =<< printedLines (runOutcomes r)
+
+testArchitectureHeld :: IO ()
+testArchitectureHeld = do
+  r <- runChannels (setup [("2.1.355", amd64Body "355"), ("2.1.352", amd64Body "352")] "2.1.355" "2.1.352") {suFailGate = Just (GatePV "2.1.355-r1")}
+  assertEq "one failure" 1 (length [() | ApplyHardFail {} <- runOutcomes r])
+  assertEq "gates" [GatePV "2.1.355-r1"] (runGates r)
+  assertEq "no commit" [] (runSubjects r)
+  assertEq "the stable version is unchanged" (Just (amd64Body "352")) (lookup (ebuild "2.1.352") (runBodies r))
 
 ------------------------------------------------------------------------
 -- Prune

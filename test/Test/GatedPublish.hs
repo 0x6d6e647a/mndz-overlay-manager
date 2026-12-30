@@ -37,17 +37,7 @@ import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.Git (withSignedRepo, withSigningRepo)
 import Test.HttpFake (fakeResponse)
 import Test.ReleaseRecovery (Fault, Hub (..), fault, hubClient, newHub, refusedWith)
-import Test.Support
-  ( fakeTagArchive,
-    fullyReleased,
-    mkTestApplyEnv,
-    plentyOfSpace,
-    sidecarsDirty,
-    testOverlayTarget,
-    unusedReleaseOps,
-    unusedVendorOps,
-    writeMatchingCachesForPackage,
-  )
+import Test.Support (fakeTagArchive, fullyReleased, mkTestApplyEnv, onlyKeywords, plentyOfSpace, sidecarsDirty, testOverlayTarget, unusedReleaseOps, unusedVendorOps, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
@@ -93,7 +83,7 @@ import Update.Held (AssetRecord (..), GateRunRecord (..), HeldReason (..), Relea
 import Update.Http (httpLbsEither)
 import Update.Process (productionCommandRunner)
 import Update.SourceArchive (managerSourceArchives)
-import Update.Types (ApplyOutcome (..), PackageKey, SuccessLine (..), mkPackageKey, packageKeyText)
+import Update.Types (ApplyOutcome (..), PackageKey, SuccessLine (..), fetched, mkPackageKey, packageKeyText)
 import Update.UpstreamFile (UpstreamFile (..))
 import Update.UpstreamTag (UpstreamTags (..), UpstreamVersion (..))
 
@@ -266,7 +256,7 @@ gatedEnv ev overlayRoot assetsRoot ebuildRun releaseOps vendorOps gateFn = do
       (\_ _ key _ _ -> note ev ("verify " <> packageKeyText key) >> pure (Right ()))
   pure
     env0
-      { aeFetcher = \_ -> pure (Right (parseEbuildVersion "1.1")),
+      { aeFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "1.1"))),
         aeGate = passThroughGate {ghGate = \req -> note ev ("gate " <> packageKeyText (grKey req)) >> gateFn req},
         aeHold = \req -> do
           note ev ("hold " <> packageKeyText (hrKey req) <> " " <> renderHeldReason (hrReason req))
@@ -758,7 +748,7 @@ runFullPath env overlayRoot entry = do
     "crush"
     "v"
     Nothing
-    ["~amd64"]
+    (onlyKeywords ["~amd64"])
     [SuccessLine (parseEbuildVersion "0.80.0") (parseEbuildVersion "0.84.0") (Just "(dev-lang/go ~amd64)") Nothing]
     (parseEbuildVersion "0.84.0")
     steps
@@ -805,7 +795,7 @@ runSourceFix srcUri mRecorded mPlanned mCached served = withFullPath $ \overlayR
       ver = parseEbuildVersion "0.84.0"
       plan =
         (planFromTargets [])
-          { glpEbuilds = [PlannedEbuild {pePV = ver, peKeywords = ["~amd64"], peLanes = []}],
+          { glpEbuilds = [PlannedEbuild {pePV = ver, peKeywords = ["~amd64"], peLanes = [], peArchitectures = Nothing}],
             glpUniquePVs = [ver],
             glpUpstreamTags = Just (UpstreamTags [] [UpstreamVersion ver (Just "v0.84.0") (Just c) | c <- maybe [] pure mPlanned] Nothing),
             glpUnreadable = Just []
@@ -978,8 +968,8 @@ testFullPathNothingBeforeGate = withFullPath $ \overlayRoot assetsRoot entry mkE
     events
   atGate <- readIORef sidecarsAtGate
   assertEq "no sidecar before the gate" (Just []) atGate
-  fetched <- doesFileExist (fullPathFetchedMarker overlayRoot)
-  assertTrue "the Manifest hashed the seeded distfile, fetching nothing" (not fetched)
+  downloaded <- doesFileExist (fullPathFetchedMarker overlayRoot)
+  assertTrue "the Manifest hashed the seeded distfile, fetching nothing" (not downloaded)
   seededBytes <- BS.readFile (fullPathDistDir overlayRoot </> "crush-0.84.0-vendor.tar.xz")
   assertEq "DISTDIR holds the built tarball" fullPathAssetBytes seededBytes
 

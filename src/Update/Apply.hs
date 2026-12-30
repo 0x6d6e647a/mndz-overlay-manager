@@ -61,7 +61,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Traversable (for)
 import Metrics.Core (Metrics (..), captureSpanContext)
-import Overlay.Version (renderPV, renderPVNoRev)
+import Overlay.Version (renderPV)
 import System.FilePath (takeDirectory)
 import Update.Apply.Env (ApplyEnv (..), EbuildRunner, HoldRequest (..), ManifestRun, PublishControl (..), atUnitVersion, mkEbuildRunner, newPublishControl, productionEbuildRunner)
 import Update.Apply.GitMv
@@ -92,7 +92,7 @@ import Update.AtomClosure
     wireAtomClosureSlots,
   )
 import Update.Channels (channelRemaining)
-import Update.Check (PackageEntry (..))
+import Update.Check (PackageEntry (..), RenameWork (..))
 import Update.CheckCache (computeFingerprintFromDir, lookupLatest, storeLatest)
 import Update.DiskSpace (AdmissionNode (..), copyWithDiskAdmission, diskBlockedOn, diskGateWait, reserveDistFetch, seedWithDiskAdmission, settleManifestFetch, withDiskUnit)
 import Update.Gate (GateHandle (..), GateIdentity (..), md5CacheDependencies, md5CacheEntryPath)
@@ -480,11 +480,11 @@ mkApplyAtomClosureSession tree overlayRoot byEntry planByKey selectedKeys = do
         Left err -> Left (k, err)
         Right pvs -> Right (k, pvs)
     workShape = \case
-      PlannedGitMv remote -> Right remote
+      PlannedGitMv work -> Right (rwTarget work)
       -- A rebuild adds and removes no version.
       PlannedDeps DepsWork {pdAssets = AssetsPlan {aplRebuild = True}, pdLocalPVs = locals} -> Left locals
       PlannedDeps DepsWork {pdPlan = plan} -> Left (glpUniquePVs plan)
-      PlannedChannels ChannelsWork {pchPlan = plan, pchLocalPVs = locals} -> Left (channelRemaining plan locals)
+      PlannedChannels ChannelsWork {pchPlan = plan, pchUnits = units, pchLocalPVs = locals} -> Left (channelRemaining plan units locals)
 
 data AdmissionWork
   = RunPackage PackageEntry PlannedWork
@@ -927,7 +927,7 @@ runDelayedGitMvFiles env overlayRoot entry work = do
       mh = aeMulti env
   mhStart mh key
   case work of
-    PlannedGitMv remote ->
+    PlannedGitMv rename ->
       case lookupPolicy key of
         Just policy ->
           applyGitMvFilesWithRemote
@@ -935,7 +935,7 @@ runDelayedGitMvFiles env overlayRoot entry work = do
             overlayRoot
             entry
             (policySource policy)
-            remote
+            rename
         Nothing ->
           pure $ Left $ ApplySoftSkip key "no hardcoded policy for package"
     _ ->
@@ -946,7 +946,7 @@ runDelayedGitMvFiles env overlayRoot entry work = do
 -- | The one ebuild version that planned work writes, when it writes one.
 workVersion :: PlannedWork -> Maybe Text
 workVersion = \case
-  PlannedGitMv remote -> Just (renderPVNoRev remote)
+  PlannedGitMv work -> Just (renderPV (rwTarget work))
   PlannedDeps {} -> Nothing
   -- One version per channel unit, set by the unit itself.
   PlannedChannels {} -> Nothing
@@ -1014,19 +1014,19 @@ applyNeedsWork ::
   PlannedWork ->
   IO [ApplyOutcome]
 applyNeedsWork env overlayRoot entry = \case
-  PlannedGitMv remote ->
+  PlannedGitMv work ->
     case lookupPolicy key of
       Just policy -> do
-        let unitEnv = atUnitVersion (workVersion (PlannedGitMv remote)) env
+        let unitEnv = atUnitVersion (workVersion (PlannedGitMv work)) env
         result <-
           aeWithDiskUnit unitEnv key (mhStatus (aeMulti unitEnv) key) $
-            applyGitMvWithRemote unitEnv overlayRoot entry (policySource policy) remote
+            applyGitMvWithRemote unitEnv overlayRoot entry (policySource policy) work
         pure [either (\err -> ApplyHardFail key err False False) id result]
       Nothing ->
         pure [ApplySoftSkip key "no hardcoded policy for package"]
-  PlannedChannels ChannelsWork {pchTargets = targets, pchPlan = plan} ->
+  PlannedChannels ChannelsWork {pchTargets = targets, pchPlan = plan, pchUnits = units} ->
     case lookupPolicy key of
-      Just policy -> applyChannelPlan env overlayRoot entry (policyChannels policy) targets plan
+      Just policy -> applyChannelPlan env overlayRoot entry (policyChannels policy) targets plan units
       Nothing -> pure [ApplySoftSkip key "no hardcoded policy for package"]
   PlannedDeps work -> do
     outcomes <- applyDepsAndAssetsFromPlan env overlayRoot entry work 0

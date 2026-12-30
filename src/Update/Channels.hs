@@ -6,25 +6,32 @@
 -- and reads the local versions and the overlay keep-set.
 module Update.Channels
   ( ChannelTarget (..),
+    ChannelUnit (..),
+    unitFrom,
+    unitTo,
+    unitRetires,
     ChannelLine (..),
     ChannelAhead (..),
     ChannelPlan (..),
     planChannels,
     channelRemovals,
     channelLabelText,
-    channelOutdatedLines,
     channelAheadWarning,
     channelNeedsWork,
     channelRemaining,
+    presentVersions,
     newestLocalFirst,
   )
 where
 
-import Data.List (sortBy)
-import Data.Maybe (fromMaybe)
+import Control.Applicative ((<|>))
+import Data.List (find, sortBy)
+import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Overlay.Version (EbuildVersion (..), comparePV, prettyVersion, samePV)
+import Update.Architectures (EbuildArchitectures)
+import Update.Types (ArchitectureChange (..))
 
 -- | What one channel's feed reports, in policy order.
 data ChannelTarget = ChannelTarget
@@ -44,6 +51,27 @@ data ChannelLine = ChannelLine
     clRetire :: Bool
   }
   deriving (Eq, Show)
+
+-- | One commit for a package with release channels.
+data ChannelUnit
+  = ChannelVersion ChannelLine EbuildArchitectures
+  | -- | The next revision of a planned version that the overlay has.
+    ChannelRevision ArchitectureChange EbuildArchitectures
+  deriving (Eq, Show)
+
+unitFrom, unitTo :: ChannelUnit -> EbuildVersion
+unitFrom = \case
+  ChannelVersion line _ -> clFrom line
+  ChannelRevision change _ -> acFrom change
+unitTo = \case
+  ChannelVersion line _ -> clTo line
+  ChannelRevision change _ -> acTo change
+
+-- | Whether the unit deletes every ebuild of the version it starts from.
+unitRetires :: ChannelUnit -> Bool
+unitRetires = \case
+  ChannelVersion line _ -> clRetire line
+  ChannelRevision {} -> True
 
 -- | A channel whose target is older than the version serving it.
 data ChannelAhead = ChannelAhead
@@ -181,16 +209,18 @@ newestLocalFirst a b = case comparePV b a of
     revisionOf (Numeric _ r) = r
     revisionOf Raw {} = Nothing
 
--- | The non-live versions left once the plan is applied: each planned
--- version as the local ebuild that has it (newest revision), or as the new
--- version when no local ebuild has it yet.
-channelRemaining :: ChannelPlan -> [EbuildVersion] -> [EbuildVersion]
-channelRemaining plan locals =
-  [ case sortBy newestLocalFirst (filter (samePV p) locals) of
-      local : _ -> local
-      [] -> p
-  | p <- cpPlanned plan
-  ]
+-- | The planned versions that the overlay has, each as its newest revision.
+presentVersions :: ChannelPlan -> [EbuildVersion] -> [EbuildVersion]
+presentVersions plan locals = mapMaybe (`newestOf` locals) (cpPlanned plan)
+
+newestOf :: EbuildVersion -> [EbuildVersion] -> Maybe EbuildVersion
+newestOf pv = listToMaybe . sortBy newestLocalFirst . filter (samePV pv)
+
+-- | The non-live versions left once the units are applied: each planned
+-- version as a unit writes it, or as the newest local revision.
+channelRemaining :: ChannelPlan -> [ChannelUnit] -> [EbuildVersion] -> [EbuildVersion]
+channelRemaining plan units locals =
+  [fromMaybe p (find (samePV p) (map unitTo units) <|> newestOf p locals) | p <- cpPlanned plan]
 
 -- | Removal lines: the extras the overlay keep-set does not hold.
 channelRemovals :: ChannelPlan -> [EbuildVersion] -> [EbuildVersion]
@@ -200,11 +230,6 @@ channelRemovals plan keep =
 -- | Operator label, e.g. @(latest)@.
 channelLabelText :: Text -> Text
 channelLabelText lab = "(" <> lab <> ")"
-
--- | Labelled version-gap lines in policy order: @(label, FROM, TO)@.
-channelOutdatedLines :: ChannelPlan -> [(Text, EbuildVersion, EbuildVersion)]
-channelOutdatedLines plan =
-  [(channelLabelText (clLabel l), clFrom l, clTo l) | l <- cpLines plan]
 
 -- | The ahead warning for one channel, logged after @category/package: @.
 channelAheadWarning :: ChannelAhead -> Text

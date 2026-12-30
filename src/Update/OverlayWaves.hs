@@ -48,10 +48,7 @@ import Update.CheckCache
   ( CacheFingerprint,
     CheckCacheHandle,
     computeFingerprintFromDir,
-    lookupLatest,
-    recordFetch,
-    recordHit,
-    storeLatest,
+    latestUpstream,
   )
 import Update.Hardcoded (lookupPolicy)
 import Update.OverlayTree (InTree, ObserveOverlay)
@@ -63,6 +60,7 @@ import Update.Runtime.Ceilings
   )
 import Update.Types
   ( EcosystemSpec (..),
+    Fetched (..),
     Fetcher,
     PackageKey (..),
     PackagePolicy (..),
@@ -366,19 +364,7 @@ fetchOverlayProviderLatest observe fetch cache overlayRoot providerKey =
           fp <-
             observe $ \tree ->
               computeFingerprintFromDir tree (policySource policy) dir pn
-          mCached <- lookupLatest cache providerKey fp
-          case mCached of
-            Just remote -> do
-              recordHit cache
-              pure (Right remote)
-            Nothing -> do
-              recordFetch cache
-              result <- fetch (policySource policy)
-              case result of
-                Left err -> pure (Left err)
-                Right remote -> do
-                  storeLatest cache providerKey fp remote
-                  pure (Right remote)
+          fmap ftVersion <$> latestUpstream fetch cache providerKey fp (policySource policy)
     _ ->
       pure $
         Left

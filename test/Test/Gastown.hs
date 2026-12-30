@@ -4,7 +4,11 @@ module Test.Gastown (tests) where
 
 import CLI.Jobs (newWorkBudget)
 import Control.Concurrent.MVar (newMVar)
+import Control.Monad (join)
+import Data.ByteString qualified as BS
 import Data.Foldable (for_)
+import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.List (sort)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
@@ -17,13 +21,16 @@ import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
 import Test.Assert (assertEq, assertTrue)
-import Test.Support (fullyReleased, mkTestApplyEnv, unusedReleaseOps, unusedVendorOps)
+import Test.Support (fullyReleased, mkTestApplyEnv, onlyKeywords, unusedReleaseOps, unusedVendorOps)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
-import Update.Apply.TestSupport (WriteSource (..), overlayAfterAssets, reusedTail)
-import Update.Assets.Hash (hashBytes)
+import Update.Apply (ApplyEnv (..))
+import Update.Apply.TestSupport (WriteSource (..), goPublishAndOverlay, overlayAfterAssets, reusedTail)
+import Update.Assets.Hash (digestSHA512, hashBytes)
 import Update.Assets.Layout (localAssets)
+import Update.Assets.Release (ReleaseAsset (..), ReleaseInfo (..), ReleaseOps (..))
 import Update.Check (PackageEntry (..))
+import Update.Deps.Plan (DepsPlanOps (..))
 import Update.Gastown.Gates (prepareGastownEbuild)
 import Update.Git (GitOps (..))
 import Update.Go.Plan (PlanOps (..))
@@ -59,6 +66,12 @@ tests =
         [ testCase "unrecognized gate" (testNoWrite "renamed" seedBody ["unrecognized", "plain update is not sufficient"]),
           testCase "blocker on Dolt" (testNoWrite "v1.2.1" blockedBody ["dev-util/gastown-1.1.0.ebuild:13: cannot align !<dev-db/dolt-1.0 in RDEPEND"]),
           testCase "no Dolt atom" (testNoWrite "v1.2.1" commentOnlyBody ["dev-util/gastown-1.1.0.ebuild: ebuild has no dev-db/dolt dependency atom"])
+        ],
+      testGroup
+        "with published assets"
+        [ testCase "the gates are fetched without a clone" testReuse,
+          testCase "a gate file that upstream does not have" (testReuseFails FileMissing "MinDoltVersion is missing in internal/deps/dolt.go"),
+          testCase "a gate file that could not be fetched" (testReuseFails (FileFailed "HTTP 502") "could not read the dependency gates: HTTP 502")
         ]
     ]
 
@@ -248,7 +261,7 @@ testNoWrite checkout donorBody expected = withSystemTempDirectory "gastown-nowri
       root
       entry
       (Go Nothing)
-      ["~amd64"]
+      (onlyKeywords ["~amd64"])
       []
       (parseEbuildVersion "1.2.1")
       [("gastown-1.2.1-vendor.tar.xz", hashBytes (encodeUtf8 "unused"))]
@@ -276,6 +289,85 @@ testNoWrite checkout donorBody expected = withSystemTempDirectory "gastown-nowri
   assertEq "donor unchanged" before after
   exists <- doesFileExist written
   assertEq "target ebuild absent" False exists
+
+-- | Apply 1.2.1 over 1.1.0 while its release already has the vendor tarball.
+-- Cloning fails, as it does when no container is open. Gives the outcome, the
+-- files asked for, and the package directory.
+withReuse :: (FilePath -> IO UpstreamFile) -> (ApplyOutcome -> [(T.Text, FilePath)] -> FilePath -> IO ()) -> IO ()
+withReuse answer k = withSystemTempDirectory "gastown-reuse" $ \root -> do
+  let overlay = root </> "overlay"
+      assets = root </> "assets"
+      pkgDir = overlay </> "dev-util" </> "gastown"
+      donor = pkgDir </> "gastown-1.1.0.ebuild"
+      tarball = "gastown-1.2.1-vendor.tar.xz"
+      bytes = "vendor"
+      planOps budget ceilings =
+        PlanOps
+          { poGentooTree = "/nonexistent/gentoo-tree",
+            poListVersions = \_ -> pure (Left "unused"),
+            poReleases = fullyReleased,
+            poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.25.8\n"),
+            poWorkBudget = budget,
+            poUnreadableLocalFails = True,
+            poOnSkippedEbuilds = \_ -> pure (),
+            poCeilingsCache = ceilings
+          }
+      releases =
+        unusedReleaseOps
+          { roGetReleaseByTag = \_ _ _ -> pure (Right (Just (ReleaseInfo 1 "gastown-1.2.1" [ReleaseAsset tarball "https://example/vendor" Nothing]))),
+            roDownloadAsset = \_ dest -> Right () <$ BS.writeFile dest bytes
+          }
+      manifest dir _ = Right () <$ TIO.writeFile (dir </> "Manifest") ("DIST " <> tarball <> " 6 SHA512 " <> digestSHA512 (hashBytes bytes) <> "\n")
+  createDirectoryIfMissing True pkgDir
+  createDirectoryIfMissing True assets
+  -- No tag archive, so the unit needs no commit from planning.
+  TIO.writeFile donor (T.replace "https://github.com/gastownhall/gastown/archive/refs/tags/v${PV}.tar.gz" "https://example/${P}.tar.gz" seedBody)
+  asked <- newIORef []
+  budget <- newWorkBudget 1
+  ceilings <- newMVar Nothing
+  env <- join (mkTestApplyEnv cleanGit (planOps budget ceilings) manifest releases unusedVendorOps (Just assets) <$> newMVar () <*> newMVar ())
+  let fetch _ _ tag path = modifyIORef' asked (<> [(tag, path)]) >> answer path
+      entry = PackageEntry {peKey = mkPackageKey "dev-util" "gastown", pePN = "gastown", peLocal = parseEbuildVersion "1.1.0", pePath = donor}
+  steps <- newIORef 0
+  outcome <-
+    goPublishAndOverlay
+      Nothing
+      env {aeDepsPlanOps = (aeDepsPlanOps env) {dpoFetchFile = fetch}}
+      overlay
+      entry
+      "gastownhall"
+      "gastown"
+      "v"
+      Nothing
+      (onlyKeywords ["~amd64"])
+      []
+      (parseEbuildVersion "1.2.1")
+      steps
+      1
+  files <- readIORef asked
+  k outcome files pkgDir
+
+testReuse :: IO ()
+testReuse = withReuse (fmap FileBody . TIO.readFile . (fixture "v1.2.1" </>)) $ \outcome asked pkgDir -> do
+  case outcome of
+    ApplySuccess {} -> pure ()
+    other -> assertFailure ("expected success, got " <> show other)
+  assertEq
+    "asked at the tag"
+    [("v1.2.1", path) | path <- ["internal/cmd/beads_version.go", "internal/cmd/root.go", "internal/deps/beads.go", "internal/deps/dolt.go"]]
+    (sort asked)
+  body <- TIO.readFile (pkgDir </> "gastown-1.2.1.ebuild")
+  assertTrue "the floor of the tag" (">=dev-db/dolt-2.0.7" `T.isInfixOf` body)
+
+-- | What every file gives, and what the error says.
+testReuseFails :: UpstreamFile -> T.Text -> IO ()
+testReuseFails file expected = withReuse (\_ -> pure file) $ \outcome _ pkgDir -> do
+  case outcome of
+    ApplyHardFail _ msg half _ -> do
+      assertEq "not half-applied" False half
+      assertTrue (T.unpack msg) (("dev-util/gastown: " <> expected) `T.isInfixOf` msg)
+    other -> assertFailure ("expected hard-fail, got " <> show other)
+  assertEq "target ebuild absent" False =<< doesFileExist (pkgDir </> "gastown-1.2.1.ebuild")
 
 assertPrepared :: FilePath -> T.Text -> IO (T.Text, Maybe T.Text)
 assertPrepared dir body = do

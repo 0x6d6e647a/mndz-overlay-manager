@@ -10,12 +10,14 @@ import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryReadMVar)
 import Control.Exception (IOException, bracket, try)
 import Control.Monad (forM)
 import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BSC
 import Data.Foldable (for_)
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (isJust, isNothing)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, addUTCTime, getCurrentTime)
+import Network.HTTP.Client (path)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (parseEbuildVersion)
 import System.Directory
@@ -32,10 +34,12 @@ import System.Posix.IO (closeFd, dup)
 import System.Posix.Types (Fd)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertTrue)
+import Test.HttpFake (fakeResponse)
+import Test.Support (everyArchitectureStays, fetching, grokBotFeed)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.Cargo.Msrv (cargoFloorPolicyKey)
-import Update.Check (ChannelCheck (..), PackageEntry (..), checkChannels, checkPackage)
+import Update.Check (ChannelCheck (..), PackageEntry (..), checkChannels, checkErrorMessage, checkPackage, productionFetcherWithLatch)
 import Update.CheckCache
   ( CacheFingerprint (..),
     CacheStats (..),
@@ -67,6 +71,7 @@ import Update.FileLock
     tryAcquireFileLock,
     withFileLock,
   )
+import Update.GitHub (newGitHubLatch)
 import Update.Go.Lanes
   ( CargoFloorCoverage (..),
     CargoPathProvenance (..),
@@ -76,16 +81,7 @@ import Update.Go.Lanes
 import Update.OverlayTree (withNewTreeLock)
 import Update.Requirement (UnreadableVersion (..))
 import Update.TagGuard (tagFindings)
-import Update.Types
-  ( CargoSource (..),
-    EcosystemSpec (..),
-    OutdatedLine (..),
-    PackageKey (..),
-    ReleaseChannel (..),
-    UpdateReport (..),
-    UpdateSource (..),
-    UpdateStatus (..),
-  )
+import Update.Types (CargoSource (..), EcosystemSpec (..), Feed (..), OutdatedLine (..), PackageKey (..), ReleaseChannel (..), UpdateReport (..), UpdateSource (..), UpdateStatus (..), fetched)
 import Update.UpstreamTag (FindingLevel (..), SkippedVersion (..), TagFinding (..), UpstreamTags (..), UpstreamVersion (..))
 
 tests :: TestTree
@@ -123,6 +119,7 @@ tests =
       testCase "Cargo prefix/subdir/policy-version invalidation" testCargoPolicyKeyInvalidation,
       testCase "Apt entry misses when any index URL changes" testAptUrlChangeMisses,
       testCase "Apt entry is reused within the TTL" testAptReusedWithinTtl,
+      testCase "a version that waits for an architecture is not stored" testWaitingNotStored,
       testCase "Channel entry is reused within the TTL" testChannelsReusedWithinTtl,
       testCase "Changed channel URL is a miss" testChannelsUrlChangeMisses,
       testCase "Channel fetch failure stores nothing" testChannelsFetchFailureStoresNothing
@@ -226,7 +223,7 @@ testSourceId = do
   assertEq
     "apt"
     "apt:claude-desktop:https://example.com/amd64,https://example.com/arm64"
-    (updateSourceId (AptIndex "claude-desktop" ["https://example.com/amd64", "https://example.com/arm64"]))
+    (updateSourceId (AptIndex "claude-desktop" [Feed (Just "amd64") "https://example.com/amd64", Feed (Just "arm64") "https://example.com/arm64"]))
 
 setupPkg :: FilePath -> IO FilePath
 setupPkg overlay = do
@@ -681,7 +678,7 @@ testAptUrlChangeMisses =
         cacheDir = tmp </> "check-cache"
         key = PackageKey "dev-lang/foo"
         open = openAt getCurrentTime cacheDir (CacheTtl (5 * 60)) False overlay
-        stored = AptIndex "foo" ["https://example.com/amd64", "https://example.com/arm64"]
+        stored = AptIndex "foo" [Feed (Just "amd64") "https://example.com/amd64", Feed (Just "arm64") "https://example.com/arm64"]
     pkgDir <- setupPkg overlay
     let fingerprint src = withNewTreeLock $ \tree -> computeFingerprintFromDir tree src pkgDir "foo"
     (h, _) <- open
@@ -691,9 +688,9 @@ testAptUrlChangeMisses =
     (h2, _) <- open
     assertEq "same source" (Just (parseEbuildVersion "2.0.0")) =<< lookupLatest h2 key fp
     for_
-      [ ("arm64 URL", AptIndex "foo" ["https://example.com/amd64", "https://example.com/new"]),
-        ("amd64 URL", AptIndex "foo" ["https://example.com/new", "https://example.com/arm64"]),
-        ("package", AptIndex "bar" ["https://example.com/amd64", "https://example.com/arm64"])
+      [ ("arm64 URL", AptIndex "foo" [Feed (Just "amd64") "https://example.com/amd64", Feed (Just "amd64") "https://example.com/new"]),
+        ("amd64 URL", AptIndex "foo" [Feed (Just "amd64") "https://example.com/new", Feed (Just "arm64") "https://example.com/arm64"]),
+        ("package", AptIndex "bar" [Feed (Just "amd64") "https://example.com/amd64", Feed (Just "arm64") "https://example.com/arm64"])
       ]
       $ \(label, src) -> do
         changed <- fingerprint src
@@ -710,15 +707,15 @@ testAptReusedWithinTtl =
         ebuild = Ebuild {ebuildCategory = "dev-util", ebuildPackage = pn, ebuildVersion = "20.3155.1", ebuildPath = pkgDir </> "claude-desktop-bin-20.3155.1.ebuild"}
         entry = PackageEntry {peKey = PackageKey "dev-util/claude-desktop-bin", pePN = pn, peLocal = parseEbuildVersion "20.3155.1", pePath = ebuildPath ebuild}
     createDirectoryIfMissing True pkgDir
-    TIO.writeFile (ebuildPath ebuild) "EAPI=8\n"
+    TIO.writeFile (ebuildPath ebuild) "EAPI=8\nKEYWORDS=\"-* ~amd64 ~arm64\"\n"
     now <- getCurrentTime
     clock <- newIORef now
     let run fetch = do
           (h, _) <- openAt (readIORef clock) cacheDir (CacheTtl (5 * 60)) False overlay
-          report <- checkPackage fetch h entry [ebuild]
+          report <- checkPackage everyArchitectureStays fetch h entry [ebuild]
           flushCheckCache h
           pure report
-    first <- run (const (pure (Right (parseEbuildVersion "20.3155.2"))))
+    first <- run (const (pure (Right (fetched (parseEbuildVersion "20.3155.2")))))
     assertEq
       "outdated"
       (Outdated [OutdatedLine (parseEbuildVersion "20.3155.1") (parseEbuildVersion "20.3155.2") Nothing False])
@@ -726,6 +723,37 @@ testAptReusedWithinTtl =
     writeIORef clock (addUTCTime 60 now)
     second <- run (const (fail "an index was fetched within the TTL"))
     assertEq "same report" first second
+
+-- | An architecture is behind for some minutes only, so the version that waits
+-- for it is asked for again.
+testWaitingNotStored :: IO ()
+testWaitingNotStored =
+  withSystemTempDirectory "om-cc-waiting" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        pn = "grok-bot-bin"
+        pkgDir = overlay </> "dev-util" </> T.unpack pn
+        ebuild = Ebuild {ebuildCategory = "dev-util", ebuildPackage = pn, ebuildVersion = "1.16.0", ebuildPath = pkgDir </> "grok-bot-bin-1.16.0.ebuild"}
+        entry = PackageEntry {peKey = PackageKey "dev-util/grok-bot-bin", pePN = pn, peLocal = parseEbuildVersion "1.16.0", pePath = ebuildPath ebuild}
+    createDirectoryIfMissing True pkgDir
+    TIO.writeFile (ebuildPath ebuild) "EAPI=8\nKEYWORDS=\"-* ~amd64 ~arm64\"\n"
+    now <- getCurrentTime
+    asked <- newIORef []
+    let run arm64 = do
+          writeIORef asked []
+          (h, _) <- openAt (pure now) (tmp </> "check-cache") (CacheTtl (5 * 60)) False overlay
+          let http req = do
+                modifyIORef' asked (<> [path req])
+                pure (Right (fakeResponse 200 (if "linux-arm64" `BSC.isInfixOf` path req then grokBotFeed arm64 "abc" "arm64" "arm64" else grokBotFeed "1.17.0" "def" "x64" "amd64")))
+          latch <- newGitHubLatch
+          report <- checkPackage everyArchitectureStays (productionFetcherWithLatch http latch Nothing) h entry [ebuild]
+          flushCheckCache h
+          (reportStatus report,) . length <$> readIORef asked
+        latest = Ok (parseEbuildVersion "1.16.0")
+        newer = Outdated [OutdatedLine (parseEbuildVersion "1.16.0") (parseEbuildVersion "1.17.0") Nothing False]
+    assertEq "arm64 is behind" (latest, 2) =<< run "1.16.0"
+    assertEq "both feeds are asked again" (latest, 2) =<< run "1.16.0"
+    assertEq "arm64 follows" (newer, 2) =<< run "1.17.0"
+    assertEq "now it is stored" (newer, 0) =<< run "1.17.0"
 
 testChannelsReusedWithinTtl :: IO ()
 testChannelsReusedWithinTtl =
@@ -743,13 +771,13 @@ testChannelsReusedWithinTtl =
             if url == stableFeed then "2.1.352" else "2.1.355"
         fetch other = pure (Left ("unexpected " <> T.pack (show other)))
     (h, _) <- openAt (readIORef clock) cacheDir (CacheTtl (5 * 60)) False overlay
-    first <- checkChannels withNewTreeLock fetch Nothing h (claudeEntry locals) locals chans
+    first <- checkChannels withNewTreeLock everyArchitectureStays (fetching fetch) Nothing h (claudeEntry locals) locals chans
     assertTrue "first check fetched both feeds" . (== 2) =<< readIORef calls
     flushCheckCache h
     writeIORef clock (addUTCTime 60 now)
     (h2, _) <- openAt (readIORef clock) cacheDir (CacheTtl (5 * 60)) False overlay
     let noFetch _ = fail "a channel feed was fetched within the TTL"
-    second <- checkChannels withNewTreeLock noFetch Nothing h2 (claudeEntry locals) locals chans
+    second <- checkChannels withNewTreeLock everyArchitectureStays noFetch Nothing h2 (claudeEntry locals) locals chans
     assertEq "same targets" (chkTargets <$> first) (chkTargets <$> second)
     fp <- withNewTreeLock $ \tree -> computeChannelsFingerprint tree chans locals
     stored <- lookupChannelTargets h2 (PackageKey "dev-util/claude-code-bin") fp
@@ -793,9 +821,9 @@ testChannelsFetchFailureStoresNothing =
     let fetch (Http url _)
           | url == stableFeed = pure (Left ("HTTP 503 from " <> url))
         fetch _ = pure (Right (parseEbuildVersion "2.1.355"))
-    result <- checkChannels withNewTreeLock fetch Nothing h (claudeEntry locals) locals chans
+    result <- checkChannels withNewTreeLock everyArchitectureStays (fetching fetch) Nothing h (claudeEntry locals) locals chans
     case result of
-      Left err -> assertTrue "names the channel" ("stable channel" `T.isInfixOf` err)
+      Left err -> assertTrue "names the channel" ("fetch failed: stable channel" `T.isPrefixOf` checkErrorMessage err)
       Right _ -> fail "expected a fetch failure"
     flushCheckCache h
     (h2, _) <- openAt (pure now) cacheDir (CacheTtl (5 * 60)) False overlay

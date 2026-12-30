@@ -135,6 +135,7 @@ import System.IO (hFlush, stdout)
 import System.Posix.User (getRealUserID)
 import Update.Apply (OutcomeCounts (..), outcomeCounts, productionEbuildRunner)
 import Update.Apply.Rebuild (selectRebuild)
+import Update.Architectures.Plan (newReadEbuildRule)
 import Update.Assets.Release (ReleaseFailure (..), ReleaseOps (..), productionReleaseOpsWithLatch)
 import Update.Assets.Verify (verifyPublishedAsset, verifyUnitAssets)
 import Update.Auth
@@ -441,9 +442,11 @@ runOutdated rt0 refresh pkgArgs excludeArgs = do
         first (withCheckCacheTreeCommit (gentooTreeCommit tree))
           <$> openCheckCache (checkCacheTtl cfg) refresh overlayResolved
     mapM_ logWarning cacheWarn
+    readRule <- liftIO (newReadEbuildRule (gentooTreePath tree) overlayResolved)
     willLive <-
       liftIO
         ( needsLiveGitHubApi
+            readRule
             LiveForOutdated
             cache
             overlayResolved
@@ -473,6 +476,7 @@ runOutdated rt0 refresh pkgArgs excludeArgs = do
             (rtMetrics rt)
             (rtHttp rt)
             latch
+            readRule
             store
             (gentooTreePath tree)
             token
@@ -592,9 +596,11 @@ runSpineCommand rt0 refresh pkgArgs excludeArgs noCompileCache phasesFor = do
         first (withCheckCacheTreeCommit (gentooTreeCommit tree))
           <$> openCheckCache (checkCacheTtl cfg) refresh overlayPath
     mapM_ logWarning cacheWarn
+    readRule <- liftIO (newReadEbuildRule (gentooTreePath tree) overlayPath)
     willLive <-
       liftIO
         ( needsLiveGitHubApi
+            readRule
             LiveForUpdate
             cache
             overlayPath
@@ -625,6 +631,7 @@ runSpineCommand rt0 refresh pkgArgs excludeArgs noCompileCache phasesFor = do
             (rtMetrics rt)
             (rtHttp rt)
             latch
+            readRule
             store
             (gentooTreePath tree)
             token

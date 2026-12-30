@@ -4,7 +4,7 @@ module Update.Hardcoded
   ( hardcodedPolicies,
     lookupPolicy,
     lookupHardcoded,
-    lookupLaneArches,
+    lookupArches,
     isAccountPackage,
     storytoldCraftAppNames,
     isStorytoldCraftApp,
@@ -20,6 +20,7 @@ import Data.Text (Text)
 import Update.Types
   ( CargoSource (..),
     EcosystemSpec (..),
+    Feed (..),
     PackageKey (..),
     PackagePolicy (..),
     ReleaseChannel (..),
@@ -32,15 +33,15 @@ import Update.Types
 hardcodedPolicies :: Map PackageKey PackagePolicy
 hardcodedPolicies =
   Map.fromList
-    [ policy
+    [ renamed
         "dev-lang/bun-bin"
         (GitHub "oven-sh" "bun" "bun-v")
-        GitMvAndManifest,
-      policy
+        prebuiltArches,
+      renamed
         "dev-lang/deno-bin"
         (GitHub "denoland" "deno" "v")
-        GitMvAndManifest,
-      policy
+        prebuiltArches,
+      renamed
         "dev-util/grok-build-bin"
         ( Http
             { httpPrimary = "https://x.ai/cli/stable",
@@ -49,18 +50,18 @@ hardcodedPolicies =
                   "https://storage.googleapis.com/grok-build-public-artifacts/cli/stable"
             }
         )
-        GitMvAndManifest,
-      policy
+        prebuiltArches,
+      renamed
         "dev-util/grok-bot-bin"
         ( HttpJson
-            { httpJsonUrls =
-                [ "https://api2.cursor.sh/updates/api/download/stable/linux-x64/sand",
-                  "https://api2.cursor.sh/updates/api/download/stable/linux-arm64/sand"
+            { httpJsonFeeds =
+                [ Feed (Just "amd64") "https://api2.cursor.sh/updates/api/download/stable/linux-x64/sand",
+                  Feed (Just "arm64") "https://api2.cursor.sh/updates/api/download/stable/linux-arm64/sand"
                 ],
               httpJsonField = "version"
             }
         )
-        GitMvAndManifest,
+        prebuiltArches,
       channelPolicy
         "dev-util/claude-code-bin"
         [ ReleaseChannel
@@ -72,17 +73,17 @@ hardcodedPolicies =
               rcSource = claudeCodeFeed "stable"
             }
         ],
-      policy
+      renamed
         "dev-util/claude-desktop-bin"
         ( AptIndex
             { aptPackage = "claude-desktop",
-              aptIndexUrls =
-                [ "https://downloads.claude.ai/claude-desktop/apt/stable/dists/stable/main/binary-amd64/Packages",
-                  "https://downloads.claude.ai/claude-desktop/apt/stable/dists/stable/main/binary-arm64/Packages"
+              aptIndexFeeds =
+                [ Feed (Just "amd64") "https://downloads.claude.ai/claude-desktop/apt/stable/dists/stable/main/binary-amd64/Packages",
+                  Feed (Just "arm64") "https://downloads.claude.ai/claude-desktop/apt/stable/dists/stable/main/binary-arm64/Packages"
                 ]
             }
         )
-        GitMvAndManifest,
+        prebuiltArches,
       policy
         "sec-keys/openpgp-keys-anthropic-claude-code"
         ( Http
@@ -93,38 +94,38 @@ hardcodedPolicies =
         ( Unsupported
             "Anthropic publishes the signing key at an unversioned URL; a key change is a manual bump"
         ),
-      policy
+      renamed
         "dev-util/kiro-cli-bin"
         ( HttpJson
-            { httpJsonUrls =
-                ["https://desktop-release.q.us-east-1.amazonaws.com/latest/manifest.json"],
+            { httpJsonFeeds =
+                [Feed Nothing "https://desktop-release.q.us-east-1.amazonaws.com/latest/manifest.json"],
               httpJsonField = "version"
             }
         )
-        GitMvAndManifest,
-      policy
+        prebuiltArches,
+      renamed
         "dev-util/kiro-ide-bin"
         ( HttpJson
-            { httpJsonUrls =
-                [ "https://prod.download.desktop.kiro.dev/stable/metadata-linux-x64-stable.json",
-                  "https://prod.download.desktop.kiro.dev/stable/metadata-linux-arm64-stable.json"
+            { httpJsonFeeds =
+                [ Feed (Just "amd64") "https://prod.download.desktop.kiro.dev/stable/metadata-linux-x64-stable.json",
+                  Feed (Just "arm64") "https://prod.download.desktop.kiro.dev/stable/metadata-linux-arm64-stable.json"
                 ],
               httpJsonField = "currentRelease"
             }
         )
-        GitMvAndManifest,
-      policy
+        prebuiltArches,
+      renamed
         "net-analyzer/witen-warden-bin"
         ( Http
             { httpPrimary = "https://www.witenlabs.com/api/releases/warden/version",
               httpFallback = Nothing
             }
         )
-        GitMvAndManifest,
-      policy
+        ["amd64"],
+      renamed
         "dev-lisp/qlot"
         (GitHub "fukamachi" "qlot" "")
-        GitMvAndManifest,
+        ["amd64", "ppc", "ppc64", "riscv", "sparc", "x86", "x64-macos"],
       policy
         "dev-build/node-gyp"
         (Npm "node-gyp")
@@ -157,12 +158,12 @@ hardcodedPolicies =
         "dev-util/rulesync"
         (Npm "rulesync")
         (DepsAndAssets NpmEco),
-      policyArches
+      policyFor
         "dev-util/claude-agent-acp"
         (Npm "@agentclientprotocol/claude-agent-acp")
         (DepsAndAssets NpmEco)
-        ["amd64"],
-      policyArches
+        ["amd64", "arm64"],
+      policyFor
         "dev-util/codex-acp"
         (Npm "@agentclientprotocol/codex-acp")
         (DepsAndAssets NpmEco)
@@ -203,12 +204,12 @@ hardcodedPolicies =
         "dev-util/cargo-update"
         (GitHub "nabijaczleweli" "cargo-update" "v")
         (DepsAndAssets (Cargo Nothing Nothing CargoCratesIo)),
-      policyArches
+      policyFor
         "dev-util/sccache"
         (GitHub "mozilla" "sccache" "v")
         (DepsAndAssets (Cargo Nothing Nothing CargoCratesIo))
         ["amd64", "arm64", "ppc64", "loong"],
-      policyArches
+      policyFor
         "dev-util/codex"
         (GitHub "openai" "codex" "rust-v")
         (DepsAndAssets (Cargo (Just "codex-rs") (Just "codex-rs/cli") CargoGitTag))
@@ -225,12 +226,12 @@ hardcodedPolicies =
         "dev-util/cmake-language-server"
         (GitHub "regen100" "cmake-language-server" "v")
         (DepsAndAssets (Pdm Nothing)),
-      policyArches
+      policyFor
         "net-analyzer/caddy-analyzer"
         (GitHub "lenny-ts" "caddy-analyzer" "v")
         (DepsAndAssets (Go Nothing))
         ["amd64", "arm", "arm64"],
-      policyArches
+      policyFor
         "media-gfx/photocraft"
         (GitHub "storytold" "photocraft" "v")
         (DepsAndAssets (Cargo Nothing (Just "apps/photocraft") CargoGitTag))
@@ -239,62 +240,62 @@ hardcodedPolicies =
         "media-fonts/craft-fonts"
         (GitHub "storytold" "craft-fonts" "v")
         (Unsupported "storytold/craft-fonts publishes no comparable numeric tag"),
-      policyArches
+      policyFor
         "app-office/gridcraft"
         (GitHub "storytold" "gridcraft" "v")
         (DepsAndAssets (Cargo Nothing (Just "apps/gridcraft") CargoGitTag))
         craftArches,
-      policyArches
+      policyFor
         "app-office/wordcraft"
         (GitHub "storytold" "wordcraft" "v")
         (DepsAndAssets (Cargo Nothing (Just "apps/wordcraft") CargoGitTag))
         craftArches,
-      policyArches
+      policyFor
         "app-office/designcraft"
         (GitHub "storytold" "designcraft" "v")
         (DepsAndAssets (Cargo Nothing (Just "apps/designcraft") CargoGitTag))
         craftArches,
-      policyArches
+      policyFor
         "app-office/deckcraft"
         (GitHub "storytold" "deckcraft" "v")
         (DepsAndAssets (Cargo Nothing (Just "apps/deckcraft") CargoGitTag))
         craftArches,
-      policyArches
+      policyFor
         "media-gfx/cadcraft"
         (GitHub "storytold" "cadcraft" "v")
         (DepsAndAssets (Cargo Nothing (Just "apps/cadcraft") CargoGitTag))
         craftArches,
-      policyArches
+      policyFor
         "media-gfx/figcraft"
         (GitHub "storytold" "figcraft" "v")
         (DepsAndAssets (Cargo Nothing (Just "apps/figcraft") CargoGitTag))
         craftArches,
-      policyArches
+      policyFor
         "media-gfx/vectorcraft"
         (GitHub "storytold" "vectorcraft" "v")
         (DepsAndAssets (Cargo Nothing (Just "apps/vectorcraft") CargoGitTag))
         craftArches,
-      policyArches
+      policyFor
         "media-gfx/lightcraft"
         (GitHub "storytold" "lightcraft" "v")
         (DepsAndAssets (Cargo Nothing (Just "apps/lightcraft") CargoGitTag))
         craftArches,
-      policyArches
+      policyFor
         "media-sound/soundcraft"
         (GitHub "storytold" "soundcraft" "v")
         (DepsAndAssets (Cargo Nothing (Just "apps/soundcraft") CargoGitTag))
         craftArches,
-      policyArches
+      policyFor
         "media-video/filmcraft"
         (GitHub "storytold" "filmcraft" "v")
         (DepsAndAssets (Cargo Nothing (Just "apps/filmcraft") CargoGitTag))
         craftArches,
-      policyArches
+      policyFor
         "app-text/pdfcraft"
         (GitHub "storytold" "pdfcraft" "v")
         (DepsAndAssets (Cargo Nothing (Just "apps/pdfcraft") CargoGitTag))
         craftArches,
-      policyArches
+      policyFor
         "media-video/effectcraft"
         (GitHub "storytold" "effectcraft" "v")
         (DepsAndAssets (Cargo Nothing (Just "apps/effectcraft") CargoGitTag))
@@ -303,13 +304,15 @@ hardcodedPolicies =
   where
     craftArches =
       ["amd64", "x86", "arm", "arm64", "ppc64", "loong", "riscv", "sparc", "s390"]
-    policy key src tech = policyArches key src tech []
-    policyArches key src tech arches =
+    prebuiltArches = ["amd64", "arm64"]
+    policy key src tech = policyFor key src tech []
+    renamed key src = policyFor key src GitMvAndManifest
+    policyFor key src tech arches =
       ( PackageKey key,
         PackagePolicy
           { policySource = src,
             policyTechnique = tech,
-            policyLaneArches = arches,
+            policyArches = arches,
             policyChannels = []
           }
       )
@@ -321,7 +324,7 @@ hardcodedPolicies =
               c : _ -> rcSource c
               [] -> Http {httpPrimary = "", httpFallback = Nothing},
             policyTechnique = GitMvAndManifest,
-            policyLaneArches = [],
+            policyArches = prebuiltArches,
             policyChannels = chans
           }
       )
@@ -338,9 +341,9 @@ lookupPolicy = (`Map.lookup` hardcodedPolicies)
 lookupHardcoded :: PackageKey -> Maybe UpdateSource
 lookupHardcoded key = policySource <$> lookupPolicy key
 
--- | Runtime-lane arch allowlist; empty means every discovered runtime arch.
-lookupLaneArches :: PackageKey -> [Text]
-lookupLaneArches key = maybe [] policyLaneArches (lookupPolicy key)
+-- | 'policyArches' of a package; none without a policy.
+lookupArches :: PackageKey -> [Text]
+lookupArches key = maybe [] policyArches (lookupPolicy key)
 
 -- | Packages in the @acct-user@ and @acct-group@ categories. They declare a
 -- system account, have no upstream, and need no update policy.

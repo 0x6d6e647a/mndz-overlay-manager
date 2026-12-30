@@ -37,6 +37,7 @@ import Overlay.Types (Ebuild)
 import Overlay.Version (EbuildVersion (..), renderPV, renderPVNoRev, samePV)
 import System.Directory (doesFileExist)
 import System.FilePath ((</>))
+import Update.Architectures.Plan (ReadEbuildRule)
 import Update.Bun.Cache
   ( BunProbe (..),
     minimumBunProbe,
@@ -155,6 +156,9 @@ data DepsPlanOps = DepsPlanOps
     -- | The same for the versions that planning passed over because their
     -- requirement cannot be read.
     dpoOnUnreadable :: PackageKey -> Bool -> [UnreadableVersion] -> IO (),
+    -- | Told why a package that needs work, or fails, does not get the newest
+    -- version that an architecture has.
+    dpoOnWaiting :: PackageKey -> Text -> IO (),
     -- | Told of the ebuilds in the managed Gentoo tree that ceiling discovery
     -- left out because they cannot be read. One file can come up more than once
     -- in a run.
@@ -178,8 +182,10 @@ data DepsPlanOps = DepsPlanOps
     dpoRustCeilingsCache :: MVar (Maybe RuntimeCeilings),
     dpoSbclCeilingsCache :: MVar (Maybe RuntimeCeilings),
     dpoOverlayRoot :: Maybe FilePath,
-    -- | Fetch a file of a Uv or Pdm source tree: owner, repo, raw tag, path.
-    dpoFetchUvFile :: Text -> Text -> Text -> FilePath -> IO UpstreamFile,
+    -- | Reads what decides the architectures of an ebuild.
+    dpoReadEbuildRule :: ReadEbuildRule,
+    -- | Fetch a repository file: owner, repo, raw tag, path.
+    dpoFetchFile :: Text -> Text -> Text -> FilePath -> IO UpstreamFile,
     -- | Frozen @uv sync@ on slots in probe order. 'Left' is a missing interpreter
     -- or another probe failure. 'Right' is the winning slot, or empty when every
     -- present interpreter rejected the lock.
@@ -244,16 +250,17 @@ withSuccessCache base = do
                 Just hit -> pure (cache, Right hit)
                 Nothing -> pure (Map.insert key val cache, Right val)
 
-productionDepsPlanOps :: UpstreamStore -> FilePath -> Maybe Text -> Int -> Maybe FilePath -> IO DepsPlanOps
-productionDepsPlanOps store gentooTree mToken netJobs mOverlay = do
+productionDepsPlanOps :: ReadEbuildRule -> UpstreamStore -> FilePath -> Maybe Text -> Int -> Maybe FilePath -> IO DepsPlanOps
+productionDepsPlanOps readRule store gentooTree mToken netJobs mOverlay = do
   latch <- newGitHubLatch
   client <- newHttpClient noopMetrics
-  productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch store gentooTree mToken netJobs mOverlay
+  productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch readRule store gentooTree mToken netJobs mOverlay
 
 productionDepsPlanOpsWithLatch ::
   Metrics ->
   HttpLbs ->
   GitHubLatch ->
+  ReadEbuildRule ->
   UpstreamStore ->
   -- | Managed Gentoo tree root.
   FilePath ->
@@ -261,7 +268,7 @@ productionDepsPlanOpsWithLatch ::
   Int ->
   Maybe FilePath ->
   IO DepsPlanOps
-productionDepsPlanOpsWithLatch m http latch store gentooTree mToken netJobs mOverlay = do
+productionDepsPlanOpsWithLatch m http latch readRule store gentooTree mToken netJobs mOverlay = do
   files <- newUpstreamFiles m http latch mToken store
   let atVersion owner repo prefix = fetchFileAtTag files owner repo . versionTag prefix
   cachedMod <- withGoModCache (fetchGoModAtTag files)
@@ -282,6 +289,7 @@ productionDepsPlanOpsWithLatch m http latch store gentooTree mToken netJobs mOve
         dpoOnUpstreamTags = \_ _ _ -> pure (),
         dpoOnCachedTags = noteCachedTags files,
         dpoOnUnreadable = \_ _ _ -> pure (),
+        dpoOnWaiting = \_ _ -> pure (),
         dpoOnSkippedEbuilds = \_ -> pure (),
         dpoUnreadableLocalFails = True,
         dpoReleases = slottedReleases budget (githubReleaseLookup latch http mToken),
@@ -298,7 +306,8 @@ productionDepsPlanOpsWithLatch m http latch store gentooTree mToken netJobs mOve
         dpoRustCeilingsCache = rustCache,
         dpoSbclCeilingsCache = sbclCache,
         dpoOverlayRoot = mOverlay,
-        dpoFetchUvFile = fetchFileAtTag files,
+        dpoReadEbuildRule = readRule,
+        dpoFetchFile = fetchFileAtTag files,
         dpoProbeUvSync = productionProbeUvSync (timedRunner m productionCommandRunner)
       }
 
@@ -841,7 +850,7 @@ fetchSubFile ::
   FilePath ->
   IO UpstreamFile
 fetchSubFile ops owner repo tag mSub file =
-  dpoFetchUvFile ops owner repo tag (inSub file mSub)
+  dpoFetchFile ops owner repo tag (inSub file mSub)
 
 -- | A file name under an optional source subdirectory.
 inSub :: FilePath -> Maybe FilePath -> FilePath

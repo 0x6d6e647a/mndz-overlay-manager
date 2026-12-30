@@ -27,6 +27,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse, fakeResponseHeaders)
+import Test.Support (renameTo)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
@@ -276,8 +277,10 @@ testBunOnlyOmitsSbcl = do
                 { pdEco = Bun,
                   pdSource = GitHub "subsy" "ralph-tui" "v",
                   pdPlan = bunPlan "1.2.0",
+                  pdLanePlan = bunPlan "1.2.0",
                   pdLocalPVs = [],
                   pdContentFix = [parseEbuildVersion "1.0.0"],
+                  pdArchitectureChanges = [],
                   pdForceFull = [],
                   pdAssets = localAssets [],
                   pdRefused = [],
@@ -431,19 +434,22 @@ testFullPathFloorIgnoresReuseSibling = do
                 }
             ]
         ]
+      lanePlan =
+        goPlan
+          [ (pvFull, "1.24.0"),
+            (pvReuse, "1.26.5")
+          ]
       plan =
         [ PlanNeedsWork key $
             PlannedDeps
               DepsWork
                 { pdEco = Go Nothing,
                   pdSource = GitHub "dolthub" "dolt" "v",
-                  pdPlan =
-                    goPlan
-                      [ (pvFull, "1.24.0"),
-                        (pvReuse, "1.26.5")
-                      ],
+                  pdPlan = lanePlan,
+                  pdLanePlan = lanePlan,
                   pdLocalPVs = [pvFull, pvReuse],
                   pdContentFix = [],
+                  pdArchitectureChanges = [],
                   pdForceFull = [],
                   pdAssets = localAssets [],
                   pdRefused = [],
@@ -482,8 +488,10 @@ testCargoDeclaredTagFloorFeedsEnsure = do
                 { pdEco = Cargo Nothing (Just "cli") CargoGitTag,
                   pdSource = GitHub "jdx" "usage" "v",
                   pdPlan = cargoPlan pv (Just "1.91.0") "1.91.0",
+                  pdLanePlan = cargoPlan pv (Just "1.91.0") "1.91.0",
                   pdLocalPVs = [],
                   pdContentFix = [pv],
+                  pdArchitectureChanges = [],
                   pdForceFull = [pv],
                   pdAssets = localAssets [],
                   pdRefused = [],
@@ -519,8 +527,10 @@ testCargoAbsenceNotImageFloor = do
                 { pdEco = Cargo Nothing Nothing CargoGitTag,
                   pdSource = GitHub "jdx" "hk" "v",
                   pdPlan = cargoPlan pv Nothing "0.0.0",
+                  pdLanePlan = cargoPlan pv Nothing "0.0.0",
                   pdLocalPVs = [],
                   pdContentFix = [pv],
+                  pdArchitectureChanges = [],
                   pdForceFull = [pv],
                   pdAssets = localAssets [],
                   pdRefused = [],
@@ -1079,8 +1089,10 @@ depsWork key eco src pv req hypo =
         { pdEco = eco,
           pdSource = src,
           pdPlan = goPlan [(parseEbuildVersion pv, req)],
+          pdLanePlan = goPlan [(parseEbuildVersion pv, req)],
           pdLocalPVs = [],
           pdContentFix = [],
+          pdArchitectureChanges = [],
           pdForceFull = [],
           pdAssets = localAssets [],
           pdRefused = [],
@@ -1102,7 +1114,7 @@ bunFixture =
     [ fullUnit opencodeKey "opencode" "1.0.0" Bun FullInstallTree,
       fullUnit doltKey "dolt" "1.0.0" (Go Nothing) FullGo
     ],
-    [ PlanNeedsWork bunKey (PlannedGitMv (parseEbuildVersion "1.4.6")),
+    [ PlanNeedsWork bunKey (renameTo "1.4.6"),
       depsWork opencodeKey Bun (GitHub "anomalyco" "opencode" "v") "1.0.0" "1.4.6" (Just (bunKey, "1.4.6")),
       depsWork doltKey (Go Nothing) (GitHub "dolthub" "dolt" "v") "1.0.0" "1.24.0" Nothing
     ]
@@ -1137,7 +1149,7 @@ testFailedQlotReadsHead =
     let overlay = tmp </> "ov"
         classify = [fullUnit autolithKey "autolith" "0.18.0" Sbcl FullSbcl]
         plans =
-          [ PlanNeedsWork qlotKey (PlannedGitMv (parseEbuildVersion "1.8.5")),
+          [ PlanNeedsWork qlotKey (renameTo "1.8.5"),
             depsWork autolithKey Sbcl (GitHub "luciusmagn" "autolith" "v") "0.18.0" "2.6.4" Nothing
           ]
     -- qlot was held and rolled back: the overlay has 1.8.4 at HEAD.
@@ -2037,33 +2049,36 @@ testUvRecipePythonAndUv = do
                 }
             ]
         ]
+      lanePlan =
+        RuntimeLanePlan
+          { glpLanes =
+              [ LaneTarget
+                  { ltLane = LaneAmd64Plain,
+                    ltCeiling = Just (parseEbuildVersion "3.14"),
+                    ltPackagePV = Just pv,
+                    ltGoReq = Just "3.14"
+                  }
+              ],
+            glpEbuilds = [],
+            glpUniquePVs = [pv],
+            glpRuntimeAtom = "dev-lang/python",
+            glpDirectTagFloors = [],
+            glpFloorPolicy = Nothing,
+            glpUvTags = [(pv, "2026.2.2.1")],
+            glpUpstreamTags = Nothing,
+            glpUnreadable = Just []
+          }
       plan =
         [ PlanNeedsWork key $
             PlannedDeps
               DepsWork
                 { pdEco = Uv Nothing,
                   pdSource = GitHub "kky42" "codex-as-mcp" "v",
-                  pdPlan =
-                    RuntimeLanePlan
-                      { glpLanes =
-                          [ LaneTarget
-                              { ltLane = LaneAmd64Plain,
-                                ltCeiling = Just (parseEbuildVersion "3.14"),
-                                ltPackagePV = Just pv,
-                                ltGoReq = Just "3.14"
-                              }
-                          ],
-                        glpEbuilds = [],
-                        glpUniquePVs = [pv],
-                        glpRuntimeAtom = "dev-lang/python",
-                        glpDirectTagFloors = [],
-                        glpFloorPolicy = Nothing,
-                        glpUvTags = [(pv, "2026.2.2.1")],
-                        glpUpstreamTags = Nothing,
-                        glpUnreadable = Just []
-                      },
+                  pdPlan = lanePlan,
+                  pdLanePlan = lanePlan,
                   pdLocalPVs = [],
                   pdContentFix = [],
+                  pdArchitectureChanges = [],
                   pdForceFull = [pv],
                   pdAssets = localAssets [],
                   pdRefused = [],
@@ -2139,33 +2154,36 @@ testPdmRecipePythonAndPdm = do
                 }
             ]
         ]
+      lanePlan =
+        RuntimeLanePlan
+          { glpLanes =
+              [ LaneTarget
+                  { ltLane = LaneAmd64Plain,
+                    ltCeiling = Just (parseEbuildVersion "3.13"),
+                    ltPackagePV = Just pv,
+                    ltGoReq = Just "3.12"
+                  }
+              ],
+            glpEbuilds = [],
+            glpUniquePVs = [pv],
+            glpRuntimeAtom = "dev-lang/python",
+            glpDirectTagFloors = [],
+            glpFloorPolicy = Nothing,
+            glpUvTags = [(pv, "v0.1.10")],
+            glpUpstreamTags = Nothing,
+            glpUnreadable = Just []
+          }
       plan =
         [ PlanNeedsWork key $
             PlannedDeps
               DepsWork
                 { pdEco = Pdm Nothing,
                   pdSource = GitHub "regen100" "cmake-language-server" "v",
-                  pdPlan =
-                    RuntimeLanePlan
-                      { glpLanes =
-                          [ LaneTarget
-                              { ltLane = LaneAmd64Plain,
-                                ltCeiling = Just (parseEbuildVersion "3.13"),
-                                ltPackagePV = Just pv,
-                                ltGoReq = Just "3.12"
-                              }
-                          ],
-                        glpEbuilds = [],
-                        glpUniquePVs = [pv],
-                        glpRuntimeAtom = "dev-lang/python",
-                        glpDirectTagFloors = [],
-                        glpFloorPolicy = Nothing,
-                        glpUvTags = [(pv, "v0.1.10")],
-                        glpUpstreamTags = Nothing,
-                        glpUnreadable = Just []
-                      },
+                  pdPlan = lanePlan,
+                  pdLanePlan = lanePlan,
                   pdLocalPVs = [],
                   pdContentFix = [],
+                  pdArchitectureChanges = [],
                   pdForceFull = [pv],
                   pdAssets = localAssets [],
                   pdRefused = [],

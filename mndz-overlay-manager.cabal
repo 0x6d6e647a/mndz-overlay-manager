@@ -129,6 +129,7 @@ library
       , Update.Apply.Errors
       , Update.Apply.Rebuild
       , Update.Apply.TestSupport
+      , Update.Architectures.Plan
       , Update.Assets.Hash
       , Update.Assets.Layout
       , Update.Assets.Release
@@ -204,6 +205,7 @@ library
     -- Implementation details not imported by app/ or test/.
     other-modules:
         Build.GitRev
+      , Overlay.PortageVersion
       , Paths_mndz_overlay_manager
       , Portage.MakeOpts
       , Process.Hangup
@@ -211,6 +213,8 @@ library
       , Smoke.Prefix.Embed
       , Smoke.Runtime
       , Update.Adequacy
+      , Update.Architectures
+      , Update.Architectures.Rule
       , Update.AtomClosure
       , Update.Apply.Commit
       , Update.Apply.Env
@@ -220,6 +224,7 @@ library
       , Update.Apply.Plan
       , Update.Apply.Prune
       , Update.Apply.Publish
+      , Update.CacheEntry
       , Update.Cargo.GitVendor
       , Update.Cargo.LanguageData
       , Update.Cargo.Lock
@@ -333,6 +338,9 @@ test-suite mndz-overlay-manager-test
     other-modules:
         CoverageGate
         Test.Apply
+        Test.ArchitecturePlans
+        Test.ArchitectureRuns
+        Test.Architectures
         Test.Arm64Check
         Test.Assert
         Test.AtomClosure
