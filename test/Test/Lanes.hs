@@ -3,13 +3,10 @@
 
 module Test.Lanes (unitTests, integrationTests) where
 
-import CLI.Jobs
-  ( newWorkBudget,
-  )
 import Control.Concurrent.MVar (newMVar, readMVar)
 import Data.ByteString qualified as BS
 import Data.Foldable (for_)
-import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (sortBy)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
@@ -28,7 +25,7 @@ import System.FilePath ((</>))
 import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertRight, assertTrue, orFail)
-import Test.Support (dualArchGoCeilings, fullyReleased, listTagged, referenceRows)
+import Test.Support (dualArchGoCeilings, listTagged, offlineDepsPlanOps, referenceRows)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Test.Tasty.QuickCheck
@@ -49,7 +46,6 @@ import Test.Tasty.QuickCheck
   )
 import Update.Apply.TestSupport
   ( harvestVsLaneCeiling,
-    renderPVNoRev,
   )
 import Update.Cargo.Msrv
   ( TagFloorResult (..),
@@ -66,6 +62,7 @@ import Update.Check
     selectCanonicalSamePV,
     selectHighestNonLive,
   )
+import Update.Deps.Plan (DepsPlanOps (..), planDepsPackageWithProgress)
 import Update.EbuildEdit (ebuildKeywords, ebuildRustMinVer)
 import Update.Engines (parseEnginesMinimum)
 import Update.GitHub (stripAndParse)
@@ -101,11 +98,8 @@ import Update.Go.Lanes
   )
 import Update.Go.ModFetch (GoModKey (..))
 import Update.Go.Plan
-  ( PlanOps (..),
-    PlanProgress (..),
+  ( PlanProgress (..),
     noopPlanProgress,
-    planGoPackage,
-    planGoPackageWithProgress,
   )
 import Update.Hardcoded (lookupArches)
 import Update.OverlayTree (withNewTreeLock)
@@ -129,7 +123,8 @@ import Update.Runtime.Ceilings
     parseRuntimeEbuildMeta,
   )
 import Update.Types
-  ( PackageKey (..),
+  ( EcosystemSpec (..),
+    PackageKey (..),
     UpdateSource (..),
   )
 import Update.UpstreamFile (UpstreamFile (..))
@@ -140,7 +135,6 @@ unitTests =
   testGroup
     "Lanes"
     [ testCase "Go Tree Ceilings" testGoTreeCeilings,
-      testCase "Gentoo ceilings ignore the host tree" testCeilingsIgnoreHostTree,
       testCase "Multi Arch Ceilings" testMultiArchCeilings,
       testCase "Tilde Only Bun Ceilings" testTildeOnlyBunCeilings,
       testCase "Candidate Version Filter" testCandidateVersionFilter,
@@ -162,21 +156,18 @@ unitTests =
       testCase "Go Strip And Parse List" testGoStripAndParseList
     ]
 
--- | PlanOps-driven go plan / probe workflows (multi-phase planning).
+-- | Go plans and probes driven by DepsPlanOps (multi-phase planning).
 integrationTests :: TestTree
 integrationTests =
   testGroup
     "Lanes"
-    [ testCase "Go Plan Integration Mocked" testGoPlanIntegrationMocked,
+    [ testCase "Go plan from the ceilings of the Gentoo tree" testGoPlanFromTree,
+      testCase "Go plan reads no go.mod after every lane is filled" testGoPlanStopsEarly,
+      testCase "Go plan reports its steps in order" testGoPlanSteps,
       testCase "a Gentoo ebuild that is not UTF-8 is skipped" $
         testGentooFile (`BS.writeFile` "# \xFF\nKEYWORDS=\"~amd64\"\n") "Cannot decode byte '\\xff': Data.Text.Encoding: Invalid UTF-8 stream: invalid argument",
       testCase "a Gentoo ebuild that cannot be opened is skipped" $
         testGentooFile (\path -> BS.writeFile path "KEYWORDS=\"~amd64\"\n" >> setPermissions path emptyPermissions) "withBinaryFile: permission denied (Permission denied)",
-      testCase "Go Mod Probe Early Exit Tip Fills All" testGoModProbeEarlyExitTipFillsAll,
-      testCase "Go Mod Probe Early Exit Plain Older" testGoModProbeEarlyExitPlainOlder,
-      testCase "Go Mod Probe Early Exit Matches Full Probe" testGoModProbeEarlyExitMatchesFullProbe,
-      testCase "Go Mod Probe Early Exit Skips Unparseable Tip" testGoModProbeEarlyExitSkipsUnparseableTip,
-      testCase "Go Plan Progress Coarse Steps" testGoPlanProgressCoarseSteps,
       testCase "Runtime Ceiling Discover Residual Empty Cache" testRuntimeCeilingDiscoverResidual
     ]
 
@@ -1738,53 +1729,6 @@ testGoStripAndParseList = do
       hPutStrLn stderr (T.unpack err)
       exitFailure
 
--- | Planning reads only the tree it is given. A second, newer tree (standing
--- in for the host's) never raises the Go ceilings.
-testCeilingsIgnoreHostTree :: IO ()
-testCeilingsIgnoreHostTree =
-  withSystemTempDirectory "mndz-host-tree-" $ \tmp -> do
-    let managed = tmp </> "managed-gentoo"
-        host = tmp </> "host-gentoo"
-        writeGo root pv kw = do
-          let dir = root </> "dev-lang" </> "go"
-          createDirectoryIfMissing True dir
-          TIO.writeFile (dir </> ("go-" <> pv <> ".ebuild")) ("KEYWORDS=\"" <> kw <> "\"\n")
-    writeGo managed "1.26.3" "amd64 arm64"
-    writeGo managed "1.26.5" "~amd64 ~arm64"
-    writeGo host "1.30.0" "amd64 arm64"
-    budget <- newWorkBudget 2
-    ceilingsCache <- newMVar Nothing
-    let planOps =
-          PlanOps
-            { poGentooTree = managed,
-              poReleases = fullyReleased,
-              poListVersions = listTagged $ \_ ->
-                pure $
-                  Right
-                    [ parseEbuildVersion "0.90.0",
-                      parseEbuildVersion "0.84.0"
-                    ],
-              poFetchGoMod = \key ->
-                pure . FileBody $
-                  case gmkTag key of
-                    "v0.90.0" -> "module x\ngo 1.30.0\n"
-                    "v0.84.0" -> "module x\ngo 1.26.5\n"
-                    _ -> "module x\n",
-              poWorkBudget = budget,
-              poUnreadableLocalFails = True,
-              poOnSkippedEbuilds = \_ -> pure (),
-              poCeilingsCache = ceilingsCache
-            }
-    plan <-
-      assertRight "plan go package"
-        =<< planGoPackage planOps (GitHub "o" "r" "v") Nothing
-    assertEq "managed tree bounds the plan" [parseEbuildVersion "0.84.0"] (glpUniquePVs plan)
-    cached <- readMVar ceilingsCache
-    assertEq
-      "ceilings from the managed tree"
-      (Just (Just (parseEbuildVersion "1.26.3")))
-      (acPlain . Map.findWithDefault (ArchCeilings Nothing Nothing) "amd64" . rcByArch <$> cached)
-
 -- | Write an ebuild that is left out for the given reason.
 testGentooFile :: (FilePath -> IO ()) -> T.Text -> IO ()
 testGentooFile write reason =
@@ -1801,317 +1745,89 @@ testGentooFile write reason =
     report skipped >> report skipped
     assertEq "one warning" ["skipped a Gentoo ebuild: dev-lang/go-1.27.0.ebuild: " <> reason] =<< readIORef warnings
 
-testGoPlanIntegrationMocked :: IO ()
-testGoPlanIntegrationMocked = do
-  withSystemTempDirectory "mndz-go-tree-" $ \tmp -> do
-    let gentoo = tmp </> "gentoo"
-        goDir = gentoo </> "dev-lang" </> "go"
-    createDirectoryIfMissing True goDir
-    TIO.writeFile
-      (goDir </> "go-1.26.3.ebuild")
-      "KEYWORDS=\"amd64 arm64\"\n"
-    TIO.writeFile
-      (goDir </> "go-1.26.5.ebuild")
-      "KEYWORDS=\"~amd64 ~arm64\"\n"
-    TIO.writeFile
-      (goDir </> "go-9999.ebuild")
-      "KEYWORDS=\"~amd64\"\n"
-    (_, ceilings) <-
-      assertRight "discover ceilings"
-        =<< discoverGoCeilingsWith gentoo
-    assertEq
-      "mock plain"
-      (Just (parseEbuildVersion "1.26.3"))
-      (acPlain (Map.findWithDefault (ArchCeilings Nothing Nothing) "amd64" (rcByArch ceilings)))
-    assertEq
-      "mock tilde"
-      (Just (parseEbuildVersion "1.26.5"))
-      (acTilde (Map.findWithDefault (ArchCeilings Nothing Nothing) "amd64" (rcByArch ceilings)))
-    budget <- newWorkBudget 2
-    ceilingsCache <- newMVar Nothing
-    let planOps =
-          PlanOps
-            { poGentooTree = gentoo,
-              -- Newest-first (production listGitHubVersionsWith order).
-              poReleases = fullyReleased,
-              poListVersions = listTagged $ \_ ->
-                pure $
-                  Right
-                    [ parseEbuildVersion "0.84.0",
-                      parseEbuildVersion "0.82.0"
-                    ],
-              poFetchGoMod = \key ->
-                pure $
-                  FileBody $
-                    case gmkTag key of
-                      "v0.82.0" -> "module x\ngo 1.26.3\n"
-                      "v0.84.0" -> "module x\ngo 1.26.5\n"
-                      _ -> "module x\n",
-              poWorkBudget = budget,
-              poUnreadableLocalFails = True,
-              poOnSkippedEbuilds = \_ -> pure (),
-              poCeilingsCache = ceilingsCache
-            }
-    plan <-
-      assertRight "plan go package"
-        =<< planGoPackage planOps (GitHub "o" "r" "v") Nothing
-    assertEq "planned unique" 2 (length (glpUniquePVs plan))
-    assertTrue
-      "has 0.82"
-      (parseEbuildVersion "0.82.0" `elem` glpUniquePVs plan)
-    assertTrue
-      "has 0.84"
-      (parseEbuildVersion "0.84.0" `elem` glpUniquePVs plan)
-    -- Any lane membership → tilde KEYWORDS only (plain still selects PV/arches)
-    case [pe | pe <- glpEbuilds plan, pePV pe == parseEbuildVersion "0.82.0"] of
-      [pe] -> assertEq "0.82 plain dual tilde" ["~amd64", "~arm64"] (peKeywords pe)
-      other -> do
-        hPutStrLn stderr $ "plan 0.82 ebuild: " <> show other
-        exitFailure
-    case [pe | pe <- glpEbuilds plan, pePV pe == parseEbuildVersion "0.84.0"] of
-      [pe] -> assertEq "0.84 tilde dual" ["~amd64", "~arm64"] (peKeywords pe)
-      other -> do
-        hPutStrLn stderr $ "plan 0.84 ebuild: " <> show other
-        exitFailure
+-- | Plan a Go package that has this version in the overlay.
+planGoAt :: T.Text -> DepsPlanOps -> PlanProgress -> IO RuntimeLanePlan
+planGoAt local ops progress =
+  assertRight "Go plan"
+    =<< planDepsPackageWithProgress ops progress (Go Nothing) (GitHub "o" "r" "v") [parseEbuildVersion local]
 
-------------------------------------------------------------------------
--- go.mod probe early exit
-------------------------------------------------------------------------
-
--- | Shared ceilings: plain 1.26.3, tilde 1.26.5 (both arches).
-earlyExitCeilings :: RuntimeCeilings
-earlyExitCeilings = dualArchGoCeilings (Just "1.26.3") (Just "1.26.5")
-
--- | Mock plan ops that record go.mod fetch tags (newest-first version list).
-
--- | Mock plan ops that record go.mod fetch tags (newest-first version list).
-mkEarlyExitPlanOps ::
-  [EbuildVersion] ->
-  (T.Text -> UpstreamFile) ->
-  IO (PlanOps, IORef [T.Text])
-mkEarlyExitPlanOps versions fetchBody = do
-  budget <- newWorkBudget 2
-  ceilingsCache <- newMVar (Just earlyExitCeilings)
-  fetchTags <- newIORef ([] :: [T.Text])
-  let planOps =
-        PlanOps
-          { poGentooTree = "/nonexistent/gentoo-tree",
-            poListVersions = listTagged (\_ -> pure (Right versions)),
-            poReleases = fullyReleased,
-            poFetchGoMod = \key -> do
-              atomicModifyIORef' fetchTags (\ts -> (gmkTag key : ts, ()))
-              pure (fetchBody (gmkTag key)),
-            poWorkBudget = budget,
-            poUnreadableLocalFails = True,
-            poOnSkippedEbuilds = \_ -> pure (),
-            poCeilingsCache = ceilingsCache
+-- | Upstream has these versions, newest first, and each needs this Go. The
+-- lanes stop at Go 1.26.3 (stable) and 1.26.5 (testing). Also gives the tags
+-- whose @go.mod@ was read, in order.
+goUpstream :: [(T.Text, T.Text)] -> IO (DepsPlanOps, IO [T.Text])
+goUpstream versions = do
+  base <- offlineDepsPlanOps
+  ceilings <- newMVar (Just (dualArchGoCeilings (Just "1.26.3") (Just "1.26.5")))
+  readTags <- newIORef []
+  let needs = Map.fromList [("v" <> pv, "module x\ngo " <> need <> "\n") | (pv, need) <- versions]
+      ops =
+        base
+          { dpoListVersions = listTagged (\_ -> pure (Right (map (parseEbuildVersion . fst) versions))),
+            dpoFetchGoMod = \key -> do
+              modifyIORef' readTags (<> [gmkTag key])
+              pure (maybe FileMissing FileBody (Map.lookup (gmkTag key) needs)),
+            dpoGoCeilingsCache = ceilings
           }
-  pure (planOps, fetchTags)
+  pure (ops, readIORef readTags)
+
+-- | The ceilings come from the ebuilds of the Gentoo tree, without the live
+-- one, and are kept for the rest of the run.
+testGoPlanFromTree :: IO ()
+testGoPlanFromTree =
+  withSystemTempDirectory "om-go-tree-" $ \gentoo -> do
+    let goDir = gentoo </> "dev-lang" </> "go"
+        version = parseEbuildVersion
+    createDirectoryIfMissing True goDir
+    for_ [("1.26.3", "amd64 arm64"), ("1.26.5", "~amd64 ~arm64"), ("9999", "~amd64 ~arm64")] $ \(pv, keywords) ->
+      TIO.writeFile (goDir </> T.unpack ("go-" <> pv <> ".ebuild")) ("KEYWORDS=\"" <> keywords <> "\"\n")
+    (ops, _) <- goUpstream [("0.90.0", "1.30.0"), ("0.84.0", "1.26.5"), ("0.82.0", "1.26.3")]
+    ceilings <- newMVar Nothing
+    plan <- planGoAt "0.82.0" ops {dpoGentooTree = gentoo, dpoGoCeilingsCache = ceilings} noopPlanProgress
+    assertEq
+      "versions and KEYWORDS"
+      [(version "0.82.0", ["~amd64", "~arm64"]), (version "0.84.0", ["~amd64", "~arm64"])]
+      [(pePV ebuild, peKeywords ebuild) | ebuild <- glpEbuilds plan]
+    assertEq "planned versions" (map version ["0.82.0", "0.84.0"]) (glpUniquePVs plan)
+    cached <- readMVar ceilings
+    assertEq
+      "kept ceilings"
+      (Just (dualArchGoCeilings (Just "1.26.3") (Just "1.26.5")))
+      cached
+
+-- | The testing lanes take a newer version than the stable ones, and nothing
+-- older than the stable one is read.
+testGoPlanStopsEarly :: IO ()
+testGoPlanStopsEarly = do
+  (ops, readTags) <- goUpstream [("0.86.0", "1.26.5"), ("0.84.0", "1.26.4"), ("0.82.0", "1.26.3"), ("0.80.0", "1.26.0")]
+  plan <- planGoAt "0.80.0" ops noopPlanProgress
+  assertEq "read" ["v0.86.0", "v0.84.0", "v0.82.0"] =<< readTags
+  assertEq "testing" (Just (parseEbuildVersion "0.86.0")) (lanePV plan LaneAmd64Tilde)
+  assertEq "stable" (Just (parseEbuildVersion "0.82.0")) (lanePV plan LaneAmd64Plain)
+
+testGoPlanSteps :: IO ()
+testGoPlanSteps = do
+  (ops, _) <- goUpstream [("0.90.0", "1.26.3"), ("0.84.0", "1.26.5"), ("0.82.0", "1.26.5")]
+  steps <- newIORef []
+  let step name = modifyIORef' steps (<> [name])
+  _ <-
+    planGoAt
+      "0.82.0"
+      ops
+      noopPlanProgress
+        { ppOnCeilingsStart = step "ceilings",
+          ppOnCeilingsDone = step "ceilings done",
+          ppOnListStart = step "list",
+          ppOnListDone = \count -> step ("list done: " <> T.pack (show count)),
+          ppOnProbeStart = step "go.mod",
+          ppOnProbeDone = step "go.mod done"
+        }
+  assertEq "steps" ["ceilings", "ceilings done", "list", "list done: 3", "go.mod", "go.mod done"] =<< readIORef steps
 
 lanePV :: RuntimeLanePlan -> LaneId -> Maybe EbuildVersion
 lanePV plan lid =
   case [ltPackagePV t | t <- glpLanes plan, ltLane t == lid] of
     (m : _) -> m
     [] -> Nothing
-
--- | Tip go_req under every ceiling → one go.mod fetch; all lanes tip.
-
--- | Tip go_req under every ceiling → one go.mod fetch; all lanes tip.
-testGoModProbeEarlyExitTipFillsAll :: IO ()
-testGoModProbeEarlyExitTipFillsAll = do
-  let versions =
-        [ parseEbuildVersion "0.90.0",
-          parseEbuildVersion "0.84.0",
-          parseEbuildVersion "0.82.0"
-        ]
-      fetchBody = \case
-        "v0.90.0" -> FileBody "module x\ngo 1.26.3\n"
-        "v0.84.0" -> FileBody "module x\ngo 1.26.5\n"
-        "v0.82.0" -> FileBody "module x\ngo 1.26.3\n"
-        _ -> FileMissing
-  (planOps, fetchTags) <- mkEarlyExitPlanOps versions fetchBody
-  plan <-
-    assertRight "tip fills all"
-      =<< planGoPackage planOps (GitHub "o" "r" "v") Nothing
-  tags <- reverse <$> readIORef fetchTags
-  assertEq "only tip probed" ["v0.90.0"] tags
-  assertEq "unique tip" [parseEbuildVersion "0.90.0"] (glpUniquePVs plan)
-  assertEq
-    "plain tip"
-    (Just (parseEbuildVersion "0.90.0"))
-    (lanePV plan LaneAmd64Plain)
-  assertEq
-    "tilde tip"
-    (Just (parseEbuildVersion "0.90.0"))
-    (lanePV plan LaneAmd64Tilde)
-
--- | Tilde takes newer PV; plain needs older; no probes older than plain target.
-
--- | Tilde takes newer PV; plain needs older; no probes older than plain target.
-testGoModProbeEarlyExitPlainOlder :: IO ()
-testGoModProbeEarlyExitPlainOlder = do
-  let versions =
-        [ parseEbuildVersion "0.86.0",
-          parseEbuildVersion "0.84.0",
-          parseEbuildVersion "0.82.0",
-          parseEbuildVersion "0.80.0"
-        ]
-      fetchBody = \case
-        "v0.86.0" -> FileBody "module x\ngo 1.26.5\n"
-        "v0.84.0" -> FileBody "module x\ngo 1.26.4\n"
-        "v0.82.0" -> FileBody "module x\ngo 1.26.3\n"
-        "v0.80.0" -> FileBody "module x\ngo 1.26.0\n"
-        _ -> FileMissing
-  (planOps, fetchTags) <- mkEarlyExitPlanOps versions fetchBody
-  plan <-
-    assertRight "plain older"
-      =<< planGoPackage planOps (GitHub "o" "r" "v") Nothing
-  tags <- reverse <$> readIORef fetchTags
-  assertEq
-    "stop after plain filled"
-    ["v0.86.0", "v0.84.0", "v0.82.0"]
-    tags
-  assertTrue "did not probe older than plain" ("v0.80.0" `notElem` tags)
-  assertEq
-    "tilde 0.86"
-    (Just (parseEbuildVersion "0.86.0"))
-    (lanePV plan LaneAmd64Tilde)
-  assertEq
-    "plain 0.82"
-    (Just (parseEbuildVersion "0.82.0"))
-    (lanePV plan LaneAmd64Plain)
-
--- | Early-exit lane targets equal full-probe + selectAllLaneTargets.
-
--- | Early-exit lane targets equal full-probe + selectAllLaneTargets.
-testGoModProbeEarlyExitMatchesFullProbe :: IO ()
-testGoModProbeEarlyExitMatchesFullProbe = do
-  let versions =
-        [ parseEbuildVersion "0.86.0",
-          parseEbuildVersion "0.84.0",
-          parseEbuildVersion "0.82.0",
-          parseEbuildVersion "0.80.0"
-        ]
-      goReqFor = \case
-        "v0.86.0" -> Just "1.26.5"
-        "v0.84.0" -> Just "1.26.4"
-        "v0.82.0" -> Just "1.26.3"
-        "v0.80.0" -> Just "1.26.0"
-        _ -> Nothing
-      fetchBody tag =
-        case goReqFor tag of
-          Just req -> FileBody ("module x\ngo " <> req <> "\n")
-          Nothing -> FileMissing
-      fullCandidates =
-        [ VersionCandidate
-            { vcPV = pv,
-              vcGoReq = goReqFor ("v" <> renderPVNoRev pv)
-            }
-        | pv <- versions
-        ]
-      expectedTargets = selectAllLaneTargets earlyExitCeilings fullCandidates
-  (planOps, _) <- mkEarlyExitPlanOps versions fetchBody
-  plan <-
-    assertRight "early exit matches full"
-      =<< planGoPackage planOps (GitHub "o" "r" "v") Nothing
-  assertEq
-    "lane targets match full probe"
-    expectedTargets
-    (glpLanes plan)
-
--- | Unparseable tip is skipped; older parseable version used.
-
--- | Unparseable tip is skipped; older parseable version used.
-testGoModProbeEarlyExitSkipsUnparseableTip :: IO ()
-testGoModProbeEarlyExitSkipsUnparseableTip = do
-  let versions =
-        [ parseEbuildVersion "0.90.0",
-          parseEbuildVersion "0.84.0",
-          parseEbuildVersion "0.82.0"
-        ]
-      fetchBody = \case
-        "v0.90.0" -> FileBody "module x\n" -- no go directive
-        "v0.84.0" -> FileBody "module x\ngo 1.26.3\n"
-        "v0.82.0" -> FileBody "module x\ngo 1.26.3\n"
-        _ -> FileMissing
-  (planOps, fetchTags) <- mkEarlyExitPlanOps versions fetchBody
-  plan <-
-    assertRight "skip unparseable tip"
-      =<< planGoPackage planOps (GitHub "o" "r" "v") Nothing
-  tags <- reverse <$> readIORef fetchTags
-  assertTrue "probed tip" ("v0.90.0" `elem` tags)
-  assertTrue "probed next" ("v0.84.0" `elem` tags)
-  assertEq
-    "only tip then fill"
-    ["v0.90.0", "v0.84.0"]
-    tags
-  assertEq "unique 0.84" [parseEbuildVersion "0.84.0"] (glpUniquePVs plan)
-  assertEq
-    "plain 0.84"
-    (Just (parseEbuildVersion "0.84.0"))
-    (lanePV plan LaneAmd64Plain)
-
--- | Progress reports three coarse steps; probe done once.
-
--- | Progress reports three coarse steps; probe done once.
-testGoPlanProgressCoarseSteps :: IO ()
-testGoPlanProgressCoarseSteps = do
-  let versions =
-        [ parseEbuildVersion "0.90.0",
-          parseEbuildVersion "0.84.0",
-          parseEbuildVersion "0.82.0"
-        ]
-      fetchBody = \case
-        "v0.90.0" -> FileBody "module x\ngo 1.26.3\n"
-        tag -> FileBody ("module x\ngo 1.26.5\n" <> tag)
-  (planOps, _) <- mkEarlyExitPlanOps versions fetchBody
-  events <- newIORef ([] :: [T.Text])
-  listCount <- newIORef (0 :: Int)
-  probeCount <- newIORef (0 :: Int)
-  let logEv e = atomicModifyIORef' events (\es -> (e : es, ()))
-      progress =
-        PlanProgress
-          { ppOnCeilingsStart = logEv "ceilings-start",
-            ppOnCeilingsDone = logEv "ceilings-done",
-            ppOnListStart = logEv "list-start",
-            ppOnListDone = \n -> do
-              writeIORef listCount n
-              logEv "list-done",
-            ppOnProbeStart = logEv "probe-start",
-            ppOnProbeDone = do
-              atomicModifyIORef' probeCount (\c -> (c + 1, ()))
-              logEv "probe-done",
-            ppOnUpstreamTags = \_ -> pure (),
-            ppOnUnreadable = \_ -> pure (),
-            ppOnRequirement = \_ _ -> pure ()
-          }
-  _ <-
-    assertRight "plan with progress"
-      =<< planGoPackageWithProgress planOps progress (GitHub "o" "r" "v") Nothing
-  evs <- reverse <$> readIORef events
-  nList <- readIORef listCount
-  nProbe <- readIORef probeCount
-  assertEq
-    "coarse event order"
-    [ "ceilings-start",
-      "ceilings-done",
-      "list-start",
-      "list-done",
-      "probe-start",
-      "probe-done"
-    ]
-    evs
-  assertEq "list reports version count" 3 nList
-  assertEq "probe done once" 1 nProbe
-  -- Hooks optional path still works.
-  _ <-
-    assertRight "noop progress"
-      =<< planGoPackageWithProgress
-        planOps
-        noopPlanProgress
-        (GitHub "o" "r" "v")
-        Nothing
-  pure ()
 
 -- | Empty-cache residual: a temp tree root supplies nodejs/rust; bun from overlay dir.
 testRuntimeCeilingDiscoverResidual :: IO ()

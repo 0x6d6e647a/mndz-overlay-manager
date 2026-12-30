@@ -4,11 +4,6 @@
 module CLI.Jobs
   ( mapConcurrentlyN,
     mapConcurrentlyKind,
-    WorkBudget,
-    newWorkBudget,
-    workBudgetWithMetrics,
-    withWorkSlot,
-    workBudgetCapacity,
     withMeasuredSlot,
     ReadyPool,
     StepPriority (..),
@@ -306,33 +301,6 @@ withMeasuredSlot m kind capacity sem =
         (waitQSem sem)
     )
     (signalQSem sem)
-
--- | Separate from package job admission: nested Go planning work units
--- (ceilings discovery, list-versions, go.mod probes).
-data WorkBudget = WorkBudget
-  { wbSem :: QSem,
-    wbCapacity :: Int,
-    wbMetrics :: Metrics
-  }
-
--- | Capacity is @2 * max(1, netJobs)@.
-workBudgetCapacity :: Int -> Int
-workBudgetCapacity netJobs = 2 * max 1 netJobs
-
--- | Create a work budget for one command run from the resolved net jobs limit.
-newWorkBudget :: Int -> IO WorkBudget
-newWorkBudget netJobs = do
-  let cap = workBudgetCapacity netJobs
-  sem <- newQSem cap
-  pure WorkBudget {wbSem = sem, wbCapacity = cap, wbMetrics = noopMetrics}
-
--- | Record @slot.wait@ spans (kind @work@) for this budget's slots.
-workBudgetWithMetrics :: Metrics -> WorkBudget -> WorkBudget
-workBudgetWithMetrics m wb = wb {wbMetrics = m}
-
--- | Acquire one work-budget slot for the duration of @action@.
-withWorkSlot :: WorkBudget -> IO a -> IO a
-withWorkSlot wb = withMeasuredSlot (wbMetrics wb) "work" (wbCapacity wb) (wbSem wb)
 
 -- | The update's shared capacity-1 compression slot. Waiting for it is a
 -- @slot.wait@ span of kind @pack@.

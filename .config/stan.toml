@@ -11,7 +11,7 @@
 # Performance is enabled with justified per-inspection excludes:
 #   - STAN-0206 (non-strict fields): StrictData is applied module-scoped on
 #     hot pure records (CLI.Progress, Update.Check, Update.Go.Lanes).
-#     Package-wide StrictData is deferred (injectable PlanOps / test stubs).
+#     Package-wide StrictData is deferred (injectable DepsPlanOps / test stubs).
 #   - STAN-0208 (slow length for Text): domain data is Text; ByteString
 #     rewrites are not appropriate for short operator strings / ebuild bodies.
 # STAN-0209 (slow nub) is fixed in code via Data.Containers.ListUtils.nubOrd.

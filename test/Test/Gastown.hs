@@ -2,7 +2,6 @@
 
 module Test.Gastown (tests) where
 
-import CLI.Jobs (newWorkBudget)
 import Control.Concurrent.MVar (newMVar)
 import Control.Monad (join)
 import Data.ByteString qualified as BS
@@ -21,7 +20,7 @@ import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
 import Test.Assert (assertEq, assertTrue)
-import Test.Support (fullyReleased, mkTestApplyEnv, onlyKeywords, unusedReleaseOps, unusedVendorOps)
+import Test.Support (goModNeeds, mkTestApplyEnv, onlyKeywords, unusedReleaseOps, unusedVendorOps)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply (ApplyEnv (..))
@@ -33,7 +32,6 @@ import Update.Check (PackageEntry (..))
 import Update.Deps.Plan (DepsPlanOps (..))
 import Update.Gastown.Gates (prepareGastownEbuild)
 import Update.Git (GitOps (..))
-import Update.Go.Plan (PlanOps (..))
 import Update.Types
   ( ApplyOutcome (..),
     EcosystemSpec (..),
@@ -223,25 +221,12 @@ testNoWrite checkout donorBody expected = withSystemTempDirectory "gastown-nowri
   createDirectoryIfMissing True pkgDir
   TIO.writeFile donor donorBody
   before <- TIO.readFile donor
-  budget <- newWorkBudget 1
-  ceilings <- newMVar Nothing
   assetsLock <- newMVar ()
   overlayLock <- newMVar ()
-  let planOps =
-        PlanOps
-          { poGentooTree = "/nonexistent/gentoo-tree",
-            poListVersions = \_ -> pure (Left "unused"),
-            poReleases = fullyReleased,
-            poFetchGoMod = \_ -> pure (FileFailed "unused"),
-            poWorkBudget = budget,
-            poUnreadableLocalFails = True,
-            poOnSkippedEbuilds = \_ -> pure (),
-            poCeilingsCache = ceilings
-          }
   env <-
     mkTestApplyEnv
       cleanGit
-      planOps
+      id
       (\_ _ -> assertFailure "ebuild manifest ran")
       unusedReleaseOps
       unusedVendorOps
@@ -301,17 +286,6 @@ withReuse answer k = withSystemTempDirectory "gastown-reuse" $ \root -> do
       donor = pkgDir </> "gastown-1.1.0.ebuild"
       tarball = "gastown-1.2.1-vendor.tar.xz"
       bytes = "vendor"
-      planOps budget ceilings =
-        PlanOps
-          { poGentooTree = "/nonexistent/gentoo-tree",
-            poListVersions = \_ -> pure (Left "unused"),
-            poReleases = fullyReleased,
-            poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.25.8\n"),
-            poWorkBudget = budget,
-            poUnreadableLocalFails = True,
-            poOnSkippedEbuilds = \_ -> pure (),
-            poCeilingsCache = ceilings
-          }
       releases =
         unusedReleaseOps
           { roGetReleaseByTag = \_ _ _ -> pure (Right (Just (ReleaseInfo 1 "gastown-1.2.1" [ReleaseAsset tarball "https://example/vendor" Nothing]))),
@@ -323,9 +297,7 @@ withReuse answer k = withSystemTempDirectory "gastown-reuse" $ \root -> do
   -- No tag archive, so the unit needs no commit from planning.
   TIO.writeFile donor (T.replace "https://github.com/gastownhall/gastown/archive/refs/tags/v${PV}.tar.gz" "https://example/${P}.tar.gz" seedBody)
   asked <- newIORef []
-  budget <- newWorkBudget 1
-  ceilings <- newMVar Nothing
-  env <- join (mkTestApplyEnv cleanGit (planOps budget ceilings) manifest releases unusedVendorOps (Just assets) <$> newMVar () <*> newMVar ())
+  env <- join (mkTestApplyEnv cleanGit (goModNeeds "1.25.8") manifest releases unusedVendorOps (Just assets) <$> newMVar () <*> newMVar ())
   let fetch _ _ tag path = modifyIORef' asked (<> [(tag, path)]) >> answer path
       entry = PackageEntry {peKey = mkPackageKey "dev-util" "gastown", pePN = "gastown", peLocal = parseEbuildVersion "1.1.0", pePath = donor}
   steps <- newIORef 0

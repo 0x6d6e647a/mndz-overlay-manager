@@ -116,7 +116,7 @@ newPlanOps :: HttpClient -> Maybe T.Text -> FilePath -> IO DepsPlanOps
 newPlanOps client token dir = do
   latch <- newGitHubLatch
   store <- openUpstreamStore (\_ -> pure ()) dir
-  productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch everyArchitectureStays store "/nonexistent/gentoo-tree" token 1 Nothing
+  productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch everyArchitectureStays store "/nonexistent/gentoo-tree" token Nothing
 
 fetch :: UpstreamFiles -> T.Text -> FilePath -> IO UpstreamFile
 fetch files = fetchFileAtTag files "o" "r"

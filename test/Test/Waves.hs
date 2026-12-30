@@ -17,7 +17,7 @@ module Test.Waves
   )
 where
 
-import CLI.Jobs (StepPriority (..), newReadyPool, newWorkBudget, observeImage, withReadyStep)
+import CLI.Jobs (StepPriority (..), newReadyPool, observeImage, withReadyStep)
 import CLI.Parser (ColorMode (..))
 import CLI.Progress (MultiHandle (..), PanelIO (..), ProgressConfig (..), TerminalSize (..), defaultPanelIO, mhStatus, mhWait, mkProgressConfig, withApplyProgressIO)
 import Colog (LogAction (..), Msg (..))
@@ -416,7 +416,6 @@ mkWavePlanOps ::
   FilePath ->
   IO DepsPlanOps
 mkWavePlanOps listVers fetchBun overlay = do
-  budget <- newWorkBudget 2
   goCache <- newMVar Nothing
   nodeCache <- newMVar Nothing
   bunCache <- newMVar Nothing
@@ -439,7 +438,6 @@ mkWavePlanOps listVers fetchBun overlay = do
         dpoFetchCargoToml = \_ _ _ _ _ -> pure (FileFailed "cargo unused"),
         dpoFetchRustToolchain = \_ _ _ _ _ -> pure FileMissing,
         dpoFetchSbclVersion = \_ _ _ _ -> pure (FileFailed "sbcl unused"),
-        dpoWorkBudget = budget,
         dpoGoCeilingsCache = goCache,
         dpoNodeCeilingsCache = nodeCache,
         dpoBunCeilingsCache = bunCache,

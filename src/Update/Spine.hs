@@ -81,7 +81,7 @@ import Update.CheckCache
     flushCheckCache,
     recordCacheCounters,
   )
-import Update.Deps.Plan (DepsPlanOps (..), toGoPlanOps)
+import Update.Deps.Plan (DepsPlanOps (..))
 import Update.DiskSpace
   ( DiskGateOk (..),
     DiskSpaceProbe (..),
@@ -920,7 +920,6 @@ runAfterPlan deps entries selected planResults leftovers cargoCommits cargoGitLo
                                   aeXzThreads = usdXzThreads deps,
                                   aePackSlot = compressSlot,
                                   aeMulti = noopMultiHandle,
-                                  aePlanOps = toGoPlanOps (usdDepsPlanOps deps),
                                   aeDepsPlanOps = usdDepsPlanOps deps,
                                   aeTempRun = tempRun,
                                   aeCheckCache = cache,

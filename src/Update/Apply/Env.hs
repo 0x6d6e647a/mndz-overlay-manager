@@ -38,7 +38,6 @@ import Update.Distfiles
   )
 import Update.Gate (GateHandle)
 import Update.Git (GitOps, OverlayTarget)
-import Update.Go.Plan (PlanOps)
 import Update.Go.Vendor (VendorOps)
 import Update.Held (AssetRecord, GateIdentity, GateRunRecord, HeldReason, ReleaseRecord)
 import Update.Http (HttpLbs)
@@ -138,7 +137,6 @@ data ApplyEnv = ApplyEnv
     -- | Capacity-1 lock shared by this update's DepsAndAssets tar/xz packs.
     aePackSlot :: PackSlot,
     aeMulti :: MultiHandle PackageKey,
-    aePlanOps :: PlanOps,
     aeDepsPlanOps :: DepsPlanOps,
     -- | Product temp workspace run root for heavy materialize scratch.
     aeTempRun :: RunRoot,

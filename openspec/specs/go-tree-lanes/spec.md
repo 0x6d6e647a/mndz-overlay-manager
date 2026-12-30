@@ -72,7 +72,7 @@ Go tree-lane user-visible lines SHALL use labels of the form `(dev-lang/go <arch
 
 ### Requirement: Newest-first go.mod probing with early exit
 
-When resolving `go` directives for Go tree-lane planning, the library SHALL consider comparable upstream package versions in newest-first PV order (the order produced by the list-comparable versions capability). For each version in that order, the library SHALL fetch and parse `go.mod` (honoring the configured subdirectory) subject to the process work budget. After each parseable `go_req`, the library SHALL use that version as a candidate for lane selection. The library SHALL stop fetching further older versions once every lane that has a Go ceiling has a target package PV equal to the maximum version among probed candidates with `go_req ≤` that lane’s ceiling, or when the version list is exhausted. A version whose tag has a missing or unparseable `go` directive SHALL be skipped (no candidate), or stop probing and fail the plan when it is in the overlay. When fetching a `go.mod` fails for a reason other than HTTP 404, probing SHALL stop and the plan SHALL fail as specified by `runtime-lanes`. Lane targets produced by early-exit probing SHALL match the targets produced by probing every listed version and then applying the same max-under-ceiling selection rules. Lanes without a ceiling SHALL remain without a target. Probes for a single package plan SHALL proceed one version at a time (sequential), each gated by the work budget; unbounded concurrent probing of all tags for one plan is not required.
+When resolving `go` directives for Go tree-lane planning, the library SHALL consider comparable upstream package versions in newest-first PV order (the order produced by the list-comparable versions capability). For each version in that order, the library SHALL fetch and parse `go.mod` (honoring the configured subdirectory). After each parseable `go_req`, the library SHALL use that version as a candidate for lane selection. The library SHALL stop fetching further older versions once every lane that has a Go ceiling has a target package PV equal to the maximum version among probed candidates with `go_req ≤` that lane’s ceiling, or when the version list is exhausted. A version whose tag has a missing or unparseable `go` directive SHALL be skipped (no candidate), or stop probing and fail the plan when it is in the overlay. When fetching a `go.mod` fails for a reason other than HTTP 404, probing SHALL stop and the plan SHALL fail as specified by `runtime-lanes`. Lane targets produced by early-exit probing SHALL match the targets produced by probing every listed version and then applying the same max-under-ceiling selection rules. Lanes without a ceiling SHALL remain without a target. Probes for a single package plan SHALL proceed one version at a time (sequential).
 
 #### Scenario: Tip fills all ceilinged lanes
 
@@ -108,20 +108,6 @@ When resolving `go` directives for Go tree-lane planning, the library SHALL cons
 
 - **WHEN** probing reaches a version that is in the overlay and its tag has no `go.mod` (HTTP 404)
 - **THEN** the plan fails with an error that names the version and the missing `go.mod`
-
-### Requirement: Concurrent go.mod version probes under work budget
-
-When building version candidates for Go tree-lane planning (resolving `go` directives across upstream tags), each go.mod fetch SHALL be gated by the process work budget. Probe work SHALL NOT be unbounded relative to that budget. For a single package plan, go.mod probes SHALL run sequentially in newest-first order with early exit as specified in the newest-first early-exit requirement. Functional lane selection results SHALL match full-list probing: same ceilings and same go.mod contents per tag yield the same lane targets.
-
-#### Scenario: Probe gated by work budget
-
-- **WHEN** planning probes go.mod for upstream versions and the work budget is active
-- **THEN** each go.mod fetch for that plan acquires a work slot and does not exceed the work budget
-
-#### Scenario: Lane selection unchanged by probe strategy
-
-- **WHEN** the same ceilings and the same go.mod contents per tag are available
-- **THEN** sequential newest-first early-exit probing produces the same lane targets as probing every listed version would
 
 ### Requirement: Planning progress callbacks
 

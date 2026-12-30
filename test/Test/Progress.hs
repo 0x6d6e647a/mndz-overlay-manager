@@ -72,7 +72,7 @@ import System.Posix.Types (Fd)
 import System.Process (callProcess, createPipe)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertTrue)
-import Test.Support (fullyReleased, mkTestApplyEnv, unusedVendorOps)
+import Test.Support (mkTestApplyEnv, unusedVendorOps)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
@@ -84,9 +84,6 @@ import Update.Assets.Release
   )
 import Update.Check (PackageEntry (..))
 import Update.Git (GitOps (..))
-import Update.Go.Plan
-  ( PlanOps (..),
-  )
 import Update.Materialize
   ( ensuringMaterializeImageStatus,
     waitingOnMaterializeImage,
@@ -101,7 +98,6 @@ import Update.Types
     mkPackageKey,
     packageKeyText,
   )
-import Update.UpstreamFile (UpstreamFile (..))
 
 -- | Progress UI / state helpers without apply-plan spine.
 unitTests :: TestTree
@@ -157,7 +153,7 @@ unitTests =
       testCase "hk waiting on usage at overlay write; mise not waiting" testHkWaitingOnUsageMiseNot
     ]
 
--- | Soft-skip handle drives ApplyEnv / PlanOps apply path.
+-- | Soft-skip handle drives ApplyEnv / DepsPlanOps apply path.
 integrationTests :: TestTree
 integrationTests =
   testGroup
@@ -575,17 +571,6 @@ testApplyProgressSoftSkipHandle = do
               goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
-        planOps =
-          PlanOps
-            { poGentooTree = "/nonexistent/gentoo-tree",
-              poListVersions = \_ -> pure (Left "unused"),
-              poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (FileFailed "unused"),
-              poWorkBudget = error "unused",
-              poUnreadableLocalFails = True,
-              poOnSkippedEbuilds = \_ -> pure (),
-              poCeilingsCache = error "unused"
-            }
         releaseOps =
           ReleaseOps
             { roGetReleaseByTag = \_ _ _ -> pure (Right Nothing),
@@ -595,7 +580,7 @@ testApplyProgressSoftSkipHandle = do
     env0 <-
       mkTestApplyEnv
         gitOps
-        planOps
+        id
         (\_ _ -> pure (Right ()))
         releaseOps
         unusedVendorOps

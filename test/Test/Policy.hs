@@ -709,7 +709,7 @@ testPolicyClassification = do
     (not (techniqueNeedsAssets (Unsupported fontsReason)))
   cache <- fst <$> openCheckCache CacheDisabled False "/tmp"
   store <- scratchStore
-  depsOps <- productionDepsPlanOps everyArchitectureStays store "/nonexistent/gentoo-tree" Nothing 1 Nothing
+  depsOps <- productionDepsPlanOps everyArchitectureStays store "/nonexistent/gentoo-tree" Nothing Nothing
   let fontsEntry =
         PackageEntry
           { peKey = fontsKey,

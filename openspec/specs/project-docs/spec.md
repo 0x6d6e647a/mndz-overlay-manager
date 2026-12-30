@@ -773,7 +773,7 @@ The run-metrics section of `README.md` SHALL name the `interrupt` event and the 
 
 ### Requirement: README documents run outcomes and failure reasons
 
-The run-metrics section of `README.md` SHALL list the `outcome` values of `run_end` with their meanings, and SHALL describe `reason`, the `log` event with its `level` values, and the redaction and length limit of recorded messages. It SHALL state that `schema` 3 marks these outcome meanings and that in older runs `completed` can also mean a non-zero exit.
+The run-metrics section of `README.md` SHALL list the `outcome` values of `run_end` with their meanings, and SHALL describe `reason`, the `log` event with its `level` values, and the redaction and length limit of recorded messages. It SHALL state that these outcome meanings hold from `schema` 3 on and that in older runs `completed` can also mean a non-zero exit. It SHALL state that only runs with `schema` 3 or lower can have `slot.wait` spans of kind `work`.
 
 #### Scenario: Operator looks up why a past run failed
 
@@ -782,8 +782,13 @@ The run-metrics section of `README.md` SHALL list the `outcome` values of `run_e
 
 #### Scenario: Operator compares old and new runs
 
-- **WHEN** an operator compares outcomes across `schema` 2 and `schema` 3 runs
+- **WHEN** an operator compares outcomes across `schema` 2 and later runs
 - **THEN** the section says how the meaning of `completed` differs between them
+
+#### Scenario: Operator compares slot waits of old and new runs
+
+- **WHEN** an operator finds `slot.wait` spans of kind `work` in an old run and none in a new one
+- **THEN** the section says that they end with `schema` 4 and that the limit they measured is gone
 
 ### Requirement: README documents rebuild and upstream tag messages
 

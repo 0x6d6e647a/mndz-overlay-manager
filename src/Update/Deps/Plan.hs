@@ -12,13 +12,11 @@ module Update.Deps.Plan
     planDepsPackageWithCeilingsFor,
     readNpmDonorBody,
     listUpstreamVersions,
-    toGoPlanOps,
     discoverPythonSlots,
     withListVersionsSuccessCache,
   )
 where
 
-import CLI.Jobs (WorkBudget, newWorkBudget, withWorkSlot, workBudgetWithMetrics)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar, withMVar)
 import Data.Bifunctor (bimap, first)
 import Data.Containers.ListUtils (nubOrd)
@@ -82,7 +80,6 @@ import Update.Go.ModFetch
   )
 import Update.Go.Plan
   ( PassedOver,
-    PlanOps (..),
     PlanProgress (..),
     finishPlan,
     newestFirst,
@@ -173,7 +170,6 @@ data DepsPlanOps = DepsPlanOps
     dpoFetchRustToolchain :: Text -> Text -> Text -> Text -> Maybe FilePath -> IO UpstreamFile,
     -- | Fetch @sbcl.version@ body at tag for SBCL floor probe.
     dpoFetchSbclVersion :: Text -> Text -> Text -> Text -> IO UpstreamFile,
-    dpoWorkBudget :: WorkBudget,
     dpoGoCeilingsCache :: MVar (Maybe RuntimeCeilings),
     dpoNodeCeilingsCache :: MVar (Maybe RuntimeCeilings),
     dpoBunCeilingsCache :: MVar (Maybe RuntimeCeilings),
@@ -195,20 +191,6 @@ data DepsPlanOps = DepsPlanOps
       [Text] ->
       IO (Either Text (Set Text))
   }
-
--- | View as Go PlanOps (shared go.mod / tree / list for GitHub).
-toGoPlanOps :: DepsPlanOps -> PlanOps
-toGoPlanOps d =
-  PlanOps
-    { poGentooTree = dpoGentooTree d,
-      poListVersions = dpoListVersions d,
-      poReleases = dpoReleases d,
-      poFetchGoMod = dpoFetchGoMod d,
-      poWorkBudget = dpoWorkBudget d,
-      poUnreadableLocalFails = dpoUnreadableLocalFails d,
-      poOnSkippedEbuilds = dpoOnSkippedEbuilds d,
-      poCeilingsCache = dpoGoCeilingsCache d
-    }
 
 -- | Process-lifetime memo of successful version lists. Failures are not stored.
 --
@@ -233,11 +215,11 @@ withListVersionsSuccessCache base = do
                 Just hit -> pure (cache, Right hit)
                 Nothing -> pure (Map.insert key val cache, Right val)
 
-productionDepsPlanOps :: ReadEbuildRule -> UpstreamStore -> FilePath -> Maybe Text -> Int -> Maybe FilePath -> IO DepsPlanOps
-productionDepsPlanOps readRule store gentooTree mToken netJobs mOverlay = do
+productionDepsPlanOps :: ReadEbuildRule -> UpstreamStore -> FilePath -> Maybe Text -> Maybe FilePath -> IO DepsPlanOps
+productionDepsPlanOps readRule store gentooTree mToken mOverlay = do
   latch <- newGitHubLatch
   client <- newHttpClient noopMetrics
-  productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch readRule store gentooTree mToken netJobs mOverlay
+  productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch readRule store gentooTree mToken mOverlay
 
 productionDepsPlanOpsWithLatch ::
   Metrics ->
@@ -248,16 +230,14 @@ productionDepsPlanOpsWithLatch ::
   -- | Managed Gentoo tree root.
   FilePath ->
   Maybe Text ->
-  Int ->
   Maybe FilePath ->
   IO DepsPlanOps
-productionDepsPlanOpsWithLatch m http latch readRule store gentooTree mToken netJobs mOverlay = do
+productionDepsPlanOpsWithLatch m http latch readRule store gentooTree mToken mOverlay = do
   files <- newUpstreamFiles m http latch mToken store
   let atVersion owner repo prefix = fetchFileAtTag files owner repo . versionTag prefix
   cachedList <- withListVersionsSuccessCache $ \src -> do
     listed <- listUpstreamVersions latch http mToken src
     listed <$ for_ listed (noteListedTags files src)
-  budget <- workBudgetWithMetrics m <$> newWorkBudget netJobs
   goCache <- newMVar Nothing
   nodeCache <- newMVar Nothing
   bunCache <- newMVar Nothing
@@ -273,14 +253,13 @@ productionDepsPlanOpsWithLatch m http latch readRule store gentooTree mToken net
         dpoOnWaiting = \_ _ -> pure (),
         dpoOnSkippedEbuilds = \_ -> pure (),
         dpoUnreadableLocalFails = True,
-        dpoReleases = slottedReleases budget (githubReleaseLookup latch http mToken),
+        dpoReleases = githubReleaseLookup latch http mToken,
         dpoFetchGoMod = fetchGoModAtTag files,
         dpoFetchNpmEngines = fetchNpmEnginesNodeHttpLbs http,
         dpoFetchBunEngines = fetchBunEnginesAtTag atVersion,
         dpoFetchCargoToml = \owner repo prefix pv -> atVersion owner repo prefix pv . inSub "Cargo.toml",
         dpoFetchRustToolchain = \owner repo prefix pv -> atVersion owner repo prefix pv . inSub "rust-toolchain.toml",
         dpoFetchSbclVersion = \owner repo prefix pv -> atVersion owner repo prefix pv "sbcl.version",
-        dpoWorkBudget = budget,
         dpoGoCeilingsCache = goCache,
         dpoNodeCeilingsCache = nodeCache,
         dpoBunCeilingsCache = bunCache,
@@ -298,14 +277,6 @@ listUpstreamVersions latch http mToken src = case src of
   GitHub {} -> listGitHubVersionsWithHttpLbsOn latch http mToken src
   Npm pkg -> fmap (map untaggedVersion) <$> listNpmVersionsHttpLbs http pkg
   _ -> pure (Left "unsupported update source for deps planning")
-
--- | Take a work slot for each lookup.
-slottedReleases :: WorkBudget -> ReleaseLookup -> ReleaseLookup
-slottedReleases budget lookups =
-  ReleaseLookup
-    { rlFullRelease = \owner repo -> withWorkSlot budget . rlFullRelease lookups owner repo,
-      rlCommitDate = \owner repo -> withWorkSlot budget . rlCommitDate lookups owner repo
-    }
 
 planDepsPackageWithProgress ::
   DepsPlanOps ->
@@ -695,7 +666,7 @@ planPythonTags ops progress src ecoName probeOne locals allowlist =
         Right inv -> do
           ppOnCeilingsDone progress
           ppOnListStart progress
-          listedE <- withWorkSlot (dpoWorkBudget ops) (dpoListVersions ops src)
+          listedE <- dpoListVersions ops src
           case listedE of
             Left err -> pure (Left (PlanListVersionsFailed err))
             Right listed -> do
@@ -723,7 +694,7 @@ planPythonTags ops progress src ecoName probeOne locals allowlist =
         Left err -> pure (passed, Left (PlanProbeFailed err))
         Right (SkipVersion skip) -> walk inv owner repo listed (passed <> passUnreleased skip) acc rest
         Right TryVersion -> do
-          one <- withWorkSlot (dpoWorkBudget ops) (probeOne inv owner repo pv tag)
+          one <- probeOne inv owner repo pv tag
           case one of
             Left err -> pure (passed, Left err)
             Right (Unreadable reason) -> do
@@ -852,9 +823,7 @@ planWith ops progress src locals allowlist discoverCeilings fetchReq = do
     Right ceilings -> do
       ppOnCeilingsDone progress
       ppOnListStart progress
-      versResult <-
-        withWorkSlot (dpoWorkBudget ops) $
-          dpoListVersions ops src
+      versResult <- dpoListVersions ops src
       case versResult of
         Left err -> pure (Left (PlanListVersionsFailed err))
         Right listed -> do
@@ -943,7 +912,7 @@ buildCandidates ops progress ceilings gate locals versions fetchReq = do
             Left err -> pure (passed, Left (PlanProbeFailed err))
             Right (SkipVersion skip) -> walk (passed <> passUnreleased skip) acc rest
             Right TryVersion -> do
-              oneResult <- withWorkSlot (dpoWorkBudget ops) (fetchReq pv)
+              oneResult <- fetchReq pv
               case oneResult of
                 Left err -> pure (passed, Left err)
                 Right (Readable req) -> do

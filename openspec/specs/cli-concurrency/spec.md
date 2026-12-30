@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Bounded package execution slots (`--jobs`) and bounded check and plan fan-out (`--net-jobs`), plus the nested Go planning work budget and runtime requirements so concurrency is real under blocking IO.
+Bounded package execution slots (`--jobs`) and bounded check and plan fan-out (`--net-jobs`), plus runtime requirements so concurrency is real under blocking IO.
 
 ## Requirements
 
@@ -40,42 +40,9 @@ The CLI SHALL accept positive integer parallelism options before the subcommand.
 - **WHEN** an operator invokes `--xz-threads 2 smoke`
 - **THEN** the CLI reports the inapplicable option and starts no container
 
-### Requirement: Work budget for nested Go planning work
+### Requirement: Threaded RTS for concurrent package work
 
-In addition to the package net jobs limit, the program SHALL maintain a separate process-wide work budget for nested Go planning resource units with capacity equal to twice the resolved net jobs limit (`2 * net jobs`, treating non-positive net jobs as 1 before doubling). Package admission and the work budget SHALL use distinct concurrency limiters so nested work cannot deadlock against package slots.
-
-The work budget SHALL gate at least: Go ceiling discovery (the managed-tree go ebuild scan for that discovery), listing upstream versions for a Go package plan, and each go.mod fetch performed for version candidates. At most `2 * net jobs` such work units SHALL be in flight at once across the process for a given command run.
-
-The work budget SHALL NOT replace the net jobs limit for how many package-level check or plan jobs may run concurrently. The work budget SHALL NOT force `update` signed commits or preflight to run concurrently.
-
-#### Scenario: Work budget scales with jobs
-
-- **WHEN** the user runs `outdated` with `--net-jobs 3`
-- **THEN** at most six Go planning work units (ceilings discovery, list-versions, or go.mod probes) are in flight at once
-
-#### Scenario: Single job still allows nested overlap
-
-- **WHEN** the user runs `outdated` with `--net-jobs 1` against a Go package that probes multiple go.mod versions
-- **THEN** up to two go.mod probes (or other work-budget units) may proceed concurrently while only one package check is admitted
-
-#### Scenario: Package limit unchanged
-
-- **WHEN** the user runs `outdated` with `--net-jobs 2` and more than two packages need checks
-- **THEN** at most two package-level check jobs run at the same time regardless of the larger work budget
-
-#### Scenario: Update plan budget follows net jobs
-
-- **WHEN** the user runs `update` with `--jobs 1 --net-jobs 4`
-- **THEN** at most eight Go planning work units are in flight at once during the plan phase
-
-#### Scenario: Commits remain sequential
-
-- **WHEN** multiple packages succeed in update phase 1
-- **THEN** signed commits still run one after another regardless of `--jobs`, `--net-jobs` and the work budget
-
-### Requirement: Threaded RTS for concurrent package and nested work
-
-The `mndz-overlay-manager` executable and its test suite SHALL be linked with GHC’s threaded runtime (`-threaded`). Concurrent package jobs and nested Go planning units rely on other green threads continuing while one thread blocks on network or other IO. Without the threaded RTS, blocking HTTP MAY freeze the entire process so that only one package job progresses at a time even when the net jobs or jobs limit is greater than one.
+The `mndz-overlay-manager` executable and its test suite SHALL be linked with GHC’s threaded runtime (`-threaded`). Concurrent package jobs rely on other green threads continuing while one thread blocks on network or other IO. Without the threaded RTS, blocking HTTP MAY freeze the entire process so that only one package job progresses at a time even when the net jobs or jobs limit is greater than one.
 
 The executable SHOULD enable multi-capability RTS defaults (for example `-with-rtsopts=-N`) so multiple OS threads are used when available.
 

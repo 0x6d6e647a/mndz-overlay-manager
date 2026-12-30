@@ -10,7 +10,6 @@ import CLI.Jobs
     cratesSlot,
     newPackSlot,
     newReadyPool,
-    newWorkBudget,
     readySnapshot,
     releaseFor,
     resumeReadyStep,
@@ -66,7 +65,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
 import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse)
-import Test.Support (fullyReleased, grokBotFeed, mkTestApplyEnv, onlyKeywords, plentyOfSpace, renameTo, reusedReleases, unusedReleaseOps, unusedVendorOps, writeMatchingCachesForPackage)
+import Test.Support (goModNeeds, grokBotFeed, mkTestApplyEnv, onlyKeywords, plentyOfSpace, renameTo, reusedReleases, unusedReleaseOps, unusedVendorOps, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.Apply
@@ -117,9 +116,6 @@ import Update.Git (GitOps (..))
 import Update.Go.Lanes
   ( PlannedEbuild (..),
     RuntimeLanePlan (..),
-  )
-import Update.Go.Plan
-  ( PlanOps (..),
   )
 import Update.Go.Vendor
   ( VendorOps (..),
@@ -213,7 +209,7 @@ unitTests =
       testCase "Bdepend Missing Needs Fix" testBdependMissingNeedsFix
     ]
 
--- | Multi-module apply/plan/commit spine with ApplyEnv / PlanOps / temp overlays.
+-- | Multi-module apply/plan/commit spine with ApplyEnv / DepsPlanOps / temp overlays.
 integrationTests :: TestTree
 integrationTests =
   testGroup
@@ -349,17 +345,6 @@ testContentFixManifest =
               glpUpstreamTags = Nothing,
               glpUnreadable = Just []
             }
-        planOps =
-          PlanOps
-            { poGentooTree = "/nonexistent/gentoo-tree",
-              poListVersions = \_ -> pure (Left "unused"),
-              poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
-              poWorkBudget = error "unused budget",
-              poUnreadableLocalFails = True,
-              poOnSkippedEbuilds = \_ -> pure (),
-              poCeilingsCache = error "unused ceilings"
-            }
         gitOps =
           GitOps
             { goIsWorkTree = \_ -> pure True,
@@ -372,17 +357,10 @@ testContentFixManifest =
             }
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()
-    budget <- newWorkBudget 2
-    ceilingsCache <- newMVar Nothing
-    let planOps' =
-          planOps
-            { poWorkBudget = budget,
-              poCeilingsCache = ceilingsCache
-            }
     env <-
       mkTestApplyEnv
         gitOps
-        planOps'
+        (goModNeeds "1.26.5")
         (\_ _ -> pure (Right ()))
         unusedReleaseOps
         unusedVendorOps
@@ -479,26 +457,7 @@ testReuseVsFullPublish =
                 <> "\n"
             )
           pure (Right ())
-        planOps =
-          PlanOps
-            { poGentooTree = "/nonexistent/gentoo-tree",
-              poListVersions = \_ -> pure (Left "unused"),
-              poReleases = fullyReleased,
-              poFetchGoMod = \_ ->
-                pure (FileBody "module x\ngo 1.26.5\n"),
-              poWorkBudget = error "unused budget",
-              poUnreadableLocalFails = True,
-              poOnSkippedEbuilds = \_ -> pure (),
-              poCeilingsCache = error "unused ceilings"
-            }
-    budget <- newWorkBudget 2
-    ceilingsCache <- newMVar Nothing
-    let planOps' =
-          planOps
-            { poWorkBudget = budget,
-              poCeilingsCache = ceilingsCache
-            }
-        vendorOps =
+    let vendorOps =
           VendorOps
             { voClone = \_ _ _ -> do
                 atomicModifyIORef' vendorCallRef (\n -> (n + 1, ()))
@@ -512,7 +471,7 @@ testReuseVsFullPublish =
         mkEnv releaseOps ebuildRun =
           mkTestApplyEnv
             gitOps
-            planOps'
+            (goModNeeds "1.26.5")
             ebuildRun
             releaseOps
             vendorOps
@@ -718,25 +677,12 @@ testGitMvCommitsOnSuccess =
           -- Simulate ebuild manifest creating Manifest after rename.
           TIO.writeFile (pkgDir </> "Manifest") ("DIST " <> T.pack name <> " 1\n")
           pure (Right ())
-        planOps =
-          PlanOps
-            { poGentooTree = "/nonexistent/gentoo-tree",
-              poListVersions = \_ -> pure (Left "unused"),
-              poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (FileFailed "unused"),
-              poWorkBudget = error "unused",
-              poUnreadableLocalFails = True,
-              poOnSkippedEbuilds = \_ -> pure (),
-              poCeilingsCache = error "unused"
-            }
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()
-    budget <- newWorkBudget 1
-    ceilingsCache <- newMVar Nothing
     env0 <-
       mkTestApplyEnv
         gitOps
-        planOps {poWorkBudget = budget, poCeilingsCache = ceilingsCache}
+        id
         ebuildRun
         unusedReleaseOps
         unusedVendorOps
@@ -846,17 +792,6 @@ runGrokBotGitMv label body x64Body armBody =
           atomicModifyIORef' manifests (\n -> (n + 1, ()))
           TIO.writeFile (dir </> "Manifest") ("DIST " <> T.pack name <> " 1\n")
           pure (Right ())
-        planOps =
-          PlanOps
-            { poGentooTree = "/nonexistent/gentoo-tree",
-              poListVersions = \_ -> pure (Left "unused"),
-              poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (FileFailed "unused"),
-              poWorkBudget = error "unused",
-              poUnreadableLocalFails = True,
-              poOnSkippedEbuilds = \_ -> pure (),
-              poCeilingsCache = error "unused"
-            }
         http req =
           let p = path req
               feed
@@ -866,12 +801,10 @@ runGrokBotGitMv label body x64Body armBody =
            in pure (Right (fakeResponse 200 feed))
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()
-    budget <- newWorkBudget 1
-    ceilingsCache <- newMVar Nothing
     env0 <-
       mkTestApplyEnv
         gitOps
-        planOps {poWorkBudget = budget, poCeilingsCache = ceilingsCache}
+        id
         ebuildRun
         unusedReleaseOps
         unusedVendorOps
@@ -1021,25 +954,12 @@ runWardenGitMv label body =
           atomicModifyIORef' manifests (\n -> (n + 1, ()))
           TIO.writeFile (dir </> "Manifest") ("DIST " <> T.pack name <> " 1\n")
           pure (Right ())
-        planOps =
-          PlanOps
-            { poGentooTree = "/nonexistent/gentoo-tree",
-              poListVersions = \_ -> pure (Left "unused"),
-              poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (FileFailed "unused"),
-              poWorkBudget = error "unused",
-              poUnreadableLocalFails = True,
-              poOnSkippedEbuilds = \_ -> pure (),
-              poCeilingsCache = error "unused"
-            }
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()
-    budget <- newWorkBudget 1
-    ceilingsCache <- newMVar Nothing
     env0 <-
       mkTestApplyEnv
         gitOps
-        planOps {poWorkBudget = budget, poCeilingsCache = ceilingsCache}
+        id
         ebuildRun
         unusedReleaseOps
         unusedVendorOps
@@ -1144,25 +1064,12 @@ runKiroGitMv label body =
           atomicModifyIORef' manifests (\n -> (n + 1, ()))
           TIO.writeFile (dir </> "Manifest") ("DIST " <> T.pack name <> " 1\n")
           pure (Right ())
-        planOps =
-          PlanOps
-            { poGentooTree = "/nonexistent/gentoo-tree",
-              poListVersions = \_ -> pure (Left "unused"),
-              poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (FileFailed "unused"),
-              poWorkBudget = error "unused",
-              poUnreadableLocalFails = True,
-              poOnSkippedEbuilds = \_ -> pure (),
-              poCeilingsCache = error "unused"
-            }
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()
-    budget <- newWorkBudget 1
-    ceilingsCache <- newMVar Nothing
     env0 <-
       mkTestApplyEnv
         gitOps
-        planOps {poWorkBudget = budget, poCeilingsCache = ceilingsCache}
+        id
         ebuildRun
         unusedReleaseOps
         unusedVendorOps
@@ -1269,25 +1176,12 @@ runPlainGitMv pn from to body =
           atomicModifyIORef' manifests (\n -> (n + 1, ()))
           TIO.writeFile (dir </> "Manifest") ("DIST " <> T.pack name <> " 1\n")
           pure (Right ())
-        planOps =
-          PlanOps
-            { poGentooTree = "/nonexistent/gentoo-tree",
-              poListVersions = \_ -> pure (Left "unused"),
-              poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (FileFailed "unused"),
-              poWorkBudget = error "unused",
-              poUnreadableLocalFails = True,
-              poOnSkippedEbuilds = \_ -> pure (),
-              poCeilingsCache = error "unused"
-            }
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()
-    budget <- newWorkBudget 1
-    ceilingsCache <- newMVar Nothing
     env0 <-
       mkTestApplyEnv
         gitOps
-        planOps {poWorkBudget = budget, poCeilingsCache = ceilingsCache}
+        id
         ebuildRun
         unusedReleaseOps
         unusedVendorOps
@@ -1467,17 +1361,6 @@ testGoMultiPvSequentialCommits =
             dirtyPaths
             (\d -> (nub ("dev-util/crush/Manifest" : d), ()))
           pure (Right ())
-        planOps =
-          PlanOps
-            { poGentooTree = "/nonexistent/gentoo-tree",
-              poListVersions = \_ -> pure (Left "unused"),
-              poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
-              poWorkBudget = error "unused",
-              poUnreadableLocalFails = True,
-              poOnSkippedEbuilds = \_ -> pure (),
-              poCeilingsCache = error "unused"
-            }
         releaseOps =
           ReleaseOps
             { roGetReleaseByTag = \_ _ tag ->
@@ -1505,12 +1388,10 @@ testGoMultiPvSequentialCommits =
             }
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()
-    budget <- newWorkBudget 2
-    ceilingsCache <- newMVar Nothing
     env <-
       mkTestApplyEnv
         gitOps
-        planOps {poWorkBudget = budget, poCeilingsCache = ceilingsCache}
+        (goModNeeds "1.26.5")
         ebuildRun
         releaseOps
         unusedVendorOps
@@ -1633,17 +1514,6 @@ testGoMultiPvStopOnHardFail =
                     <> "\n"
                 )
               pure (Right ())
-        planOps =
-          PlanOps
-            { poGentooTree = "/nonexistent/gentoo-tree",
-              poListVersions = \_ -> pure (Left "unused"),
-              poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
-              poWorkBudget = error "unused",
-              poUnreadableLocalFails = True,
-              poOnSkippedEbuilds = \_ -> pure (),
-              poCeilingsCache = error "unused"
-            }
         releaseOps =
           ReleaseOps
             { roGetReleaseByTag = \_ _ tag ->
@@ -1668,12 +1538,10 @@ testGoMultiPvStopOnHardFail =
             }
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()
-    budget <- newWorkBudget 2
-    ceilingsCache <- newMVar Nothing
     env <-
       mkTestApplyEnv
         gitOps
-        planOps {poWorkBudget = budget, poCeilingsCache = ceilingsCache}
+        (goModNeeds "1.26.5")
         ebuildRun
         releaseOps
         unusedVendorOps
@@ -1860,17 +1728,6 @@ testFullPathApplyProgressSequence =
                 <> "\n"
             )
           pure (Right ())
-        planOps =
-          PlanOps
-            { poGentooTree = "/nonexistent/gentoo-tree",
-              poListVersions = \_ -> pure (Left "unused"),
-              poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
-              poWorkBudget = error "unused",
-              poUnreadableLocalFails = True,
-              poOnSkippedEbuilds = \_ -> pure (),
-              poCeilingsCache = error "unused"
-            }
         releaseOps =
           ReleaseOps
             { roGetReleaseByTag = \_ _ _ -> pure (Right Nothing),
@@ -1892,13 +1749,11 @@ testFullPathApplyProgressSequence =
             }
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()
-    budget <- newWorkBudget 2
-    ceilingsCache <- newMVar Nothing
     stepsDone <- newIORef (0 :: Int)
     env0 <-
       mkTestApplyEnv
         gitOps
-        planOps {poWorkBudget = budget, poCeilingsCache = ceilingsCache}
+        (goModNeeds "1.26.5")
         ebuildRun
         releaseOps
         vendorOps
@@ -2050,17 +1905,6 @@ testReusePathApplyProgressSequence =
                 <> "\n"
             )
           pure (Right ())
-        planOps =
-          PlanOps
-            { poGentooTree = "/nonexistent/gentoo-tree",
-              poListVersions = \_ -> pure (Left "unused"),
-              poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
-              poWorkBudget = error "unused",
-              poUnreadableLocalFails = True,
-              poOnSkippedEbuilds = \_ -> pure (),
-              poCeilingsCache = error "unused"
-            }
         releaseOps =
           ReleaseOps
             { roGetReleaseByTag = \_ _ _ ->
@@ -2085,13 +1929,11 @@ testReusePathApplyProgressSequence =
             }
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()
-    budget <- newWorkBudget 2
-    ceilingsCache <- newMVar Nothing
     stepsDone <- newIORef (0 :: Int)
     env0 <-
       mkTestApplyEnv
         gitOps
-        planOps {poWorkBudget = budget, poCeilingsCache = ceilingsCache}
+        (goModNeeds "1.26.5")
         ebuildRun
         releaseOps
         unusedVendorOps
@@ -2244,23 +2086,10 @@ testOverlayCommitLock = do
           }
   assetsLock <- newMVar ()
   overlayLock <- newMVar ()
-  budget <- newWorkBudget 2
-  ceilingsCache <- newMVar Nothing
-  let planOps =
-        PlanOps
-          { poGentooTree = "/nonexistent/gentoo-tree",
-            poListVersions = \_ -> pure (Left "unused"),
-            poReleases = fullyReleased,
-            poFetchGoMod = \_ -> pure (FileFailed "unused"),
-            poWorkBudget = budget,
-            poUnreadableLocalFails = True,
-            poOnSkippedEbuilds = \_ -> pure (),
-            poCeilingsCache = ceilingsCache
-          }
   env <-
     mkTestApplyEnv
       gitOps
-      planOps
+      id
       (\_ _ -> pure (Right ()))
       unusedReleaseOps
       unusedVendorOps
@@ -2424,25 +2253,12 @@ testApplyOverlayJobs1SoftHardMix =
         ebuildRun pkgDir name = do
           TIO.writeFile (pkgDir </> "Manifest") ("DIST " <> T.pack name <> " 1\n")
           pure (Right ())
-        planOps =
-          PlanOps
-            { poGentooTree = "/nonexistent/gentoo-tree",
-              poListVersions = \_ -> pure (Left "unused"),
-              poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (FileFailed "unused"),
-              poWorkBudget = error "unused",
-              poUnreadableLocalFails = True,
-              poOnSkippedEbuilds = \_ -> pure (),
-              poCeilingsCache = error "unused"
-            }
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()
-    budget <- newWorkBudget 1
-    ceilingsCache <- newMVar Nothing
     env0 <-
       mkTestApplyEnv
         gitOps
-        planOps {poWorkBudget = budget, poCeilingsCache = ceilingsCache}
+        id
         ebuildRun
         unusedReleaseOps
         unusedVendorOps
@@ -2525,25 +2341,12 @@ testApplyOverlayJobsConcurrent =
         ebuildRun pkgDir name = do
           TIO.writeFile (pkgDir </> "Manifest") ("DIST " <> T.pack name <> " 1\n")
           pure (Right ())
-        planOps =
-          PlanOps
-            { poGentooTree = "/nonexistent/gentoo-tree",
-              poListVersions = \_ -> pure (Left "unused"),
-              poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (FileFailed "unused"),
-              poWorkBudget = error "unused",
-              poUnreadableLocalFails = True,
-              poOnSkippedEbuilds = \_ -> pure (),
-              poCeilingsCache = error "unused"
-            }
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()
-    budget <- newWorkBudget 2
-    ceilingsCache <- newMVar Nothing
     env0 <-
       mkTestApplyEnv
         gitOps
-        planOps {poWorkBudget = budget, poCeilingsCache = ceilingsCache}
+        id
         ebuildRun
         unusedReleaseOps
         unusedVendorOps
@@ -2572,17 +2375,6 @@ testGitMvResidualSoftHardDirty :: IO ()
 testGitMvResidualSoftHardDirty =
   withSystemTempDirectory "mndz-gitmv-residual-" $ \tmp -> do
     let overlayRoot = tmp </> "overlay"
-        planOps =
-          PlanOps
-            { poGentooTree = "/nonexistent/gentoo-tree",
-              poListVersions = \_ -> pure (Left "unused"),
-              poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (FileFailed "unused"),
-              poWorkBudget = error "unused",
-              poUnreadableLocalFails = True,
-              poOnSkippedEbuilds = \_ -> pure (),
-              poCeilingsCache = error "unused"
-            }
         cleanGit =
           GitOps
             { goIsWorkTree = \_ -> pure True,
@@ -2595,14 +2387,12 @@ testGitMvResidualSoftHardDirty =
             }
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()
-    budget <- newWorkBudget 1
-    ceilingsCache <- newMVar Nothing
     -- Soft skip: already at latest (EQ)
     pathEq <- seedGitMvPkg overlayRoot "dev-lang" "deno-bin" "1.0.0"
     envEq0 <-
       mkTestApplyEnv
         cleanGit
-        planOps {poWorkBudget = budget, poCeilingsCache = ceilingsCache}
+        id
         (\_ _ -> pure (Right ()))
         unusedReleaseOps
         unusedVendorOps
@@ -2660,7 +2450,7 @@ testGitMvResidualSoftHardDirty =
     envDirty0 <-
       mkTestApplyEnv
         dirtyGit
-        planOps {poWorkBudget = budget, poCeilingsCache = ceilingsCache}
+        id
         (\_ _ -> pure (Right ()))
         unusedReleaseOps
         unusedVendorOps
@@ -2696,7 +2486,7 @@ testGitMvResidualSoftHardDirty =
     envExists0 <-
       mkTestApplyEnv
         cleanGit
-        planOps {poWorkBudget = budget, poCeilingsCache = ceilingsCache}
+        id
         (\_ _ -> pure (Right ()))
         unusedReleaseOps
         unusedVendorOps
@@ -2779,19 +2569,6 @@ fakeManifestRun pkgDir name = do
   TIO.writeFile (pkgDir </> "Manifest") ("DIST " <> T.pack name <> " 1\n")
   pure (Right ())
 
-planOpsUnused :: PlanOps
-planOpsUnused =
-  PlanOps
-    { poGentooTree = "/nonexistent/gentoo-tree",
-      poListVersions = \_ -> pure (Left "unused"),
-      poReleases = fullyReleased,
-      poFetchGoMod = \_ -> pure (FileFailed "unused"),
-      poWorkBudget = error "unused",
-      poUnreadableLocalFails = True,
-      poOnSkippedEbuilds = \_ -> pure (),
-      poCeilingsCache = error "unused"
-    }
-
 mkClosureEnv ::
   GitOps ->
   MultiHandle PackageKey ->
@@ -2800,12 +2577,10 @@ mkClosureEnv ::
   IO ApplyEnv
 mkClosureEnv gitOps mh jobs overlayLock = do
   assetsLock <- newMVar ()
-  budget <- newWorkBudget jobs
-  ceilingsCache <- newMVar Nothing
   env0 <-
     mkTestApplyEnv
       gitOps
-      planOpsUnused {poWorkBudget = budget, poCeilingsCache = ceilingsCache}
+      id
       fakeManifestRun
       unusedReleaseOps
       unusedVendorOps

@@ -113,7 +113,7 @@ The program SHALL NOT delete or prune run metrics directories.
 
 ### Requirement: Event file is JSON Lines with a schema version
 
-`run.jsonl` SHALL contain one JSON object per line. Every object SHALL have an `ev` field naming the event kind (`run_start`, `span_start`, `span_end`, `sample`, `container`, `priority`, `counts`, `interrupt`, `sweep`, `log`, `upstream_tag`, `unreadable_version`, `upstream_file`, `run_end`). Every object except `run_start` SHALL have `t_ns`, the monotonic nanoseconds since the run started. The `run_start` line SHALL be first and SHALL carry `schema`, an integer format version, which is 3.
+`run.jsonl` SHALL contain one JSON object per line. Every object SHALL have an `ev` field naming the event kind (`run_start`, `span_start`, `span_end`, `sample`, `container`, `priority`, `counts`, `interrupt`, `sweep`, `log`, `upstream_tag`, `unreadable_version`, `upstream_file`, `run_end`). Every object except `run_start` SHALL have `t_ns`, the monotonic nanoseconds since the run started. The `run_start` line SHALL be first and SHALL carry `schema`, an integer format version, which is 4.
 
 #### Scenario: First line is the header
 
@@ -125,6 +125,11 @@ The program SHALL NOT delete or prune run metrics directories.
 
 - **WHEN** a later build adds a new span name or a new attribute to an existing event
 - **THEN** `schema` does not change
+
+#### Scenario: Removals raise the version
+
+- **WHEN** a later build stops writing an event kind, a span name or a kind of `slot.wait`
+- **THEN** `schema` goes up
 
 #### Scenario: Priority event is additive
 
@@ -144,9 +149,15 @@ The program SHALL NOT delete or prune run metrics directories.
 
 #### Scenario: Outcome labels are told apart by schema
 
-- **WHEN** a recorded run's header has `schema` 3
+- **WHEN** a recorded run's header has `schema` 3 or later
 - **THEN** a `run_end` outcome of `completed` means exit status `0`
 - **AND** in a run with `schema` 2 it can also mean a non-zero exit status
+
+#### Scenario: Planning waits are told apart by schema
+
+- **WHEN** a recorded run's header has `schema` 4 or later
+- **THEN** no `slot.wait` span has kind `work`
+- **AND** in a run with `schema` 3 or lower, `outdated`, `update` and `rebuild` can have such spans
 
 #### Scenario: Upstream tag event is additive
 
@@ -597,7 +608,7 @@ When the manager applies its effective priority, a recorded run SHALL contain on
 
 ### Requirement: Shared scheduler waits are spans
 
-Execution, nested work, pack, disk admission and gate dependency waits SHALL emit slot.wait spans with kind and capacity, ending on acquisition or termination of the wait. Use jobs for execution slots, net for package check and plan slots, pack for compression, disk with device and byte demand for admission, and gate-dependency with the dependency package for gate waits.
+Execution, package check and plan, pack, disk admission and gate dependency waits SHALL emit slot.wait spans with kind and capacity, ending on acquisition or termination of the wait. Use jobs for execution slots, net for package check and plan slots, pack for compression, disk with device and byte demand for admission, and gate-dependency with the dependency package for gate waits.
 
 #### Scenario: Pack slot contention is visible
 

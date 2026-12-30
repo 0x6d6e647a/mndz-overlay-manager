@@ -5,6 +5,8 @@ module Test.Support
     fromJson,
     pythonSlots,
     dualArchGoCeilings,
+    offlineDepsPlanOps,
+    goModNeeds,
     mkTestApplyEnv,
     taggedVersions,
     fakeCommit,
@@ -94,15 +96,12 @@ import Update.Bun.Cache (BunCacheOps (..), productionBunCacheOps)
 import Update.Cargo.Crates (CargoOps (..), productionCargoOps)
 import Update.Check (PackageEntry (..), RenameWork (..))
 import Update.CheckCache (openCheckCache)
-import Update.Deps.Plan (DepsPlanOps (..), productionDepsPlanOps)
+import Update.Deps.Plan (DepsPlanOps (..), productionDepsPlanOpsWithLatch)
 import Update.DiskSpace (ReadFreeBytes)
 import Update.Gate (passThroughGate)
 import Update.Gate.Staging (copyStagingFile)
 import Update.Git (GitOps (..), OverlayTarget (..))
 import Update.GitHub (newGitHubLatch)
-import Update.Go.Plan
-  ( PlanOps (..),
-  )
 import Update.Go.Vendor
   ( VendorOps (..),
   )
@@ -132,7 +131,7 @@ import Update.Types
     UpdateSource (..),
     fetched,
   )
-import Update.UpstreamFile (UpstreamFiles, newUpstreamFiles)
+import Update.UpstreamFile (UpstreamFile (..), UpstreamFiles, newUpstreamFiles)
 import Update.UpstreamStore (UpstreamStore, openUpstreamStore)
 import Update.UpstreamTag
   ( ReleaseLookup (..),
@@ -267,10 +266,30 @@ architecturesWithout gone _ _ =
         erWithoutDownload = const Set.empty
       }
 
--- | Minimal ApplyEnv for content-fix / unit-apply tests.
+-- | Planner operations for tests. A listing, a @go.mod@ read or an HTTP request
+-- that the test does not fake fails instead of going to the network. Every
+-- version is released.
+offlineDepsPlanOps :: IO DepsPlanOps
+offlineDepsPlanOps = do
+  latch <- newGitHubLatch
+  store <- scratchStore
+  base <- productionDepsPlanOpsWithLatch noopMetrics (\_ -> pure (Left "unused http")) latch everyArchitectureStays store "/nonexistent/gentoo-tree" (Just "tok") Nothing
+  pure
+    base
+      { dpoListVersions = \_ -> pure (Left "unused"),
+        dpoReleases = fullyReleased,
+        dpoFetchGoMod = \_ -> pure (FileFailed "unused")
+      }
+
+-- | The @go.mod@ of every tag needs this Go version.
+goModNeeds :: T.Text -> DepsPlanOps -> DepsPlanOps
+goModNeeds version ops = ops {dpoFetchGoMod = \_ -> pure (FileBody ("module x\ngo " <> version <> "\n"))}
+
+-- | Minimal ApplyEnv for content-fix / unit-apply tests. The function changes
+-- 'offlineDepsPlanOps' for the test.
 mkTestApplyEnv ::
   GitOps ->
-  PlanOps ->
+  (DepsPlanOps -> DepsPlanOps) ->
   ManifestRun ->
   ReleaseOps ->
   VendorOps ->
@@ -278,25 +297,10 @@ mkTestApplyEnv ::
   MVar () ->
   MVar () ->
   IO ApplyEnv
-mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLock overlayLock = do
+mkTestApplyEnv gitOps adjustPlanOps ebuildRun releaseOps vendorOps assetsRoot assetsLock overlayLock = do
   treeLock <- newTreeLock
-  store <- scratchStore
-  depsBase <- productionDepsPlanOps everyArchitectureStays store "/nonexistent/gentoo-tree" (Just "tok") 1 Nothing
+  depsOps <- adjustPlanOps <$> offlineDepsPlanOps
   tempRun <- newRunId >>= openRunRootWith
-  let depsOps =
-        depsBase
-          { dpoGentooTree = poGentooTree planOps,
-            dpoListVersions = poListVersions planOps,
-            dpoReleases = poReleases planOps,
-            dpoOnUpstreamTags = \_ _ _ -> pure (),
-            dpoOnUnreadable = \_ _ _ -> pure (),
-            dpoOnWaiting = \_ _ -> pure (),
-            dpoOnSkippedEbuilds = \_ -> pure (),
-            dpoUnreadableLocalFails = True,
-            dpoFetchGoMod = poFetchGoMod planOps,
-            dpoWorkBudget = poWorkBudget planOps,
-            dpoGoCeilingsCache = poCeilingsCache planOps
-          }
   (cache, _) <- openCheckCache CacheDisabled False "/tmp"
   compressSlot <- newPackSlot
   inFlight <- newIORef Map.empty
@@ -333,7 +337,6 @@ mkTestApplyEnv gitOps planOps ebuildRun releaseOps vendorOps assetsRoot assetsLo
         aeXzThreads = 1,
         aePackSlot = compressSlot,
         aeMulti = noopMultiHandle,
-        aePlanOps = planOps,
         aeDepsPlanOps = depsOps,
         aeTempRun = tempRun,
         aeCheckCache = cache,

@@ -2,7 +2,6 @@
 
 module Test.CaddyAnalyzer (unitTests, integrationTests) where
 
-import CLI.Jobs (newWorkBudget)
 import Control.Concurrent.MVar (newMVar)
 import Control.Monad (when)
 import Data.ByteString qualified as BS
@@ -65,7 +64,7 @@ import Update.Go.ModFetch
     fetchGoReq,
     parseGoReqFromMod,
   )
-import Update.Go.Plan (PlanOps (..), noopPlanProgress)
+import Update.Go.Plan (noopPlanProgress)
 import Update.Go.Vendor (VendorOps (..))
 import Update.Hardcoded (lookupArches, lookupPolicy)
 import Update.Md5Cache (cacheFilePath)
@@ -335,9 +334,8 @@ planWithCeilings ::
   IO RuntimeLanePlan
 planWithCeilings ceilings arches versions locals fetchReq = do
   store <- scratchStore
-  base <- productionDepsPlanOps everyArchitectureStays store "/nonexistent/gentoo-tree" (Just "tok") 2 Nothing
+  base <- productionDepsPlanOps everyArchitectureStays store "/nonexistent/gentoo-tree" (Just "tok") Nothing
   cache <- newMVar (Just ceilings)
-  budget <- newWorkBudget 4
   probed <- newIORef ([] :: [GoModKey])
   let ops =
         base
@@ -353,7 +351,6 @@ planWithCeilings ceilings arches versions locals fetchReq = do
                 Right Nothing -> FileBody "module x\n"
                 Right (Just v) ->
                   FileBody ("module github.com/lenny-ts/caddy-analyzer\n\ngo " <> v <> "\n"),
-            dpoWorkBudget = budget,
             dpoGoCeilingsCache = cache
           }
   result <-
@@ -485,15 +482,13 @@ planEither ::
   IO (Either PlanError RuntimeLanePlan)
 planEither list fetch = do
   store <- scratchStore
-  base <- productionDepsPlanOps everyArchitectureStays store "/nonexistent/gentoo-tree" (Just "tok") 2 Nothing
+  base <- productionDepsPlanOps everyArchitectureStays store "/nonexistent/gentoo-tree" (Just "tok") Nothing
   cache <- newMVar (Just (threeArchCeilings "1.26.5"))
-  budget <- newWorkBudget 4
   let ops =
         base
           { dpoListVersions = listTagged list,
             dpoReleases = fullyReleased,
             dpoFetchGoMod = fetch,
-            dpoWorkBudget = budget,
             dpoGoCeilingsCache = cache
           }
   planDepsPackageWithProgressDonor
@@ -607,21 +602,8 @@ publish ::
   Bool ->
   IO ApplyOutcome
 publish overlayRoot assetsRoot ent probe releaseOps vendorOps dockerArmed manifestOk failOverlay = do
-  budget <- newWorkBudget 1
-  ceilings <- newMVar Nothing
   let digests = hashBytes assetBytes
       tarball = vendorTarballName "caddy-analyzer" "0.8.0"
-      planOps =
-        PlanOps
-          { poGentooTree = "/nonexistent/gentoo-tree",
-            poListVersions = \_ -> pure (Left "unused"),
-            poReleases = fullyReleased,
-            poFetchGoMod = \_ -> pure (FileFailed "unused"),
-            poWorkBudget = budget,
-            poUnreadableLocalFails = True,
-            poOnSkippedEbuilds = \_ -> pure (),
-            poCeilingsCache = ceilings
-          }
       gitOps =
         GitOps
           { goIsWorkTree = \_ -> pure True,
@@ -659,7 +641,7 @@ publish overlayRoot assetsRoot ent probe releaseOps vendorOps dockerArmed manife
   env0 <-
     mkTestApplyEnv
       gitOps
-      planOps
+      id
       ebuildRun
       releaseOps
       vendorOps

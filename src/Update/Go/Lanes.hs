@@ -27,7 +27,6 @@ module Update.Go.Lanes
     assembleKeywords,
     assembleKeywordsFor,
     planFromTargets,
-    planFromTargetsWithAtom,
     planFromTargetsWithAtomFor,
     withCargoTagFloors,
     CargoFloorCoverage (..),
@@ -317,12 +316,9 @@ collapsePlannedEbuildsFor allowlist targets =
             }
 
 planFromTargets :: [LaneTarget] -> RuntimeLanePlan
-planFromTargets = planFromTargetsWithAtom "dev-lang/go"
+planFromTargets = planFromTargetsWithAtomFor [] "dev-lang/go"
 
-planFromTargetsWithAtom :: Text -> [LaneTarget] -> RuntimeLanePlan
-planFromTargetsWithAtom = planFromTargetsWithAtomFor []
-
--- | Like 'planFromTargetsWithAtom' with a policy arch allowlist.
+-- | The plan for a runtime atom, with a policy arch allowlist.
 planFromTargetsWithAtomFor :: [Arch] -> Text -> [LaneTarget] -> RuntimeLanePlan
 planFromTargetsWithAtomFor allowlist atom targets =
   let ebuilds = collapsePlannedEbuildsFor allowlist targets

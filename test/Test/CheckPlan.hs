@@ -4,7 +4,6 @@
 -- entry points with injectable Fetcher / DepsPlanOps — no live network.
 module Test.CheckPlan (unitTests, integrationTests) where
 
-import CLI.Jobs (newWorkBudget)
 import CLI.Parser (ColorMode (..))
 import CLI.Progress (MultiHandle (..), ProgressConfig (pcMetrics), mkProgressConfig, noopMultiHandle)
 import CLI.Results (reportOutdated)
@@ -61,7 +60,6 @@ import Update.Deps.Plan
     planDepsPackageWithProgress,
     planDepsPackageWithProgressDonor,
     readNpmDonorBody,
-    toGoPlanOps,
     withListVersionsSuccessCache,
   )
 import Update.EbuildEdit (ensureNodejsBdepend, nodejsBdependMatches)
@@ -254,7 +252,6 @@ mkDepsPlanOps ::
   Maybe FilePath ->
   IO DepsPlanOps
 mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
-  budget <- newWorkBudget 4
   goCache <- newMVar (Just goCeilings)
   nodeCache <- newMVar (Just nodeCeilings)
   bunCache <- newMVar (Just bunCeilings)
@@ -277,7 +274,6 @@ mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
         dpoFetchCargoToml = fetchCargo,
         dpoFetchRustToolchain = \_ _ _ _ _ -> pure FileMissing,
         dpoFetchSbclVersion = \_ _ _ _ -> pure (FileFailed "sbcl.version unused"),
-        dpoWorkBudget = budget,
         dpoGoCeilingsCache = goCache,
         dpoNodeCeilingsCache = nodeCache,
         dpoBunCeilingsCache = bunCache,
@@ -413,8 +409,6 @@ testCheckPackageDepsGoOutdated = do
       unusedBun
       unusedCargo
       Nothing
-  -- Touch toGoPlanOps so the view helper is covered.
-  let _goView = toGoPlanOps ops
   let e = entry "dev-util" "beads" "0.80.0"
       locals =
         [ Ebuild "dev-util" "beads" "0.80.0" (pePath e)

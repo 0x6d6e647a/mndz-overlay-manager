@@ -998,7 +998,7 @@ testOutdatedAbortEmitsLines =
             fetchGitHubWithHttpLbsOn latch http403 Nothing src
           _ -> pure (Left "unexpected source")
     store <- scratchStore
-    depsOps <- productionDepsPlanOps everyArchitectureStays store "/nonexistent/gentoo-tree" Nothing 1 Nothing
+    depsOps <- productionDepsPlanOps everyArchitectureStays store "/nonexistent/gentoo-tree" Nothing Nothing
     reports <-
       checkOverlayWithDepsPlan 1 noopMultiHandle (fetching fetch) depsOps cache ebuilds
     (keep, mAbort) <- finishOutdatedReports latch reports

@@ -93,7 +93,7 @@ import Update.SshAgent (takeSshSessionSupervisor)
 -- "Properties" in the module of the examples, which `just properties` selects.
 --
 -- Integration: multi-module workflow; temporary overlay mutation;
--- ApplyEnv / PlanOps / runners / multi-phase apply-plan behavior.
+-- ApplyEnv / DepsPlanOps / runners / multi-phase apply-plan behavior.
 --
 -- scripts/coverage runs the top-level group Unit, and then every test outside
 -- it, so a test in neither group still runs and counts as Integration.

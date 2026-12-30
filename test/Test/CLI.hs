@@ -13,7 +13,6 @@ import CLI.Jobs
     mapConcurrentlyN,
     newPackSlot,
     newReadyPool,
-    newWorkBudget,
     readySnapshot,
     releaseReadyStep,
     resumeReadyStep,
@@ -23,8 +22,6 @@ import CLI.Jobs
     withPackSlot,
     withReadyStep,
     withSharedStep,
-    withWorkSlot,
-    workBudgetCapacity,
   )
 import CLI.Parser
   ( ColorMode (..),
@@ -51,7 +48,7 @@ import Colog (LogAction (..), Msg (..))
 import Colog qualified as C
 import Config.Types (CountSettings (..), noCountSettings)
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (cancel, mapConcurrently, race, wait, withAsync)
+import Control.Concurrent.Async (cancel, race, wait, withAsync)
 import Control.Concurrent.Chan (newChan, readChan, writeChan)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM (atomically, check)
@@ -109,7 +106,6 @@ tests =
       testCase "Pack FIFO across provider, repeated archive and failed tar" (testPackOrder False),
       testCase "Pack head cancellation" (testPackOrder True),
       testCase "Jobs One Serial" testJobsOneSerial,
-      testCase "Work Budget Bound" testWorkBudgetBound,
       testCase "Resolve Jobs" testResolveJobs,
       testCase "Resolve config counts" testResolveConfigCounts,
       testCase "Count applicability" testCountApplicability,
@@ -450,27 +446,6 @@ testJobsOneSerial = do
   void $ mapConcurrentlyN noopMetrics 3 job2 [1 .. 6 :: Int]
   peak2 <- readIORef maxSeen2
   assertTrue "jobs 3 can exceed 1" (peak2 > 1)
-
-testWorkBudgetBound :: IO ()
-testWorkBudgetBound = do
-  let jobs = 3
-  assertEq "capacity 2*jobs" 6 (workBudgetCapacity jobs)
-  assertEq "capacity jobs=1" 2 (workBudgetCapacity 1)
-  assertEq "capacity jobs=0 treated as 1" 2 (workBudgetCapacity 0)
-  budget <- newWorkBudget jobs
-  inFlight <- newIORef (0 :: Int)
-  maxSeen <- newIORef (0 :: Int)
-  let unit _ = withWorkSlot budget $ do
-        cur <-
-          atomicModifyIORef' inFlight $ \n ->
-            let n' = n + 1 in (n', n')
-        atomicModifyIORef' maxSeen $ \m -> (max m cur, ())
-        threadDelay 30_000
-        atomicModifyIORef' inFlight $ \n -> (n - 1, ())
-  void $ mapConcurrently unit [1 .. 20 :: Int]
-  peak <- readIORef maxSeen
-  assertTrue "peak <= 2*jobs" (peak <= workBudgetCapacity jobs)
-  assertTrue "peak can exceed 1" (peak > 1)
 
 ------------------------------------------------------------------------
 -- CLI.Parser pure resolvers and execParserPure

@@ -57,7 +57,7 @@ import Text.Read (readMaybe)
 
 -- | Event file format version written in @run_start.schema@.
 schemaVersion :: Int
-schemaVersion = 3
+schemaVersion = 4
 
 data Recorder = Recorder
   { recMetrics :: Metrics,

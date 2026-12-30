@@ -2,9 +2,6 @@
 
 module Test.Md5Cache (unitTests, integrationTests) where
 
-import CLI.Jobs
-  ( newWorkBudget,
-  )
 import Control.Concurrent.MVar (newMVar)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Text qualified as T
@@ -19,8 +16,7 @@ import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.Support
-  ( fullyReleased,
-    mkTestApplyEnv,
+  ( mkTestApplyEnv,
     mockEgencacheWriteMatching,
     unusedReleaseOps,
     unusedVendorOps,
@@ -41,9 +37,6 @@ import Update.Apply.TestSupport
   )
 import Update.Check (PackageEntry (..))
 import Update.Git (GitOps (..))
-import Update.Go.Plan
-  ( PlanOps (..),
-  )
 import Update.Md5Cache
   ( EgencacheRequest (..),
     GencacheAction (..),
@@ -62,7 +55,6 @@ import Update.Md5Cache
   )
 import Update.OverlayTree (withNewTreeLock)
 import Update.Types (ApplyOutcome (..), fetched, mkPackageKey)
-import Update.UpstreamFile (UpstreamFile (..))
 
 -- | Single-module md5-cache layout/status helpers and pure decisions.
 unitTests :: TestTree
@@ -256,8 +248,6 @@ testMd5CacheGateBlocksGitMv =
     -- Intentionally no md5-cache
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()
-    budget <- newWorkBudget 1
-    ceilingsCache <- newMVar Nothing
     let gitOps =
           GitOps
             { goIsWorkTree = \_ -> pure True,
@@ -268,21 +258,10 @@ testMd5CacheGateBlocksGitMv =
               goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
-        planOps =
-          PlanOps
-            { poGentooTree = "/nonexistent/gentoo-tree",
-              poListVersions = \_ -> pure (Left "unused"),
-              poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (FileFailed "unused"),
-              poWorkBudget = budget,
-              poUnreadableLocalFails = True,
-              poOnSkippedEbuilds = \_ -> pure (),
-              poCeilingsCache = ceilingsCache
-            }
     env0 <-
       mkTestApplyEnv
         gitOps
-        planOps
+        id
         (\_ _ -> pure (Right ()))
         unusedReleaseOps
         unusedVendorOps

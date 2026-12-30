@@ -49,8 +49,7 @@ import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.FakeTools (Fake (..), exec, gitClone, newFake, ok)
 import Test.Owner (goneOwner, sampleLabelFlags, withForeignProcess)
 import Test.Support
-  ( fullyReleased,
-    mkTestApplyEnv,
+  ( mkTestApplyEnv,
     nearlyFull,
     plentyOfSpace,
     unusedReleaseOps,
@@ -102,7 +101,6 @@ import Update.Cargo.Crates
     rustyV8SnapshotBasename,
   )
 import Update.Git (GitOps (..))
-import Update.Go.Plan (PlanOps (..))
 import Update.Go.Vendor
   ( VendorOps (..),
     VendorResult (..),
@@ -172,7 +170,6 @@ import Update.Sbcl.Deps
   )
 import Update.TempWorkspace (UnitDirs (..))
 import Update.Types (CargoSource (..), PackageKey (..))
-import Update.UpstreamFile (UpstreamFile (..))
 
 unitTests :: TestTree
 unitTests =
@@ -4427,21 +4424,10 @@ testApplyEnvFakeEcoOps =
               goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
-        planOps =
-          PlanOps
-            { poGentooTree = "/nonexistent/gentoo-tree",
-              poListVersions = \_ -> pure (Left "unused"),
-              poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (FileFailed "unused"),
-              poWorkBudget = error "unused",
-              poUnreadableLocalFails = True,
-              poOnSkippedEbuilds = \_ -> pure (),
-              poCeilingsCache = error "unused"
-            }
     env0 <-
       mkTestApplyEnv
         gitOps
-        planOps
+        id
         (\_ _ -> pure (Right ()))
         unusedReleaseOps
         unusedVendorOps

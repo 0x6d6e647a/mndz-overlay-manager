@@ -7,7 +7,7 @@
 -- messages.
 module Test.GatedPublish (tests) where
 
-import CLI.Jobs (GrantState (..), ReadySnapshot (..), StepPriority (..), newReadyPool, newWorkBudget, readySnapshot, withReadyStep)
+import CLI.Jobs (GrantState (..), ReadySnapshot (..), StepPriority (..), newReadyPool, readySnapshot, withReadyStep)
 import CLI.Progress (MultiHandle (..), noopMultiHandle)
 import Control.Concurrent.Async (wait, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, newMVar, putMVar, takeMVar, tryReadMVar)
@@ -37,7 +37,7 @@ import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.Git (withSignedRepo, withSigningRepo)
 import Test.HttpFake (fakeResponse)
 import Test.ReleaseRecovery (Fault, Hub (..), fault, hubClient, newHub, refusedWith)
-import Test.Support (fakeTagArchive, fullyReleased, mkTestApplyEnv, onlyKeywords, plentyOfSpace, sidecarsDirty, testOverlayTarget, unusedReleaseOps, unusedVendorOps, writeMatchingCachesForPackage)
+import Test.Support (fakeTagArchive, goModNeeds, mkTestApplyEnv, onlyKeywords, plentyOfSpace, sidecarsDirty, testOverlayTarget, unusedReleaseOps, unusedVendorOps, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
@@ -77,14 +77,12 @@ import Update.Gate (GateFailure (..), GateHandle (..), GateRequest (..), GateRes
 import Update.Git (GitOps (..), gitRevParseHead, overlayRecoveryCommand)
 import Update.GitHub (newGitHubLatch)
 import Update.Go.Lanes (PlannedEbuild (..), RuntimeLanePlan (..), planFromTargets)
-import Update.Go.Plan (PlanOps (..))
 import Update.Go.Vendor (VendorOps (..))
 import Update.Held (AssetRecord (..), GateRunRecord (..), HeldReason (..), ReleaseRecord (..), renderHeldReason)
 import Update.Http (httpLbsEither)
 import Update.Process (productionCommandRunner)
 import Update.SourceArchive (managerSourceArchives)
 import Update.Types (ApplyOutcome (..), PackageKey, SuccessLine (..), fetched, mkPackageKey, packageKeyText)
-import Update.UpstreamFile (UpstreamFile (..))
 import Update.UpstreamTag (UpstreamTags (..), UpstreamVersion (..))
 
 tests :: TestTree
@@ -221,23 +219,10 @@ gatedEnv ::
 gatedEnv ev overlayRoot assetsRoot ebuildRun releaseOps vendorOps gateFn = do
   assetsLock <- newMVar ()
   overlayLock <- newMVar ()
-  budget <- newWorkBudget 2
-  ceilings <- newMVar Nothing
-  let planOps =
-        PlanOps
-          { poGentooTree = "/nonexistent/gentoo-tree",
-            poListVersions = \_ -> pure (Left "unused"),
-            poReleases = fullyReleased,
-            poFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.5\n"),
-            poWorkBudget = budget,
-            poUnreadableLocalFails = True,
-            poOnSkippedEbuilds = \_ -> pure (),
-            poCeilingsCache = ceilings
-          }
   env0 <-
     mkTestApplyEnv
       (recordingGit ev assetsRoot)
-      planOps
+      (goModNeeds "1.26.5")
       ebuildRun
       releaseOps
       vendorOps

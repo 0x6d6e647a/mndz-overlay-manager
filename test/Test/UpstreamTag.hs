@@ -5,7 +5,6 @@
 -- whose requirement cannot be read.
 module Test.UpstreamTag (unitTests, integrationTests) where
 
-import CLI.Jobs (newWorkBudget)
 import CLI.Parser (ColorMode (..))
 import CLI.Progress (ProgressConfig (..), mkProgressConfig, noopMultiHandle)
 import CLI.Results (reportOutdated)
@@ -22,7 +21,7 @@ import Data.Containers.ListUtils (nubOrd)
 import Data.Foldable (for_)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -42,6 +41,7 @@ import Test.Metrics (Event, evKind, field, footerOf, withRecorded)
 import Test.Support (dualArchGoCeilings, everyArchitectureStays, fakeCommit, fakeTagArchive, fullyReleased, scratchStore, taggedVersions)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
+import Test.Tasty.QuickCheck (Property, checkCoverage, choose, cover, elements, forAllShrink, ioProperty, shrinkList, testProperty, vectorOf, (===))
 import Update.Apply (PlanEnv (..), planPackage)
 import Update.Check (PackageEntry (..), checkOverlayWithDepsPlan, groupByPackage, groupNewest)
 import Update.CheckCache (CheckCacheHandle, flushCheckCache, openCheckCacheAt)
@@ -50,7 +50,6 @@ import Update.Deps.Plan
     listUpstreamVersions,
     planDepsPackageWithProgressDonor,
     productionDepsPlanOps,
-    toGoPlanOps,
   )
 import Update.GitHub
   ( githubLatchAbortedMessage,
@@ -60,7 +59,9 @@ import Update.GitHub
     peekGitHubLatch,
   )
 import Update.Go.Lanes
-  ( PlanError (..),
+  ( LaneId (..),
+    LaneTarget (..),
+    PlanError (..),
     RuntimeLanePlan (..),
     filterCandidateVersions,
   )
@@ -68,15 +69,16 @@ import Update.Go.ModFetch (GoModKey (..))
 import Update.Go.Plan
   ( PlanProgress (..),
     noopPlanProgress,
-    planGoPackageWithLocalsProgress,
   )
 import Update.OverlayTree (withNewTreeLock)
 import Update.PlanReport (newPlanNotes, noteFindings, noteUnreadable, noteUpstreamTags, observePlans, reportPlans)
 import Update.Requirement (UnreadableVersion (..))
+import Update.Runtime.Ceilings (KeywordTier (..))
 import Update.SourceArchive (parseArchiveCommit, readArchiveCommit)
 import Update.TagGuard (collectUpstreamTags, tagFindingMessage, tagFindings)
 import Update.Types (EcosystemSpec (..), PackageKey (..), UpdateReport (..), UpdateSource (..), UpdateStatus (..))
 import Update.UpstreamFile (UpstreamFile (..))
+import Update.UpstreamStore (openUpstreamStore)
 import Update.UpstreamTag
   ( FindingLevel (..),
     ReleaseLookup (..),
@@ -105,7 +107,12 @@ unitTests =
       testCase "nothing found counts zero" testNothingFound,
       testCase "one unreadable version" testOneUnreadable,
       testCase "27 unreadable versions give one warning" testManyUnreadable,
-      testCase "each unreadable version once, a live plan over a cached one" testUnreadableMerged
+      testCase "each unreadable version once, a live plan over a cached one" testUnreadableMerged,
+      testGroup
+        "Properties"
+        [ testProperty (T.unpack name <> ": stopping early gives the plan of reading every version") (propStopEarly walk)
+        | (name, _, walk) <- walks
+        ]
     ]
 
 integrationTests :: TestTree
@@ -256,7 +263,6 @@ source = GitHub "o" "r" "v"
 walks :: [(T.Text, T.Text -> T.Text, Walk)]
 walks =
   [ ("shared walk", noGoMod, \ops progress locals -> planDepsPackageWithProgressDonor ops progress (Go Nothing) source locals [] Nothing),
-    ("Go walk", noGoMod, \ops progress -> planGoPackageWithLocalsProgress (toGoPlanOps ops) progress source Nothing . Just),
     ("Uv walk", const "no requires-python in uv.lock or pyproject.toml", \ops progress locals -> planDepsPackageWithProgressDonor ops progress (Uv Nothing) source locals [] Nothing),
     ("Pdm walk", const "no requires-python in pdm.lock or pyproject.toml", \ops progress locals -> planDepsPackageWithProgressDonor ops progress (Pdm Nothing) source locals [] Nothing)
   ]
@@ -274,6 +280,7 @@ data Need
     Future
   | -- | They do not say.
     Unread
+  deriving (Eq, Show)
 
 data WalkRun = WalkRun
   { wrResult :: Either PlanError RuntimeLanePlan,
@@ -304,16 +311,16 @@ runNeeds walk listed locals = runWalkNeeds walk listed locals (const (Right True
 
 runWalkNeeds :: Walk -> [(T.Text, Need)] -> [T.Text] -> (T.Text -> Either T.Text Bool) -> IO WalkRun
 runWalkNeeds walk listed locals released =
-  withSystemTempDirectory "tag-walk" $ \tree -> do
-    let pyDir = tree </> "dev-lang" </> "python"
+  withSystemTempDirectory "tag-walk" $ \tmp -> do
+    let tree = tmp </> "gentoo"
+        pyDir = tree </> "dev-lang" </> "python"
         upstream = taggedVersions source (map (ver . fst) listed)
         needOf tag = lookup tag [("v" <> pv, need) | (pv, need) <- listed]
     createDirectoryIfMissing True pyDir
     TIO.writeFile (pyDir </> "python-3.13.1.ebuild") "SLOT=\"3.13\"\nKEYWORDS=\"amd64 ~arm64\"\n"
     TIO.writeFile (pyDir </> "python-3.14.0.ebuild") "SLOT=\"3.14\"\nKEYWORDS=\"~amd64 ~arm64\"\n"
-    store <- scratchStore
-    base <- productionDepsPlanOps everyArchitectureStays store tree Nothing 2 Nothing
-    budget <- newWorkBudget 2
+    store <- openUpstreamStore (\_ -> pure ()) (tmp </> "store")
+    base <- productionDepsPlanOps everyArchitectureStays store tree Nothing Nothing
     goCache <- newMVar (Just (dualArchGoCeilings (Just "1.26.3") (Just "1.26.5")))
     lookups <- newIORef []
     dates <- newIORef []
@@ -342,7 +349,6 @@ runWalkNeeds walk listed locals released =
                   ("pdm.lock", Just need) -> FileBody ("[metadata]\n" <> foldMap (T.append "requires_python = ") (python need))
                   _ -> FileMissing,
               dpoProbeUvSync = \_ _ _ _ slots -> pure (Right (Set.fromList slots)),
-              dpoWorkBudget = budget,
               dpoGoCeilingsCache = goCache
             }
         progress =
@@ -465,6 +471,36 @@ testUnneededLocal walk = do
   assertEq "newest" [ver "2.8.0"] (glpUniquePVs plan)
   assertEq "only the newest is read" ["v2.8.0"] (wrRead run)
   assertEq "nothing passed over" [[]] (wrUnreadable run)
+
+-- | A walk reads the versions from the newest on and stops when every lane has
+-- one. Its plan is still the plan of reading them all: the newest version that
+-- fits, for each lane. The oldest version is in the overlay, so it can be read.
+propStopEarly :: Walk -> Property
+propStopEarly walk = checkCoverage . forAllShrink generate reduce $ \(newer, oldest) ->
+  let needs = newer <> [oldest]
+      listed = [("1." <> T.pack (show n) <> ".0", need) | (n, need) <- zip [length needs, length needs - 1 ..] needs]
+      newest fitting = listToMaybe [ver pv | (pv, need) <- listed, need `elem` fitting]
+      stable = newest [Any]
+      testing = newest [Any, Testing]
+      -- A version for the stable lanes also fits the testing lanes, so the
+      -- first of those fills the last lane.
+      (before, fromLast) = break ((== Any) . snd) listed
+      wanted = map (("v" <>) . fst) (before <> take 1 fromLast)
+   in cover 25 (length wanted < length listed) "stops before the last version"
+        . cover 10 (isJust stable && stable /= testing) "the lanes get different versions"
+        . cover 3 (isNothing testing) "nothing to plan"
+        . ioProperty
+        $ do
+          run <- runNeeds walk listed ["1.1.0"]
+          let lanes plan = nubOrd [(liTier (ltLane lane), ltPackagePV lane) | lane <- glpLanes plan]
+          pure $
+            (lanes <$> wrResult run, wrRead run)
+              === (if isNothing testing then Left PlanZeroPlannedPVs else Right [(Plain, stable), (Tilde, testing)], wanted)
+  where
+    generate = do
+      count <- choose (0, 7)
+      (,) <$> vectorOf count (elements [Any, Testing, Future, Unread]) <*> elements [Any, Testing, Future]
+    reduce (newer, oldest) = map (,oldest) (shrinkList (const []) newer)
 
 ------------------------------------------------------------------------
 -- Tag archives
@@ -715,7 +751,7 @@ runCrush tmp listed act = do
   createDirectoryIfMissing True pkgDir
   for_ ebuilds $ \e -> TIO.writeFile (ebuildPath e) (taggedBody Nothing)
   store <- scratchStore
-  base <- productionDepsPlanOps everyArchitectureStays store (tmp </> "tree") Nothing 2 (Just overlay)
+  base <- productionDepsPlanOps everyArchitectureStays store (tmp </> "tree") Nothing (Just overlay)
   goCache <- newMVar (Just (dualArchGoCeilings (Just "1.26.3") (Just "1.26.5")))
   (cache, _) <- openCheckCacheAt getCurrentTime (Just (tmp </> "cache")) (CacheTtl 300) False overlay
   readTags <- newIORef []
@@ -826,7 +862,7 @@ testOutdatedFindings = withSystemTempDirectory "om-outdated-tags-" $ \tmp -> do
         createDirectoryIfMissing True pkgDir
         TIO.writeFile file (taggedBody mCommit)
         store <- scratchStore
-        base <- productionDepsPlanOps everyArchitectureStays store (tmp </> "tree") Nothing 2 (Just overlay)
+        base <- productionDepsPlanOps everyArchitectureStays store (tmp </> "tree") Nothing (Just overlay)
         goCache <- newMVar (Just (dualArchGoCeilings (Just "1.26.3") (Just "1.26.5")))
         (cache, _) <- openCheckCacheAt getCurrentTime (Just (tmp </> "cache")) (CacheTtl 300) False overlay
         lists <- newIORef (0 :: Int)

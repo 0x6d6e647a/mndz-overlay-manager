@@ -806,7 +806,7 @@ testHeaderKeys = do
     "top-level keys"
     ["ev", "schema", "run_id", "command", "started_at", "build", "host", "invocation", "time", "capabilities"]
     keys
-  assertEq "schema" (Just (Number 3)) (lookup (Key.fromText "schema") kvs)
+  assertEq "schema" (Just (Number 4)) (lookup (Key.fromText "schema") kvs)
   assertEq "build keys" ["exe_sha256", "flavor", "ghc", "git_dirty", "git_rev", "version"] (sub "build")
   assertEq "host keys" ["cpus", "kernel", "machine", "mem_total_kb"] (sub "host")
   assertEq "invocation keys" ["excludes", "refresh", "targets"] (sub "invocation")
@@ -1050,7 +1050,7 @@ testInterruptEvents = do
     presses
   assertTrue "each has t_ns" (all (isJust . field "t_ns") [e | e <- evs, evKind e == "interrupt"])
   case take 1 evs of
-    [header] -> assertEq "schema unchanged" (Just 3) (intField "schema" header)
+    [header] -> assertEq "schema unchanged" (Just 4) (intField "schema" header)
     _ -> assertFailure "no header"
 
 testFooterShutdown :: IO ()
@@ -2228,7 +2228,7 @@ testSweepReport = do
         ]
     )
     [KM.delete "ev" (KM.delete "t_ns" e) | e <- evs, evKind e == "sweep"]
-  assertEq "schema" [Just 3] [intField "schema" e | e <- evs, evKind e == "run_start"]
+  assertEq "schema" [Just 4] [intField "schema" e | e <- evs, evKind e == "run_start"]
 
 testPackMetrics :: Bool -> IO ()
 testPackMetrics interrupted = withCgroupFixture $ \roots -> do

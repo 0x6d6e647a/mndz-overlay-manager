@@ -279,7 +279,7 @@ Top-level tasty groups are **`Unit`** and **`Integration`** (isolation levels fo
 | Level | Meaning |
 |-------|---------|
 | **Unit** | Single library concern; no multi-step apply/plan/commit spine; I/O limited to small committed fixtures or pure in-memory behavior. Property tests (QuickCheck) count as Unit technique. |
-| **Integration** | Multi-module workflow; temporary overlay mutation; `ApplyEnv` / `PlanOps` / runners / multi-phase behavior. In coverage reports, every test outside the Unit group. |
+| **Integration** | Multi-module workflow; temporary overlay mutation; `ApplyEnv` / `DepsPlanOps` / runners / multi-phase behavior. In coverage reports, every test outside the Unit group. |
 | **Overall** | The union of the two: an expression counts once either run reached it. The HTML report and the floors use this row. |
 
 ```bash

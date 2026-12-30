@@ -24,7 +24,6 @@ module Test.Materialize
   )
 where
 
-import CLI.Jobs (newWorkBudget)
 import CLI.Progress (MultiHandle (..), noopMultiHandle)
 import Control.Concurrent.MVar (modifyMVar_, newMVar)
 import Control.Monad (forM_, void, when)
@@ -99,7 +98,6 @@ import Update.Gate (GateFailure (..), GateHandle (..), GateIdentity (..), GateRe
 import Update.Git (GitOps (..), OverlayCandidate (..))
 import Update.Go.Lanes (PlannedEbuild (..), RuntimeLanePlan (..), planFromTargets)
 import Update.Go.ModFetch (GoModKey (..))
-import Update.Go.Plan (PlanOps (..))
 import Update.Go.Vendor (VendorOps (..))
 import Update.Held (GateRunRecord (..), HeldReason (..), ReleaseRecord (..))
 import Update.Npm.Cache (NpmCacheOps (..), NpmEngines (..))
@@ -221,7 +219,6 @@ mkDepsPlanOps ::
   Maybe FilePath ->
   IO DepsPlanOps
 mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
-  budget <- newWorkBudget 4
   goCache <- newMVar (Just goCeilings)
   nodeCache <- newMVar (Just nodeCeilings)
   bunCache <- newMVar (Just bunCeilings)
@@ -244,7 +241,6 @@ mkDepsPlanOps listVers fetchGo fetchNpm fetchBun fetchCargo mOverlay = do
         dpoFetchCargoToml = fetchCargo,
         dpoFetchRustToolchain = \_ _ _ _ _ -> pure FileMissing,
         dpoFetchSbclVersion = \_ _ _ _ -> pure (FileFailed "sbcl.version unused"),
-        dpoWorkBudget = budget,
         dpoGoCeilingsCache = goCache,
         dpoNodeCeilingsCache = nodeCache,
         dpoBunCeilingsCache = bunCache,
@@ -480,23 +476,10 @@ mkMatEnv ::
 mkMatEnv gitOps assetsRoot _overlayRoot ebuildRun releaseOps depsOps npmOps bunOps cargoOps vendorOps mMh = do
   assetsLock <- newMVar ()
   overlayLock <- newMVar ()
-  budget <- newWorkBudget 2
-  ceilingsCache <- newMVar Nothing
-  let planOps =
-        PlanOps
-          { poGentooTree = dpoGentooTree depsOps,
-            poListVersions = dpoListVersions depsOps,
-            poReleases = dpoReleases depsOps,
-            poFetchGoMod = dpoFetchGoMod depsOps,
-            poWorkBudget = budget,
-            poUnreadableLocalFails = True,
-            poOnSkippedEbuilds = \_ -> pure (),
-            poCeilingsCache = ceilingsCache
-          }
   env0 <-
     mkTestApplyEnv
       gitOps
-      planOps
+      id
       ebuildRun
       releaseOps
       vendorOps

@@ -45,7 +45,7 @@ import Update.Deps.Plan
 import Update.Git (GitOps (..))
 import Update.GitHub (newGitHubLatch)
 import Update.Go.Lanes (PlanError (..), RuntimeLanePlan (..))
-import Update.Go.Plan (noopPlanProgress, planGoPackageWithLocalsProgress)
+import Update.Go.Plan (noopPlanProgress)
 import Update.Http (HttpClient, hostWarnings, httpLbsEither, requestUrl)
 import Update.Requirement (UnreadableVersion (..))
 import Update.Runtime.Ceilings (RuntimeCeilings (..))
@@ -104,9 +104,7 @@ data PlanCase = PlanCase
 
 cases :: [PlanCase]
 cases =
-  [ goCase "go.mod" (planned (Go Nothing)),
-    goCase "go.mod (Go planner)" $ \ops src ->
-      planGoPackageWithLocalsProgress (toGoPlanOps ops) noopPlanProgress src Nothing . Just,
+  [ tagCase "go.mod" (Go Nothing) (raw "o/r/v1.4.2/go.mod") [(raw "o/r/v1.0.4/go.mod", "module x\ngo 1.25.0\n")],
     tagCase "sbcl.version" Sbcl (raw "o/r/v1.4.2/sbcl.version") [(raw "o/r/v1.0.4/sbcl.version", "2.6.0\n")],
     tagCase "uv.lock" (Uv Nothing) (raw "o/r/v1.4.2/uv.lock") [(raw "o/r/v1.0.4/uv.lock", uvLock)],
     tagCase
@@ -129,8 +127,6 @@ cases =
     cargoCase
   ]
   where
-    goCase name plan =
-      PlanCase name (GitHub "o" "r" "v") plan (raw "o/r/v1.4.2/go.mod") [(raw "o/r/v1.0.4/go.mod", "module x\ngo 1.25.0\n")]
     uvLock = "version = 1\nrequires-python = \">=3.13\"\n"
     pdmLock = "[metadata]\nrequires_python = \">=3.13\"\n"
 
@@ -146,8 +142,7 @@ unreadableCases =
   ]
   where
     table =
-      [ ("go.mod", goMod),
-        ("go.mod (Go planner)", goMod),
+      [ ("go.mod", [("absent", Nothing, "tag v1.4.2 has no go.mod"), ("no go line", Just "module x\n", "go.mod has no readable go version")]),
         ("Cargo.toml", [("absent", Nothing, "policy Cargo.toml not found"), ("a path dependency is absent", Just (cargoToml <> "[dependencies]\ngone = { path = \"gone\" }\n"), "missing Cargo.toml at gone/Cargo.toml")]),
         ("sbcl.version", [("absent", Nothing, "tag v1.4.2 has no sbcl.version"), ("no version", Just "latest\n", "sbcl.version has no readable version")]),
         ("uv.lock", [("not recognized", Just "version = 1\nrequires-python = \"three\"\n", "cannot read requires-python \"three\"")]),
@@ -156,10 +151,6 @@ unreadableCases =
         ("pyproject.toml (cmake-language-server)", pyproject "pdm.lock"),
         ("npm engines", [("no minimum", Just "{\"engines\":{\"node\":\"*\"}}", "cannot read engines.node \"*\"")]),
         ("package.json (Bun)", [("absent", Nothing, "tag v1.4.2 has no package.json"), ("no minimum", Just "{\"engines\":{\"bun\":\"*\"}}", "package.json has no readable engines.bun or packageManager bun@X.Y.Z")])
-      ]
-    goMod =
-      [ ("absent", Nothing, "tag v1.4.2 has no go.mod"),
-        ("no go line", Just "module x\n", "go.mod has no readable go version")
       ]
     pyproject lock =
       [ ("absent", Nothing, none lock),
@@ -190,7 +181,7 @@ runCase c site = withSystemTempDirectory "om-failed-fetch-" $ \tree -> do
   (client, readUrls) <- serve site
   latch <- newGitHubLatch
   store <- scratchStore
-  base <- productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch everyArchitectureStays store tree Nothing 2 (Just tree)
+  base <- productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch everyArchitectureStays store tree Nothing (Just tree)
   ops <- planTree tree base {dpoListVersions = \src -> pure (Right (taggedVersions src (map parseEbuildVersion ["1.4.2", "1.0.4"])))}
   result <- pcPlan c ops (pcSource c) [parseEbuildVersion "1.0.4"]
   (result,) <$> readUrls
@@ -322,7 +313,7 @@ runUpdate site git k = withSystemTempDirectory "om-failed-fetch-update-" $ \tmp 
   (client, readUrls) <- serve (Map.insert (raw "gastownhall/beads/v1.0.4/go.mod") (200, "module x\ngo 1.25.0\n") site)
   latch <- newGitHubLatch
   store <- scratchStore
-  base <- productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch everyArchitectureStays store (tmp </> "tree") Nothing 2 (Just overlay)
+  base <- productionDepsPlanOpsWithLatch noopMetrics (httpLbsEither client) latch everyArchitectureStays store (tmp </> "tree") Nothing (Just overlay)
   go <- newMVar (Just (dualArchGoCeilings (Just "1.26.0") (Just "1.26.0")))
   let settings =
         deps

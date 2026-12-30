@@ -4,7 +4,6 @@
 -- overlay: one gated, signed unit per channel line, then the shared prune.
 module Test.ChannelApply (integrationTests) where
 
-import CLI.Jobs (newWorkBudget)
 import Control.Concurrent.MVar (newMVar)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (sort)
@@ -17,7 +16,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Process (readProcess)
 import Test.Assert (assertEq, assertTrue)
 import Test.Git (withSigningRepo)
-import Test.Support (fetching, fullyReleased, mkTestApplyEnv, printedLines, unusedReleaseOps, unusedVendorOps, writeMatchingCachesForPackage)
+import Test.Support (fetching, mkTestApplyEnv, printedLines, unusedReleaseOps, unusedVendorOps, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply (ApplyEnv (..), OutcomeCounts (..), PublishControl (..), outcomeCounts)
@@ -26,10 +25,8 @@ import Update.Apply.TestSupport (applyPackagePhase1)
 import Update.Check (PackageEntry (..))
 import Update.Gate (GateFailure (..), GateHandle (..), GateIdentity (..), GateRequest (..), GateResult (..), passThroughGate)
 import Update.Git (GitOps (..))
-import Update.Go.Plan (PlanOps (..))
 import Update.Held (HeldReason (..))
 import Update.Types (ApplyOutcome (..), SuccessLine (..), UpdateSource (..), mkPackageKey)
-import Update.UpstreamFile (UpstreamFile (..))
 
 integrationTests :: TestTree
 integrationTests =
@@ -127,25 +124,12 @@ runChannels su =
           names <- listDirectory pkgDir
           TIO.writeFile (pkgDir </> "Manifest") (T.unlines ["DIST " <> T.pack n <> " 1" | n <- sort names, takeExtension n == ".ebuild"])
           pure (Right ())
-        planOps =
-          PlanOps
-            { poGentooTree = "/nonexistent/gentoo-tree",
-              poListVersions = \_ -> pure (Left "unused"),
-              poReleases = fullyReleased,
-              poFetchGoMod = \_ -> pure (FileFailed "unused"),
-              poWorkBudget = error "unused",
-              poUnreadableLocalFails = True,
-              poOnSkippedEbuilds = \_ -> pure (),
-              poCeilingsCache = error "unused"
-            }
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()
-    budget <- newWorkBudget 1
-    ceilingsCache <- newMVar Nothing
     env0 <-
       mkTestApplyEnv
         base
-        planOps {poWorkBudget = budget, poCeilingsCache = ceilingsCache}
+        id
         writeManifest
         unusedReleaseOps
         unusedVendorOps

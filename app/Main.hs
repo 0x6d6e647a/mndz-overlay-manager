@@ -480,7 +480,6 @@ runOutdated rt0 refresh pkgArgs excludeArgs = do
             store
             (gentooTreePath tree)
             token
-            (rtNetJobs rt)
             (Just overlayResolved)
         )
     enterPhase rt "check"
@@ -635,7 +634,6 @@ runSpineCommand rt0 refresh pkgArgs excludeArgs noCompileCache phasesFor = do
             store
             (gentooTreePath tree)
             token
-            (rtNetJobs rt)
             (Just overlayPath)
         )
     let dummyReleaseOps =
