@@ -17,6 +17,7 @@ import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy.Char8 qualified as LBSC
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -97,7 +98,8 @@ unitTests =
           testCase "ahead" testCheckPackageAhead,
           testCase "fetch error" testCheckPackageFetchError,
           testCase "unconfigured" testCheckPackageUnconfigured,
-          testCase "qlot outdated empty tag prefix" testCheckPackageQlotOutdated
+          testCase "qlot outdated empty tag prefix" testCheckPackageQlotOutdated,
+          testCase "update tells a package ahead of upstream from one that is up to date" testPlanNotRenamed
         ],
       testGroup
         "checkPackageDeps"
@@ -354,6 +356,19 @@ testCheckPackageAhead = do
       assertEq "local" (parseEbuildVersion "2.0.0") local
       assertEq "remote" (parseEbuildVersion "1.5.0") remote
     other -> assertFailure $ "expected Ahead, got " <> show other
+
+-- | How @update@ skips bun-bin 1.5.0 while upstream has this version.
+planBunBinAt150 :: T.Text -> IO PackagePlanResult
+planBunBinAt150 latest = do
+  ops <- mkDepsPlanOps (listFixed []) unusedGoMod unusedNpm unusedBun unusedCargo Nothing
+  cache <- disabledCache
+  let env = mkRalphPlanEnv (\_ -> pure (Right (parseEbuildVersion latest))) ops cache [bunBinPackageKey]
+  withEbuildOf (entry "dev-lang" "bun-bin" "1.5.0") "~amd64 ~arm64" (planPackage env Map.empty)
+
+testPlanNotRenamed :: IO ()
+testPlanNotRenamed = do
+  assertEq "ahead" (PlanSoftSkip bunBinPackageKey "local version is ahead of upstream (1.5.0 > 1.4.4)") =<< planBunBinAt150 "1.4.4"
+  assertEq "equal" (PlanSoftSkip bunBinPackageKey "already at latest upstream version") =<< planBunBinAt150 "1.5.0"
 
 testCheckPackageFetchError :: IO ()
 testCheckPackageFetchError = do

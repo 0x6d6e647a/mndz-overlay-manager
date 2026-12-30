@@ -35,6 +35,7 @@ import Control.Concurrent.Async (mapConcurrently, race, withAsync)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, readMVar, tryPutMVar)
 import Control.Concurrent.STM (atomically, check)
 import Control.Monad (forM_, void, when)
+import Data.Bifunctor (first)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy qualified as LBS
@@ -52,6 +53,7 @@ import Logging.Bootstrap
   )
 import Metrics.Core (Metrics (..), SpanId (..), noopMetrics)
 import Network.HTTP.Client (path)
+import Overlay.Discovery (collectEbuilds)
 import Overlay.Version
   ( parseEbuildVersion,
   )
@@ -65,28 +67,28 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
 import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse)
-import Test.Support (goModNeeds, grokBotFeed, mkTestApplyEnv, onlyKeywords, plentyOfSpace, renameTo, reusedReleases, unusedReleaseOps, unusedVendorOps, writeMatchingCachesForPackage)
+import Test.Support (crushWork, dualArchGoCeilings, goModNeeds, grokBotFeed, latestIs, mkTestApplyEnv, onlyKeywords, planAndApplyWith, planOne, plentyOfSpace, renameTo, reusedReleases, taggedVersions, unusedReleaseOps, unusedVendorOps, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.Apply
   ( ApplyEnv (..),
+    DepsWork (..),
     HoldRequest (..),
     MutateEnsure (..),
     OutcomeCounts (..),
     PackagePlanResult (..),
-    applyOverlay,
+    PlannedWork (..),
     applyOverlayFromPlan,
     failureReason,
     foldExitHardFail,
     outcomeCounts,
+    planPackages,
   )
 import Update.Apply.TestSupport
-  ( applyPackagePhase1,
-    contentFixNeeded,
+  ( applyDepsAndAssetsFromPlan,
     fullPathMaterializeSteps,
     goPublishAndOverlay,
     markSuccessLinesReused,
-    materializePlan,
     materializeStepTotalUpper,
     renderPVNoRev,
     reusePathMaterializeSteps,
@@ -101,7 +103,7 @@ import Update.Assets.Release
     ReleaseInfo (..),
     ReleaseOps (..),
   )
-import Update.Check (PackageEntry (..))
+import Update.Check (PackageEntry (..), groupByPackage)
 import Update.Deps.Plan (DepsPlanOps (..))
 import Update.DiskSpace (DiskSpaceProbe (..), MaterializeClass (..), newDiskAdmission, unitPlan)
 import Update.EbuildEdit
@@ -124,6 +126,7 @@ import Update.Go.Vendor
     noopVendorProgress,
   )
 import Update.Held (HeldReason (..))
+import Update.OverlayTree (withNewTreeLock)
 import Update.OverlayWaves (imageProviderPaths, overlayProviderCascadeMessage)
 import Update.Process
   ( ProcessRequest (..),
@@ -134,7 +137,7 @@ import Update.Process.Docker
   ( MaterializeDockerCfg (..),
     defaultMaterializeImage,
   )
-import Update.Types (ApplyOutcome (..), PackageKey (..), SuccessLine (..), UpdateSource (..), fetched, mkPackageKey)
+import Update.Types (ApplyOutcome (..), Fetcher, PackageKey (..), SuccessLine (..), UpdateSource (..), fetched, mkPackageKey)
 import Update.UpstreamFile (UpstreamFile (..))
 
 -- | Single-concern helpers (pure apply math / vendor event order).
@@ -314,7 +317,7 @@ testFailureReason = do
 testContentFixManifest :: IO ()
 testContentFixManifest =
   withSystemTempDirectory "mndz-content-fix-" $ \tmp -> do
-    let pkgDir = tmp </> "app-misc" </> "crush"
+    let pkgDir = tmp </> "dev-util" </> "crush"
         pn = "crush" :: T.Text
         pv = parseEbuildVersion "0.84.0"
         ebuildName = "crush-0.84.0.ebuild"
@@ -323,27 +326,15 @@ testContentFixManifest =
             [ "EAPI=8",
               "inherit go-module",
               "BDEPEND=\">=dev-lang/go-1.26.5:=\"",
-              "KEYWORDS=\"~amd64\"",
+              "KEYWORDS=\"~amd64 ~arm64\"",
               "SRC_URI+=\" https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/crush-${PV}/crush-${PV}-vendor.tar.xz\""
             ]
-        plan =
-          RuntimeLanePlan
-            { glpLanes = [],
-              glpEbuilds =
-                [ PlannedEbuild
-                    { pePV = pv,
-                      peKeywords = ["~amd64"],
-                      peLanes = [],
-                      peArchitectures = Nothing
-                    }
-                ],
-              glpUniquePVs = [pv],
-              glpRuntimeAtom = "dev-lang/go",
-              glpDirectTagFloors = [],
-              glpFloorPolicy = Nothing,
-              glpUvTags = [],
-              glpUpstreamTags = Nothing,
-              glpUnreadable = Just []
+        entry =
+          PackageEntry
+            { peKey = mkPackageKey "dev-util" "crush",
+              pePN = pn,
+              peLocal = pv,
+              pePath = pkgDir </> ebuildName
             }
         gitOps =
           GitOps
@@ -355,12 +346,13 @@ testContentFixManifest =
               goLastCommit = \_ _ -> pure (Right "test-head"),
               goCandidate = Nothing
             }
+    goCeilings <- newMVar (Just (dualArchGoCeilings (Just "1.26.5") (Just "1.26.5")))
     assetsLock <- newMVar ()
     overlayLock <- newMVar ()
     env <-
       mkTestApplyEnv
         gitOps
-        (goModNeeds "1.26.5")
+        (\ops -> (goModNeeds "1.26.5" ops) {dpoGoCeilingsCache = goCeilings, dpoListVersions = \src -> pure (Right (taggedVersions src [pv]))})
         (\_ _ -> pure (Right ()))
         unusedReleaseOps
         unusedVendorOps
@@ -369,20 +361,18 @@ testContentFixManifest =
         overlayLock
     createDirectoryIfMissing True pkgDir
     TIO.writeFile (pkgDir </> ebuildName) ebuildBody
-    -- No Manifest → needs work
-    fix1 <- contentFixNeeded env "charmbracelet" "crush" "v" Nothing pkgDir pn plan
-    assertEq "missing Manifest needs work" [pv] fix1
-    -- Manifest without vendor DIST → needs work
+    let plan = planOne (\_ -> pure (Left "unused")) env tmp entry
+        contentFix = \case
+          PlanNeedsWork _ (PlannedDeps work) -> Right (pdLocalPVs work, pdContentFix work)
+          other -> Left other
+    assertEq "without a Manifest" (Right ([pv], [pv])) . contentFix =<< plan
     TIO.writeFile (pkgDir </> "Manifest") "DIST crush-0.84.0.tar.gz 1 SHA512 deadbeef\n"
-    fix2 <- contentFixNeeded env "charmbracelet" "crush" "v" Nothing pkgDir pn plan
-    assertEq "missing vendor DIST needs work" [pv] fix2
-    -- Complete Manifest + good ebuild → no content fix
+    assertEq "without the vendor entry" (Right ([pv], [pv])) . contentFix =<< plan
     TIO.writeFile
       (pkgDir </> "Manifest")
       "DIST crush-0.84.0-vendor.tar.xz 123 BLAKE2B aa SHA512 abcdef0123456789\n"
-    fix3 <- contentFixNeeded env "charmbracelet" "crush" "v" Nothing pkgDir pn plan
-    assertEq "complete Manifest no content fix" [] fix3
-    assertEq "ebuild content ok" (Right False) (ebuildNeedsContentFix "crush" ["~amd64"] ebuildBody (Just "1.26.5"))
+    assertEq "with a complete Manifest" (PlanSoftSkip (peKey entry) "already matches runtime-lane plan") =<< plan
+    assertEq "ebuild content ok" (Right False) (ebuildNeedsContentFix "crush" ["~amd64", "~arm64"] ebuildBody (Just "1.26.5"))
 
 testMarkSuccessLinesReused :: IO ()
 testMarkSuccessLinesReused = do
@@ -712,10 +702,9 @@ testGitMvCommitsOnSuccess =
             }
         env =
           env0
-            { aeFetcher = \_ -> pure (Right (fetched remote)),
-              aeMaterializeDocker = Just (dockerCfg, dockerRun)
+            { aeMaterializeDocker = Just (dockerCfg, dockerRun)
             }
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApplyWith (\_ -> pure (Right (fetched remote))) env overlayRoot entry
     case outcomes of
       [ApplySuccess _ _ paths] -> do
         dockerCalls <- readIORef dockerReqs
@@ -813,10 +802,9 @@ runGrokBotGitMv label body x64Body armBody =
         overlayLock
     let env =
           env0
-            { aeFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "0.62.0"))),
-              aeHttpLbs = http
+            { aeHttpLbs = http
             }
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApplyWith (latestIs "0.62.0") env overlayRoot entry
     nMan <- readIORef manifests
     oldExists <- doesFileExist oldPath
     newExists <- doesFileExist newPath
@@ -968,12 +956,11 @@ runWardenGitMv label body =
         overlayLock
     let env =
           env0
-            { aeFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "0.1.19"))),
-              aeHttpLbs = \_ -> do
+            { aeHttpLbs = \_ -> do
                 hPutStrLn stderr "warden GitMv must not fetch a commit feed"
                 exitFailure
             }
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApplyWith (latestIs "0.1.19") env overlayRoot entry
     nMan <- readIORef manifests
     oldExists <- doesFileExist oldPath
     newExists <- doesFileExist newPath
@@ -1078,12 +1065,11 @@ runKiroGitMv label body =
         overlayLock
     let env =
           env0
-            { aeFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "2.32.0"))),
-              aeHttpLbs = \_ -> do
+            { aeHttpLbs = \_ -> do
                 hPutStrLn stderr "kiro GitMv must not fetch the grok-bot commit feed"
                 exitFailure
             }
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApplyWith (latestIs "2.32.0") env overlayRoot entry
     nMan <- readIORef manifests
     oldExists <- doesFileExist oldPath
     newExists <- doesFileExist newPath
@@ -1190,12 +1176,11 @@ runPlainGitMv pn from to body =
         overlayLock
     let env =
           env0
-            { aeFetcher = \_ -> pure (Right (fetched (parseEbuildVersion to))),
-              aeHttpLbs = \_ -> do
+            { aeHttpLbs = \_ -> do
                 hPutStrLn stderr (T.unpack pn <> " GitMv must not fetch the grok-bot commit feed")
                 exitFailure
             }
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApplyWith (latestIs to) env overlayRoot entry
     nMan <- readIORef manifests
     oldExists <- doesFileExist oldPath
     newExists <- doesFileExist newPath
@@ -1399,18 +1384,8 @@ testGoMultiPvSequentialCommits =
         assetsLock
         overlayLock
     outcomes <-
-      materializePlan
-        env
-        overlayRoot
-        entry
-        "charmbracelet"
-        "crush"
-        "v"
-        Nothing
-        plan
-        [tip]
-        [] -- contentFix empty; missing targets drive need
-        0
+      -- Nothing to change without a new version; the missing versions are the work.
+      applyDepsAndAssetsFromPlan env overlayRoot entry (crushWork plan [tip] [])
     let successes = [o | o@ApplySuccess {} <- outcomes]
     assertEq "two PV successes" 2 (length successes)
     msgs <- reverse <$> readIORef commitMsgs
@@ -1548,19 +1523,7 @@ testGoMultiPvStopOnHardFail =
         (Just assetsRoot)
         assetsLock
         overlayLock
-    outcomes <-
-      materializePlan
-        env
-        overlayRoot
-        entry
-        "charmbracelet"
-        "crush"
-        "v"
-        Nothing
-        plan
-        [tip]
-        []
-        0
+    outcomes <- applyDepsAndAssetsFromPlan env overlayRoot entry (crushWork plan [tip] [])
     let successes = [o | o@ApplySuccess {} <- outcomes]
         fails = [o | o@ApplyHardFail {} <- outcomes]
     assertEq "one success retained" 1 (length successes)
@@ -2035,9 +1998,9 @@ testMaterializeStepBudget = do
   assertEq "full path step count" 9 fullPathMaterializeSteps
   assertEq "reuse path step count" 4 reusePathMaterializeSteps
   assertEq
-    "upper bound planDone=3 n=2"
-    21
-    (materializeStepTotalUpper 3 2)
+    "upper bound for two versions"
+    18
+    (materializeStepTotalUpper 2)
   assertEq
     "single full path total"
     9
@@ -2046,21 +2009,21 @@ testMaterializeStepBudget = do
     "single reuse path total"
     4
     (reviseMaterializeStepTotal 0 reusePathMaterializeSteps 0)
-  -- Mixed: planDone=3, first PV reuses (4), one PV remains at full upper bound.
+  -- Mixed: first PV reuses (4), one PV remains at full upper bound.
   assertEq
     "reuse first of two"
-    (3 + 4 + 9)
-    (reviseMaterializeStepTotal 3 reusePathMaterializeSteps 1)
+    (4 + 9)
+    (reviseMaterializeStepTotal 0 reusePathMaterializeSteps 1)
   -- After first full path (9), second reuses:
   assertEq
     "reuse second after full"
-    (3 + 9 + 4)
-    (reviseMaterializeStepTotal (3 + 9) reusePathMaterializeSteps 0)
+    (9 + 4)
+    (reviseMaterializeStepTotal 9 reusePathMaterializeSteps 0)
   -- After first reuse (4), second full:
   assertEq
     "full second after reuse"
-    (3 + 4 + 9)
-    (reviseMaterializeStepTotal (3 + 4) fullPathMaterializeSteps 0)
+    (4 + 9)
+    (reviseMaterializeStepTotal 4 fullPathMaterializeSteps 0)
 
 -- | Concurrent overlay commits serialize under aeOverlayLock.
 
@@ -2172,7 +2135,7 @@ testBdependMissingNeedsFix = do
   assertEq "replace matches" (Right True) (goBdependMatches "1.26.5" replaced)
 
 ------------------------------------------------------------------------
--- applyOverlay multi-package orchestration (jobs=1 and jobs>1)
+-- Several packages in one run (jobs=1 and jobs>1)
 ------------------------------------------------------------------------
 
 mkDisabledProgressConfig :: IO ProgressConfig
@@ -2180,7 +2143,7 @@ mkDisabledProgressConfig = do
   hold <- mkLogHold
   mkProgressConfig False ColorOff hold (LogAction (\_ -> pure ()))
 
--- | Seed a GitMv package tree with matching md5-cache for applyOverlay tests.
+-- | Seed a GitMv package tree with matching md5-cache.
 seedGitMvPkg ::
   FilePath ->
   T.Text ->
@@ -2196,7 +2159,16 @@ seedGitMvPkg overlayRoot cat pn ver = do
   writeMatchingCachesForPackage overlayRoot cat pn pkgDir
   pure (pkgDir </> name)
 
--- | Multi-package applyOverlay jobs=1: soft skips + hard fail + success; fold exit.
+-- | Plan these packages and apply the plans, as @update@ does.
+updateAll :: Fetcher -> ApplyEnv -> FilePath -> [PackageEntry] -> IO [ApplyOutcome]
+updateAll fetch env overlayRoot entries = do
+  cfg <- mkDisabledProgressConfig
+  byPkg <- groupByPackage <$> (assertRight "overlay" . first show =<< collectEbuilds overlayRoot)
+  plans <- planPackages cfg fetch (aeDepsPlanOps env) {dpoOverlayRoot = Just overlayRoot} (aeCheckCache env) (aeJobs env) withNewTreeLock entries byPkg
+  runClosureApply env overlayRoot entries plans
+
+-- | One job: soft skips, a hard fail and a success, and what they make of the
+-- exit status.
 testApplyOverlayJobs1SoftHardMix :: IO ()
 testApplyOverlayJobs1SoftHardMix =
   withSystemTempDirectory "mndz-apply-overlay-j1-" $ \tmp -> do
@@ -2265,22 +2237,16 @@ testApplyOverlayJobs1SoftHardMix =
         Nothing
         assetsLock
         overlayLock
-    let env =
-          env0
-            { aeJobs = 1,
-              aeFetcher = \src -> pure $ case src of
-                -- grok-build-bin: outdated → success
-                Http {} -> Right (fetched (parseEbuildVersion "0.2.101"))
-                -- deno-bin: already at latest → soft skip
-                GitHub "denoland" "deno" _ ->
-                  Right (fetched (parseEbuildVersion "1.0.0"))
-                -- bun-bin: outdated but dirty → hard fail
-                GitHub "oven-sh" "bun" _ ->
-                  Right (fetched (parseEbuildVersion "1.1.0"))
-                _ -> Left "unexpected source"
-            }
-    cfg <- mkDisabledProgressConfig
-    outcomes <- applyOverlay cfg env overlayRoot entries Nothing
+    let env = env0 {aeJobs = 1}
+        latest src = pure $ case src of
+          -- grok-build-bin: outdated → success
+          Http {} -> Right (fetched (parseEbuildVersion "0.2.101"))
+          -- deno-bin: already at latest → soft skip
+          GitHub "denoland" "deno" _ -> Right (fetched (parseEbuildVersion "1.0.0"))
+          -- bun-bin: outdated but dirty → hard fail
+          GitHub "oven-sh" "bun" _ -> Right (fetched (parseEbuildVersion "1.1.0"))
+          _ -> Left "unexpected source"
+    outcomes <- updateAll latest env overlayRoot entries
     let softs = [o | o@ApplySoftSkip {} <- outcomes]
         hards = [o | o@ApplyHardFail {} <- outcomes]
         oks = [o | o@ApplySuccess {} <- outcomes]
@@ -2292,7 +2258,7 @@ testApplyOverlayJobs1SoftHardMix =
     assertTrue "soft only no exit" (not (foldExitHardFail softs))
     -- Not a git work tree short-circuits without package work.
     let envNotGit = env {aeGitOps = gitOps {goIsWorkTree = \_ -> pure False}}
-    notGit <- applyOverlay cfg envNotGit overlayRoot entries Nothing
+    notGit <- updateAll latest envNotGit overlayRoot entries
     case notGit of
       [ApplyHardFail _ msg _ _] ->
         assertTrue "not git work tree" ("not a git work tree" `T.isInfixOf` msg)
@@ -2300,7 +2266,7 @@ testApplyOverlayJobs1SoftHardMix =
         hPutStrLn stderr ("expected not-git hard fail, got: " <> show other)
         exitFailure
 
--- | Multi-package applyOverlay with jobs>1 exercises concurrent map + overlay lock.
+-- | Two jobs commit to the overlay one at a time.
 testApplyOverlayJobsConcurrent :: IO ()
 testApplyOverlayJobsConcurrent =
   withSystemTempDirectory "mndz-apply-overlay-j2-" $ \tmp -> do
@@ -2353,17 +2319,12 @@ testApplyOverlayJobsConcurrent =
         Nothing
         assetsLock
         overlayLock
-    let env =
-          env0
-            { aeJobs = 2,
-              aeFetcher = \src -> pure $ case src of
-                Http {} -> Right (fetched (parseEbuildVersion "0.2.101"))
-                GitHub "denoland" "deno" _ ->
-                  Right (fetched (parseEbuildVersion "1.0.0"))
-                _ -> Left "unexpected"
-            }
-    cfg <- mkDisabledProgressConfig
-    outcomes <- applyOverlay cfg env overlayRoot entries Nothing
+    let env = env0 {aeJobs = 2}
+        latest src = pure $ case src of
+          Http {} -> Right (fetched (parseEbuildVersion "0.2.101"))
+          GitHub "denoland" "deno" _ -> Right (fetched (parseEbuildVersion "1.0.0"))
+          _ -> Left "unexpected"
+    outcomes <- updateAll latest env overlayRoot entries
     let oks = [o | o@ApplySuccess {} <- outcomes]
     assertEq "two concurrent successes" 2 (length oks)
     peak <- readIORef maxInCritical
@@ -2389,7 +2350,7 @@ testGitMvResidualSoftHardDirty =
     overlayLock <- newMVar ()
     -- Soft skip: already at latest (EQ)
     pathEq <- seedGitMvPkg overlayRoot "dev-lang" "deno-bin" "1.0.0"
-    envEq0 <-
+    envEq <-
       mkTestApplyEnv
         cleanGit
         id
@@ -2399,18 +2360,14 @@ testGitMvResidualSoftHardDirty =
         Nothing
         assetsLock
         overlayLock
-    let envEq =
-          envEq0
-            { aeFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "1.0.0")))
-            }
-        entryEq =
+    let entryEq =
           PackageEntry
             { peKey = mkPackageKey "dev-lang" "deno-bin",
               pePN = "deno-bin",
               peLocal = parseEbuildVersion "1.0.0",
               pePath = pathEq
             }
-    outEq <- applyPackagePhase1 envEq overlayRoot entryEq
+    outEq <- planAndApplyWith (latestIs "1.0.0") envEq overlayRoot entryEq
     case outEq of
       [ApplySoftSkip _ reason] ->
         assertTrue "EQ soft skip" ("already at latest" `T.isInfixOf` reason)
@@ -2418,11 +2375,7 @@ testGitMvResidualSoftHardDirty =
         hPutStrLn stderr ("EQ: expected soft skip, got " <> show other)
         exitFailure
     -- Soft skip: local ahead of upstream (GT)
-    let envGt =
-          envEq0
-            { aeFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "0.9.0")))
-            }
-    outGt <- applyPackagePhase1 envGt overlayRoot entryEq
+    outGt <- planAndApplyWith (latestIs "0.9.0") envEq overlayRoot entryEq
     case outGt of
       [ApplySoftSkip _ reason] ->
         assertTrue "GT soft skip" ("ahead of upstream" `T.isInfixOf` reason)
@@ -2430,11 +2383,7 @@ testGitMvResidualSoftHardDirty =
         hPutStrLn stderr ("GT: expected soft skip, got " <> show other)
         exitFailure
     -- Fetch failure hard-fails
-    let envFetch =
-          envEq0
-            { aeFetcher = \_ -> pure (Left "network down")
-            }
-    outFetch <- applyPackagePhase1 envFetch overlayRoot entryEq
+    outFetch <- planAndApplyWith (\_ -> pure (Left "network down")) envEq overlayRoot entryEq
     case outFetch of
       [ApplyHardFail _ msg _ _] ->
         assertTrue "fetch fail" ("fetch failed" `T.isInfixOf` msg)
@@ -2447,7 +2396,7 @@ testGitMvResidualSoftHardDirty =
           cleanGit
             { goPathsDirty = \_ _ -> pure (Right True)
             }
-    envDirty0 <-
+    envDirty <-
       mkTestApplyEnv
         dirtyGit
         id
@@ -2457,18 +2406,14 @@ testGitMvResidualSoftHardDirty =
         Nothing
         assetsLock
         overlayLock
-    let envDirty =
-          envDirty0
-            { aeFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "0.2.101")))
-            }
-        entryDirty =
+    let entryDirty =
           PackageEntry
             { peKey = mkPackageKey "dev-util" "grok-build-bin",
               pePN = "grok-build-bin",
               peLocal = parseEbuildVersion "0.2.99",
               pePath = pathDirty
             }
-    outDirty <- applyPackagePhase1 envDirty overlayRoot entryDirty
+    outDirty <- planAndApplyWith (latestIs "0.2.101") envDirty overlayRoot entryDirty
     case outDirty of
       [ApplyHardFail _ msg _ _] ->
         assertTrue
@@ -2483,7 +2428,7 @@ testGitMvResidualSoftHardDirty =
         targetName = "deno-bin-1.1.0.ebuild"
     TIO.writeFile (pkgDirExists </> targetName) "EAPI=8\n"
     writeMatchingCachesForPackage overlayRoot "dev-lang" "deno-bin" pkgDirExists
-    envExists0 <-
+    envExists <-
       mkTestApplyEnv
         cleanGit
         id
@@ -2493,18 +2438,14 @@ testGitMvResidualSoftHardDirty =
         Nothing
         assetsLock
         overlayLock
-    let envExists =
-          envExists0
-            { aeFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "1.1.0")))
-            }
-        entryExists =
+    let entryExists =
           PackageEntry
             { peKey = mkPackageKey "dev-lang" "deno-bin",
               pePN = "deno-bin",
               peLocal = parseEbuildVersion "1.0.0",
               pePath = pathExists
             }
-    outExists <- applyPackagePhase1 envExists overlayRoot entryExists
+    outExists <- planAndApplyWith (latestIs "1.1.0") envExists overlayRoot entryExists
     case outExists of
       [ApplyHardFail _ msg _ _] ->
         assertTrue
@@ -2587,7 +2528,7 @@ mkClosureEnv gitOps mh jobs overlayLock = do
       Nothing
       assetsLock
       overlayLock
-  pure env0 {aeJobs = jobs, aeMulti = mh, aeFetcher = \_ -> pure (Left "unused")}
+  pure env0 {aeJobs = jobs, aeMulti = mh}
 
 runClosureApply ::
   ApplyEnv ->

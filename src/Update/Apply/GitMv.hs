@@ -2,9 +2,7 @@
 
 -- | GitMvAndManifest apply path and md5-cache gate before mutation.
 module Update.Apply.GitMv
-  ( applyChannels,
-    applyChannelPlan,
-    applyGitMv,
+  ( applyChannelPlan,
     applyGitMvWithRemote,
     applyGitMvFilesWithRemote,
     commitPendingGitMv,
@@ -25,8 +23,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Overlay.Discovery (parseEbuildFileName)
-import Overlay.Types (Ebuild (..))
-import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion, prettyVersion, renderPV, renderPVNoRev, samePV)
+import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion, renderPV, renderPVNoRev, samePV)
 import System.Directory (doesFileExist)
 import System.FilePath (takeDirectory, takeFileName, (</>))
 import Update.Apply.Commit
@@ -68,24 +65,16 @@ import Update.Channels
     unitTo,
   )
 import Update.Check
-  ( ChannelCheck (..),
-    ChannelWork (..),
-    CheckError (..),
-    PackageEntry (..),
+  ( PackageEntry (..),
     RenameWork (..),
-    channelWork,
-    checkChannels,
-    checkErrorMessage,
-    checkRename,
+    aheadNote,
   )
 import Update.CheckCache
   ( computeChannelsFingerprintFromDir,
     computeFingerprintFromDir,
-    latestUpstream,
     storeChannelTargets,
     storeLatest,
   )
-import Update.Deps.Plan (DepsPlanOps (..))
 import Update.EbuildEdit (ebuildFileNameWithRev)
 import Update.EbuildSelection (compareInventory)
 import Update.EbuildText (inEbuild, replaceVariable, setSlotField)
@@ -100,14 +89,12 @@ import Update.OverlayTree
     readEbuildEither,
     removeEbuild,
     renameEbuild,
-    withOverlayTree,
     withOverlayTreeChecked,
     writeEbuild,
   )
 import Update.OverlayWaves (regeneratingManifestStatus)
 import Update.Types
   ( ApplyOutcome (..),
-    Fetched (..),
     PackageKey (..),
     ReleaseChannel (..),
     SuccessLine (..),
@@ -157,46 +144,10 @@ requirePackageMd5Cache tree overlayRoot key pkgDir =
         Right () -> Right ()
         Left issue -> Left (ApplyMd5CacheGate key issue)
 
-applyGitMv ::
-  ApplyEnv ->
-  FilePath ->
-  PackageEntry ->
-  UpdateSource ->
-  IO ApplyOutcome
-applyGitMv env overlayRoot entry src = do
-  let key = peKey entry
-      oldPath = pePath entry
-      pkgDir = takeDirectory oldPath
-      pn = pePN entry
-      mh = aeMulti env
-      cache = aeCheckCache env
-  mhStatus mh key "fetching"
-  eFp <-
-    withOverlayTreeChecked (aeTreeLock env) $ \tree ->
-      computeFingerprintFromDir tree src pkgDir pn
-  case eFp of
-    Left err -> pure $ ApplyHardFail key err False False
-    Right fp -> do
-      latestUpstream (aeFetcher env) cache key fp src >>= \case
-        Left err -> pure (ApplyHardFail key (checkErrorMessage (FetchFailed err)) False False)
-        Right remote ->
-          checkRename (dpoReadEbuildRule (aeDepsPlanOps env)) entry remote >>= \case
-            Left err -> pure (ApplyHardFail key err False False)
-            Right Nothing -> pure (notRenamed key (peLocal entry) (ftVersion remote))
-            Right (Just work) -> applyGitMvWithRemote env overlayRoot entry src work
-
 -- | Why a package at the version @local@ is not renamed to this one.
 notRenamed :: PackageKey -> EbuildVersion -> EbuildVersion -> ApplyOutcome
 notRenamed key local target = case comparePV local target of
-  Just GT ->
-    ApplySoftSkip
-      key
-      ( "local version is ahead of upstream ("
-          <> prettyVersion local
-          <> " > "
-          <> prettyVersion target
-          <> ")"
-      )
+  Just GT -> ApplySoftSkip key (aheadNote local target)
   Just _ -> ApplySoftSkip key "already at latest upstream version"
   Nothing ->
     ApplyHardFail
@@ -506,42 +457,6 @@ finishGitMvManifest env key target line pkgDir overlayRoot wrote = do
 ------------------------------------------------------------------------
 -- Release channels
 ------------------------------------------------------------------------
-
--- | Check every channel (check cache first), then apply the plan. The
--- path @update@ takes when no plan phase ran.
-applyChannels ::
-  ApplyEnv ->
-  FilePath ->
-  PackageEntry ->
-  [ReleaseChannel] ->
-  IO [ApplyOutcome]
-applyChannels env overlayRoot entry chans = do
-  let key = peKey entry
-  mhStatus (aeMulti env) key "fetching"
-  eLocals <- withOverlayTreeChecked (aeTreeLock env) $ \tree -> packageEbuilds tree entry
-  case eLocals of
-    Left err -> pure [ApplyHardFail key err False False]
-    Right locals -> do
-      checked <- checkChannels (withOverlayTree (aeTreeLock env)) (dpoReadEbuildRule (aeDepsPlanOps env)) (aeFetcher env) (Just overlayRoot) (aeCheckCache env) entry locals chans
-      case checked of
-        Left err -> pure [ApplyHardFail key (checkErrorMessage err) False False]
-        Right chk -> case channelWork chk of
-          ChannelsCurrent -> pure [ApplySoftSkip key "already at every release channel's version"]
-          ChannelsKeepFailed err -> pure [ApplyHardFail key err False False]
-          ChannelsNeedWork -> applyChannelPlan env overlayRoot entry chans (chkTargets chk) (chkPlan chk) (chkUnits chk)
-
--- | The package's non-live ebuild records.
-packageEbuilds :: InTree -> PackageEntry -> IO [Ebuild]
-packageEbuilds tree entry = do
-  let pkgDir = takeDirectory (pePath entry)
-      pn = pePN entry
-      cat = maybe "" fst (splitPackageKey (peKey entry))
-  names <- listEbuildNames tree pkgDir
-  pure
-    [ Ebuild cat pn ver (pkgDir </> n)
-    | (n, v) <- nonLiveEbuilds pn names,
-      let ver = renderPV v
-    ]
 
 -- | One commit per unit in order, stopping at the first one that hard-fails
 -- or is held. Once every unit has committed, leftover

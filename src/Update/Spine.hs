@@ -891,8 +891,7 @@ runAfterPlan deps entries selected planResults leftovers cargoCommits cargoGitLo
                                   }
                             env =
                               ApplyEnv
-                                { aeFetcher = usdFetcher deps,
-                                  aeHttpLbs = usdHttp deps,
+                                { aeHttpLbs = usdHttp deps,
                                   aeGitOps = usdGitOps deps,
                                   aeEbuildRunner = usdEbuildRunner deps,
                                   aeSeedDistfiles = \_ _ -> seedManagerDistfiles distDir,

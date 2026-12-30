@@ -37,7 +37,7 @@ import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.Git (withSignedRepo, withSigningRepo)
 import Test.HttpFake (fakeResponse)
 import Test.ReleaseRecovery (Fault, Hub (..), fault, hubClient, newHub, refusedWith)
-import Test.Support (fakeTagArchive, goModNeeds, mkTestApplyEnv, onlyKeywords, plentyOfSpace, sidecarsDirty, testOverlayTarget, unusedReleaseOps, unusedVendorOps, writeMatchingCachesForPackage)
+import Test.Support (crushWork, fakeTagArchive, goModNeeds, latestIs, mkTestApplyEnv, onlyKeywords, planAndApplyWith, plentyOfSpace, sidecarsDirty, testOverlayTarget, unusedReleaseOps, unusedVendorOps, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
@@ -51,10 +51,9 @@ import Update.Apply.Errors (ApplyUnitError (..), applyUnitErrorMessage)
 import Update.Apply.TestSupport
   ( AtomClosureTerminal (..),
     ObservableSet (..),
-    applyPackagePhase1,
+    applyDepsAndAssetsFromPlan,
     awaitAtomProvider,
     goPublishAndOverlay,
-    materializePlan,
     mkAtomClosureSession,
     mkHold,
     recordAtomClosureTerminal,
@@ -82,7 +81,7 @@ import Update.Held (AssetRecord (..), GateRunRecord (..), HeldReason (..), Relea
 import Update.Http (httpLbsEither)
 import Update.Process (productionCommandRunner)
 import Update.SourceArchive (managerSourceArchives)
-import Update.Types (ApplyOutcome (..), PackageKey, SuccessLine (..), fetched, mkPackageKey, packageKeyText)
+import Update.Types (ApplyOutcome (..), PackageKey, SuccessLine (..), mkPackageKey, packageKeyText)
 import Update.UpstreamTag (UpstreamTags (..), UpstreamVersion (..))
 
 tests :: TestTree
@@ -241,13 +240,16 @@ gatedEnv ev overlayRoot assetsRoot ebuildRun releaseOps vendorOps gateFn = do
       (\_ _ key _ _ -> note ev ("verify " <> packageKeyText key) >> pure (Right ()))
   pure
     env0
-      { aeFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "1.1"))),
-        aeGate = passThroughGate {ghGate = \req -> note ev ("gate " <> packageKeyText (grKey req)) >> gateFn req},
+      { aeGate = passThroughGate {ghGate = \req -> note ev ("gate " <> packageKeyText (grKey req)) >> gateFn req},
         aeHold = \req -> do
           note ev ("hold " <> packageKeyText (hrKey req) <> " " <> renderHeldReason (hrReason req))
           pure (Right ("/held/" <> T.unpack (packageKeyText (hrKey req)))),
         aePublish = publish
       }
+
+-- | Update a package while its upstream has version 1.1.
+updateTo11 :: ApplyEnv -> FilePath -> PackageEntry -> IO [ApplyOutcome]
+updateTo11 = planAndApplyWith (latestIs "1.1")
 
 manifestWriter :: FilePath -> FilePath -> FilePath -> IO (Either Text ())
 manifestWriter _overlay pkgDir name = do
@@ -291,7 +293,7 @@ testPushGrant capacity = withGitMv [deno] $ \root entries -> do
   started <- newEmptyMVar
   finish <- newEmptyMVar
   let publish = (aePublish env) {pcPushOverlay = \_ _ _ -> putMVar started () >> takeMVar finish >> pure (Right ())}
-      run entry = withReadyStep pool (Just (peKey entry)) OrdinaryStep (applyPackagePhase1 env {aePublish = publish} root entry)
+      run entry = withReadyStep pool (Just (peKey entry)) OrdinaryStep (updateTo11 env {aePublish = publish} root entry)
   result <- timeout 5000000 $ withAsync (concat <$> mapM run entries) $ \worker -> do
     takeMVar started
     snapshot <- atomically (readySnapshot pool)
@@ -305,7 +307,7 @@ testCommitPushOrder :: IO ()
 testCommitPushOrder = withGitMv [deno, kiroCli] $ \overlayRoot entries -> do
   ev <- newIORef []
   env <- gatedEnv ev overlayRoot (overlayRoot </> "assets") (manifestWriter overlayRoot) unusedReleaseOps unusedVendorOps passGate
-  outs <- concat <$> mapM (applyPackagePhase1 env overlayRoot) entries
+  outs <- concat <$> mapM (updateTo11 env overlayRoot) entries
   assertTrue "both succeed" (all isSuccess outs && length outs == 2)
   events <- readIORef ev
   assertEq
@@ -393,7 +395,7 @@ testGatedParentAdvance scenario = withGitMv [deno, kiroCli] $ \root entries -> d
                 removeFile (root </> cache)
                 pure result
             }
-    result <- concat <$> mapM (applyPackagePhase1 env root) (take 1 entries)
+    result <- concat <$> mapM (updateTo11 env root) (take 1 entries)
     events <- readIORef ev
     gates <- readIORef calls
     case scenario of
@@ -461,7 +463,7 @@ withStaleGitMv observed advance verdict k = withGitMv [deno, kiroCli] $ \root en
                 note ev ("hold " <> packageKeyText (hrKey req) <> " " <> renderHeldReason (hrReason req))
                 mkHold productionCommandRunner (aeTreeLock env0) root heldRoot "fixture" req
             }
-    result <- concat <$> mapM (applyPackagePhase1 env root) (take 1 entries)
+    result <- concat <$> mapM (updateTo11 env root) (take 1 entries)
     run <- StaleRun root result <$> readIORef ev <*> readIORef requests <*> readIORef holds
     k run heldRoot
 
@@ -544,7 +546,7 @@ testRegateStatus = withGitMv [deno, kiroCli] $ \root entries -> do
               aeGate = passThroughGate {ghGate = passCandidate observed (`advance` root) calls},
               aeMulti = noopMultiHandle {mhStatusAt = \_ _ s -> modifyIORef' statuses (<> [s])}
             }
-    _ <- concat <$> mapM (applyPackagePhase1 env root) (take 1 entries)
+    _ <- concat <$> mapM (updateTo11 env root) (take 1 entries)
     got <- readIORef statuses
     assertEq
       "status order after the Manifest"
@@ -556,7 +558,7 @@ testPushFailureNoSuccess = withGitMv [deno] $ \overlayRoot entries -> do
   ev <- newIORef []
   env0 <- gatedEnv ev overlayRoot (overlayRoot </> "assets") (manifestWriter overlayRoot) unusedReleaseOps unusedVendorOps passGate
   let env = env0 {aePublish = (aePublish env0) {pcPushOverlay = \_ _ _ -> pure (Left "git push failed: network unreachable")}}
-  outs <- concat <$> mapM (applyPackagePhase1 env overlayRoot) entries
+  outs <- concat <$> mapM (updateTo11 env overlayRoot) entries
   case outs of
     [ApplyHardFail _ msg half _] -> do
       assertTrue "names git push" (overlayRecoveryCommand overlayRoot testOverlayTarget "test-head" `T.isInfixOf` msg)
@@ -573,7 +575,7 @@ testGitOperationsBeforePush = withGitMv [deno] $ \overlayRoot entries -> do
   ev <- newIORef []
   env0 <- gatedEnv ev overlayRoot (overlayRoot </> "assets") (manifestWriter overlayRoot) unusedReleaseOps unusedVendorOps passGate
   let env = env0 {aeGitOperationsHealth = pure (Left "GitHub Git Operations is major_outage")}
-  outs <- concat <$> mapM (applyPackagePhase1 env overlayRoot) entries
+  outs <- concat <$> mapM (updateTo11 env overlayRoot) entries
   events <- readIORef ev
   assertTrue "push not attempted" ("push" `notElem` events)
   assertTrue "hard fail names the outage" (any (\case ApplyHardFail _ m _ _ -> "major_outage" `T.isInfixOf` m; _ -> False) outs)
@@ -594,7 +596,7 @@ testHaltAcrossThree = withGitMv [deno, kiroCli, grokBuild] $ \overlayRoot entrie
           then pure (Left "git push failed: rejected")
           else note ev "push" >> pure (Right ())
       env = env0 {aePublish = (aePublish env0) {pcPushOverlay = push}}
-  outs <- concat <$> mapM (applyPackagePhase1 env overlayRoot) entries
+  outs <- concat <$> mapM (updateTo11 env overlayRoot) entries
   events <- readIORef ev
   case outs of
     [ApplySuccess {}, ApplyHardFail _ pushMsg _ _, ApplyHardFail _ haltMsg half _] -> do
@@ -617,7 +619,7 @@ testGitMvGateFailureHeld :: IO ()
 testGitMvGateFailureHeld = withGitMv [deno] $ \overlayRoot entries -> do
   ev <- newIORef []
   env <- gatedEnv ev overlayRoot (overlayRoot </> "assets") (manifestWriter overlayRoot) unusedReleaseOps unusedVendorOps (\req -> assertEq "GitMv has no publish tags" [] (grPublishTags req) >> failGate req)
-  outs <- concat <$> mapM (applyPackagePhase1 env overlayRoot) entries
+  outs <- concat <$> mapM (updateTo11 env overlayRoot) entries
   events <- readIORef ev
   assertEq "gate then hold, no commit" ["gate dev-lang/deno-bin", "hold dev-lang/deno-bin gate"] events
   case outs of
@@ -639,7 +641,7 @@ testGitMvContainerFailureHeld = withGitMv [deno] $ \overlayRoot entries -> do
             pure (GateFailed failure {gfReason = HeldContainer, gfMessage = packageKeyText (grKey r) <> "-1.1: fail: container (container stopped during build: exit 137)"})
           other -> pure other
   env <- gatedEnv ev overlayRoot (overlayRoot </> "assets") (manifestWriter overlayRoot) unusedReleaseOps unusedVendorOps gate
-  outs <- concat <$> mapM (applyPackagePhase1 env overlayRoot) entries
+  outs <- concat <$> mapM (updateTo11 env overlayRoot) entries
   assertEq "gated once, held, no commit" ["gate dev-lang/deno-bin", "hold dev-lang/deno-bin container"] =<< readIORef ev
   case outs of
     [ApplyHardFail _ msg _ published] -> do
@@ -804,7 +806,7 @@ runSourceFix srcUri mRecorded mPlanned mCached served = withFullPath $ \overlayR
               unless cached $ note ev "download" >> BS.writeFile archive served
               aeEbuildRunner env0 key dir name
           }
-  outcomes <- materializePlan env overlayRoot entry "charmbracelet" "crush" "v" Nothing plan [ver] [ver] 0
+  outcomes <- applyDepsAndAssetsFromPlan env overlayRoot entry (crushWork plan [ver] [ver])
   events <- readIORef ev
   names <- filter (".ebuild" `isSuffixOf`) <$> listDirectory pkgDir
   ebuilds <- Map.fromList <$> mapM (\n -> (n,) <$> TIO.readFile (pkgDir </> n)) names
@@ -1539,7 +1541,7 @@ testHeldNotHalfApplied :: IO ()
 testHeldNotHalfApplied = withGitMv [deno] $ \overlayRoot entries -> do
   ev <- newIORef []
   env <- gatedEnv ev overlayRoot (overlayRoot </> "assets") (manifestWriter overlayRoot) unusedReleaseOps unusedVendorOps failGate
-  outs <- concat <$> mapM (applyPackagePhase1 env overlayRoot) entries
+  outs <- concat <$> mapM (updateTo11 env overlayRoot) entries
   assertTrue "held outcome is not half-applied" (all (\case ApplyHardFail _ _ half _ -> not half; _ -> True) outs)
 
 isSuccess :: ApplyOutcome -> Bool
@@ -1553,7 +1555,7 @@ testGitMvStatuses = withGitMv [deno] $ \overlayRoot entries -> do
   statuses <- newIORef []
   env0 <- gatedEnv ev overlayRoot (overlayRoot </> "assets") (manifestWriter overlayRoot) unusedReleaseOps unusedVendorOps passGate
   let env = env0 {aeMulti = noopMultiHandle {mhStatusAt = \_ v s -> modifyIORef' statuses (++ [(v, s)])}}
-  _ <- concat <$> mapM (applyPackagePhase1 env overlayRoot) entries
+  _ <- concat <$> mapM (updateTo11 env overlayRoot) entries
   labelled <- readIORef statuses
   let got = map snd labelled
   assertEq

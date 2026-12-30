@@ -24,6 +24,7 @@ module Update.Check
     LatestCheck (..),
     checkLatest,
     waitingNote,
+    aheadNote,
     assessOverlayContent,
     productionFetcherWithLatch,
     LiveGitHubMode (..),
@@ -425,6 +426,11 @@ waitingNote remote
           <> " until every architecture has a newer version ("
           <> T.intercalate ", " [arch <> " " <> prettyVersion newest | (arch, newest) <- ftWaiting remote]
           <> ")"
+
+-- | Why @update@ skips a package that is newer than upstream's latest version.
+aheadNote :: EbuildVersion -> EbuildVersion -> Text
+aheadNote local upstream =
+  "local version is ahead of upstream (" <> prettyVersion local <> " > " <> prettyVersion upstream <> ")"
 
 -- | A channel package's fetched targets, plan and removal versions.
 data ChannelCheck = ChannelCheck

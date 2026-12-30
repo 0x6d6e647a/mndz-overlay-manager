@@ -54,6 +54,7 @@ integrationTests =
       testCase "a downloaded archive has to be the published one" testArchiveDiffers,
       testCase "an update stops at the version of every architecture" testWaitingUpdate,
       testCase "waiting for an architecture is no work" testWaitingIsCurrent,
+      testCase "waiting for an architecture that is behind the overlay" testWaitingAhead,
       testCase "an apt index that is behind" testWaitingApt,
       testCase "one feed fails" testWaitingFeedFails
     ]
@@ -307,6 +308,21 @@ testWaitingIsCurrent =
     assertNoFailure done
     assertEq "nothing printed" [] (dnPrinted done)
     assertEq "one warning, and none that it is at the latest version" [grokBotWaits] warnings
+    assertEq "nothing committed" [] =<< subjects w
+
+testWaitingAhead :: IO ()
+testWaitingAhead =
+  withWorld [grokBotAt "1.16.0"] $ \w0 -> do
+    w <- withFeeds w0 (grokBotFeed "1.17.0" "def456" "x64" "amd64") (fakeResponse 200 (grokBotFeed "1.15.0" "abc123" "arm64" "arm64"))
+    let waits = "dev-util/grok-bot-bin: using 1.15.0 until every architecture has a newer version (amd64 1.17.0, arm64 1.15.0)"
+    (printed, logged) <- outdatedWithLog w
+    assertEq "outdated prints nothing" [] printed
+    assertEq "outdated" [(Warning, "dev-util/grok-bot-bin is ahead of upstream (1.16.0 > 1.15.0)"), (Warning, waits)] logged
+    (done, warnings) <- updateWithWarnings w []
+    assertNoFailure done
+    assertEq "update prints nothing" [] (dnPrinted done)
+    assertEq "update" [waits, "dev-util/grok-bot-bin: local version is ahead of upstream (1.16.0 > 1.15.0)"] warnings
+    assertEq "version" ["1.16.0"] =<< versions w grokBot
     assertEq "nothing committed" [] =<< subjects w
 
 testWaitingApt :: IO ()

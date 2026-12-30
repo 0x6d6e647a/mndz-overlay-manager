@@ -7,13 +7,11 @@
 -- apply steps, materialize budgets, and related re-exports.
 module Update.Apply.TestSupport
   ( applyDepsAndAssetsFromPlan,
-    applyPackagePhase1,
+    applyNeedsWork,
     renderPVNoRev,
-    contentFixNeeded,
     goPublishAndOverlay,
     markSuccessLinesReused,
     signedOverlayCommit,
-    materializePlan,
     orderNeedPlannedUnits,
     overlayAfterAssets,
     WriteSource (..),
@@ -78,16 +76,14 @@ where
 
 import Overlay.PortageVersion (PortageVersion, parsePortageVersion)
 import Overlay.Version (renderPVNoRev)
-import Update.Apply (applyPackagePhase1)
+import Update.Apply (applyNeedsWork)
 import Update.Apply.Commit (signedOverlayCommit)
 import Update.Apply.Materialize
   ( applyDepsAndAssetsFromPlan,
-    contentFixNeeded,
     fullPathMaterializeSteps,
     goPublishAndOverlay,
     harvestVsLaneCeiling,
     markSuccessLinesReused,
-    materializePlan,
     materializeStepTotalUpper,
     orderNeedPlannedUnits,
     reusePathMaterializeSteps,

@@ -5,8 +5,7 @@
 -- Per-package helpers and materialize budgets for unit tests live in
 -- 'Update.Apply.TestSupport' (not advertised as product API).
 module Update.Apply
-  ( applyOverlay,
-    applyOverlayFromPlan,
+  ( applyOverlayFromPlan,
     WavePrepare,
     ImageEnsure,
     MutateEnsure (..),
@@ -23,22 +22,19 @@ module Update.Apply
     PublishControl (..),
     newPublishControl,
     -- | Exported for 'Update.Apply.TestSupport' and direct unit tests.
-    applyPackagePhase1,
-    -- | Exported for multi-progress terminal-handle unit tests.
-    applyPackagePhase1Tracked,
+    applyNeedsWork,
     -- | Plan phase + pure builders (tests / spine).
     module Update.Apply.Plan,
   )
 where
 
-import CLI.Jobs (ReadyPool, SharedWork (..), StepPriority (..), WaitReason (..), mapConcurrentlyN, releaseFor, releaseReadyStep, resumeCleanupStep, resumeReadyStep, withPackPool, withReadyStep, withReadyStepNotifying, withSharedStep)
+import CLI.Jobs (ReadyPool, SharedWork (..), StepPriority (..), WaitReason (..), releaseFor, releaseReadyStep, resumeCleanupStep, resumeReadyStep, withPackPool, withReadyStep, withReadyStepNotifying, withSharedStep)
 import CLI.Progress
   ( MultiHandle (..),
     ProgressConfig (..),
     mhStatus,
     mhWait,
     withApplyProgress,
-    withMultiProgress,
   )
 import Colog (logError, usingLoggerT)
 import Control.Concurrent.Async (concurrently_, forConcurrently_, mapConcurrently_)
@@ -67,16 +63,13 @@ import Update.Apply.Env (ApplyEnv (..), EbuildRunner, HoldRequest (..), Manifest
 import Update.Apply.GitMv
   ( PendingGitMvCommit,
     applyChannelPlan,
-    applyChannels,
-    applyGitMv,
     applyGitMvFilesWithRemote,
     applyGitMvWithRemote,
     commitPendingGitMv,
     gatePendingGitMv,
   )
 import Update.Apply.Materialize
-  ( applyDepsAndAssets,
-    applyDepsAndAssetsFromPlan,
+  ( applyDepsAndAssetsFromPlan,
   )
 import Update.Apply.Plan
 import Update.Apply.Prune (addPruneOutcome, runPruneUnit)
@@ -120,7 +113,6 @@ import Update.Types
   ( ApplyOutcome (..),
     PackageKey (..),
     PackagePolicy (..),
-    UpdateTechnique (..),
     outcomeIsHardFail,
     packageKeyText,
   )
@@ -172,43 +164,6 @@ terminalFromApplyOutcomes :: [ApplyOutcome] -> AtomClosureTerminal
 terminalFromApplyOutcomes os
   | any outcomeIsHardFail os = TerminalOverlayFail
   | otherwise = TerminalOverlayOk
-
--- | Legacy entry: plan+mutate per package (used by older tests).
-applyOverlay ::
-  ProgressConfig ->
-  ApplyEnv ->
-  FilePath ->
-  [PackageEntry] ->
-  Maybe [PackageKey] ->
-  IO [ApplyOutcome]
-applyOverlay pcfg env overlayRoot entries mFilter = do
-  isGit <- goIsWorkTree (aeGitOps env) overlayRoot
-  if not isGit
-    then
-      pure
-        [ ApplyHardFail
-            (PackageKey "")
-            "overlay path is not a git work tree"
-            False
-            False
-        ]
-    else do
-      let selected = case mFilter of
-            Nothing -> entries
-            Just keys -> [e | e <- entries, peKey e `elem` keys]
-      nested <-
-        withMultiProgress pcfg "Updating packages" (length selected) $ \mh ->
-          let env' = env {aeMulti = mh}
-           in mapConcurrentlyN
-                (mhMetrics mh)
-                (aeJobs env')
-                (applyPackagePhase1Tracked env' overlayRoot)
-                selected
-      let outcomes = concat nested
-      unless (any outcomeIsHardFail outcomes) $ do
-        aeReleaseSigningSession env
-        cleanupRunSuccess (aeTempRun env)
-      pure outcomes
 
 -- | After a provider signed commit (or apply skip), re-plan withheld consumers.
 type WavePrepare =
@@ -1007,6 +962,7 @@ applyNeedsWorkTracked env overlayRoot entry work = do
     isSoft ApplySoftSkip {} = True
     isSoft _ = False
 
+-- | Apply the planned work of one package.
 applyNeedsWork ::
   ApplyEnv ->
   FilePath ->
@@ -1029,65 +985,7 @@ applyNeedsWork env overlayRoot entry = \case
       Just policy -> applyChannelPlan env overlayRoot entry (policyChannels policy) targets plan units
       Nothing -> pure [ApplySoftSkip key "no hardcoded policy for package"]
   PlannedDeps work -> do
-    outcomes <- applyDepsAndAssetsFromPlan env overlayRoot entry work 0
+    outcomes <- applyDepsAndAssetsFromPlan env overlayRoot entry work
     pure (outcomes <> [ApplyHardFail key why False False | (_, why) <- pdRefused work])
   where
     key = peKey entry
-
-applyPackagePhase1Tracked ::
-  ApplyEnv ->
-  FilePath ->
-  PackageEntry ->
-  IO [ApplyOutcome]
-applyPackagePhase1Tracked env overlayRoot entry = do
-  let key = peKey entry
-      mh = aeMulti env
-  mhStart mh key
-  outcomes <- applyPackagePhase1 env overlayRoot entry
-  markTerminal env key (terminalFromApplyOutcomes outcomes)
-  case outcomes of
-    [] -> mhSuccess mh key
-    _ ->
-      if any outcomeIsHardFail outcomes
-        then
-          let msg = case [m | ApplyHardFail _ m _ _ <- outcomes] of
-                (m : _) -> m
-                [] -> "hard fail"
-           in mhFail mh key msg
-        else
-          if all isSoft outcomes
-            then
-              let reason = case [r | ApplySoftSkip _ r <- outcomes] of
-                    (r : _) -> r
-                    [] -> "skipped"
-               in mhSkip mh key reason
-            else mhSuccess mh key
-  pure outcomes
-  where
-    isSoft ApplySoftSkip {} = True
-    isSoft _ = False
-
-applyPackagePhase1 ::
-  ApplyEnv ->
-  FilePath ->
-  PackageEntry ->
-  IO [ApplyOutcome]
-applyPackagePhase1 env overlayRoot entry =
-  case lookupPolicy (peKey entry) of
-    Nothing ->
-      pure [ApplySoftSkip (peKey entry) "no hardcoded policy for package"]
-    Just policy ->
-      case policyTechnique policy of
-        Unsupported reason ->
-          pure
-            [ ApplySoftSkip
-                (peKey entry)
-                ("unsupported update technique: " <> reason)
-            ]
-        GitMvAndManifest
-          | chans@(_ : _) <- policyChannels policy ->
-              applyChannels env overlayRoot entry chans
-          | otherwise ->
-              (: []) <$> applyGitMv env overlayRoot entry (policySource policy)
-        DepsAndAssets eco ->
-          applyDepsAndAssets env overlayRoot entry (policySource policy) eco

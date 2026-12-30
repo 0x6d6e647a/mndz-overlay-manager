@@ -8,6 +8,10 @@ module Test.Support
     offlineDepsPlanOps,
     goModNeeds,
     mkTestApplyEnv,
+    planOne,
+    planAndApply,
+    planAndApplyWith,
+    latestIs,
     taggedVersions,
     fakeCommit,
     fakeTagArchive,
@@ -37,6 +41,7 @@ module Test.Support
     fetching,
     grokBotFeed,
     renameTo,
+    crushWork,
     withEbuildOf,
   )
 where
@@ -60,12 +65,13 @@ import Data.ByteString.Lazy qualified as BL
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (isSuffixOf)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, maybeToList)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
 import Metrics.Core (noopMetrics)
+import Overlay.Discovery (collectEbuilds)
 import Overlay.Version
   ( EbuildVersion (..),
     parseEbuildVersion,
@@ -78,23 +84,30 @@ import System.Process (readProcess)
 import Text.Printf (printf)
 import Update.Apply
   ( ApplyEnv (..),
+    DepsWork (..),
     ManifestRun,
+    PackagePlanResult (..),
+    PlanEnv (..),
     PlannedWork (..),
     newPublishControl,
+    planPackage,
+    planResultToOutcome,
   )
 import Update.Apply.TestSupport
   ( Architectures (..),
     EbuildArchitectures (..),
+    applyNeedsWork,
     renderPVNoRev,
   )
 import Update.Architectures.Plan (EbuildRule (..), ReadEbuildRule)
+import Update.Assets.Layout (localAssets)
 import Update.Assets.Release
   ( ReleaseFailure (..),
     ReleaseOps (..),
   )
 import Update.Bun.Cache (BunCacheOps (..), productionBunCacheOps)
 import Update.Cargo.Crates (CargoOps (..), productionCargoOps)
-import Update.Check (PackageEntry (..), RenameWork (..))
+import Update.Check (PackageEntry (..), RenameWork (..), groupByPackage)
 import Update.CheckCache (openCheckCache)
 import Update.Deps.Plan (DepsPlanOps (..), productionDepsPlanOpsWithLatch)
 import Update.DiskSpace (ReadFreeBytes)
@@ -102,6 +115,7 @@ import Update.Gate (passThroughGate)
 import Update.Gate.Staging (copyStagingFile)
 import Update.Git (GitOps (..), OverlayTarget (..))
 import Update.GitHub (newGitHubLatch)
+import Update.Go.Lanes (RuntimeLanePlan)
 import Update.Go.Vendor
   ( VendorOps (..),
   )
@@ -114,6 +128,7 @@ import Update.Md5Cache
   )
 import Update.Npm.Cache (productionNpmCacheOps)
 import Update.OverlayTree (newTreeLock, withNewTreeLock)
+import Update.OverlayWaves (overlayCeilingProviderForKey)
 import Update.Pdm.Deps (PdmDepsOps (..), productionPdmDepsOps)
 import Update.Runtime.Ceilings
   ( Arch,
@@ -126,6 +141,7 @@ import Update.SourceArchive (SourceArchiveOps (..))
 import Update.TempWorkspace (newRunId, openRunRootWith)
 import Update.Types
   ( ApplyOutcome,
+    EcosystemSpec (..),
     Fetcher,
     SuccessLine (..),
     UpdateSource (..),
@@ -308,8 +324,7 @@ mkTestApplyEnv gitOps adjustPlanOps ebuildRun releaseOps vendorOps assetsRoot as
   publish <- newPublishControl (Just testOverlayTarget) (\_ _ _ -> pure (Right ())) (\_ _ _ _ _ -> pure (Right ()))
   pure
     ApplyEnv
-      { aeFetcher = \_ -> pure (Left "unused"),
-        aeHttpLbs = \_ -> pure (Left "unused http"),
+      { aeHttpLbs = \_ -> pure (Left "unused http"),
         aeGitOps = gitOps,
         aeEbuildRunner = const ebuildRun,
         aeEgencacheRunner = mockEgencacheWriteMatching,
@@ -355,6 +370,38 @@ mkTestApplyEnv gitOps adjustPlanOps ebuildRun releaseOps vendorOps assetsRoot as
         aeInFlight = inFlight,
         aeShutdown = shutdown
       }
+
+-- | Plan a package of the overlay with the latest versions that this fetcher
+-- gives. The overlay package that its runtime ceilings come from counts as
+-- selected.
+planOne :: Fetcher -> ApplyEnv -> FilePath -> PackageEntry -> IO PackagePlanResult
+planOne fetch env overlayRoot entry = do
+  byPkg <- groupByPackage <$> (either (fail . show) pure =<< collectEbuilds overlayRoot)
+  planPackage planEnv byPkg entry
+  where
+    key = peKey entry
+    planEnv =
+      PlanEnv
+        { peFetcher = fetch,
+          peDepsPlanOps = (aeDepsPlanOps env) {dpoOverlayRoot = Just overlayRoot},
+          peCheckCache = aeCheckCache env,
+          peNetJobs = aeJobs env,
+          peMulti = aeMulti env,
+          peSelectedKeys = key : maybeToList (overlayCeilingProviderForKey key),
+          peObserveTree = withNewTreeLock
+        }
+
+-- | 'planOne', and apply the plan as @update@ does.
+planAndApplyWith :: Fetcher -> ApplyEnv -> FilePath -> PackageEntry -> IO [ApplyOutcome]
+planAndApplyWith fetch env overlayRoot entry =
+  planOne fetch env overlayRoot entry >>= \case
+    PlanNeedsWork _ work -> applyNeedsWork env overlayRoot entry work
+    result -> pure (maybeToList (planResultToOutcome result))
+
+-- | 'planAndApplyWith' for a package without one latest version. Asking for
+-- one fails.
+planAndApply :: ApplyEnv -> FilePath -> PackageEntry -> IO [ApplyOutcome]
+planAndApply = planAndApplyWith (\_ -> pure (Left "unused"))
 
 -- | Write a matching md5-dict cache file for one ebuild.
 
@@ -512,6 +559,10 @@ fetching = (fmap (fmap fetched) .)
 onlyKeywords :: [T.Text] -> EbuildArchitectures
 onlyKeywords keywords = EbuildArchitectures keywords Set.empty
 
+-- | Every upstream has this latest version.
+latestIs :: T.Text -> Fetcher
+latestIs version _ = pure (Right (fetched (parseEbuildVersion version)))
+
 -- | Planned work that renames a package to this version, for ebuilds that have
 -- @KEYWORDS="~amd64"@.
 renameTo :: T.Text -> PlannedWork
@@ -523,6 +574,24 @@ renameTo version =
         rwChange = Nothing,
         rwWaits = False
       }
+
+-- | Planned work on charmbracelet's crush: the plan, its local versions, and
+-- those of them that change without a new version.
+crushWork :: RuntimeLanePlan -> [EbuildVersion] -> [EbuildVersion] -> DepsWork
+crushWork plan localPVs contentFix =
+  DepsWork
+    { pdEco = Go Nothing,
+      pdSource = GitHub "charmbracelet" "crush" "v",
+      pdPlan = plan,
+      pdLanePlan = plan,
+      pdLocalPVs = localPVs,
+      pdContentFix = contentFix,
+      pdArchitectureChanges = [],
+      pdForceFull = [],
+      pdAssets = localAssets [],
+      pdRefused = [],
+      pdHypoProvider = Nothing
+    }
 
 -- | Put a package's ebuild on disk with these @KEYWORDS@.
 withEbuildOf :: PackageEntry -> T.Text -> (PackageEntry -> IO a) -> IO a

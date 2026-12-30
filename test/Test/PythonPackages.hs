@@ -22,12 +22,12 @@ import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.FakeTools (Fake (..), Tool, archiveFiles, fixture, newFake)
 import Test.Materialize
 import Test.PdmBuilder (wheelTools)
-import Test.Support (architecturesWithout, fakeCommit, plentyOfSpace, unusedVendorOps, writeMatchingCachesForPackage)
+import Test.Support (architecturesWithout, fakeCommit, planAndApply, plentyOfSpace, unusedVendorOps, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Test.UvBuilder (plainTools)
 import Update.Apply (ApplyEnv (..), DepsWork (..))
-import Update.Apply.TestSupport (applyDepsAndAssetsFromPlan, applyPackagePhase1)
+import Update.Apply.TestSupport (applyDepsAndAssetsFromPlan)
 import Update.Assets.Hash (FileDigests (..), hashFile)
 import Update.Assets.Layout (localAssets)
 import Update.Assets.Release (ReleaseMeta (..), ReleaseOps (..))
@@ -329,7 +329,7 @@ ebuild python version slot =
 testFullPath :: Python -> IO ()
 testFullPath python =
   withScene python $ \scene -> do
-    outcomes <- applyPackagePhase1 (scEnv scene) (scOverlay scene) (scEntry scene)
+    outcomes <- planAndApply (scEnv scene) (scOverlay scene) (scEntry scene)
     expectSuccess "full path" outcomes
     commands <- fkLog (scFake scene)
     let clone = "git clone --depth 1 --branch release-0.1.11 https://github.com/" <> pyOwner python <> "/" <> pyPackage python <> ".git "
@@ -365,7 +365,7 @@ testRefusedArray python =
     TIO.writeFile path body
     writeMatchingCachesForPackage (scOverlay scene) "dev-util" (pyPackage python) (scPackageDir scene)
     before <- listDirectory (scPackageDir scene)
-    outcomes <- applyPackagePhase1 (scEnv scene) (scOverlay scene) (scEntry scene)
+    outcomes <- planAndApply (scEnv scene) (scOverlay scene) (scEntry scene)
     expectHardFail "array" ("dev-util/" <> file <> ": cannot set PYTHON_COMPAT: python3_{12..14} is not a single slot") outcomes
     assertEq "unchanged" body =<< TIO.readFile path
     assertEq "nothing written" before =<< listDirectory (scPackageDir scene)
@@ -408,7 +408,7 @@ testDroppedArchitecture python =
   withScene python $ \scene -> do
     let env = scEnv scene
         ops gone = env {aeDepsPlanOps = (aeDepsPlanOps env) {dpoReadEbuildRule = architecturesWithout gone}}
-        apply gone = applyPackagePhase1 (ops gone) (scOverlay scene) (scEntry scene)
+        apply gone = planAndApply (ops gone) (scOverlay scene) (scEntry scene)
         old = pePath (scEntry scene)
     -- The stable lane keeps the old version, which needs no change then.
     TIO.writeFile old . T.replace " ~arm64" "" =<< TIO.readFile old
@@ -446,7 +446,7 @@ testDispatchErrors python =
                 pdRefused = [],
                 pdHypoProvider = Nothing
               }
-      outcomes <- applyDepsAndAssetsFromPlan (scEnv scene) (scOverlay scene) (scEntry scene) work 0
+      outcomes <- applyDepsAndAssetsFromPlan (scEnv scene) (scOverlay scene) (scEntry scene) work
       expectHardFail (T.unpack expected) expected outcomes
       assertEq "no command" [] =<< fkLog (scFake scene)
       assertEq "no release" [] =<< scReleases scene

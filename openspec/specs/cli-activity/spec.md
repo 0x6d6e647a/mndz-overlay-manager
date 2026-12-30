@@ -138,14 +138,14 @@ While a multi-progress or sequential step-bar panel is drawing, the terminal cur
 - **WHEN** indicators are disabled by `--no-progress` or because standard error is not a terminal
 - **THEN** no cursor-visibility or synchronized-update sequences are written
 
-### Requirement: Step telemetry for long package pipelines
+### Requirement: Step progress of long package work
 
-With indicators enabled, long package pipelines SHALL update the current step name, completed count and total as work proceeds. This includes Go tree-lane planning in `outdated` and multi-phase work in `update` phase 1. For each `DepsAndAssets` Go version, materialization SHALL show the ordered steps of the selected build or reuse path.
+With indicators enabled, long package pipelines SHALL update the current step name, completed count and total as work proceeds. This includes Go tree-lane planning in `outdated` and multi-phase work in `update` phase 1. For each `DepsAndAssets` Go version, materialization SHALL show the ordered steps of the selected build or reuse path. The total of a package's row in the apply phase SHALL count the steps of building and publishing, and no steps of the plan phase.
 
-#### Scenario: Planning and materialization share a step total
+#### Scenario: Step total of a row in the apply phase
 
-- **WHEN** planning finishes and apply probes for a release asset
-- **THEN** the total includes completed planning steps and the full-path upper bound for remaining materialization
+- **WHEN** planning has finished and apply probes for a release asset
+- **THEN** the total is the full-path upper bound for the versions to materialize, without the completed planning steps
 - **AND** the row may show `probing release asset` without advancing the completed count
 - **AND** selecting reuse for a version reduces the total to reflect the remaining work
 
@@ -204,7 +204,7 @@ Activity indicators SHALL be rendered in-process as multi-line terminal progress
 
 ### Requirement: Reuse path progress status strings
 
-With indicators enabled, each `DepsAndAssets` Go version that reuses a vendor asset SHALL show `reusing release assets` and `verifying vendor asset` in order, followed by Manifest regeneration. Its row SHALL NOT claim `vendoring`, `publishing assets` or any build-only step. Versions built and published by the same package SHALL show the full sequence defined in “Step telemetry for long package pipelines”.
+With indicators enabled, each `DepsAndAssets` Go version that reuses a vendor asset SHALL show `reusing release assets` and `verifying vendor asset` in order, followed by Manifest regeneration. Its row SHALL NOT claim `vendoring`, `publishing assets` or any build-only step. Versions built and published by the same package SHALL show the full sequence defined in “Step progress of long package work”.
 
 #### Scenario: Reuse statuses on progress row
 

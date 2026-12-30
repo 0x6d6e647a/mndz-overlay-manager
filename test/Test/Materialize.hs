@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Integration (and light Unit) coverage for Update.Apply.Materialize /
--- applyDepsAndAssets across npm, bun, and cargo — injectable Ops only.
+-- DepsAndAssets planning and apply across npm, bun, and cargo — injectable Ops only.
 module Test.Materialize
   ( unitTests,
     integrationTests,
@@ -47,7 +47,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess, readProcess)
 import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.Git (withSigningRepo)
-import Test.Support (dualArchGoCeilings, everyArchitectureStays, fullyReleased, listTagged, mkTestApplyEnv, nearlyFull, onlyKeywords, plentyOfSpace, printedLines, reusedReleases, sidecarsDirty, unusedReleaseOps, unusedVendorOps, writeMatchingCachesForPackage)
+import Test.Support (dualArchGoCeilings, everyArchitectureStays, fullyReleased, latestIs, listTagged, mkTestApplyEnv, nearlyFull, onlyKeywords, planAndApply, planAndApplyWith, plentyOfSpace, printedLines, reusedReleases, sidecarsDirty, unusedReleaseOps, unusedVendorOps, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
@@ -56,7 +56,6 @@ import Update.Apply
     HoldRequest (..),
     OutcomeCounts (..),
     PublishControl (..),
-    applyPackagePhase1,
     outcomeCounts,
   )
 import Update.Apply.Errors
@@ -104,7 +103,7 @@ import Update.Npm.Cache (NpmCacheOps (..), NpmEngines (..))
 import Update.Process (productionCommandRunner)
 import Update.Requirement (Requirement (..))
 import Update.Runtime.Ceilings (RuntimeCeilings (..))
-import Update.Types (ApplyOutcome (..), ArchitectureChange (..), EcosystemSpec (..), PackageKey, SuccessLine (..), UpdateSource (..), fetched, mkPackageKey)
+import Update.Types (ApplyOutcome (..), ArchitectureChange (..), EcosystemSpec (..), PackageKey, SuccessLine (..), UpdateSource (..), mkPackageKey)
 import Update.UpstreamFile (UpstreamFile (..))
 
 unitTests :: TestTree
@@ -125,9 +124,9 @@ integrationTests :: TestTree
 integrationTests =
   testGroup
     "Materialize"
-    [ testCase "npm full-path applyDepsAndAssets success" testNpmFullPathSuccess,
+    [ testCase "npm full-path success" testNpmFullPathSuccess,
       testCase "npm reuse-path apply success" testNpmReusePathSuccess,
-      testCase "bun full-path applyDepsAndAssets success" testBunFullPathSuccess,
+      testCase "bun full-path success" testBunFullPathSuccess,
       testCase "bun reuse-path apply success" testBunReusePathSuccess,
       testCase "Bun Reuse Names A Failed Lookup" testBunReuseLookupFails,
       testCase "A Version Whose Requirement Cannot Be Read Is Not Built" testUnreadableNotBuilt,
@@ -150,7 +149,7 @@ integrationTests =
         [ testCase "before the layout check" (testOpencodeUnreadable True),
           testCase "before the write" (testOpencodeUnreadable False)
         ],
-      testCase "cargo full-path applyDepsAndAssets success" testCargoFullPathSuccess,
+      testCase "cargo full-path success" testCargoFullPathSuccess,
       testCase "assets target_commitish is sidecar SHA not later HEAD" testTargetCommitishSidecarSha,
       testCase "codex same-pin reuses rusty-v8 and publishes crates" testCodexSamePinReusesRustyV8,
       testCase "codex missing pin harvests rusty-v8 release" testCodexPinChangeHarvestsRustyV8,
@@ -168,7 +167,7 @@ integrationTests =
       testCase "craft app without CRAFT_LANGS is not a gap" testCraftNoLangsNotAGap,
       testCase "cargo harvest above ceiling hard-fails before write" testCargoHarvestAboveCeilingNoWrite,
       testCase "npm full-path materialize progress sequence" testNpmFullPathProgressSequence,
-      testCase "go residual applyDepsAndAssets full path" testGoResidualApplyDepsAndAssets,
+      testCase "go full-path success" testGoFullPathSuccess,
       testCase "plan fail hard-fails apply" testMaterializePlanFail,
       testCase "missing assets-path hard-fails" testMaterializeMissingAssetsPath,
       testCase "missing github token hard-fails" testMaterializeMissingToken,
@@ -788,7 +787,7 @@ testNpmFullPathSuccess =
         fakeCargoSuccessOps
         unusedVendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     expectSuccess "npm full" outcomes
 
 testNpmReusePathSuccess :: IO ()
@@ -836,7 +835,7 @@ testNpmReusePathSuccess =
         fakeCargoSuccessOps
         unusedVendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     case outcomes of
       [ApplySuccess _ sls _] -> do
         assertTrue "reuse marks lines" (all isJust (reusedReleases sls))
@@ -892,7 +891,7 @@ testNpmSoftSkip =
         fakeCargoSuccessOps
         unusedVendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     expectSoftSkip "npm skip" "already matches" outcomes
 
 testNpmBuilderHardFail :: IO ()
@@ -937,7 +936,7 @@ testNpmBuilderHardFail =
         fakeCargoSuccessOps
         unusedVendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     expectHardFail "npm pack fail" "boom" outcomes
 
 testNoSpaceAtAdmission :: IO ()
@@ -982,7 +981,7 @@ testNoSpaceAtAdmission =
         fakeCargoSuccessOps
         unusedVendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env {aeFreeBytes = nearlyFull} overlayRoot entry
+    outcomes <- planAndApply env {aeFreeBytes = nearlyFull} overlayRoot entry
     expectHardFail "too little space" "insufficient free space at full-path admit for temp root " outcomes
     assertEq "nothing runs" [] =<< readIORef ran
     assertEq "no new ebuild" before =<< listDirectory pkgDir
@@ -1029,7 +1028,7 @@ testNpmFullPathProgressSequence =
         (Just (recordingMulti events))
     -- The unit's disk wait reports on the row it would hold.
     let env' = env {aeWithDiskUnit = \_ status action -> status "waiting for disk space" >> Right <$> action}
-    outcomes <- applyPackagePhase1 env' overlayRoot entry
+    outcomes <- planAndApply env' overlayRoot entry
     expectSuccess "npm progress" outcomes
     evs <- reverse <$> readIORef events
     let statuses = [e | e <- evs, "status:" `T.isPrefixOf` e]
@@ -1135,7 +1134,7 @@ testBunFullPathSuccess =
         fakeCargoSuccessOps
         unusedVendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     expectSuccess "bun full" outcomes
 
 testBunReusePathSuccess :: IO ()
@@ -1183,7 +1182,7 @@ testBunReusePathSuccess =
         fakeCargoSuccessOps
         unusedVendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     case outcomes of
       [ApplySuccess _ sls _] -> do
         assertTrue "reuse marks lines" (all isJust (reusedReleases sls))
@@ -1234,7 +1233,7 @@ testBunReuseLookupFails =
         fakeCargoSuccessOps
         unusedVendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     case outcomes of
       [ApplyHardFail _ msg _ _] -> assertTrue ("names the URL: " <> T.unpack msg) (down `T.isInfixOf` msg)
       other -> do
@@ -1301,7 +1300,7 @@ testUnreadableNotBuilt =
               fakeCargoSuccessOps
               unusedVendorOps
               Nothing
-          outcomes <- applyDepsAndAssetsFromPlan env overlayRoot entry work 0
+          outcomes <- applyDepsAndAssetsFromPlan env overlayRoot entry work
           expectHardFail (T.unpack pn <> " " <> label) ("cannot read what 2.0.0 needs: " <> reason) outcomes
 
 testBunSoftSkip :: IO ()
@@ -1349,7 +1348,7 @@ testBunSoftSkip =
         fakeCargoSuccessOps
         unusedVendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     expectSoftSkip "bun skip" "already matches" outcomes
 
 ------------------------------------------------------------------------
@@ -1476,7 +1475,7 @@ testOpencodeDepsOnlyFullPath =
     createDirectoryIfMissing True assetsRoot
     seedOpencodeLocalOk overlayRoot pkgDir pn
     env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseMissing fakeBunOpencodeOps
-    outcomes <- applyPackagePhase1 env overlayRoot (opencodeEntry pkgDir pn)
+    outcomes <- planAndApply env overlayRoot (opencodeEntry pkgDir pn)
     expectSuccess "opencode full deps-only" outcomes
     let sideDir = assetsRoot </> "dev-util" </> "opencode"
     depsSide <- doesFileExist (sideDir </> "opencode-2.0.0-deps.tar.xz.sha512")
@@ -1496,7 +1495,7 @@ testOpencodeArm64Progress =
     seedOpencodeLocalOk overlayRoot pkgDir pn
     events <- newIORef []
     env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseMissing fakeBunOpencodeOps
-    outcomes <- applyPackagePhase1 env {aeMulti = recordingMulti events} overlayRoot (opencodeEntry pkgDir pn)
+    outcomes <- planAndApply env {aeMulti = recordingMulti events} overlayRoot (opencodeEntry pkgDir pn)
     expectSuccess "opencode full path" outcomes
     evs <- reverse . filter (not . ("at:" `T.isPrefixOf`)) <$> readIORef events
     let building = takeWhile (/= "step:compressing tarball") (dropWhile (/= "status:cloning upstream") evs)
@@ -1511,7 +1510,7 @@ testOpencodeArm64Progress =
         "status:compressing tarball"
       ]
       building
-    assertEq "announced steps, the last for the prune" ["steps:3", "steps:12", "steps:12", "steps:0"] (filter ("steps:" `T.isPrefixOf`) evs)
+    assertEq "announced steps: planning, then building and publishing, then the prune" ["steps:3", "steps:9", "steps:9", "steps:0"] (filter ("steps:" `T.isPrefixOf`) evs)
     assertEq "completed steps" 12 completed
 
 -- | The ebuild alone decides which folder is installed for and built.
@@ -1541,7 +1540,7 @@ testOpencodeFolderFollowsEbuild =
     createDirectoryIfMissing True assetsRoot
     seedOpencodeLocal overlayRoot pkgDir pn body
     env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseMissing bunOps
-    outcomes <- applyPackagePhase1 env overlayRoot (opencodeEntry pkgDir pn)
+    outcomes <- planAndApply env overlayRoot (opencodeEntry pkgDir pn)
     expectSuccess "opencode in packages/app" outcomes
     assertEq "installed for the folder" [InstallTree "packages/app"] =<< readIORef installs
     assertEq "built in the folder" [("2.0.0", True)] =<< readIORef builds
@@ -1563,7 +1562,7 @@ testOpencodeArm64BuildFails =
     createDirectoryIfMissing True assetsRoot
     seedOpencodeLocalOk overlayRoot pkgDir pn
     env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseOps bunOps
-    outcomes <- applyPackagePhase1 env overlayRoot (opencodeEntry pkgDir pn)
+    outcomes <- planAndApply env overlayRoot (opencodeEntry pkgDir pn)
     expectHardFail "arm64 build" "arm64 build failed: exit code 1; end of its output:\nno pty" outcomes
     assertEq "nothing packed or released" [] =<< readIORef happened
     assertEq "no ebuild written" False =<< doesFileExist (pkgDir </> "opencode-2.0.0.ebuild")
@@ -1589,7 +1588,7 @@ testOpencodeDepsOnlyReusePath =
                 pure (Left "the arm64 build should not run on reuse")
             }
     env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseDepsOnlyOpencode bunOps
-    outcomes <- applyPackagePhase1 env overlayRoot (opencodeEntry pkgDir pn)
+    outcomes <- planAndApply env overlayRoot (opencodeEntry pkgDir pn)
     case outcomes of
       [ApplySuccess _ sls _] -> do
         assertTrue "reuse marks lines" (all isJust (reusedReleases sls))
@@ -1635,7 +1634,7 @@ updateRevisedOpencode local assetsRev keywords releases =
         bunOps = fakeBunOpencodeOps {bcoBunInstall = \_ _ _ -> pure (Left "assets should be reused")}
     env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseOps bunOps
     outcomes <-
-      applyPackagePhase1
+      planAndApply
         env
           { aeEbuildRunner = \_ _ _ -> do
               TIO.writeFile (pkgDir </> "Manifest") (foldMap (dist . (<> depsKind)) releases)
@@ -1708,7 +1707,7 @@ testOpencodeExtraModelsReuse =
             }
     env <-
       mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseDepsPlusUnusedModelsOpencode bunOps
-    outcomes <- applyPackagePhase1 env overlayRoot (opencodeEntry pkgDir pn)
+    outcomes <- planAndApply env overlayRoot (opencodeEntry pkgDir pn)
     case outcomes of
       [ApplySuccess _ sls _] -> do
         assertTrue "extra models still reuse" (all isJust (reusedReleases sls))
@@ -1734,7 +1733,7 @@ testOpencodeBunExactRewriteApply =
     createDirectoryIfMissing True assetsRoot
     seedOpencodeLocal overlayRoot pkgDir pn body
     env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseMissing fakeBunOpencodeOps
-    outcomes <- applyPackagePhase1 env overlayRoot (opencodeEntry pkgDir pn)
+    outcomes <- planAndApply env overlayRoot (opencodeEntry pkgDir pn)
     expectSuccess "opencode bun-exact apply" outcomes
     written <- TIO.readFile (pkgDir </> "opencode-2.0.0.ebuild")
     assertTrue "BDEPEND tracks pin" ("~dev-lang/bun-bin-1.4.2" `T.isInfixOf` written)
@@ -1768,7 +1767,7 @@ testOpencodeMissingCompileCwdHardFails =
     seedOpencodeLocal overlayRoot pkgDir pn body
     (installs, bunOps) <- countingInstalls fakeBunOpencodeOps
     env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseMissing bunOps
-    outcomes <- applyPackagePhase1 env overlayRoot (opencodeEntry pkgDir pn)
+    outcomes <- planAndApply env overlayRoot (opencodeEntry pkgDir pn)
     expectHardFail "missing packages/opencode" "opencode-2.0.0 compile cwd missing: packages/opencode" outcomes
     assertEq "nothing installed" 0 =<< readIORef installs
 
@@ -1791,7 +1790,7 @@ testOpencodeMissingBuildTsHardFails =
     seedOpencodeLocalOk overlayRoot pkgDir pn
     (installs, countedOps) <- countingInstalls bunOps
     env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseMissing countedOps
-    outcomes <- applyPackagePhase1 env overlayRoot (opencodeEntry pkgDir pn)
+    outcomes <- planAndApply env overlayRoot (opencodeEntry pkgDir pn)
     expectHardFail "missing build.ts" "opencode-2.0.0 missing script/build.ts under packages/cli" outcomes
     assertEq "nothing installed" 0 =<< readIORef installs
 
@@ -1814,7 +1813,7 @@ testOpencodeUnreadable early =
     createDirectoryIfMissing True assetsRoot
     seedOpencodeLocal overlayRoot pkgDir pn body
     env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseMissing bunOps
-    outcomes <- applyPackagePhase1 env {aeGitOps = gitOps} overlayRoot (opencodeEntry pkgDir pn)
+    outcomes <- planAndApply env {aeGitOps = gitOps} overlayRoot (opencodeEntry pkgDir pn)
     expectHardFail "names ebuild and line" "dev-util/opencode-1.0.0.ebuild:2: cannot read" outcomes
     expectHardFail "names the reason" "a quote is never closed" outcomes
     assertEq "no overlay write" False =<< doesFileExist (pkgDir </> "opencode-2.0.0.ebuild")
@@ -1835,7 +1834,7 @@ testOpencodeDonorCdNotRewritten =
     createDirectoryIfMissing True assetsRoot
     seedOpencodeLocal overlayRoot pkgDir pn body
     env <- mkOpencodeEnv overlayRoot assetsRoot pkgDir releaseMissing fakeBunOpencodeOps
-    outcomes <- applyPackagePhase1 env overlayRoot (opencodeEntry pkgDir pn)
+    outcomes <- planAndApply env overlayRoot (opencodeEntry pkgDir pn)
     expectHardFail "v2 tree does not rewrite cd" "packages/opencode" outcomes
     stillDonor <- doesFileExist (pkgDir </> "opencode-1.0.0.ebuild")
     assertTrue "donor not replaced" stillDonor
@@ -1909,7 +1908,7 @@ testCargoFullPathSuccess =
         fakeCargoSuccessOps
         unusedVendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     expectSuccess "cargo full" outcomes
 
 testCargoFullPathStagingStatus :: IO ()
@@ -1951,7 +1950,7 @@ testCargoFullPathStagingStatus =
         fakeCargoSuccessOps
         unusedVendorOps
         (Just (recordingMulti events))
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     expectSuccess "cargo staging" outcomes
     evs <- reverse <$> readIORef events
     let statuses = [e | e <- evs, "status:" `T.isPrefixOf` e]
@@ -2032,7 +2031,7 @@ testCargoReusePath conflict =
         cargoOps
         unusedVendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     case outcomes of
       [ApplyHardFail _ reason False True] | conflict -> do
         assertTrue "literal conflict" ("example [rev1" `T.isInfixOf` reason)
@@ -2131,7 +2130,7 @@ testCraftReuseLayout vendored pinned =
               aeCraftLanguagePins = Set.fromList [(key, "0.50.0") | isJust pinned],
               aeDepsPlanOps = (aeDepsPlanOps env0) {dpoGentooTree = gentooTree}
             }
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     n <- readIORef calls
     assertEq "no full-path step ran" 0 n
     case outcomes of
@@ -2211,7 +2210,7 @@ cargoSoftSkip cat pn keywords =
         unusedVendorOps
         Nothing
     let env = env0 {aeCraftLanguagePins = Set.singleton (mkPackageKey cat pn, "0.50.0")}
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     expectSoftSkip "cargo skip" "already matches" outcomes
 
 testCargoHarvestAboveCeilingNoWrite :: IO ()
@@ -2296,7 +2295,7 @@ testCargoHarvestAboveCeilingNoWrite =
         cargoOps
         unusedVendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     expectHardFail "harvest vs ceiling" "harvest rust-version" outcomes
     case outcomes of
       [ApplyHardFail _ msg _ _] -> do
@@ -2311,11 +2310,11 @@ testCargoHarvestAboveCeilingNoWrite =
     assertEq "no git commit" 0 n
 
 ------------------------------------------------------------------------
--- Go residual: exercise applyDepsAndAssets (not legacy materializePlan)
+-- Go full path
 ------------------------------------------------------------------------
 
-testGoResidualApplyDepsAndAssets :: IO ()
-testGoResidualApplyDepsAndAssets =
+testGoFullPathSuccess :: IO ()
+testGoFullPathSuccess =
   withSystemTempDirectory "mndz-mat-go-residual-" $ \tmp -> do
     let overlayRoot = tmp </> "overlay"
         assetsRoot = tmp </> "assets"
@@ -2380,7 +2379,7 @@ testGoResidualApplyDepsAndAssets =
         fakeCargoSuccessOps
         vendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     expectSuccess "go residual" outcomes
 
 ------------------------------------------------------------------------
@@ -2424,7 +2423,7 @@ testMaterializePlanFail =
         fakeCargoSuccessOps
         unusedVendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     expectHardFail "plan fail" "runtime-lane plan failed" outcomes
 
 testMaterializeMissingAssetsPath :: IO ()
@@ -2463,7 +2462,7 @@ testMaterializeMissingAssetsPath =
         unusedVendorOps
         Nothing
     let env = env0 {aeAssetsRoot = Nothing}
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     expectHardFail "missing assets-path" "assets-path" outcomes
 
 testMaterializeMissingToken :: IO ()
@@ -2504,7 +2503,7 @@ testMaterializeMissingToken =
         unusedVendorOps
         Nothing
     let env = env0 {aeGitHubToken = Nothing}
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     expectHardFail "missing token" "token" outcomes
 
 -- | Extra local ebuild not in plan is pruned after successful materialize.
@@ -2554,7 +2553,7 @@ testMaterializePruneExtras =
     let gate request = do
           modifyIORef' gates (++ [(grIdentity request, grStaged request, grPublishTags request)])
           pure (GatePassed [] [])
-    outcomes <- applyPackagePhase1 env {aeGate = passThroughGate {ghGate = gate}} overlayRoot entry
+    outcomes <- planAndApply env {aeGate = passThroughGate {ghGate = gate}} overlayRoot entry
     seen <- readIORef gates
     assertTrue "PV gate precedes separate prune gate" (case map (\(identity, _, _) -> identity) seen of [GatePV _, GatePrune] -> True; _ -> False)
     assertTrue "prune stages no assets" (case reverse seen of (_, [], []) : _ -> True; _ -> False)
@@ -2648,7 +2647,6 @@ testMaterializePruneKeepsExactPin scenario =
             env
               { aeGitOps = gitOps,
                 aePublish = publish,
-                aeFetcher = const (pure (Right (fetched (parseEbuildVersion "1.1")))),
                 aeEbuildRunner = \key dir name ->
                   if key /= consumerKey
                     then aeEbuildRunner env key dir name
@@ -2667,11 +2665,11 @@ testMaterializePruneKeepsExactPin scenario =
                 aeHold = \_ -> writeIORef held True >> pure (Right "/held/consumer")
               }
           apply = do
-            outcomes <- applyPackagePhase1 appliedEnv overlayRoot entry
+            outcomes <- planAndApplyWith (latestIs "1.1") appliedEnv overlayRoot entry
             let fails = [o | o@ApplyHardFail {} <- outcomes]
             assertEq "provider has no hard fails" [] (map show fails)
           applyConsumer = do
-            outcomes <- applyPackagePhase1 appliedEnv overlayRoot consumer
+            outcomes <- planAndApplyWith (latestIs "1.1") appliedEnv overlayRoot consumer
             case (scenario, outcomes) of
               (ConsumerFailed, [ApplyHardFail _ msg _ _]) ->
                 assertTrue "consumer fails before its gate" ("consumer manifest failed" `T.isInfixOf` msg)
@@ -2731,7 +2729,7 @@ testMaterializePruneInterrupt =
               aeHold = \req -> modifyIORef' held (++ [req]) >> pure (Right "/held/openspec/prune")
             }
     writeIORef envRef (Just env)
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     assertEq "no hard fail" 0 (length [o | o@ApplyHardFail {} <- outcomes])
     stages <- readIORef seen
     assertTrue "registered during Manifest" (("manifest", True, True) `elem` stages)
@@ -2753,7 +2751,7 @@ testMaterializePruneInterrupt =
     writeIORef held []
     let envStop = env {aeEbuildRunner = const stopAtManifest}
     writeIORef envRef (Just envStop)
-    _ <- applyPackagePhase1 envStop overlayRoot entry
+    _ <- planAndApply envStop overlayRoot entry
     readIORef interrupted >>= assertEq "interrupt action ran" (Just ())
     requests <- readIORef held
     case [r | r <- requests, hrIdentity r == GatePrune] of
@@ -2871,13 +2869,12 @@ testMaterializePruneGate mode =
             env
               { aeGitOps = gitOps,
                 aePublish = publish,
-                aeFetcher = const (pure (Right (fetched (parseEbuildVersion "1.1")))),
                 aeGate = passThroughGate {ghGate = gate},
                 aeHold = \req -> modifyIORef' held (++ [req]) >> pure (Right "/held/openspec/prune"),
                 aeMulti = noopMultiHandle {mhStatusAt = \_ v status -> modifyIORef' rowStatuses (++ [(v, status)])}
               }
       parentBefore <- readGit ["rev-parse", "HEAD"]
-      outcomes <- applyPackagePhase1 appliedEnv overlayRoot entry
+      outcomes <- planAndApplyWith (latestIs "1.1") appliedEnv overlayRoot entry
       recorded <- readIORef gates
       when (mode == PruneGatePasses) $ do
         -- The PV unit names its version; the prune unit is package-wide
@@ -3009,7 +3006,7 @@ testMaterializeSidecarMismatch =
         fakeCargoSuccessOps
         unusedVendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     expectHardFail "sidecar mismatch" "sidecar SHA512" outcomes
 
 ------------------------------------------------------------------------
@@ -3199,7 +3196,7 @@ testTargetCommitishSidecarSha =
         fakeCargoSuccessOps
         unusedVendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     expectSuccess "commitish" outcomes
     recorded <- readIORef metas
     case recorded of
@@ -3258,7 +3255,7 @@ testCodexSamePinReusesRustyV8 =
         cargoOps
         unusedVendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     expectSuccess "codex same pin" outcomes
     n <- readIORef cloneV8
     assertEq "same pin does not clone rusty_v8" 0 n
@@ -3347,7 +3344,7 @@ testCodexPinChangeHarvestsRustyV8 =
                   GatePrune -> assertEq "prune has no release tags" [] (grPublishTags request)
                 pure (GatePassed [] [])
             }
-    outcomes <- applyPackagePhase1 env {aeGate = gate} overlayRoot entry
+    outcomes <- planAndApply env {aeGate = gate} overlayRoot entry
     expectSuccess "codex harvest" outcomes
     n <- readIORef cloneV8
     assertEq "missing pin clones rusty_v8" 1 n
@@ -3426,7 +3423,7 @@ testHkDoesNotHarvestRustyV8 =
         cargoOps
         unusedVendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     expectSuccess "hk ignores v8 pin" outcomes
     n <- readIORef cloneV8
     assertEq "hk does not clone rusty_v8" 0 n
@@ -3487,7 +3484,7 @@ testCodexCratesTagWithoutRustyV8NotPartial =
         cargoOps
         unusedVendorOps
         Nothing
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     expectSuccess "crates tag complete without rusty-v8" outcomes
     n <- readIORef cloneV8
     assertEq "reuse does not clone rusty_v8" 0 n
@@ -3631,7 +3628,7 @@ testCodexHarvestGated failSecondary =
             "assets push",
             "release " <> rustyTag
           ]
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApply env overlayRoot entry
     if failSecondary
       then do
         expectHardFail "secondary upload" "rusty-v8-150.5.0 (upload)" outcomes

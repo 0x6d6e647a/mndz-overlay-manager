@@ -16,8 +16,10 @@ import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.Support
-  ( mkTestApplyEnv,
+  ( latestIs,
+    mkTestApplyEnv,
     mockEgencacheWriteMatching,
+    planAndApplyWith,
     unusedReleaseOps,
     unusedVendorOps,
     writeMatchingCacheFile,
@@ -31,9 +33,6 @@ import Update.Apply.Errors
   ( ApplyUnitError (..),
     applyUnitErrorMessage,
     applyUnitHardFail,
-  )
-import Update.Apply.TestSupport
-  ( applyPackagePhase1,
   )
 import Update.Check (PackageEntry (..))
 import Update.Git (GitOps (..))
@@ -54,7 +53,7 @@ import Update.Md5Cache
     readCacheMd5Field,
   )
 import Update.OverlayTree (withNewTreeLock)
-import Update.Types (ApplyOutcome (..), fetched, mkPackageKey)
+import Update.Types (ApplyOutcome (..), mkPackageKey)
 
 -- | Single-module md5-cache layout/status helpers and pure decisions.
 unitTests :: TestTree
@@ -270,10 +269,9 @@ testMd5CacheGateBlocksGitMv =
         overlayLock
     let env =
           env0
-            { aeFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "1.1"))),
-              aeEgencacheRunner = \_ -> pure (Left "egencache should not run")
+            { aeEgencacheRunner = \_ -> pure (Left "egencache should not run")
             }
-    outcomes <- applyPackagePhase1 env overlayRoot entry
+    outcomes <- planAndApplyWith (latestIs "1.1") env overlayRoot entry
     let key = peKey entry
     case outcomes of
       [ApplyHardFail _ msg half _] -> do

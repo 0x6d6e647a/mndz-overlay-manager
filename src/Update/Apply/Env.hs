@@ -57,7 +57,7 @@ import Update.Sbcl.Deps (SbclDepsOps)
 import Update.Shutdown (Shutdown)
 import Update.SourceArchive (SourceArchiveOps)
 import Update.TempWorkspace (RunRoot)
-import Update.Types (ApplyOutcome, Fetcher, PackageKey)
+import Update.Types (ApplyOutcome, PackageKey)
 import Update.Uv.Deps (UvDepsOps)
 
 -- | Run @ebuild … manifest@ for the package with the given key.
@@ -95,8 +95,7 @@ productionEbuildRunner tools distDir key pkgDir ebuildFileName = do
   mkEbuildRunner distAbs (toolsSessionRunner tools) key pkgDir ebuildFileName
 
 data ApplyEnv = ApplyEnv
-  { aeFetcher :: Fetcher,
-    -- | Raw HTTP for apply-time feed reads (grok-bot commit pin). Tests inject this.
+  { -- | Raw HTTP for apply-time feed reads (grok-bot commit pin). Tests inject this.
     aeHttpLbs :: HttpLbs,
     aeGitOps :: GitOps,
     aeEbuildRunner :: EbuildRunner,

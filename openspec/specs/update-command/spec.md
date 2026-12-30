@@ -257,6 +257,27 @@ Packages that are unmapped, configured as unsupported, or not outdated SHALL be 
 - **WHEN** a package outside the account categories has no hardcoded policy entry
 - **THEN** the program logs a warning that no hardcoded policy exists for that package and continues
 
+### Requirement: Update names a package that is ahead of upstream
+
+When the newest local version of a `GitMvAndManifest` package without release channels is newer than upstream's latest version, `update` SHALL soft-skip the package with a warning that it is ahead of upstream and names both versions. It SHALL NOT say that the package is at the latest version. When the package also waits for an architecture as specified by `update-source`, `update` SHALL log that warning as well.
+
+#### Scenario: Local version is newer than upstream
+
+- **WHEN** `dev-lang/bun-bin` is at `1.5.0`, upstream's latest version is `1.4.4`, and the user runs `update`
+- **THEN** the log has the warning `dev-lang/bun-bin: local version is ahead of upstream (1.5.0 > 1.4.4)`
+- **AND** the ebuild stays as it is, and the package alone does not cause a non-zero exit status
+
+#### Scenario: Ahead of upstream and waiting for an architecture
+
+- **WHEN** `dev-util/grok-bot-bin` is at `1.16.0`, the amd64 feed reports `1.17.0`, the arm64 feed reports `1.15.0`, and the user runs `update`
+- **THEN** the log has the warning `dev-util/grok-bot-bin: using 1.15.0 until every architecture has a newer version (amd64 1.17.0, arm64 1.15.0)`
+- **AND** the log has the warning `dev-util/grok-bot-bin: local version is ahead of upstream (1.16.0 > 1.15.0)`
+
+#### Scenario: Local version is upstream's latest
+
+- **WHEN** a package's newest local version is upstream's latest version and it does not wait for an architecture
+- **THEN** `update` soft-skips it as already at the latest upstream version
+
 ### Requirement: Hard failures continue others then exit one
 
 Hard per-package or per-unit failures (including dirty involved paths, `ebuild manifest` failure, git commit or signing failure, assets publication failure, local Manifest hash mismatch before the gate, published-download verification failure, host Go older than the package `go.mod` requirement during `DepsAndAssets` Go apply, inability to obtain go.mod when BDEPEND alignment is required, and fetch/compare errors when an update was attempted) SHALL be logged as errors. Other packages SHALL continue. After all selected packages are processed, if any hard failure occurred, the program SHALL exit with status `1`; otherwise exit with status `0` when the spine succeeded. Host Go version sufficiency for a given package’s `go.mod` is evaluated during that package’s apply (after clone on the full path), not as a spine-wide preflight that aborts all packages before any work. When one planned PV unit of a multi-PV Go package succeeds (including its signed overlay commit) and a later unit hard-fails, the program SHALL still exit with status `1` while retaining the successful unit’s commit.

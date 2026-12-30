@@ -16,12 +16,11 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Process (readProcess)
 import Test.Assert (assertEq, assertTrue)
 import Test.Git (withSigningRepo)
-import Test.Support (fetching, mkTestApplyEnv, printedLines, unusedReleaseOps, unusedVendorOps, writeMatchingCachesForPackage)
+import Test.Support (fetching, mkTestApplyEnv, planAndApplyWith, printedLines, unusedReleaseOps, unusedVendorOps, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply (ApplyEnv (..), OutcomeCounts (..), PublishControl (..), outcomeCounts)
 import Update.Apply.Errors (ApplyUnitError (..), applyUnitErrorMessage)
-import Update.Apply.TestSupport (applyPackagePhase1)
 import Update.Check (PackageEntry (..))
 import Update.Gate (GateFailure (..), GateHandle (..), GateIdentity (..), GateRequest (..), GateResult (..), passThroughGate)
 import Update.Git (GitOps (..))
@@ -157,7 +156,6 @@ runChannels su =
           env =
             env0
               { aeGitOps = gitOps,
-                aeFetcher = fetching fetch,
                 aeGate = passThroughGate {ghGate = gate},
                 aeHold = \_ -> pure (Right "/held/claude-code-bin"),
                 aePublish =
@@ -166,7 +164,7 @@ runChannels su =
                     else aePublish env0
               }
       seed <- git overlayRoot ["rev-parse", "HEAD"]
-      outcomes <- applyPackagePhase1 env overlayRoot entry
+      outcomes <- planAndApplyWith (fetching fetch) env overlayRoot entry
       shas <- reverse . lines <$> readProcess "git" ["-C", overlayRoot, "rev-list", seed <> "..HEAD"] ""
       subjects <- mapM (\sha -> T.pack <$> git overlayRoot ["log", "-1", "--format=%s", sha]) shas
       changes <-

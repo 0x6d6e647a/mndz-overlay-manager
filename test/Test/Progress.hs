@@ -29,6 +29,7 @@ import CLI.Progress
     mhWait,
     mkProgressConfig,
     multiHandle,
+    noopMultiHandle,
     pauseActivePanel,
     planDraw,
     renderMulti,
@@ -45,7 +46,7 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (race, wait, withAsync)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryTakeMVar)
 import Control.Exception (IOException, SomeException, bracket, finally, throwIO, try)
-import Control.Monad (forM_, forever, replicateM_, unless, void, when)
+import Control.Monad (forM_, forever, join, replicateM_, unless, void, when)
 import Data.ByteString qualified as BS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf, isPrefixOf, isSuffixOf, nub, tails)
@@ -53,17 +54,19 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, isNothing)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
+import Data.Text.IO qualified as TIO
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
 import Logging.Bootstrap
   ( mkLogHold,
   )
-import Metrics.Core (Outcome (..), noopMetrics)
+import Metrics.Core (Outcome (..))
 import Overlay.Version
   ( parseEbuildVersion,
   )
 import Smoke.Type (SmokeType (..))
+import System.Directory (createDirectoryIfMissing)
 import System.Exit (exitFailure)
-import System.FilePath ((</>))
+import System.FilePath (takeDirectory, (</>))
 import System.IO (BufferMode (..), Handle, IOMode (..), hClose, hFlush, hPutStrLn, hSetBuffering, openFile, stderr, withFile)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.IO (OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
@@ -72,15 +75,12 @@ import System.Posix.Types (Fd)
 import System.Process (callProcess, createPipe)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertTrue)
-import Test.Support (mkTestApplyEnv, unusedVendorOps)
+import Test.Support (latestIs, mkTestApplyEnv, planOne, unusedReleaseOps, unusedVendorOps)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
   ( ApplyEnv (..),
-    applyPackagePhase1Tracked,
-  )
-import Update.Assets.Release
-  ( ReleaseOps (..),
+    trackedPlan,
   )
 import Update.Check (PackageEntry (..))
 import Update.Git (GitOps (..))
@@ -94,8 +94,7 @@ import Update.OverlayWaves
   )
 import Update.Shutdown (StopSignal (..), beginStep, newShutdownWith, registerPress, stoppingHeader, waitingText, watchdogTick, withWaitReporter)
 import Update.Types
-  ( ApplyOutcome (..),
-    mkPackageKey,
+  ( mkPackageKey,
     packageKeyText,
   )
 
@@ -158,7 +157,7 @@ integrationTests :: TestTree
 integrationTests =
   testGroup
     "Progress"
-    [ testCase "Apply Progress Soft Skip Handle" testApplyProgressSoftSkipHandle
+    [ testCase "a planning row ends as the plan came out" testPlanningRows
     ]
 
 testMultiProgressState :: IO ()
@@ -528,81 +527,51 @@ testHkWaitingOnUsageMiseNot = do
   assertTrue "single panel" ("Updating packages" `T.isInfixOf` frame)
   assertTrue "not fail glyph for waiting" (not ("FAILED" `T.isInfixOf` frame))
 
--- | Soft-skip-only package outcomes call mhSkip, not mhFail.
-testApplyProgressSoftSkipHandle :: IO ()
-testApplyProgressSoftSkipHandle = do
-  withSystemTempDirectory "mndz-soft-skip-handle-" $ \tmp -> do
-    assetsLock <- newMVar ()
-    overlayLock <- newMVar ()
-    terminal <- newIORef ([] :: [T.Text])
-    let logTerm t = atomicModifyIORef' terminal (\xs -> (t : xs, ()))
-        key = mkPackageKey "app-misc" "no-such-policy-pkg"
-        entry =
-          PackageEntry
-            { peKey = key,
-              pePN = "no-such-policy-pkg",
-              peLocal = parseEbuildVersion "1.0.0",
-              pePath = tmp </> "no-such-policy-pkg-1.0.0.ebuild"
-            }
-        mh =
-          MultiHandle
-            { mhStopRows = pure (),
-              mhHolding = \_ -> pure (),
-              mhStopping = \_ -> pure (),
-              mhWaitingOn = \_ -> pure (),
-              mhStart = \_ -> logTerm "start",
-              mhReopen = \_ -> pure (),
-              mhWaitAt = \_ _ _ -> pure (),
-              mhStatusAt = \_ _ _ -> pure (),
-              mhSteps = \_ _ -> pure (),
-              mhComplete = \_ _ -> pure (),
-              mhSuccess = \_ -> logTerm "success",
-              mhSkip = \_ reason -> logTerm ("skip:" <> reason),
-              mhFail = \_ reason -> logTerm ("fail:" <> reason),
-              mhMetrics = noopMetrics
-            }
-        gitOps =
-          GitOps
-            { goIsWorkTree = \_ -> pure True,
-              goPathsDirty = \_ _ -> pure (Right False),
-              goAddAndCommit = \_ _ _ -> pure (Right ()),
-              goPush = \_ -> pure (Right ()),
-              goRevParseHead = \_ -> pure (Right "test-head"),
-              goLastCommit = \_ _ -> pure (Right "test-head"),
-              goCandidate = Nothing
-            }
-        releaseOps =
-          ReleaseOps
-            { roGetReleaseByTag = \_ _ _ -> pure (Right Nothing),
-              roDownloadAsset = \_ _ -> pure (Left "unused"),
-              roCreateReleaseWithAssets = \_ _ -> pure (Right ())
-            }
-    env0 <-
-      mkTestApplyEnv
-        gitOps
-        id
-        (\_ _ -> pure (Right ()))
-        releaseOps
-        unusedVendorOps
-        Nothing
-        assetsLock
-        overlayLock
-    let env = env0 {aeMulti = mh}
-    outcomes <- applyPackagePhase1Tracked env tmp entry
-    case outcomes of
-      [ApplySoftSkip k reason] -> do
-        assertEq "soft-skip key" key k
-        assertTrue "no-policy reason" ("no hardcoded policy" `T.isInfixOf` reason)
-      other -> do
-        hPutStrLn stderr ("expected soft-skip, got: " <> show other)
-        exitFailure
-    calls <- reverse <$> readIORef terminal
-    assertTrue "started" ("start" `elem` calls)
-    assertTrue
-      "called mhSkip"
-      (any ("skip:" `T.isPrefixOf`) calls)
-    assertTrue "did not call mhFail" (not (any ("fail:" `T.isPrefixOf`) calls))
-    assertTrue "did not call mhSuccess" ("success" `notElem` calls)
+-- | The row of a package in the plan phase starts and ends as its plan came
+-- out.
+testPlanningRows :: IO ()
+testPlanningRows =
+  withSystemTempDirectory "mndz-planning-rows-" $ \overlay -> do
+    env <- join (mkTestApplyEnv unusedGit id (\_ _ -> pure (Right ())) unusedReleaseOps unusedVendorOps Nothing <$> newMVar () <*> newMVar ())
+    let entryAt category pn version = PackageEntry (mkPackageKey category pn) pn (parseEbuildVersion version) (overlay </> T.unpack category </> T.unpack pn </> T.unpack (pn <> "-" <> version <> ".ebuild"))
+        deno = entryAt "dev-lang" "deno-bin" "1.0.0"
+        row fetch entry = do
+          calls <- newIORef []
+          let called what key = modifyIORef' calls (<> [what <> " " <> packageKeyText key])
+              mh =
+                noopMultiHandle
+                  { mhStart = called "start",
+                    mhSuccess = called "success",
+                    mhSkip = \key reason -> called ("skip (" <> reason <> ")") key,
+                    mhFail = \key reason -> called ("fail (" <> reason <> ")") key
+                  }
+          _ <- trackedPlan mh (peKey entry) (planOne fetch env {aeMulti = mh} overlay entry)
+          readIORef calls
+    createDirectoryIfMissing True (takeDirectory (pePath deno))
+    TIO.writeFile (pePath deno) "EAPI=8\nKEYWORDS=\"-* ~amd64 ~arm64\"\n"
+    assertEq
+      "without a policy"
+      ["start app-misc/no-such-policy-pkg", "skip (no hardcoded policy for package) app-misc/no-such-policy-pkg"]
+      =<< row (latestIs "1.1.0") (entryAt "app-misc" "no-such-policy-pkg" "1.0.0")
+    assertEq
+      "a failed fetch"
+      ["start dev-lang/deno-bin", "fail (fetch failed: network down) dev-lang/deno-bin"]
+      =<< row (\_ -> pure (Left "network down")) deno
+    assertEq
+      "a newer version"
+      ["start dev-lang/deno-bin", "success dev-lang/deno-bin"]
+      =<< row (latestIs "1.1.0") deno
+  where
+    unusedGit =
+      GitOps
+        { goIsWorkTree = \_ -> pure True,
+          goPathsDirty = \_ _ -> pure (Left "unused"),
+          goAddAndCommit = \_ _ _ -> pure (Left "unused"),
+          goPush = \_ -> pure (Left "unused"),
+          goRevParseHead = \_ -> pure (Left "unused"),
+          goLastCommit = \_ _ -> pure (Left "unused"),
+          goCandidate = Nothing
+        }
 
 ------------------------------------------------------------------------
 -- Pure panel redraw plan (tight dynamic height)

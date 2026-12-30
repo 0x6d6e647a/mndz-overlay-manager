@@ -20,6 +20,7 @@ module Update.Apply.Plan
     planLeftovers,
     planPackage,
     planEach,
+    trackedPlan,
     planProgress,
     loadNpmDonor,
 
@@ -85,6 +86,7 @@ import Update.Check
     LatestCheck (..),
     PackageEntry (..),
     RenameWork,
+    aheadNote,
     architectureChanges,
     assessOverlayContent,
     channelWork,
@@ -311,17 +313,18 @@ planEach ::
   IO [PackagePlanResult]
 planEach pcfg netJobs keyOf plan selected =
   withMultiProgress pcfg "Planning packages" (length selected) $ \mh ->
-    mapConcurrentlyKind "net" (mhMetrics mh) netJobs (tracked mh) selected
-  where
-    tracked mh item = do
-      let key = keyOf item
-      mhStart mh key
-      result <- plan mh item
-      case result of
-        PlanSoftSkip _ reason -> mhSkip mh key reason
-        PlanHardFail _ msg -> mhFail mh key msg
-        PlanNeedsWork _ _ -> mhSuccess mh key
-      pure result
+    mapConcurrentlyKind "net" (mhMetrics mh) netJobs (\item -> trackedPlan mh (keyOf item) (plan mh item)) selected
+
+-- | Plan a package in its line of progress, which ends as the plan came out.
+trackedPlan :: MultiHandle PackageKey -> PackageKey -> IO PackagePlanResult -> IO PackagePlanResult
+trackedPlan mh key plan = do
+  mhStart mh key
+  result <- plan
+  case result of
+    PlanSoftSkip _ reason -> mhSkip mh key reason
+    PlanHardFail _ msg -> mhFail mh key msg
+    PlanNeedsWork _ _ -> mhSuccess mh key
+  pure result
 
 planPackage ::
   PlanEnv ->
@@ -367,6 +370,7 @@ planGitMv env entry locals = do
         (Left err, _) -> tell (PlanHardFail key (checkErrorMessage err))
         (Right (Just rename), _) -> tell (PlanNeedsWork key (PlannedGitMv rename))
         (_, FetchError err) -> tell (PlanHardFail key err)
+        (_, Ahead local upstream) -> tell (PlanSoftSkip key (aheadNote local upstream))
         _ -> pure (PlanSoftSkip key (fromMaybe "already at latest upstream version" waiting))
 
 -- | Check every channel (check cache first). Needs work when the plan has

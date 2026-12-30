@@ -3,12 +3,9 @@
 
 -- | DepsAndAssets materialize: plan, distfile, reuse/full publish, step budgets.
 module Update.Apply.Materialize
-  ( applyDepsAndAssets,
-    applyDepsAndAssetsFromPlan,
-    contentFixNeeded,
+  ( applyDepsAndAssetsFromPlan,
     goPublishAndOverlay,
     markSuccessLinesReused,
-    materializePlan,
     orderNeedPlannedUnits,
     fullPathMaterializeSteps,
     reusePathMaterializeSteps,
@@ -20,7 +17,7 @@ where
 
 import CLI.Progress (MultiHandle (..), mhStatus)
 import Control.Applicative ((<|>))
-import Control.Monad (mfilter, when)
+import Control.Monad (when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE)
 import Data.Bifunctor (bimap, first)
@@ -73,7 +70,6 @@ import Update.Apply.Plan (DepsWork (..))
 import Update.Apply.Prune (addPruneOutcome, runPruneUnit)
 import Update.Apply.Publish (AfterGateStop (..), UnitTail (..), publicationStages)
 import Update.Architectures (EbuildArchitectures)
-import Update.Architectures.Plan (withArchitectures)
 import Update.Assets.Hash (FileDigests (..), hashFile, writeSidecars)
 import Update.Assets.Layout
   ( AssetsPlan (..),
@@ -123,24 +119,15 @@ import Update.Cargo.V8Deps
     extractV8DepsFromSnapshot,
   )
 import Update.Check
-  ( ContentAssessment (..),
-    PackageEntry (..),
-    architectureChanges,
-    assessOverlayContent,
+  ( PackageEntry (..),
   )
 import Update.CheckCache
-  ( cachedDepsPlanUsable,
-    computeFingerprintFromDir,
-    lookupDeps,
-    recordFetch,
-    recordHit,
+  ( computeFingerprintFromDir,
     storeDeps,
   )
 import Update.Deps.Plan
   ( DepsPlanOps (..),
     discoverPythonSlots,
-    planDepsPackageWithProgressDonor,
-    readNpmDonorBody,
   )
 import Update.DiskSpace
   ( checkTempNeedAtAdmit,
@@ -162,21 +149,18 @@ import Update.Git (GitOps (..))
 import Update.Go.Lanes
   ( GapLine (..),
     LaneTarget (..),
-    PlanError (..),
     PlannedEbuild (..),
     RuntimeLanePlan (..),
     buildGapLines,
     lookupUvRawTag,
     missingTargets,
-    planErrorMessage,
     planFromTargets,
     planNeedsWork,
     plannedArchitectures,
   )
 import Update.Go.ModFetch (GoModKey (..), fetchGoReq)
 import Update.Go.Plan
-  ( PlanProgress (..),
-    isLivePackageVersion,
+  ( isLivePackageVersion,
   )
 import Update.Go.Vendor
   ( VendorOps (..),
@@ -186,7 +170,7 @@ import Update.Go.Vendor
     mkVendorOps,
     versionTag,
   )
-import Update.Hardcoded (isStorytoldCraftApp, lookupArches)
+import Update.Hardcoded (isStorytoldCraftApp)
 import Update.Held (ReleaseRecord (..))
 import Update.Npm.Cache
   ( NpmCacheProgress (..),
@@ -203,7 +187,6 @@ import Update.OverlayWaves
   ( bunBinPackageKey,
     computeOverlayProviderFingerprint,
     newestNonLivePv,
-    overlayCeilingProvider,
     overlayProviderPvMismatchMessage,
   )
 import Update.Pdm.Deps
@@ -254,111 +237,6 @@ import Update.Uv.Deps
     mkUvDepsOps,
   )
 
-applyDepsAndAssets ::
-  ApplyEnv ->
-  FilePath ->
-  PackageEntry ->
-  UpdateSource ->
-  EcosystemSpec ->
-  IO [ApplyOutcome]
-applyDepsAndAssets env overlayRoot entry src eco = do
-  let key = peKey entry
-      mh = aeMulti env
-      pkgDir = takeDirectory (pePath entry)
-      cache = aeCheckCache env
-      pn = pePN entry
-  planDoneRef <- newIORef (0 :: Int)
-  let progress = depsApplyPlanProgress mh key eco planDoneRef
-  localPVs <- listLocalNonLivePVs pkgDir pn
-  eObserved <-
-    underTree env $ \tree -> do
-      fp <- computeFingerprintFromDir tree src pkgDir pn
-      mProv <- computeOverlayProviderFingerprint tree overlayRoot (DepsAndAssets eco)
-      pure (fp, mProv)
-  case eObserved of
-    Left err -> pure [ApplyHardFail key err False False]
-    Right (fp, mProvFp) -> do
-      mCached <-
-        mfilter (cachedDepsPlanUsable eco src)
-          <$> case (overlayCeilingProvider (DepsAndAssets eco), mProvFp) of
-            (Just _, Nothing) -> pure Nothing
-            (Just _, Just pfp) -> lookupDeps cache key fp (Just pfp)
-            (Nothing, _) -> lookupDeps cache key fp Nothing
-      planResult <- case mCached of
-        Just plan -> do
-          recordHit cache
-          pure (Right plan)
-        Nothing -> do
-          recordFetch cache
-          eDonor <- npmPlanDonor env eco key pn pkgDir
-          case eDonor of
-            Left err -> pure (Left (PlanFailed err))
-            Right mDonor ->
-              planDepsPackageWithProgressDonor
-                (aeDepsPlanOps env)
-                progress
-                eco
-                src
-                localPVs
-                (lookupArches key)
-                mDonor
-      case planResult of
-        Left err ->
-          pure
-            [ ApplyHardFail
-                key
-                ("runtime-lane plan failed: " <> planErrorMessage err)
-                False
-                False
-            ]
-        Right lanePlan -> do
-          -- Persist successful live plans; cache hits leave the existing entry.
-          case mCached of
-            Nothing -> storeDeps cache key fp mProvFp lanePlan
-            Just _ -> pure ()
-          locals <- listLocalEbuilds key pn pkgDir
-          ruled <- withArchitectures (dpoReadEbuildRule (aeDepsPlanOps env)) key (pePath entry) locals lanePlan
-          eAssessed <- case ruled of
-            Left err -> pure (Left err)
-            Right plan ->
-              fmap (fmap (plan,))
-                <$> underTree env (\tree -> assessOverlayContent tree eco key pn locals plan)
-          case eAssessed of
-            Left err -> pure [ApplyHardFail key err False False]
-            Right assessed ->
-              case assessed of
-                Left err ->
-                  pure [ApplyHardFail key err False False]
-                Right (plan, (ca, _, _)) -> do
-                  let missing = missingTargets localPVs plan
-                      contentFix =
-                        [ pv
-                        | pv <- caNeedsWorkPVs ca,
-                          not (any (samePV pv) missing)
-                        ]
-                      forceFull = caForceFullPVs ca
-                  if not (planNeedsWork localPVs contentFix plan)
-                    then pure [ApplySoftSkip key "already matches runtime-lane plan"]
-                    else
-                      applyDepsAndAssetsFromPlan
-                        env
-                        overlayRoot
-                        entry
-                        DepsWork
-                          { pdEco = eco,
-                            pdSource = src,
-                            pdPlan = plan,
-                            pdLanePlan = lanePlan,
-                            pdLocalPVs = localPVs,
-                            pdContentFix = contentFix,
-                            pdArchitectureChanges = architectureChanges localPVs ca,
-                            pdForceFull = forceFull,
-                            pdAssets = localAssets (caAssetsRevs ca),
-                            pdRefused = [],
-                            pdHypoProvider = Nothing
-                          }
-                        =<< readIORef planDoneRef
-
 -- | Mutate using a plan-phase result (skip re-plan / re-content-fix). The
 -- caller reports 'pdRefused'; the versions in it are not touched here.
 applyDepsAndAssetsFromPlan ::
@@ -366,7 +244,6 @@ applyDepsAndAssetsFromPlan ::
   FilePath ->
   PackageEntry ->
   DepsWork ->
-  Int ->
   IO [ApplyOutcome]
 applyDepsAndAssetsFromPlan
   env
@@ -383,8 +260,7 @@ applyDepsAndAssetsFromPlan
       pdForceFull = forceFull,
       pdAssets = assets,
       pdHypoProvider = mHypo
-    }
-  planDone = do
+    } = do
     let key = peKey entry
         pkgDir = takeDirectory (pePath entry)
         pn = pePN entry
@@ -421,7 +297,6 @@ applyDepsAndAssetsFromPlan
                         changes
                         forceFull
                         assets
-                        planDone
                     -- A rebuild's plan leaves out newer upstream versions.
                     when (any isApplySuccess outcomes && not (aplRebuild assets)) $ do
                       eFp' <-
@@ -517,86 +392,6 @@ assertHypoProviderPv env overlayRoot key (Just (provider, plannedPv)) = do
                 <> " relative to git HEAD, then retry"
             )
 
--- | Planning progress during update apply (same 3-step model as outdated).
-depsApplyPlanProgress ::
-  MultiHandle PackageKey -> PackageKey -> EcosystemSpec -> IORef Int -> PlanProgress
-depsApplyPlanProgress mh key eco doneRef =
-  let ceilLabel = case eco of
-        Go _ -> "discovering go ceilings"
-        NpmEco -> "discovering nodejs ceilings"
-        Bun -> "discovering bun-bin ceilings"
-        Cargo {} -> "discovering rust ceilings"
-        Sbcl -> "discovering sbcl ceilings"
-        Uv _ -> "discovering python slot ceilings"
-        Pdm _ -> "discovering python slot ceilings"
-      probeLabel = case eco of
-        Go _ -> "probing go.mod"
-        NpmEco -> "probing engines.node"
-        Bun -> "probing engines.bun"
-        Cargo {} -> "probing rust-version"
-        Sbcl -> "probing sbcl.version"
-        Uv _ -> "probing requires-python"
-        Pdm _ -> "probing requires-python"
-   in PlanProgress
-        { ppOnCeilingsStart = do
-            mhSteps mh key 3
-            mhStatus mh key ceilLabel,
-          ppOnCeilingsDone = do
-            atomicModifyIORef' doneRef (\n -> (n + 1, ()))
-            mhComplete mh key ceilLabel,
-          ppOnListStart = mhStatus mh key "listing versions",
-          ppOnListDone = \_n -> do
-            atomicModifyIORef' doneRef (\d -> (d + 1, ()))
-            mhComplete mh key "listing versions",
-          ppOnProbeStart = mhStatus mh key probeLabel,
-          ppOnProbeDone = do
-            atomicModifyIORef' doneRef (\n -> (n + 1, ()))
-            mhComplete mh key probeLabel,
-          -- Reported once, from the plan phase.
-          ppOnUpstreamTags = \_ -> pure (),
-          ppOnUnreadable = \_ -> pure (),
-          ppOnRequirement = \_ _ -> pure ()
-        }
-
-listLocalNonLivePVs :: FilePath -> Text -> IO [EbuildVersion]
-listLocalNonLivePVs pkgDir pn = do
-  names <- listDirectory pkgDir
-  let vers =
-        [ parseEbuildVersion (T.pack verStr)
-        | name <- names,
-          Just (pkg, verStr) <- [parseEbuildFileName name],
-          T.pack pkg == pn,
-          let v = parseEbuildVersion (T.pack verStr),
-          not (isLivePackageVersion v)
-        ]
-  pure vers
-
--- | Present planned PVs whose ebuild content, BDEPEND, or Manifest needs fix.
-contentFixFromAssessment ::
-  ApplyEnv ->
-  EcosystemSpec ->
-  PackageKey ->
-  Text ->
-  FilePath ->
-  RuntimeLanePlan ->
-  IO [EbuildVersion]
-contentFixFromAssessment env eco key pn pkgDir plan = do
-  locals <- listLocalEbuilds key pn pkgDir
-  eAssessed <-
-    underTree env $ \tree ->
-      assessOverlayContent tree eco key pn locals plan
-  let assessed = case eAssessed of
-        Left _ -> Left "unreadable ebuild"
-        Right a -> a
-  pure $ case assessed of
-    Left _ -> []
-    Right (ca, _, _) ->
-      let missing = missingTargets (map (parseEbuildVersion . ebuildVersion) locals) plan
-       in [ pv
-          | pv <- caNeedsWorkPVs ca,
-            not (any (samePV pv) missing)
-          ]
-
 listLocalEbuilds :: PackageKey -> Text -> FilePath -> IO [Ebuild]
 listLocalEbuilds key pn pkgDir = do
   names <- listDirectory pkgDir
@@ -609,19 +404,6 @@ listLocalEbuilds key pn pkgDir = do
       Just (pkg, verStr) <- [parseEbuildFileName n],
       T.pack pkg == pn
     ]
-
--- | Present planned PVs whose ebuild content, BDEPEND, or Manifest needs fix.
-contentFixNeededEnv ::
-  ApplyEnv ->
-  EcosystemSpec ->
-  UpdateSource ->
-  FilePath ->
-  Text ->
-  PackageKey ->
-  RuntimeLanePlan ->
-  IO [EbuildVersion]
-contentFixNeededEnv env eco _src pkgDir pn key =
-  contentFixFromAssessment env eco key pn pkgDir
 
 -- | A version that is being built or written fails when its requirement
 -- cannot be read.
@@ -685,26 +467,6 @@ nodeOrBunAtomVersion mAtom =
       | otherwise -> Nothing
     Nothing -> Nothing
 
--- | Legacy Go-only content fix (tests).
-contentFixNeeded ::
-  ApplyEnv ->
-  Text ->
-  Text ->
-  Text ->
-  Maybe FilePath ->
-  FilePath ->
-  Text ->
-  RuntimeLanePlan ->
-  IO [EbuildVersion]
-contentFixNeeded env owner repo prefix mSub pkgDir pn =
-  contentFixNeededEnv
-    env
-    (Go mSub)
-    (GitHub owner repo prefix)
-    pkgDir
-    pn
-    (PackageKey (T.pack "legacy/" <> pn))
-
 materializeDepsPlan ::
   ApplyEnv ->
   FilePath ->
@@ -717,9 +479,8 @@ materializeDepsPlan ::
   [ArchitectureChange] ->
   [EbuildVersion] ->
   AssetsPlan ->
-  Int ->
   IO [ApplyOutcome]
-materializeDepsPlan env overlayRoot entry src eco plan localPVs contentFix changes forceFull assets planDone = do
+materializeDepsPlan env overlayRoot entry src eco plan localPVs contentFix changes forceFull assets = do
   let key = peKey entry
       mh = aeMulti env
       needPVs =
@@ -732,8 +493,8 @@ materializeDepsPlan env overlayRoot entry src eco plan localPVs contentFix chang
       sortedPlanned = orderNeedPlannedUnits localPVs planned
       nPVs = length sortedPlanned
   when (nPVs > 0) $
-    mhSteps mh key (materializeStepTotalUpper planDone nPVs)
-  stepsDoneRef <- newIORef planDone
+    mhSteps mh key (materializeStepTotalUpper nPVs)
+  stepsDoneRef <- newIORef 0
   results <- materializeUntilFail stepsDoneRef sortedPlanned
   let failures = [o | o@ApplyHardFail {} <- results]
       successes = [o | o@ApplySuccess {} <- results]
@@ -796,34 +557,6 @@ orderNeedPlannedUnits localPVs =
               Raw _ -> []
          in (if missing then (0 :: Int) else 1, pvKey)
     )
-
--- | Legacy Go-only entry used by tests.
-materializePlan ::
-  ApplyEnv ->
-  FilePath ->
-  PackageEntry ->
-  Text ->
-  Text ->
-  Text ->
-  Maybe FilePath ->
-  RuntimeLanePlan ->
-  [EbuildVersion] ->
-  [EbuildVersion] ->
-  Int ->
-  IO [ApplyOutcome]
-materializePlan env overlayRoot entry owner repo prefix mSub plan localPVs contentFix =
-  materializeDepsPlan
-    env
-    overlayRoot
-    entry
-    (GitHub owner repo prefix)
-    (Go mSub)
-    plan
-    localPVs
-    contentFix
-    []
-    []
-    (localAssets [])
 
 gapSuccessLines :: [EbuildVersion] -> [EbuildVersion] -> RuntimeLanePlan -> [SuccessLine]
 gapSuccessLines localPVs needs plan =
@@ -932,31 +665,6 @@ plannedWriteVersion localPVs pe = writeVersionForPlannedPV (plannedTargetVersion
 underTree :: ApplyEnv -> (InTree -> IO a) -> IO (Either Text a)
 underTree env = withOverlayTreeChecked (aeTreeLock env)
 
--- | Highest non-live ebuild body for npm donor-floor planning.
-npmPlanDonor ::
-  ApplyEnv ->
-  EcosystemSpec ->
-  PackageKey ->
-  Text ->
-  FilePath ->
-  IO (Either Text (Maybe Text))
-npmPlanDonor env eco key pn pkgDir =
-  case eco of
-    NpmEco -> do
-      locals <- listLocalEbuilds key pn pkgDir
-      nested <-
-        underTree env $ \tree ->
-          readNpmDonorBody locals (readEbuild tree)
-      pure $ case nested of
-        Left err -> Left err
-        Right inner -> inner
-    Go _ -> pure (Right Nothing)
-    Bun -> pure (Right Nothing)
-    Cargo {} -> pure (Right Nothing)
-    Sbcl -> pure (Right Nothing)
-    Uv _ -> pure (Right Nothing)
-    Pdm _ -> pure (Right Nothing)
-
 -- | Reuse of a Storytold craft app's crates release needs the vendored git
 -- layout when the PV's lock records git packages, and the app's catalogs when
 -- its tag has a @craft-i18n.rev@. Returns the @CRAFT_LANGS@ tags.
@@ -1008,10 +716,9 @@ fullPathMaterializeSteps = 9
 reusePathMaterializeSteps :: Int
 reusePathMaterializeSteps = 4
 
--- | Upper-bound package step total after planning: @planDone + nPVs × 9@.
-materializeStepTotalUpper :: Int -> Int -> Int
-materializeStepTotalUpper planDone nPVs =
-  planDone + nPVs * fullPathMaterializeSteps
+-- | Upper-bound package step total before path selection: @nPVs × 9@.
+materializeStepTotalUpper :: Int -> Int
+materializeStepTotalUpper nPVs = nPVs * fullPathMaterializeSteps
 
 -- | After path selection: @stepsDone + thisPath + remainingUnstarted × 9@.
 reviseMaterializeStepTotal :: Int -> Int -> Int -> Int
