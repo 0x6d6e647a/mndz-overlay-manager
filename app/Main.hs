@@ -202,7 +202,7 @@ import Update.GpgAgent
 import Update.Hardcoded (lookupPolicy)
 import Update.Held (defaultHeldRoot)
 import Update.Http (HttpClient, HttpLbs, hostWarnings, httpLbsEither, newHttpClient)
-import Update.Materialize (EnsureConfig (..), RecipeArch (..), defaultMaterializeSidecarDir, ensureMaterializeImage, ensureNodeGypBootstrap, ensureToolsImage, hostMachineArch, lookupRecipeArch, productionEnsureNow, prunePreviousMaterializeImage, recordedToolchains, stage3DigestWith)
+import Update.Materialize (EnsureConfig (..), RecipeArch (..), defaultMaterializeSidecarDir, ensureMaterializeImage, ensureNodeGypBootstrap, ensureToolsImage, hostMachineArch, imageWouldBuild, lookupRecipeArch, productionEnsureNow, prunePreviousMaterializeImage, recordedToolchains, stage3DigestWith, toolsImageExists)
 import Update.Md5Cache
   ( checkLayoutCacheFormats,
     gencachePackages,
@@ -733,6 +733,9 @@ runSpineCommand rt0 refresh pkgArgs excludeArgs noCompileCache phasesFor = do
                           usdEnsureNodeGypBootstrap = \report lock -> ensureNodeGypBootstrap lock ensureCfg {ecProgress = report},
                           usdEnsureImage = \report lock -> ensureMaterializeImage lock ensureCfg {ecProgress = report},
                           usdRecordedToolchains = recordedToolchains ensureCfg,
+                          usdImageWouldBuild = imageWouldBuild ensureCfg,
+                          usdToolsImageExists = toolsImageExists ensureCfg,
+                          usdEnsureToolsImage = \report lock -> void <$> ensureToolsImage lock ensureCfg {ecProgress = report},
                           usdPruneMaterialize =
                             prunePreviousMaterializeImage ensureCfg,
                           usdSweepMaterialize =

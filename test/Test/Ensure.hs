@@ -2,7 +2,17 @@
 {-# LANGUAGE PatternSynonyms #-}
 
 -- | Unit coverage for materialize-image floors, sidecar, recipe, and ensure IO.
-module Test.Ensure (unitTests) where
+module Test.Ensure
+  ( unitTests,
+    epoch,
+    mkCfg,
+    mkFakeDocker,
+    readSide,
+    testStage3Digest,
+    writeRuntimeEbuild,
+    writeSidecarSatisfies,
+  )
+where
 
 import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
@@ -83,11 +93,13 @@ import Update.Materialize
     imageSidecarSchemaVersion,
     imageStoreLayout,
     imageStoreUnresolvedMessage,
+    imageWouldBuild,
     isBundledContainerdAddress,
     lookupRecipeArch,
     materializeGeneratorId,
     neededFloorsFromClassified,
     newBuildObserver,
+    newestOverlayAtoms,
     overlayBunFloorFromMetas,
     overrideUnusableMessage,
     parseContainerdDump,
@@ -104,6 +116,7 @@ import Update.Materialize
     resolveToolchain,
     sidecarImageJsonPath,
     stage3DigestWith,
+    toolsImageExists,
     unionFloors,
     unmappedArchMessage,
     withoutFailedProviders,
@@ -174,12 +187,18 @@ unitTests =
       testCase "tools image reuses the recorded image" testToolsImageRecorded,
       testCase "tools image uses the override tag" testToolsImageOverride,
       testCase "GitMv-only update on a fresh host builds a base-only image" testToolsImageBaseOnly,
+      testCase "tools image exists only while Docker has it" testToolsImageExists,
       testCase "generator mismatch rebuilds despite floors" (testGeneratorMismatchRebuilds "mndz-overlay-manager-materialize-8"),
       testCase "sandbox opt-out generator rebuilds once" (testGeneratorMismatchRebuilds "mndz-overlay-manager-materialize-10"),
       testCase "newer overlay qlot rebuilds despite language floors" testNewerQlotRebuilds,
       testCase "newer overlay node-gyp rebuilds despite language floors" testNewerNodeGypRebuilds,
       testCase "recorded bun-bin above the overlay is capped on rebuild" testRecordedBunAboveOverlayCapped,
       testCase "recorded bun-bin above the overlay still reuses" testRecordedBunAboveOverlayReuses,
+      testCase "recorded overlay tools behind the overlay are raised on rebuild" testRecordedToolRaised,
+      testCase "a rebuild takes the newest version that is for this host" testRecordedToolForHost,
+      testCase "a recorded tool without a version for this host keeps its version" testRecordedToolNotForHost,
+      testCase "the predicted rebuild is what ensure does" testPredictedRebuild,
+      testCase "no rebuild is predicted where ensure cannot build" testNoRebuildPredicted,
       testCase "recorded bun-bin with no overlay ebuild stays unsatisfiable" testRecordedBunMissingOverlayUnsatisfiable,
       testCase "failed bun-bin drops the withheld consumer's hypothetical Bun floor" testFailedBunDropsHypoFloor,
       testCase "failed qlot reads its HEAD version, not the planned one" testFailedQlotReadsHead,
@@ -1807,6 +1826,31 @@ testToolsImageBaseOnly =
     df <- decodeUtf8 <$> BS.readFile (sidecar </> "Dockerfile")
     assertTrue "no toolchains emerged" (not (any (`T.isInfixOf` df) ["dev-lang/go", "net-libs/nodejs", "dev-lang/rust", "dev-lisp/sbcl"]))
 
+testToolsImageExists :: IO ()
+testToolsImageExists =
+  withSystemTempDirectory "om-tools-exists" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        sidecar = tmp </> "side"
+        iid = "sha256:recorded"
+        raising _ = ioError (userError "docker cannot be started")
+    createDirectoryIfMissing True overlay
+    builds <- mkLogRef
+    present <- mkFakeDocker True iid builds
+    gone <- mkFakeDocker False "" builds
+    let config fake = mkCfg overlay sidecar fake plentyDisk
+    assertEq "no record" False =<< toolsImageExists =<< config present Nothing
+    writeSidecarGo sidecar iid "1.26.5"
+    cfg <- config present Nothing
+    assertEq "image present" True =<< toolsImageExists cfg
+    assertEq "image gone" False =<< toolsImageExists =<< config gone Nothing
+    override <- config gone (Just "op/portage:tag")
+    assertEq "an override image is not checked" True =<< toolsImageExists override {ecRun = raising}
+    assertEq "Docker fails" False =<< toolsImageExists cfg {ecRun = raising}
+    lock <- newTreeLock
+    err <- assertLeft "and the image step gives the reason" =<< ensureToolsImage lock cfg {ecRun = raising}
+    assertTrue (T.unpack err) ("docker cannot be started" `T.isInfixOf` err)
+    assertEq "nothing was built" [] =<< readIORef builds
+
 -- | A sidecar from an older generator (the pre-GNU-time recipe, or the
 -- recipe that disabled Portage's namespace sandboxes) is a miss.
 testGeneratorMismatchRebuilds :: T.Text -> IO ()
@@ -2005,6 +2049,133 @@ testRecordedBunAboveOverlayReuses =
     assertEq "no docker build" [] =<< readIORef builds
     side <- readSide sidecar
     assertEq "record unchanged" (Just "1.4.6") (nfBun (isSatisfies side))
+
+-- | An overlay package that the image installs, and its place in the record.
+data OverlayTool = OverlayTool
+  { otCategory :: FilePath,
+    otName :: T.Text,
+    -- | What the recipe emerges for a version.
+    otAtom :: T.Text -> T.Text,
+    otFloor :: NeededFloors -> Maybe T.Text,
+    otWithFloor :: T.Text -> NeededFloors
+  }
+
+bunTool, qlotTool, nodeGypTool :: OverlayTool
+bunTool = OverlayTool "dev-lang" "bun-bin" (\v -> ">=dev-lang/bun-bin-" <> v <> ":0::mndz") nfBun (\v -> emptyFloors {nfBun = Just v})
+qlotTool = OverlayTool "dev-lisp" "qlot" (\v -> ">=dev-lisp/qlot-" <> v <> "::mndz") nfQlot (\v -> emptyFloors {nfQlot = Just v})
+nodeGypTool = OverlayTool "dev-build" "node-gyp" (\v -> ">=dev-build/node-gyp-" <> v <> "::mndz") nfNodeGyp (\v -> emptyFloors {nfNodeGyp = Just v})
+
+-- | Rebuild an image for a newer Go. The record has the tool at one version,
+-- and the overlay has these versions with these keywords.
+rebuildWithTool :: OverlayTool -> T.Text -> [(T.Text, T.Text)] -> (Either T.Text EnsureOutcome -> FilePath -> (NeededFloors -> IO (Either T.Text EnsureOutcome, Int)) -> IO ()) -> IO ()
+rebuildWithTool tool recorded ebuilds inspect =
+  withSystemTempDirectory "om-ensure-tool" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        sidecar = tmp </> "side"
+        iid = "sha256:tool"
+        need floors cfg builds = do
+          got <- ensureImage cfg floors
+          (got,) . length <$> readIORef builds
+    seedGoAmd64 (tmp </> "gentoo")
+    mapM_ (uncurry (writeRuntimeEbuild (overlay </> otCategory tool </> T.unpack (otName tool)) (otName tool))) ebuilds
+    writeSidecarSatisfies sidecar iid (otWithFloor tool recorded) {nfGo = Just "1.26.4"} testStage3Digest epoch
+    builds <- mkLogRef
+    fake <- mkFakeDocker True iid builds
+    cfg <- mkCfg overlay sidecar fake plentyDisk Nothing
+    (got, _) <- need emptyFloors {nfGo = Just "1.26.5"} cfg builds
+    inspect got sidecar (\floors -> need floors cfg builds)
+
+-- | The rebuild emerges and records this version, and a later need for it
+-- does not build again.
+assertToolRebuiltAt :: OverlayTool -> T.Text -> [(T.Text, T.Text)] -> T.Text -> IO ()
+assertToolRebuiltAt tool recorded ebuilds expected =
+  rebuildWithTool tool recorded ebuilds $ \got sidecar again -> do
+    let name = T.unpack (otName tool)
+    assertEq (name <> " rebuilt") (Right EnsureBuilt) got
+    df <- decodeUtf8 <$> BS.readFile (sidecar </> "Dockerfile")
+    assertTrue (name <> " in the recipe") (otAtom tool expected `T.isInfixOf` df)
+    side <- readSide sidecar
+    assertEq (name <> " in the record") (Just expected) (otFloor tool (isSatisfies side))
+    assertEq (name <> " is not built again") (Right EnsureSkipped, 1) =<< again (otWithFloor tool expected)
+
+testRecordedToolRaised :: IO ()
+testRecordedToolRaised = do
+  assertToolRebuiltAt bunTool "1.4.4" [("1.5.0", "~amd64 ~arm64")] "1.5.0"
+  assertToolRebuiltAt qlotTool "1.8.4" [("1.8.5", "~amd64")] "1.8.5"
+  assertToolRebuiltAt nodeGypTool "13.0.0" [("13.0.0-r1", "~amd64")] "13.0.0-r1"
+
+testRecordedToolForHost :: IO ()
+testRecordedToolForHost = do
+  assertToolRebuiltAt bunTool "1.4.4" [("1.4.6", "~amd64"), ("1.5.0", "~arm64")] "1.4.6"
+  assertToolRebuiltAt qlotTool "1.8.4" [("1.8.5", "amd64"), ("1.9.0", "~arm64")] "1.8.5"
+  assertToolRebuiltAt nodeGypTool "13.0.0" [("13.0.0-r1", "~amd64"), ("13.1.0", "~arm64")] "13.0.0-r1"
+
+testRecordedToolNotForHost :: IO ()
+testRecordedToolNotForHost =
+  mapM_ keeps [(bunTool, "1.4.4", "1.5.0"), (qlotTool, "1.8.4", "1.8.5"), (nodeGypTool, "13.0.0", "13.1.0")]
+  where
+    keeps (tool, recorded, newer) = do
+      let floors = otWithFloor tool recorded
+          other = [meta newer ["~arm64"]]
+      assertEq "the record keeps its version" floors (newestOverlayAtoms "amd64" other other other floors)
+      assertEq "no overlay version" floors (newestOverlayAtoms "amd64" [] [] [] floors)
+      assertEq "a tool that is not recorded stays out" emptyFloors (newestOverlayAtoms "arm64" other other other emptyFloors)
+      rebuildWithTool tool recorded [(newer, "~arm64")] $ \got _ _ -> do
+        err <- assertLeft "nothing to install" got
+        assertTrue (T.unpack err) (("meets floor " <> recorded) `T.isInfixOf` err)
+
+testPredictedRebuild :: IO ()
+testPredictedRebuild = mapM_ agrees cases
+  where
+    recordedId = "sha256:recorded"
+    cases =
+      [ ("reusable", False, True, recordedId, "1.26.5", materializeGeneratorId, Right testStage3Digest),
+        ("image gone", True, False, recordedId, "1.26.5", materializeGeneratorId, Right testStage3Digest),
+        ("other image id", True, True, "sha256:other", "1.26.5", materializeGeneratorId, Right testStage3Digest),
+        ("a need above the record", True, True, recordedId, "1.26.3", materializeGeneratorId, Right testStage3Digest),
+        ("another generator", True, True, recordedId, "1.26.5", "mndz-overlay-manager-materialize-8", Right testStage3Digest),
+        ("a newer base", True, True, recordedId, "1.26.5", materializeGeneratorId, Right "sha256:newer"),
+        ("a failed registry request", False, True, recordedId, "1.26.5", materializeGeneratorId, Left "ConnectionFailure registry-1.docker.io")
+      ]
+    agrees (name, rebuilds, present, dockerId, goVersion, generator, registry) =
+      withSystemTempDirectory "om-ensure-predict" $ \tmp -> do
+        let overlay = tmp </> "ov"
+            sidecar = tmp </> "side"
+        createDirectoryIfMissing True overlay
+        seedGoAmd64 (tmp </> "gentoo")
+        writeSidecarGoGen sidecar recordedId goVersion generator
+        side <- readSide sidecar
+        BS.writeFile (sidecarImageJsonPath sidecar) (LBS.toStrict (encodeImageSidecar side {isLastBaseCheck = Just fourDaysBefore}))
+        before <- BS.readFile (sidecarImageJsonPath sidecar)
+        builds <- mkLogRef
+        warns <- newIORef []
+        fake <- mkFakeDocker present dockerId builds
+        cfg0 <- mkCfg overlay sidecar fake plentyDisk Nothing
+        let cfg = cfg0 {ecStage3Digest = \_ -> pure registry, ecWarn = \w -> modifyIORef' warns (<> [w])}
+        assertEq (name <> ": prediction") rebuilds =<< imageWouldBuild cfg neededGo
+        assertEq (name <> ": the prediction builds nothing") [] =<< readIORef builds
+        assertEq (name <> ": the prediction leaves the record alone") before =<< BS.readFile (sidecarImageJsonPath sidecar)
+        got <- ensureImage cfg neededGo
+        assertEq (name <> ": ensure") (Right (if rebuilds then EnsureBuilt else EnsureSkipped)) got
+        assertEq (name <> ": warnings") (either (const 1) (const 0) registry) . length =<< readIORef warns
+
+testNoRebuildPredicted :: IO ()
+testNoRebuildPredicted =
+  withSystemTempDirectory "om-ensure-no-predict" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        sidecar = tmp </> "side"
+    createDirectoryIfMissing True overlay
+    builds <- mkLogRef
+    fake <- mkFakeDocker False "" builds
+    cfg <- mkCfg overlay sidecar fake plentyDisk Nothing
+    assertEq "no record" True =<< imageWouldBuild cfg neededGo
+    assertEq "nothing needed" False =<< imageWouldBuild cfg emptyFloors
+    let raising _ = ioError (userError "docker cannot be started")
+        override = cfg {ecOverrideTag = Just "op/override:tag"}
+    assertEq "an override image is never built" False =<< imageWouldBuild override {ecRun = raising} neededGo
+    assertEq "Docker fails" False =<< imageWouldBuild cfg {ecRun = raising} neededGo
+    _ <- assertLeft "ensure fails as well" =<< ensureImage cfg {ecRun = raising} neededGo
+    assertEq "nothing was built" [] =<< readIORef builds
 
 testRecordedBunMissingOverlayUnsatisfiable :: IO ()
 testRecordedBunMissingOverlayUnsatisfiable =

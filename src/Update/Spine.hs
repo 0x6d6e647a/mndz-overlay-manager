@@ -13,7 +13,7 @@ module Update.Spine
   )
 where
 
-import CLI.Jobs (ImageReporter, SmokeSetup, StepPriority (..), mapConcurrentlyKind, newPackSlot, newReadyPool, observeImage, packSlotWithMetrics, scheduledSmokeSetup, withReadyStep)
+import CLI.Jobs (ImageReporter, ReadyPool, SmokeSetup, StepPriority (..), mapConcurrentlyKind, newPackSlot, newReadyPool, observeImage, packSlotWithMetrics, scheduledSmokeSetup, withReadyStep)
 import CLI.Progress
   ( ProgressConfig (..),
     noopMultiHandle,
@@ -32,7 +32,6 @@ import Data.Containers.ListUtils (nubOrd)
 import Data.Foldable (for_, traverse_)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -233,6 +232,12 @@ data UpdateSpineDeps = UpdateSpineDeps
     -- | Toolchains of the recorded materialize image, which a rebuild installs
     -- again.
     usdRecordedToolchains :: IO NeededFloors,
+    -- | Whether 'usdEnsureImage' is expected to build for these floors.
+    usdImageWouldBuild :: NeededFloors -> IO Bool,
+    -- | Whether the image for the Portage tools container is there.
+    usdToolsImageExists :: IO Bool,
+    -- | Build the image for the Portage tools container when it is missing.
+    usdEnsureToolsImage :: Maybe ImageReporter -> TreeLock -> IO (Either Text ()),
     -- | After mutate: rmi previous default-tag id if unused, then prune -f.
     usdPruneMaterialize :: IO (),
     -- | Best-effort leftover materialize-session sweep (no-op in tests).
@@ -634,7 +639,24 @@ runAfterPlan deps entries planResults leftovers cargoCommits cargoGitLocks craft
                           bunFloor
                           qlotFloor
                           nodeGypFloor
-                      bunNeedsGitMv =
+                      hasWork key = not (null [() | PlanNeedsWork k _ <- planResults', k == key])
+                  -- A rebuilt image has the tools of this run and those of the
+                  -- recorded image.
+                  imageTools <-
+                    if willEnsure
+                      then imageOverlayTools . (`unionFloors` t0Floors) <$> usdRecordedToolchains deps
+                      else pure []
+                  -- The tools whose update the image waits for. Without a
+                  -- rebuild, a tool that only the record lists does not matter.
+                  let updatedTools = filter hasWork imageTools
+                      neededTools = imageOverlayTools t0Floors
+                  gateEnsure <-
+                    if null updatedTools || any (`elem` neededTools) updatedTools
+                      then pure updatedTools
+                      else do
+                        rebuildExpected <- usdImageWouldBuild deps t0Floors
+                        pure (if rebuildExpected then updatedTools else [])
+                  let bunNeedsGitMv =
                         any
                           ( \case
                               PlanNeedsWork k PlannedGitMv {} ->
@@ -642,40 +664,10 @@ runAfterPlan deps entries planResults leftovers cargoCommits cargoGitLocks craft
                               _ -> False
                           )
                           planResults'
-                      qlotNeedsGitMv =
-                        any
-                          ( \case
-                              PlanNeedsWork k PlannedGitMv {} ->
-                                k == qlotPackageKey
-                              _ -> False
-                          )
-                          planResults'
-                      nodeGypNeedsWork =
-                        any
-                          ( \case
-                              PlanNeedsWork k _ ->
-                                k == nodeGypPackageKey
-                              _ -> False
-                          )
-                          planResults'
                       delayCommit =
                         if willEnsure && bunNeedsGitMv
                           then Just bunBinPackageKey
                           else Nothing
-                      gateEnsure =
-                        [ k
-                        | (True, k) <-
-                            [ ( willEnsure && bunNeedsGitMv && isJust (nfBun t0Floors),
-                                bunBinPackageKey
-                              ),
-                              ( willEnsure && qlotNeedsGitMv && isJust (nfSbcl t0Floors),
-                                qlotPackageKey
-                              ),
-                              ( willEnsure && nodeGypNeedsWork && isJust (nfNodeGyp t0Floors),
-                                nodeGypPackageKey
-                              )
-                            ]
-                        ]
                       bootstrapNodeGyp =
                         nodeGypPackageKey `elem` gateEnsure && nodeGypPackageKey `elem` t0FullKeys
                       imageWaitKeys =
@@ -842,18 +834,29 @@ runAfterPlan deps entries planResults leftovers cargoCommits cargoGitLocks craft
                                 mAssetsRoot
                             else pure (Right ())
                         case eSign of
-                          Left err ->
-                            pure
-                              [ ApplyHardFail
-                                  (PackageKey "")
-                                  err
-                                  False
-                                  False
-                              ]
+                          Left err -> pure (stoppedRun err)
                           Right () ->
                             mutateSigned target assetsLock overlayLock tempRun
+                      -- The one failure of a run that changed nothing.
+                      stoppedRun err = [ApplyHardFail (PackageKey "") err False False]
+                      -- Every update writes its Manifest in a container of
+                      -- this image, so without it no package could succeed.
+                      ensureToolsFirst pool = do
+                        ready <- if maySign then usdToolsImageExists deps else pure True
+                        if ready
+                          then pure (Right ())
+                          else
+                            imageStepAlone pcfg pool (\report -> usdEnsureToolsImage deps report treeLock) >>= \case
+                              Left err -> do
+                                when willEnsure $ void (recordEnsure (Left err))
+                                pure (Left ("could not build the image for the Portage tools: " <> err))
+                              Right () -> pure (Right ())
                       mutateSigned target assetsLock overlayLock tempRun = do
                         pool <- newReadyPool (pcMetrics pcfg) jobs
+                        ensureToolsFirst pool >>= \case
+                          Left err -> pure (stoppedRun err)
+                          Right () -> mutateWithTools target pool assetsLock overlayLock tempRun
+                      mutateWithTools target pool assetsLock overlayLock tempRun = do
                         let mutate = mutateGated target pool assetsLock overlayLock tempRun
                         if maySign
                           then do
@@ -1004,17 +1007,16 @@ runAfterPlan deps entries planResults leftovers cargoCommits cargoGitLocks craft
                                 eEns <-
                                   if floorsIsEmpty t0Floors
                                     then recordEnsure (Right ()) >> pure (Right EnsureSkipped)
-                                    else withApplyProgress pool pcfg 0 $ \_ -> withStepProgress pcfg {pcEnabled = False} 1 $ \step ->
-                                      runProgressStep step "Ensuring materialize image" $ do
-                                        preLock <- newTreeLock
-                                        withReadyStep pool Nothing UnlocksWork (observeImage (pcEnabled pcfg) pool False (\report -> usdEnsureImage deps report preLock t0Floors)) >>= \case
-                                          Left err -> do
-                                            void (recordEnsure (Left err))
-                                            pure (Left err)
-                                          Right out -> do
-                                            recordImageCounter out
-                                            void (recordEnsure (Right ()))
-                                            pure (Right out)
+                                    else do
+                                      preLock <- newTreeLock
+                                      imageStepAlone pcfg pool (\report -> usdEnsureImage deps report preLock t0Floors) >>= \case
+                                        Left err -> do
+                                          void (recordEnsure (Left err))
+                                          pure (Left err)
+                                        Right out -> do
+                                          recordImageCounter out
+                                          void (recordEnsure (Right ()))
+                                          pure (Right out)
                                 case eEns of
                                   Right _ ->
                                     applyOverlayFromPlan
@@ -1046,12 +1048,6 @@ runAfterPlan deps entries planResults leftovers cargoCommits cargoGitLocks craft
                                           meGateEnsureOnFiles = [],
                                           meRunEnsure = True
                                         }
-                  -- A rebuilt image has the tools of this run and those of the
-                  -- recorded image.
-                  imageTools <-
-                    if willEnsure
-                      then imageOverlayTools . (`unionFloors` t0Floors) <$> usdRecordedToolchains deps
-                      else pure []
                   eDirtyTools <- if null imageTools then pure (Right ()) else dirtyPreflight imageTools
                   case eDirtyTools of
                     Left err -> pure (Left err)
@@ -1283,6 +1279,17 @@ runDirtyPreflight pcfg gitOps overlayRoot keys =
             Right True ->
               pure (Left (overlayDirtyPreflightMessage k rel))
             Right False -> go ks
+
+-- | An image step that no package runs beside, with its own panel.
+imageStepAlone ::
+  ProgressConfig ->
+  ReadyPool PackageKey ->
+  (Maybe ImageReporter -> IO (Either Text a)) ->
+  IO (Either Text a)
+imageStepAlone pcfg pool action =
+  withApplyProgress pool pcfg 0 $ \_ -> withStepProgress pcfg {pcEnabled = False} 1 $ \step ->
+    runProgressStep step "Ensuring materialize image" $
+      withReadyStep pool Nothing UnlocksWork (observeImage (pcEnabled pcfg) pool False action)
 
 -- | Overlay bun floor for ensure: planned bun-bin remote when selected GitMv.
 bunFloorForEnsure ::

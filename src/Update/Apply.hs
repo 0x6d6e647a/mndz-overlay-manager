@@ -179,7 +179,9 @@ data MutateEnsure = MutateEnsure
     meImageEnsure :: ImageEnsure,
     meNodeGypBootstrap :: Maybe (IO (Either Text String)),
     meImagePrerequisiteFailed :: Text -> IO (),
-    -- | GitMv key whose signed commit waits until ensure finishes.
+    -- | GitMv key whose signed commit waits until ensure finishes. Units that
+    -- wait for the image wait for that commit only when the key is also in
+    -- 'meGateEnsureOnFiles'.
     meDelayCommit :: Maybe PackageKey,
     -- | Image providers that must settle before @docker build@: bun-bin
     -- when its gate passes, the others at their outcome. A failed provider
@@ -803,13 +805,16 @@ runAdmitPool pool baseEnv overlayRoot readyWork ensureWork mutate withheld0 byEn
               if meRunEnsure mutate || not (null ensureWork)
                 then withReadyStep pool Nothing UnlocksWork (meImageEnsure mutate failedProviders mh)
                 else pure (Right ())
-            finishDelayedCommit
-            case result of
-              Left err -> failEnsureWork err
-              Right () -> do
-                releaseImageWaiters
-                for_ ensureWork $ \(entry, _) -> mhWait mh (peKey entry) "waiting for an execution slot"
-                for_ ensureWork $ \(entry, work) -> writeChan chan (RunPackage entry work)
+            let startImageWork = do
+                  releaseImageWaiters
+                  for_ ensureWork $ \(entry, _) -> mhWait mh (peKey entry) "waiting for an execution slot"
+                  for_ ensureWork $ \(entry, work) -> writeChan chan (RunPackage entry work)
+                settleWaiters = either failEnsureWork (const startImageWork) result
+            -- When the image did not wait for the delayed package, its gate
+            -- may still be running, and the image's waiters go first.
+            if all (`elem` gateKeys) delayKey
+              then finishDelayedCommit >> settleWaiters
+              else settleWaiters >> finishDelayedCommit
   inherit <- captureSpanContext (mhMetrics mh)
   -- An exception on either side cancels the other and reaches the caller,
   -- so a dead ensure thread cannot leave the workers waiting.

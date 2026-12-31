@@ -28,6 +28,7 @@ import Control.Concurrent.Chan (newChan, readChan, writeChan)
 import Control.Concurrent.MVar
   ( MVar,
     isEmptyMVar,
+    modifyMVar,
     modifyMVar_,
     newEmptyMVar,
     newMVar,
@@ -42,7 +43,7 @@ import Data.Aeson (Value (..), (.=))
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString qualified as BS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (elemIndex, isInfixOf, sort)
+import Data.List (elemIndex, isInfixOf, isSuffixOf, sort)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Set qualified as Set
@@ -68,6 +69,7 @@ import System.Directory
   ( createDirectoryIfMissing,
     doesDirectoryExist,
     doesFileExist,
+    listDirectory,
     removePathForcibly,
     renameFile,
   )
@@ -78,11 +80,13 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertLeft, assertTrue)
+import Test.Ensure (epoch, mkCfg, mkFakeDocker, readSide, testStage3Digest, writeRuntimeEbuild, writeSidecarSatisfies)
 import Test.Metrics (Event, evKind, field, footerOf, recordRun, spanStarts, withRecorded)
 import Test.Support (dualArchGoCeilings, everyArchitectureStays, fakeCommit, fakeTagArchive, fetching, fullyReleased, listTagged, mockEgencacheWriteMatching, peakFetcher, sidecarsDirty, taggedVersions, testOverlayTarget, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply (OutcomeCounts (..), failureReason, outcomeCounts)
+import Update.Apply.Rebuild (selectRebuild)
 import Update.Apply.TestSupport (ObservableSet (..))
 import Update.Assets.Hash (digestSHA512, hashBytes)
 import Update.Assets.Layout (depsTarballName)
@@ -93,7 +97,7 @@ import Update.Assets.Release
     ReleaseMeta (rmTag),
     ReleaseOps (..),
   )
-import Update.Check (PackageEntry (..), groupNewest)
+import Update.Check (PackageEntry (..), groupByPackage, groupNewest)
 import Update.CheckCache
   ( computeFingerprintFromDir,
     lookupDeps,
@@ -116,10 +120,10 @@ import Update.GpgAgent
     teardownGpgHandle,
   )
 import Update.Held (HeldReason (..))
-import Update.Materialize (EnsureOutcome (..), NeededFloors (..), emptyFloors)
+import Update.Materialize (EnsureConfig (..), EnsureOutcome (..), ImageSidecar (..), NeededFloors (..), emptyFloors, ensureMaterializeImage, ensureToolsImage, imageWouldBuild, recordedToolchains, toolsImageExists)
 import Update.Md5Cache (EgencacheRequest (erAtoms, erJobs))
 import Update.Npm.Cache (NpmEngines (..))
-import Update.OverlayTree (TreeLock, withNewTreeLock)
+import Update.OverlayTree (TreeLock, newTreeLock, withNewTreeLock)
 import Update.OverlayWaves (imageProviderPaths)
 import Update.Preflight (AssetsPreflight (..))
 import Update.Process
@@ -132,13 +136,14 @@ import Update.Process
     plainTeardown,
     productionCommandRunner,
   )
-import Update.Process.Docker (resolveMaterializeImage)
+import Update.Process.Docker (defaultMaterializeImage, resolveMaterializeImage)
 import Update.Requirement (Requirement (..))
 import Update.Runtime.Ceilings (RuntimeCeilings (..))
 import Update.Shutdown (ShutdownOutcome (..), StopSignal (..), guardTeardown, newShutdown, notifyPress, registerPress, setHurry, shutdownOutcome, updateTeardown)
 import Update.Spine
   ( UpdateSpineDeps (..),
     UpdateSpineResult (..),
+    runRebuildPhases,
     runUpdatePhases,
   )
 import Update.SshAgent (SshAgentOps (..))
@@ -311,7 +316,22 @@ integrationTests =
       testCase "uncommitted changes of a tool that the recorded image has stop the run" testDirtyRecordedTool,
       testCase "uncommitted changes of a tool that the image lacks do not matter" testDirtyUnusedTool,
       testCase "uncommitted bun-bin stops a Bun package that needs no image" testDirtyBunBinWithoutImage,
-      testCase "uncommitted bun-bin does not stop a package that does not use it" testDirtyBunBinUnused
+      testCase "uncommitted bun-bin does not stop a package that does not use it" testDirtyBunBinUnused,
+      testCase "a rebuild waits for a tool that only the record lists" testRebuildWaitsForRecordedTool,
+      testCase "a reused image does not wait for a tool that only its record lists" testReusedImageDoesNotWait,
+      testCase "a failed tool that only the record lists stops a rebuild only" testFailedRecordedTool,
+      testCase "the image waits for every updated tool when a needed one has work" testNeededToolWithWork,
+      testCase "no rebuild is predicted when no recorded tool has work" testNoPredictionWithoutToolWork,
+      testCase "node-gyp builds its archive while a recorded bun-bin is updated" testNodeGypArchiveBesideRecordedTool,
+      testCase "a full disk while the image waits for a recorded tool" testFullDiskBeforeRebuild,
+      testCase "a rebuild installs the updated tool that only the record lists" testRebuildInstallsUpdatedTool,
+      testCase "a deleted image is built again before an image tool is updated" testMissingImageBeforeToolUpdate,
+      testCase "a deleted image is built again without the run's newer toolchain" testMissingImageNewerToolchain,
+      testCase "an existing image is not built for the Portage tools" testExistingToolsImage,
+      testCase "a deleted image is not built when nothing changes" testMissingImageNothingToDo,
+      testCase "a run without an image for the Portage tools changes nothing" testMissingImageStopsRun,
+      testCase "a deleted image that needs an unreadable ebuild stops the run" testMissingImageUnreadableTool,
+      testCase "the build of a deleted image has its row" testMissingImageRow
     ]
 
 ------------------------------------------------------------------------
@@ -603,6 +623,9 @@ baseSpine overlay assets dist gitOps releaseOps jobs preflight = do
         usdEnsureNodeGypBootstrap = \_ _ _ -> pure (Left "unexpected node-gyp bootstrap"),
         usdEnsureImage = \_ _ _ -> pure (Right EnsureSkipped),
         usdRecordedToolchains = pure emptyFloors,
+        usdImageWouldBuild = \_ -> pure False,
+        usdToolsImageExists = pure True,
+        usdEnsureToolsImage = \_ _ -> pure (Left "unexpected build of the image for the Portage tools"),
         usdPruneMaterialize = pure (),
         usdSweepMaterialize = pure (),
         usdMaterializeDockerRunner = Nothing,
@@ -3134,7 +3157,6 @@ testBootstrapDiskAdmission scenario = withSystemTempDirectory "om-bootstrap-disk
       holder = mkPackageKey "dev-util" "openspec"
       consumer = mkPackageKey "dev-util" "rulesync"
       independent = mkPackageKey "dev-util" "codex-acp"
-      nodeGyp = mkPackageKey "dev-build" "node-gyp"
       packageDir root = (root </>) . T.unpack . unPackageKey
       old = "13.0.0"
       new = "13.1.0"
@@ -3843,3 +3865,719 @@ testDirtyBunBinUnused = do
   (result, _) <- updateBeside "bun-bin" emptyFloors releaseMissing grokIn
   outcomes <- either (assertFailure . T.unpack) (pure . usrOutcomes) result
   assertEq "grok-build-bin is updated" [mkPackageKey "dev-util" "grok-build-bin"] [k | ApplySuccess k _ _ <- outcomes]
+
+------------------------------------------------------------------------
+-- Image tools that a run updates
+------------------------------------------------------------------------
+
+bunBin, qlot, nodeGyp, autolith, openspec, denoBin, dolt :: PackageKey
+bunBin = mkPackageKey "dev-lang" "bun-bin"
+qlot = mkPackageKey "dev-lisp" "qlot"
+nodeGyp = mkPackageKey "dev-build" "node-gyp"
+autolith = mkPackageKey "dev-util" "autolith"
+openspec = mkPackageKey "dev-util" "openspec"
+denoBin = mkPackageKey "dev-lang" "deno-bin"
+dolt = mkPackageKey "dev-db" "dolt"
+
+-- | A run of @update@ over an overlay that has these packages.
+data ToolRun = ToolRun
+  { -- | The packages with work. The others are not selected.
+    trWork :: [PackageKey],
+    trJobs :: Int,
+    -- | Toolchains of the recorded image.
+    trRecord :: NeededFloors,
+    -- | Whether a rebuild is expected.
+    trRebuild :: Bool,
+    -- | Packages whose archives are published already.
+    trPublished :: [PackageKey],
+    -- | A package whose Manifest fails and that leaves changes behind.
+    trFails :: Maybe PackageKey,
+    -- | Runs while a package's gate is running.
+    trDuringGate :: ToolRunSync -> PackageKey -> IO (),
+    trAdjust :: ToolRunSync -> UpdateSpineDeps -> IO UpdateSpineDeps,
+    -- | Run @rebuild@ in place of @update@.
+    trRebuildCommand :: Bool
+  }
+
+-- | What the parts of a run tell each other.
+data ToolRunSync = ToolRunSync
+  { tsNote :: T.Text -> IO (),
+    tsOverlay :: FilePath,
+    tsImageStarted :: MVar (),
+    -- | A package that waits for the image has its container.
+    tsConsumerStarted :: MVar ()
+  }
+
+data ToolRunResult = ToolRunResult
+  { trrOutcomes :: [ApplyOutcome],
+    trrEvents :: [T.Text],
+    -- | How often the run asked whether a rebuild is expected.
+    trrAsked :: Int
+  }
+
+toolRun :: [PackageKey] -> ToolRun
+toolRun work =
+  ToolRun
+    { trWork = work,
+      trJobs = 2,
+      trRecord = emptyFloors,
+      trRebuild = False,
+      trPublished = [],
+      trFails = Nothing,
+      trDuringGate = \_ _ -> pure (),
+      trAdjust = \_ deps -> pure deps,
+      trRebuildCommand = False
+    }
+
+-- | Archive bytes that pass for an xz file.
+xzArchive :: BS.ByteString
+xzArchive = BS.pack [253, 55, 122, 88, 90, 0]
+
+-- | A Manifest with an archive entry for the version of this ebuild.
+archiveManifest :: FilePath -> FilePath -> IO (Either T.Text ())
+archiveManifest dir name = do
+  TIO.writeFile (dir </> "Manifest") $
+    "DIST " <> T.pack (takeBaseName name) <> "-deps.tar.xz 6 SHA512 " <> digestSHA512 (hashBytes xzArchive) <> "\n"
+  pure (Right ())
+
+seedToolOverlay :: FilePath -> IO [Ebuild]
+seedToolOverlay overlay = do
+  bun <- seedBunBin overlay "1.1.0"
+  qlotPath <- seedQlot overlay "1.8.4"
+  auto <- seedAutolith overlay
+  doltPath <- seedDolt overlay
+  gyp <- npm "dev-build" "node-gyp"
+  spec <- npm "dev-util" "openspec"
+  deno <- plain "dev-lang" "deno-bin" "0.1.0"
+  let ebuilds =
+        [ Ebuild "dev-lang" "bun-bin" "1.1.0" bun,
+          Ebuild "dev-lisp" "qlot" "1.8.4" qlotPath,
+          Ebuild "dev-util" "autolith" "0.17.2" auto,
+          Ebuild "dev-db" "dolt" "1.0.0" doltPath,
+          Ebuild "dev-build" "node-gyp" "13.0.0" gyp,
+          Ebuild "dev-util" "openspec" "13.0.0" spec,
+          Ebuild "dev-lang" "deno-bin" "0.1.0" deno
+        ]
+  forM_ ebuilds $ \e -> archiveManifest (takeDirectory (ebuildPath e)) (ebuildPath e)
+  pure ebuilds
+  where
+    plain cat pn ver = write cat pn ver "EAPI=8\nKEYWORDS=\"~amd64 ~arm64\"\n"
+    npm cat pn =
+      write cat pn "13.0.0" $
+        "EAPI=8\nKEYWORDS=\"~amd64\"\nBDEPEND=\">=net-libs/nodejs-22.0.0[npm]\"\n"
+          <> "SRC_URI=\"https://github.com/0x6d6e647a/mndz-overlay-assets/releases/download/"
+          <> pn
+          <> "-${PV}/"
+          <> pn
+          <> "-${PV}-deps.tar.xz\"\n"
+    write cat pn ver body = do
+      let dir = overlay </> T.unpack cat </> T.unpack pn
+          path = dir </> T.unpack (pn <> "-" <> ver <> ".ebuild")
+      createDirectoryIfMissing True dir
+      TIO.writeFile path body
+      writeMatchingCachesForPackage overlay cat pn dir
+      pure path
+
+-- | Containers that do what Autolith and the npm packages ask of them.
+fakeBuilders :: (String -> IO ()) -> CommandRunner
+fakeBuilders started req = case prMode req of
+  ExecCmd "docker" ("create" : args) -> do
+    forM_ (take 1 (drop 1 (dropWhile (/= "--name") args))) started
+    result "container-id\n"
+  ExecCmd "docker" ("inspect" : _) -> result "true\n"
+  ExecCmd "docker" args
+    | "clone" `elem` args -> do
+        let dest = last args
+        createDirectoryIfMissing True (dest </> "native" </> "fff")
+        forM_ ["qlfile", "qlfile.lock"] $ \file -> TIO.writeFile (dest </> file) ""
+        TIO.writeFile (dest </> "native" </> "fff" </> "commit") "abc123\n"
+        result ""
+    | "rev-parse" `elem` args -> result "abc123\n"
+    | "qlot" `elem` args,
+      dir : _ <- after "--workdir" args ->
+        createDirectoryIfMissing True (dir </> ".qlot") >> result ""
+    | "cp" `elem` args -> createDirectoryIfMissing True (last args) >> result ""
+    | "node" `elem` args && "--version" `elem` args -> result "v22.12.0\n"
+    | "pack" `elem` args,
+      dir : _ <- after "--pack-destination" args ->
+        BS.writeFile (dir </> "fixture.tgz") "fixture" >> result ""
+    | file : _ <- after "-cJf" args -> BS.writeFile file xzArchive >> result ""
+  _ -> result ""
+  where
+    after flag = drop 1 . dropWhile (/= flag)
+    result out = pure ProcessResult {prExitCode = ExitSuccess, prStdout = out, prStderr = ""}
+
+-- | Dependencies of a run over 'seedToolOverlay', with a new version of
+-- every package upstream.
+toolRunDeps :: FilePath -> ToolRun -> ToolRunSync -> IORef Int -> IO UpdateSpineDeps
+toolRunDeps tmp run sync asked = do
+  let overlay = tsOverlay sync
+      note = tsNote sync
+      assets = tmp </> "assets"
+      dist = tmp </> "dist"
+      isPath key = any ((unPackageKey key `T.isInfixOf`) . T.pack)
+      published = [T.drop 1 (T.dropWhile (/= '/') (unPackageKey k)) <> "-13.1.0" | k <- trPublished run]
+      release =
+        releaseMissing
+          { roCreateReleaseWithAssets = \meta _ -> Right () <$ note ("release " <> rmTag meta),
+            roGetReleaseByTag = \_ _ tag ->
+              pure . Right $
+                if tag `elem` published
+                  then Just (ReleaseInfo 1 tag [ReleaseAsset (tag <> "-deps.tar.xz") "https://example.test/asset" (Just 6)])
+                  else Nothing,
+            roDownloadAsset = \_ dest -> Right () <$ BS.writeFile dest xzArchive
+          }
+      fetch src = case src of
+        Npm _ -> pure (Right (parseEbuildVersion "13.1.0"))
+        GitHub "denoland" _ _ -> pure (Right (parseEbuildVersion "0.2.0"))
+        GitHub "dolthub" _ _ -> pure (Right (parseEbuildVersion "1.0.1"))
+        _ -> fetchAutolithAndQlot src
+  initGitDir assets
+  createDirectoryIfMissing True dist
+  dirty <- newIORef False
+  ops <- liveAutolithOps overlay
+  modifyMVar_ (dpoNodeCeilingsCache ops) (const (pure (Just (dualArchGoCeilings (Just "22.12.0") (Just "23.1.0")) {rcAtom = "net-libs/nodejs"})))
+  modifyMVar_ (dpoGoCeilingsCache ops) (const (pure (Just (dualArchGoCeilings (Just "1.27.5") (Just "1.28.0")))))
+  let git =
+        cleanGit
+          { goPathsDirty = \root paths -> do
+              left <- readIORef dirty
+              if left && any (`isPath` paths) (trFails run) then pure (Right True) else sidecarsDirty root paths,
+            goAddAndCommit = \root _ msg -> do
+              when (root == overlay) (note ("commit " <> msg))
+              pure (Right ())
+          }
+  deps <- baseSpine overlay assets dist git release (trJobs run) preflightOk
+  trAdjust
+    run
+    sync
+    deps
+      { usdFetcher = fetching fetch,
+        usdDepsPlanOps =
+          ops
+            { dpoListVersions = \src -> case src of
+                Npm _ -> pure (Right (taggedVersions src (map parseEbuildVersion ["13.0.0", "13.1.0"])))
+                GitHub "dolthub" _ _ -> pure (Right (taggedVersions src (map parseEbuildVersion ["1.0.0", "1.0.1"])))
+                _ -> dpoListVersions ops src,
+              dpoFetchNpmEngines = \_ _ -> pure (Right (EnginesMinimum "22.0.0")),
+              dpoFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.28.0\n")
+            },
+        usdRecordedToolchains = pure (trRecord run),
+        usdImageWouldBuild = \_ -> atomicModifyIORef' asked (\n -> (n + 1, trRebuild run)),
+        usdPushOverlay = \_ _ _ -> Right () <$ note "push",
+        usdEnsureNodeGypBootstrap = \_ _ _ -> note "bootstrap" >> pure (Right "ci/bootstrap:node"),
+        usdEnsureImage = \_ _ _ -> do
+          note "image"
+          void (tryPutMVar (tsImageStarted sync) ())
+          pure (Right (if trRebuild run then EnsureBuilt else EnsureSkipped)),
+        usdMaterializeDockerRunner = Just . fakeBuilders $ \container -> do
+          note ("start " <> T.pack container)
+          when (any (`isInfixOf` container) ["autolith", "openspec", "dolt"]) $
+            void (tryPutMVar (tsConsumerStarted sync) ()),
+        usdEbuildRunner = \key dir name ->
+          if Just key == trFails run
+            then do
+              writeIORef dirty True
+              pure (Left (unPackageKey key <> " manifest failed"))
+            else do
+              note ("manifest " <> unPackageKey key)
+              archiveManifest dir name,
+        usdWithGate = \_ _ action ->
+          action
+            passThroughGate
+              { ghGate = \req -> do
+                  trDuringGate run sync (grKey req)
+                  note ("gate passed " <> unPackageKey (grKey req))
+                  pure (GatePassed [] [])
+              }
+            (pure Nothing)
+      }
+
+-- | Do the run and fail when it does not end by itself.
+runTools :: ToolRun -> IO ToolRunResult
+runTools run = runToolsIn run (\result _ -> pure result)
+
+-- | 'runTools' with a look at the directory that has the overlay as @ov@.
+runToolsIn :: ToolRun -> (ToolRunResult -> FilePath -> IO a) -> IO a
+runToolsIn run inspect =
+  withSystemTempDirectory "om-wave-tools" $ \tmp -> do
+    events <- newIORef []
+    asked <- newIORef 0
+    imageStarted <- newEmptyMVar
+    consumerStarted <- newEmptyMVar
+    let overlay = tmp </> "ov"
+        sync =
+          ToolRunSync
+            { tsNote = \event -> atomicModifyIORef' events (\seen -> (seen <> [event], ())),
+              tsOverlay = overlay,
+              tsImageStarted = imageStarted,
+              tsConsumerStarted = consumerStarted
+            }
+    ebuilds <- seedToolOverlay overlay
+    deps <- toolRunDeps tmp run sync asked
+    let entries = groupNewest ebuilds
+        selected = [e | e <- entries, peKey e `elem` trWork run]
+    phases <-
+      if trRebuildCommand run
+        then
+          either (assertFailure . show) (pure . runRebuildPhases deps entries ebuilds) $
+            selectRebuild (groupByPackage ebuilds) selected
+        else pure (runUpdatePhases deps entries ebuilds selected)
+    completed <- timeout 10_000_000 phases
+    seen <- readIORef events
+    case completed of
+      Nothing -> assertFailure ("the run did not end: " <> show seen)
+      Just (Left err) -> assertFailure (T.unpack err <> ": " <> show seen)
+      Just (Right done) -> do
+        result <- ToolRunResult (usrOutcomes done) seen <$> readIORef asked
+        inspect result tmp
+
+-- | Hold this package's gate until the image step starts, or until it has
+-- had enough time to start too early.
+gateSeesImage :: PackageKey -> ToolRunSync -> PackageKey -> IO ()
+gateSeesImage held sync key =
+  when (key == held) $ void (race (readMVar (tsImageStarted sync)) (threadDelay 100_000))
+
+packagesDone :: ToolRunResult -> [PackageKey]
+packagesDone result = sort [key | ApplySuccess key _ _ <- trrOutcomes result]
+
+failureOf :: PackageKey -> ToolRunResult -> [T.Text]
+failureOf key result = [msg | ApplyHardFail failed msg _ _ <- trrOutcomes result, failed == key]
+
+-- | The first event comes before the second, and both happened.
+assertBefore :: ToolRunResult -> T.Text -> T.Text -> IO ()
+assertBefore result earlier later =
+  assertTrue
+    (T.unpack (earlier <> " comes before " <> later) <> ": " <> show (trrEvents result))
+    (case (at earlier, at later) of (Just a, Just b) -> a < b; _ -> False)
+  where
+    at event = elemIndex True (map (event `T.isPrefixOf`) (trrEvents result))
+
+-- | Each image tool with work, beside a package that needs the image but not
+-- that tool, and the record of the image. node-gyp has its archive already,
+-- so it needs no image itself.
+recordedToolCases :: [(PackageKey, PackageKey, NeededFloors)]
+recordedToolCases =
+  [ (bunBin, autolith, sbcl {nfBun = Just "1.1.0"}),
+    (qlot, openspec, emptyFloors {nfNode = Just "22.12.0", nfNodeGyp = Just "13.0.0", nfQlot = Just "1.8.4"}),
+    (nodeGyp, autolith, sbcl {nfNodeGyp = Just "13.0.0"})
+  ]
+  where
+    sbcl = emptyFloors {nfSbcl = Just "2.6.2", nfQlot = Just "1.8.4"}
+
+testRebuildWaitsForRecordedTool :: IO ()
+testRebuildWaitsForRecordedTool =
+  forM_ recordedToolCases $ \(tool, consumer, record) -> do
+    result <-
+      runTools
+        (toolRun [tool, consumer])
+          { trRecord = record,
+            trRebuild = True,
+            trPublished = [nodeGyp],
+            trDuringGate = gateSeesImage tool
+          }
+    assertEq "both succeed" (sort [tool, consumer]) (packagesDone result)
+    assertBefore result ("gate passed " <> unPackageKey tool) "image"
+    if tool == bunBin
+      then assertBefore result "image" ("commit " <> unPackageKey tool)
+      else assertBefore result ("commit " <> unPackageKey tool) "image"
+    assertEq "asked once" 1 (trrAsked result)
+
+testReusedImageDoesNotWait :: IO ()
+testReusedImageDoesNotWait =
+  forM_ recordedToolCases $ \(tool, consumer, record) -> do
+    result <-
+      runTools
+        (toolRun [tool, consumer])
+          { trRecord = record,
+            trPublished = [nodeGyp],
+            trDuringGate = \sync key ->
+              when (key == tool) $
+                timeout 5_000_000 (readMVar (tsConsumerStarted sync))
+                  >>= maybe (assertFailure (T.unpack (unPackageKey consumer <> " waited for " <> unPackageKey tool))) pure
+          }
+    assertEq "both succeed" (sort [tool, consumer]) (packagesDone result)
+    assertBefore result "start mndz-mat-" ("gate passed " <> unPackageKey tool)
+    assertEq "asked once" 1 (trrAsked result)
+
+testFailedRecordedTool :: IO ()
+testFailedRecordedTool =
+  forM_ recordedToolCases $ \(tool, consumer, record) -> do
+    let run = (toolRun [tool, consumer]) {trRecord = record, trPublished = [nodeGyp], trFails = Just tool}
+        name = unPackageKey tool
+        ownError result = case failureOf tool result of
+          [msg] -> assertTrue ("its own error: " <> T.unpack msg) ((name <> " manifest failed") `T.isInfixOf` msg)
+          other -> assertFailure ("expected one failure of " <> T.unpack name <> ", got " <> show other)
+    reused <- runTools run
+    assertEq (T.unpack name <> ": the reused image is used") [consumer] (packagesDone reused)
+    ownError reused
+    rebuilt <- runTools run {trRebuild = True}
+    assertEq (T.unpack name <> ": nothing succeeds") [] (packagesDone rebuilt)
+    ownError rebuilt
+    assertTrue "no image step" ("image" `notElem` trrEvents rebuilt)
+    case failureOf consumer rebuilt of
+      [msg] ->
+        assertTrue
+          ("names the tool and its paths: " <> T.unpack msg)
+          (("not started: the materialize image needs " <> name <> ", which failed and left changes in " <> name) `T.isInfixOf` msg)
+      other -> assertFailure ("expected one failure of the waiting package, got " <> show other)
+
+testNeededToolWithWork :: IO ()
+testNeededToolWithWork = do
+  result <-
+    runTools
+      (toolRun [nodeGyp, bunBin, openspec])
+        { trRecord = emptyFloors {nfNode = Just "22.12.0", nfNodeGyp = Just "13.0.0", nfBun = Just "1.1.0"},
+          trPublished = [nodeGyp],
+          trDuringGate = gateSeesImage bunBin
+        }
+  assertEq "all succeed" (sort [nodeGyp, bunBin, openspec]) (packagesDone result)
+  assertBefore result ("commit " <> unPackageKey nodeGyp) "image"
+  assertBefore result ("gate passed " <> unPackageKey bunBin) "image"
+  assertEq "no prediction is needed" 0 (trrAsked result)
+
+testNoPredictionWithoutToolWork :: IO ()
+testNoPredictionWithoutToolWork = do
+  result <- runTools (toolRun [autolith, denoBin]) {trRecord = emptyFloors {nfBun = Just "1.1.0", nfNodeGyp = Just "13.0.0"}}
+  assertEq "both succeed" (sort [autolith, denoBin]) (packagesDone result)
+  assertEq "no prediction is needed" 0 (trrAsked result)
+
+testNodeGypArchiveBesideRecordedTool :: IO ()
+testNodeGypArchiveBesideRecordedTool =
+  forM_ [(jobs, tools) | jobs <- [1, 2], tools <- [[nodeGyp, bunBin], [nodeGyp, bunBin, qlot]]] $ \(jobs, tools) -> do
+    result <-
+      runTools
+        (toolRun (tools <> [autolith]))
+          { trJobs = jobs,
+            trRecord = emptyFloors {nfBun = Just "1.1.0", nfNodeGyp = Just "13.0.0"},
+            trDuringGate = gateSeesImage bunBin
+          }
+    assertEq (show jobs <> " jobs: all succeed") (sort (tools <> [autolith])) (packagesDone result)
+    assertBefore result "bootstrap" "start mndz-mat-"
+    forM_ (filter (/= bunBin) tools) $ \tool -> assertBefore result ("commit " <> unPackageKey tool) "image"
+    assertBefore result ("gate passed " <> unPackageKey bunBin) "image"
+
+-- | The disk is full while the image waits for a recorded tool. openspec
+-- keeps its staged archive until Autolith is done, which waits for the image.
+testFullDiskBeforeRebuild :: IO ()
+testFullDiskBeforeRebuild =
+  forM_ [(bunBin, []), (nodeGyp, [openspec])] $ \(tool, holders) -> do
+    full <- newIORef False
+    holding <- newEmptyMVar
+    let record = emptyFloors {nfBun = Just "1.1.0", nfNodeGyp = Just "13.0.0"}
+        work = [tool, autolith] <> holders
+        fillDisk = writeIORef full True
+        adjust sync deps = do
+          gate <-
+            newGateScheduler
+              GateConfig
+                { gcSelected = Set.fromList work,
+                  gcDependencies = \req -> pure (Right [autolith | grKey req == openspec]),
+                  gcReady = pure (Right ()),
+                  gcObservable = \_ _ -> pure ObserveAll,
+                  gcRun = \_ -> pure (GatePassed [] []),
+                  gcAroundWait = \key reason resume -> do
+                    when (key == openspec && reason == WaitDependency autolith) (putMVar holding ())
+                    resume
+                }
+          when (null holders) (putMVar holding ())
+          pure
+            deps
+              { usdDiskProbe =
+                  DiskSpaceProbe
+                    { dspDeviceId = \path -> pure (Right (if path == usdDistDir deps then 2 else 1)),
+                      dspFreeBytes = \path -> do
+                        noSpace <- readIORef full
+                        pure (Right (if noSpace && path == usdDistDir deps then 0 else 100 * 1024 * 1024 * 1024))
+                    },
+                usdReleaseOps = holdDownload (usdReleaseOps deps),
+                usdMkReleaseOps = \_ -> pure (holdDownload (usdReleaseOps deps)),
+                usdEnsureImage = \report lock floors -> writeIORef full False >> usdEnsureImage deps report lock floors,
+                usdWithGate = \_ _ action -> do
+                  when (tool == bunBin) fillDisk
+                  tsNote sync "mutate"
+                  action gate (pure Nothing)
+              }
+        holdDownload ops =
+          ops
+            { roDownloadAsset = \url dest -> do
+                when ("node-gyp" `T.isInfixOf` T.pack dest) (readMVar holding >> fillDisk)
+                roDownloadAsset ops url dest
+            }
+    result <-
+      runTools
+        (toolRun work)
+          { trJobs = 3,
+            trRecord = record,
+            trRebuild = True,
+            trPublished = [nodeGyp, openspec],
+            trAdjust = adjust
+          }
+    assertEq "the packages that wait for the image succeed" (sort (autolith : holders)) (packagesDone result)
+    case failureOf tool result of
+      [msg] ->
+        assertTrue
+          (T.unpack msg)
+          (("disk admission stalled for " <> unPackageKey tool <> " needed by the materialize image, dev-util/autolith") `T.isInfixOf` msg)
+      other -> assertFailure ("expected one failure of the tool, got " <> show other)
+
+-- | The real image step over a Docker that has at most the current image.
+data ImageHost = ImageHost
+  { ihConfig :: EnsureConfig,
+    -- | The overlay ebuilds that each finished build installed.
+    ihBuilt :: IORef [[T.Text]]
+  }
+
+-- | The image that the record names, there or deleted. A build copies the
+-- overlay when it starts and fails when an ebuild that it would install has
+-- no entry in its Manifest.
+newImageHost ::
+  FilePath ->
+  NeededFloors ->
+  -- | Whether Docker has the recorded image.
+  Bool ->
+  -- | Runs when a build starts, before the copy. 'Left' fails the build.
+  IO (Either String ()) ->
+  IO ImageHost
+newImageHost tmp record present onBuild = do
+  writeSidecarSatisfies (tmp </> "side") "sha256:recorded" record testStage3Digest epoch
+  current <- newIORef ["sha256:recorded" | present]
+  built <- newIORef []
+  cfg <- (\fake -> mkCfg (tmp </> "ov") (tmp </> "side") fake plentyDisk Nothing) =<< mkFakeDocker True "" =<< newIORef []
+  let docker req = case prMode req of
+        ExecCmd "docker" ("image" : "inspect" : args) -> do
+          images <- readIORef current
+          pure $ case images of
+            iid : _ | last args `elem` [iid, defaultMaterializeImage] -> done iid
+            _ -> failed "No such image"
+        ExecCmd "docker" ["build", "--help"] -> pure (done "")
+        ExecCmd "docker" ("build" : args) ->
+          onBuild >>= \case
+            Left err -> pure (failed err)
+            Right () -> do
+              recipe <- TIO.readFile (concat (take 1 (drop 1 (dropWhile (/= "-f") args))))
+              installs <- sequence [install cat pn | (cat, pn) <- [("dev-lang", "bun-bin"), ("dev-lisp", "qlot"), ("dev-build", "node-gyp")], (cat <> "/" <> pn) `T.isInfixOf` recipe]
+              case sequence installs of
+                Left err -> pure (failed err)
+                Right names -> do
+                  count <- atomicModifyIORef' built (\seen -> (seen <> [names], length seen + 1))
+                  writeIORef current ["sha256:built" <> show count]
+                  pure (done "")
+        _ -> ecRun cfg req
+      install cat pn = do
+        let dir = tmp </> "ov" </> T.unpack cat </> T.unpack pn
+        names <- filter (".ebuild" `isSuffixOf`) <$> listDirectory dir
+        manifest <- TIO.readFile (dir </> "Manifest")
+        let newest = T.pack (takeBaseName (maximum names))
+        pure (if newest `T.isInfixOf` manifest then Right newest else Left ("no Manifest entry for " <> T.unpack newest))
+  pure (ImageHost cfg {ecRun = docker} built)
+  where
+    done out = ProcessResult {prExitCode = ExitSuccess, prStdout = out, prStderr = ""}
+    failed err = ProcessResult {prExitCode = ExitFailure 1, prStdout = "", prStderr = err}
+
+-- | Use this image step, and write each Manifest in a container of the image
+-- for the Portage tools, as the executable does.
+onImageHost :: ImageHost -> UpdateSpineDeps -> IO UpdateSpineDeps
+onImageHost host deps = do
+  lock <- newTreeLock
+  container <- newMVar Nothing
+  let cfg = ihConfig host
+      toolsContainer = modifyMVar container $ \known -> do
+        image <- maybe (ensureToolsImage lock cfg) pure known
+        pure (Just image, image)
+  pure
+    deps
+      { usdRecordedToolchains = recordedToolchains cfg,
+        usdImageWouldBuild = imageWouldBuild cfg,
+        usdToolsImageExists = toolsImageExists cfg,
+        usdEnsureToolsImage = \report tree -> void <$> ensureToolsImage tree cfg {ecProgress = report},
+        usdEnsureImage = \report tree -> ensureMaterializeImage tree cfg {ecProgress = report},
+        usdEbuildRunner = \key dir name -> toolsContainer >>= either (pure . Left) (\_ -> usdEbuildRunner deps key dir name)
+      }
+
+testRebuildInstallsUpdatedTool :: IO ()
+testRebuildInstallsUpdatedTool = do
+  hostVar <- newEmptyMVar
+  manifestStarted <- newEmptyMVar
+  buildStarted <- newEmptyMVar
+  let adjust sync deps0 = do
+        let tmp = takeDirectory (tsOverlay sync)
+            -- A build that does not wait for bun-bin copies the overlay
+            -- between the rename and the new Manifest.
+            onBuild = do
+              void (timeout 2_000_000 (readMVar manifestStarted))
+              void (tryPutMVar buildStarted ())
+              pure (Right ())
+        writeRuntimeEbuild (tmp </> "gentoo" </> "dev-lisp" </> "sbcl") "sbcl" "2.6.4" "~amd64"
+        host <- newImageHost tmp emptyFloors {nfBun = Just "1.1.0", nfSbcl = Just "2.6.2", nfQlot = Just "1.8.4"} True onBuild
+        putMVar hostVar host
+        deps <- onImageHost host deps0
+        pure
+          deps
+            { usdEbuildRunner = \key dir name -> do
+                when (key == bunBin) $ do
+                  putMVar manifestStarted ()
+                  void (timeout 300_000 (readMVar buildStarted))
+                  -- Let a build that has started finish its copy.
+                  threadDelay 50_000
+                usdEbuildRunner deps key dir name
+            }
+  runToolsIn (toolRun [bunBin, autolith]) {trAdjust = adjust} $ \result tmp -> do
+    host <- takeMVar hostVar
+    assertEq ("both succeed: " <> show (trrOutcomes result)) (sort [bunBin, autolith]) (packagesDone result)
+    assertEq "one build, with the new bun-bin" [["bun-bin-1.2.0", "qlot-1.8.4"]] =<< readIORef (ihBuilt host)
+    side <- readSide (tmp </> "side")
+    assertEq "the record names the new bun-bin" (Just "1.2.0") (nfBun (isSatisfies side))
+
+-- | A run whose recorded image is there or deleted, with what each build
+-- installed. A build is an event too.
+runOnImageHost :: Bool -> NeededFloors -> Either String () -> ToolRun -> (ToolRunResult -> [[T.Text]] -> FilePath -> IO ()) -> IO ()
+runOnImageHost present record buildResult run inspect = do
+  hostVar <- newEmptyMVar
+  let adjust sync deps = do
+        let tmp = takeDirectory (tsOverlay sync)
+        writeRuntimeEbuild (tmp </> "gentoo" </> "dev-lang" </> "go") "go" "1.27.5" "amd64"
+        host <- newImageHost tmp record present (buildResult <$ tsNote sync "build")
+        putMVar hostVar host
+        onImageHost host deps >>= trAdjust run sync
+  runToolsIn run {trAdjust = adjust} $ \result tmp -> do
+    host <- takeMVar hostVar
+    built <- readIORef (ihBuilt host)
+    inspect result built tmp
+
+testMissingImageBeforeToolUpdate :: IO ()
+testMissingImageBeforeToolUpdate =
+  runOnImageHost False emptyFloors {nfBun = Just "1.1.0"} (Right ()) (toolRun [bunBin]) $ \result built _ -> do
+    assertEq ("bun-bin is committed: " <> show (trrOutcomes result)) [bunBin] (packagesDone result)
+    assertEq "one build, before the rename" [["bun-bin-1.1.0"]] built
+    assertBefore result "build" "manifest dev-lang/bun-bin"
+    assertBefore result "manifest dev-lang/bun-bin" "commit dev-lang/bun-bin"
+
+testMissingImageNewerToolchain :: IO ()
+testMissingImageNewerToolchain =
+  runOnImageHost False emptyFloors {nfGo = Just "1.27.5"} (Right ()) (toolRun [dolt, denoBin]) $ \result built tmp -> do
+    assertEq "deno-bin is committed" [denoBin] (packagesDone result)
+    case failureOf dolt result of
+      [msg] -> assertTrue (T.unpack msg) ("meets floor 1.28.0" `T.isInfixOf` msg)
+      other -> assertFailure ("expected one failure of dolt, got " <> show other)
+    assertEq "one build" 1 (length built)
+    assertBefore result "build" "manifest dev-lang/deno-bin"
+    side <- readSide (tmp </> "side")
+    assertEq "with the recorded toolchains" emptyFloors {nfGo = Just "1.27.5"} (isSatisfies side)
+
+testExistingToolsImage :: IO ()
+testExistingToolsImage =
+  runOnImageHost True emptyFloors {nfBun = Just "1.1.0"} (Right ()) (toolRun [denoBin, bunBin]) $ \result built _ -> do
+    assertEq "both are committed" (sort [denoBin, bunBin]) (packagesDone result)
+    assertEq "no build" [] built
+
+testMissingImageNothingToDo :: IO ()
+testMissingImageNothingToDo =
+  runOnImageHost False emptyFloors {nfBun = Just "1.1.0"} (Right ()) (toolRun [denoBin]) {trAdjust = \_ deps -> pure deps {usdFetcher = fetching (\_ -> pure (Right (parseEbuildVersion "0.1.0")))}} $ \result built _ -> do
+    assertEq "no work" 0 (ocFailed (outcomeCounts (trrOutcomes result)) + ocApplied (outcomeCounts (trrOutcomes result)))
+    assertEq "no events" [] (trrEvents result)
+    assertEq "no build" [] built
+
+testMissingImageStopsRun :: IO ()
+testMissingImageStopsRun =
+  forM_
+    [ (False, [denoBin, bunBin], "not-needed"),
+      (False, [denoBin, autolith], "failed"),
+      (True, [autolith], "failed")
+    ]
+    $ \(rebuild, work, imageCounter) -> do
+      (metrics, counters) <- counterCapture
+      before <- newEmptyMVar
+      let offline = "dial tcp: lookup registry-1.docker.io: no such host"
+          run =
+            (toolRun work)
+              { trRebuildCommand = rebuild,
+                trAdjust = \sync deps -> do
+                  putMVar before =<< treeFiles (tsOverlay sync)
+                  pure
+                    deps
+                      { usdProgress = (usdProgress deps) {pcMetrics = metrics},
+                        usdWithGate = \setup keys action -> tsNote sync "gate session" >> usdWithGate deps setup keys action
+                      }
+              }
+      runOnImageHost False emptyFloors {nfBun = Just "1.1.0"} (Left offline) run $ \result built tmp -> do
+        case trrOutcomes result of
+          [ApplyHardFail (PackageKey "") msg False False] -> do
+            assertTrue (T.unpack msg) ("could not build the image for the Portage tools: " `T.isPrefixOf` msg)
+            assertTrue (T.unpack msg) (T.pack offline `T.isInfixOf` msg)
+          other -> assertFailure ("expected one failure, got " <> show other)
+        assertEq "nothing but the build ran" ["build"] (trrEvents result)
+        assertEq "no image" [] built
+        assertEq "image counter" (Just (String imageCounter)) =<< lastCounter "image" counters
+        unchanged <- takeMVar before
+        assertEq "the overlay is unchanged" unchanged =<< treeFiles (tmp </> "ov")
+
+testMissingImageUnreadableTool :: IO ()
+testMissingImageUnreadableTool =
+  runOnImageHost False emptyFloors {nfNode = Just "22.12.0", nfNodeGyp = Just "13.0.0"} (Right ()) run $ \result built _ -> do
+    case trrOutcomes result of
+      [ApplyHardFail (PackageKey "") msg False False] -> assertTrue (T.unpack msg) ("node-gyp-13.0.0.ebuild" `T.isInfixOf` msg)
+      other -> assertFailure ("expected one failure, got " <> show other)
+    assertEq "nothing ran" [] (trrEvents result)
+    assertEq "no image" [] built
+  where
+    run =
+      (toolRun [denoBin])
+        { trAdjust = \sync deps -> do
+            BS.writeFile (tsOverlay sync </> "dev-build" </> "node-gyp" </> "node-gyp-13.0.0.ebuild") "EAPI=8\n\xff\n"
+            pure deps
+        }
+
+-- | Every file below a directory with its content.
+treeFiles :: FilePath -> IO [(FilePath, BS.ByteString)]
+treeFiles dir = do
+  names <- sort <$> listDirectory dir
+  concat
+    <$> mapM
+      ( \name -> do
+          let path = dir </> name
+          isDir <- doesDirectoryExist path
+          if isDir then treeFiles path else (\body -> [(path, body)]) <$> BS.readFile path
+      )
+      names
+
+testMissingImageRow :: IO ()
+testMissingImageRow = do
+  (panel, steps) <- shown False
+  forM_ ["Image preparation", "materialize image", "building image", "4/6"] $ \piece ->
+    assertTrue ("the panel shows " <> T.unpack piece) (piece `T.isInfixOf` panel)
+  assertEq "one image step" [imageStep] (filter (== imageStep) steps)
+  (existing, noSteps) <- shown True
+  assertTrue "no image panel" (not ("Image preparation" `T.isInfixOf` existing))
+  assertEq "no image step" [] (filter (== imageStep) noSteps)
+  where
+    imageStep = String "Ensuring materialize image"
+    shown present =
+      withSystemTempDirectory "om-wave-image-row" $ \tmp -> do
+        steps <- newIORef []
+        let capture = tmp </> "panel"
+            metrics =
+              noopMetrics
+                { mEnabled = True,
+                  mSpanStart = \name attrs -> do
+                    when (name == "step") $ modifyIORef' steps (<> [value | (key, value) <- attrs, key == "step"])
+                    mSpanStart noopMetrics name attrs
+                }
+        result <- withFile capture WriteMode $ \h ->
+          runTools
+            (toolRun [denoBin])
+              { trAdjust = \sync deps ->
+                  pure
+                    deps
+                      { usdProgress = (usdProgress deps) {pcEnabled = True, pcHandle = h, pcMetrics = metrics},
+                        usdToolsImageExists = pure present,
+                        usdEnsureToolsImage = \report _ -> do
+                          forM_ report $ \send -> send 4 6 "building image" Nothing
+                          threadDelay 170_000
+                          tsNote sync "build"
+                          pure (Right ())
+                      }
+              }
+        assertEq "deno-bin is committed" [denoBin] (packagesDone result)
+        assertEq "builds only a missing image" (not present) ("build" `elem` trrEvents result)
+        (,) <$> TIO.readFile capture <*> readIORef steps

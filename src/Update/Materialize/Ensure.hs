@@ -31,8 +31,10 @@ module Update.Materialize.Ensure
     readOverlayNodeGypFloor,
     recordedToolchains,
     ensureMaterializeImage,
+    imageWouldBuild,
     newBuildObserver,
     ensureNodeGypBootstrap,
+    toolsImageExists,
     ensureToolsImage,
     prunePreviousMaterializeImage,
     defaultMaterializeSidecarDir,
@@ -55,11 +57,13 @@ import Control.Exception
     throwIO,
     try,
   )
+import Control.Monad (guard)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.Either (fromRight)
 import Data.Foldable (for_)
 import Data.Functor.Compose (Compose (..))
+import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -77,10 +81,10 @@ import Update.DiskSpace (DiskSpaceProbe)
 import Update.Materialize.BuildProgress (buildImage, newBuildObserver)
 import Update.Materialize.Floors
   ( NeededFloors,
-    capOverlayAtoms,
     emptyFloors,
     floorsIsEmpty,
     floorsSatisfy,
+    newestOverlayAtoms,
     overlayBunFloorFromMetas,
     unionFloors,
   )
@@ -410,16 +414,12 @@ ensureDefaultTag tag lock cfg needed = withMVar (ecBuildLock cfg) $ \() -> do
   mSide <- readSidecar sidecarDir
   progress cfg 1 6 "checking base"
   base <- materializeBaseCheck cfg mSide
-  case (eId, mSide) of
-    (Right iid, Just side)
-      | T.unpack (isId side) == iid,
-        floorsSatisfy (isSatisfies side) needed,
-        isGenerator side == materializeGeneratorId,
-        not (baseMoved base) -> do
-          recordBaseCheck sidecarDir side base
-          progress cfg 2 2 "reusing image"
-          pure (Right EnsureSkipped)
-    _ -> do
+  case reusableRecord needed eId mSide base of
+    Just side -> do
+      recordBaseCheck sidecarDir side base
+      progress cfg 2 2 "reusing image"
+      pure (Right EnsureSkipped)
+    Nothing -> do
       progress cfg 2 6 "resolving toolchains"
       case lookupRecipeArch (ecUname cfg) of
         Nothing ->
@@ -442,7 +442,7 @@ ensureDefaultTag tag lock cfg needed = withMVar (ecBuildLock cfg) $ \() -> do
               Right (Right (bunMetas, qlotMetas, nodeGypMetas)) -> do
                 let unioned =
                       unionFloors
-                        (capOverlayAtoms bunMetas qlotMetas nodeGypMetas oldSatisfies)
+                        (newestOverlayAtoms (raKeywords arch) bunMetas qlotMetas nodeGypMetas oldSatisfies)
                         needed
                 case resolveNeededInstalls (raKeywords arch) unioned metas bunMetas qlotMetas nodeGypMetas of
                   Left err ->
@@ -461,33 +461,68 @@ ensureDefaultTag tag lock cfg needed = withMVar (ecBuildLock cfg) $ \() -> do
       (Right _, Just _) -> False
       _ -> True
 
+-- | The record of the current image when ensure may reuse that image for these
+-- floors: it is the recorded one, has every tool, comes from this recipe
+-- generator, and its base has not moved.
+reusableRecord :: NeededFloors -> Either Text String -> Maybe ImageSidecar -> BaseCheck -> Maybe ImageSidecar
+reusableRecord needed current recorded base = do
+  iid <- either (const Nothing) Just current
+  side <- recorded
+  guard $
+    T.unpack (isId side) == iid
+      && floorsSatisfy (isSatisfies side) needed
+      && isGenerator side == materializeGeneratorId
+      && not (baseMoved base)
+  pure side
+
+-- | Whether 'ensureMaterializeImage' would build the default image for these
+-- floors, judged by the image and the registry as they are now. An override
+-- image is never built. A failed registry request is not reported here,
+-- because ensure asks again and reports it. A file or Docker error counts as
+-- no build, because it makes ensure fail before it builds.
+imageWouldBuild :: EnsureConfig -> NeededFloors -> IO Bool
+imageWouldBuild cfg needed
+  | floorsIsEmpty needed || isJust (ecOverrideTag cfg) = pure False
+  | otherwise =
+      fmap (fromRight False) . try @IOException $ do
+        current <- inspectImageId (ecRun cfg) defaultMaterializeImage
+        recorded <- readSidecar (ecSidecarDir cfg)
+        base <- materializeBaseCheck cfg {ecWarn = const (pure ())} recorded
+        pure (isNothing (reusableRecord needed current recorded base))
+
+-- | Whether the image for the Portage tools container is there already, so
+-- that 'ensureToolsImage' has nothing to build. A file or Docker error counts
+-- as missing, and 'ensureToolsImage' then reports it.
+toolsImageExists :: EnsureConfig -> IO Bool
+toolsImageExists cfg =
+  either (const False) isJust <$> try @IOException (existingToolsImage cfg)
+
+-- | The override tag when set, else the recorded image while Docker has it.
+existingToolsImage :: EnsureConfig -> IO (Maybe String)
+existingToolsImage cfg = case ecOverrideTag cfg of
+  Just tag -> pure (Just tag)
+  Nothing ->
+    readSidecar (ecSidecarDir cfg) >>= \case
+      Nothing -> pure Nothing
+      Just side -> do
+        let iid = T.unpack (isId side)
+        present <- inspectImageId (ecRun cfg) iid
+        pure (iid <$ either (const Nothing) Just present)
+
 -- | Image for the Portage tools container: the override tag when set, else
 -- the recorded current image while it exists, else the image ensure builds
 -- for an empty floor set (base-only on a host with no recorded image).
 ensureToolsImage :: TreeLock -> EnsureConfig -> IO (Either Text String)
 ensureToolsImage lock cfg =
-  case ecOverrideTag cfg of
-    Just tag -> pure (Right tag)
-    Nothing -> do
-      current <- recordedImage
-      case current of
-        Just iid -> pure (Right iid)
-        Nothing -> do
-          built <- ensureDefault lock cfg emptyFloors
-          case built of
-            Left err -> pure (Left err)
-            Right _ ->
-              maybe (Left (ensureFailedMessage "no image recorded after build")) Right
-                <$> recordedImage
-  where
-    recordedImage = do
-      mSide <- readSidecar (ecSidecarDir cfg)
-      case mSide of
-        Nothing -> pure Nothing
-        Just side -> do
-          let iid = T.unpack (isId side)
-          present <- inspectImageId (ecRun cfg) iid
-          pure (either (const Nothing) (const (Just iid)) present)
+  ensureNeverRaises $
+    existingToolsImage cfg >>= \case
+      Just image -> pure (Right image)
+      Nothing ->
+        ensureDefault lock cfg emptyFloors >>= \case
+          Left err -> pure (Left err)
+          Right _ ->
+            maybe (Left (ensureFailedMessage "no image recorded after build")) Right
+              <$> existingToolsImage cfg
 
 -- | Base freshness check of the materialize sidecar's stage3 pin.
 materializeBaseCheck :: EnsureConfig -> Maybe ImageSidecar -> IO BaseCheck

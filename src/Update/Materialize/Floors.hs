@@ -13,13 +13,14 @@ module Update.Materialize.Floors
     neededFloorsFromClassified,
     fullPathKeysFromClassify,
     overlayBunFloorFromMetas,
-    capOverlayAtoms,
+    newestOverlayAtoms,
     withoutFailedProviders,
     plannedGitMvVersion,
     plannedNewestVersion,
   )
 where
 
+import Control.Applicative ((<|>))
 import Data.Aeson (FromJSON (..), ToJSON (..), object, withObject, (.!=), (.:?), (.=))
 import Data.Containers.ListUtils (nubOrd)
 import Data.List (sort)
@@ -27,7 +28,7 @@ import Data.Maybe (catMaybes, isJust, listToMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
-import Overlay.Version (EbuildVersion, comparePV, parseEbuildVersion, renderPV, renderPVNoRev, samePV)
+import Overlay.Version (EbuildVersion, comparePV, renderPV, renderPVNoRev, samePV)
 import Update.Apply.Plan
   ( ChannelsWork (..),
     ClassifiedPvUnit (..),
@@ -47,7 +48,7 @@ import Update.Go.Lanes
   )
 import Update.Go.Version (compareGoVersions)
 import Update.OverlayWaves (bunBinPackageKey, nodeGypPackageKey, qlotPackageKey)
-import Update.Runtime.Ceilings (RuntimeEbuildMeta (..))
+import Update.Runtime.Ceilings (Arch, RuntimeEbuildMeta (..), keywordsHasTildeOrBare)
 import Update.Types
   ( EcosystemSpec (..),
     PackageKey,
@@ -367,11 +368,14 @@ overlayBunFloorFromMetas metas =
       Just LT -> b
       _ -> a
 
--- | Cap recorded overlay bun-bin, qlot and node-gyp versions at the newest
--- non-live version of each atom in the overlay, so a version that was rolled
--- back cannot make a rebuild unsatisfiable. An atom the overlay has no
--- version of keeps its recorded value.
-capOverlayAtoms ::
+-- | Replace recorded overlay bun-bin, qlot and node-gyp versions with the
+-- newest non-live version of each atom that has a KEYWORDS token for the
+-- host. That is the version a rebuild installs, so a version that was rolled
+-- back cannot make the rebuild unsatisfiable, and the new record names what
+-- the image has. An atom without such a version keeps its recorded value.
+newestOverlayAtoms ::
+  -- | Host KEYWORDS token.
+  Arch ->
   -- | Overlay bun-bin metas.
   [RuntimeEbuildMeta] ->
   -- | Overlay qlot metas.
@@ -380,15 +384,12 @@ capOverlayAtoms ::
   [RuntimeEbuildMeta] ->
   NeededFloors ->
   NeededFloors
-capOverlayAtoms bunMetas qlotMetas nodeGypMetas f =
+newestOverlayAtoms arch bunMetas qlotMetas nodeGypMetas f =
   f
-    { nfBun = capAt bunMetas (nfBun f),
-      nfQlot = capAt qlotMetas (nfQlot f),
-      nfNodeGyp = capAt nodeGypMetas (nfNodeGyp f)
+    { nfBun = newest bunMetas =<< nfBun f,
+      nfQlot = newest qlotMetas =<< nfQlot f,
+      nfNodeGyp = newest nodeGypMetas =<< nfNodeGyp f
     }
   where
-    capAt metas recorded =
-      case (recorded, overlayBunFloorFromMetas metas) of
-        (Just r, Just newest)
-          | comparePV (parseEbuildVersion r) (parseEbuildVersion newest) == Just GT -> Just newest
-        _ -> recorded
+    newest metas recorded =
+      overlayBunFloorFromMetas [m | m <- metas, keywordsHasTildeOrBare arch (remKeywords m)] <|> Just recorded
