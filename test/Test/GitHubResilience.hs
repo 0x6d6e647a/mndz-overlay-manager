@@ -5,7 +5,7 @@
 module Test.GitHubResilience (unitTests, integrationTests) where
 
 import CLI.Progress (noopMultiHandle)
-import Config.TokenEnvelope (testEnvelopeParams, wrapTokenWith)
+import Config.TokenEnvelope (wrapToken)
 import Config.Types (CheckCacheTtl (..), OverlayConfig (..), defaultCheckCacheTtl, defaultGentooTreeMaxAge, defaultMaterializeBaseCheckInterval, defaultSmokeCompileCacheMaxSize, defaultSmokeImageRefreshInterval, noCountSettings)
 import Control.Concurrent.Async (concurrently)
 import Control.Monad (forM_)
@@ -588,7 +588,7 @@ countingPrompt n =
 
 testPrepareLiveMissPrompts :: IO ()
 testPrepareLiveMissPrompts = do
-  eEnv <- wrapTokenWith testEnvelopeParams "wrap-pass" "github_pat_secret"
+  eEnv <- wrapToken "wrap-pass" "github_pat_secret"
   envelope <- assertRight "wrap" eEnv
   n <- newIORef (0 :: Int)
   cache <- newIORef Nothing
@@ -602,7 +602,7 @@ testPrepareLiveMissPrompts = do
 
 testPrepareCacheHitNoPrompt :: IO ()
 testPrepareCacheHitNoPrompt = do
-  eEnv <- wrapTokenWith testEnvelopeParams "wrap-pass" "github_pat_secret"
+  eEnv <- wrapToken "wrap-pass" "github_pat_secret"
   envelope <- assertRight "wrap" eEnv
   n <- newIORef (0 :: Int)
   cache <- newIORef Nothing
@@ -616,7 +616,7 @@ testPrepareCacheHitNoPrompt = do
 
 testPrepareNoTty :: IO ()
 testPrepareNoTty = do
-  eEnv <- wrapTokenWith testEnvelopeParams "wrap-pass" "github_pat_secret"
+  eEnv <- wrapToken "wrap-pass" "github_pat_secret"
   envelope <- assertRight "wrap" eEnv
   cache <- newIORef Nothing
   let prompt =

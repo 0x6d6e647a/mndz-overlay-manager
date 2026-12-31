@@ -17,7 +17,7 @@ module Update.Auth
   )
 where
 
-import Config.TokenEnvelope (isMndz1Envelope, unwrapToken)
+import Config.TokenEnvelope (checkEnvelope, isMndz1Envelope, openEnvelope)
 import Config.Types (OverlayConfig (..))
 import Control.Exception (IOException, bracket_, finally, try)
 import Data.IORef (IORef, readIORef, writeIORef)
@@ -201,7 +201,8 @@ promptSecretOnTty tty prompt = do
       | otherwise -> Right (T.strip t)
 
 -- | Decrypt a config envelope on a controlling TTY. Caches the plaintext for
--- the 'IORef' lifetime (one @update@ process).
+-- the 'IORef' lifetime (one @update@ process). Visible damage is an error
+-- before the TTY is looked for, because no password can repair it.
 decryptConfigEnvelope ::
   SecretPrompt ->
   IORef (Maybe Text) ->
@@ -211,7 +212,9 @@ decryptConfigEnvelope prompt cache envelope = do
   cached <- readIORef cache
   case cached of
     Just tok -> pure (Right tok)
-    Nothing -> do
+    Nothing -> either (pure . Left) promptAndOpen (checkEnvelope envelope)
+  where
+    promptAndOpen checked = do
       mTty <- spControllingTty prompt
       case mTty of
         Nothing ->
@@ -222,11 +225,8 @@ decryptConfigEnvelope prompt cache envelope = do
         Just tty ->
           bracket_ (spPauseUi prompt) (spResumeUi prompt) $ do
             ePass <- spReadSecret prompt tty "Wrap password for github-token: "
-            case ePass of
+            case ePass >>= (`openEnvelope` checked) of
               Left err -> pure (Left err)
-              Right pw ->
-                case unwrapToken pw envelope of
-                  Left err -> pure (Left err)
-                  Right tok -> do
-                    writeIORef cache (Just tok)
-                    pure (Right tok)
+              Right tok -> do
+                writeIORef cache (Just tok)
+                pure (Right tok)

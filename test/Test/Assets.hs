@@ -4,11 +4,10 @@ module Test.Assets (environmentTests, tests) where
 
 import Config.Loader (spliceGitHubToken)
 import Config.TokenEnvelope
-  ( decodeEnvelope,
+  ( checkEnvelope,
     isMndz1Envelope,
-    testEnvelopeParams,
-    unwrapToken,
-    wrapTokenWith,
+    openEnvelope,
+    wrapToken,
   )
 import Config.Types (OverlayConfig (..), defaultCheckCacheTtl, defaultGentooTreeMaxAge, defaultMaterializeBaseCheckInterval, defaultSmokeCompileCacheMaxSize, defaultSmokeImageRefreshInterval, noCountSettings)
 import Control.Exception (bracket_)
@@ -76,6 +75,7 @@ import Update.Auth
   ( SecretPrompt (..),
     decryptConfigEnvelope,
     envTokenWarnings,
+    prepareGitHubToken,
     resolveGitHubToken,
     resolveGitHubTokenWith,
     resolveTokenSource,
@@ -100,6 +100,8 @@ tests =
     "Assets"
     [ testCase "Token Resolver" testTokenResolver,
       testCase "mndz1 envelope round-trip" testEnvelopeRoundTrip,
+      testCase "mndz1 envelope damage visible without the password" testEnvelopeVisibleDamage,
+      testCase "mndz1 envelope damage that needs the password" testEnvelopeHiddenDamage,
       testCase "GitHub origin parse" testParseGitHubOrigin,
       testCase "github-token probe fakes" testGitHubTokenProbe,
       testCase "github-token splice" testGitHubTokenSplice,
@@ -108,6 +110,8 @@ tests =
       testCase "github-token replaced with force" (testGitHubTokenStored True),
       testCase "github-token failures leave the file alone" testGitHubTokenFailures,
       testCase "decrypt envelope fake prompt" testDecryptFakePrompt,
+      testCase "damaged envelope is reported before the prompt" testDamagedEnvelopeNoPrompt,
+      testCase "damaged envelope that the run does not need" testDamagedEnvelopeNotNeeded,
       testCase "Hash Bytes" testHashBytes,
       testCase "Recorded File Hash" testVerifyFileHash,
       testCase "Sidecar Line" testSidecarLine,
@@ -125,7 +129,9 @@ tests =
 -- them one at a time, before any other test.
 environmentTests :: [TestTree]
 environmentTests =
-  [testCase "Token Resolver IO" testTokenResolverIO]
+  [ testCase "Token Resolver IO" testTokenResolverIO,
+    testCase "environment token leaves a damaged envelope alone" testDamagedEnvelopeEnvTokenIO
+  ]
 
 testTokenResolver :: IO ()
 testTokenResolver = do
@@ -550,21 +556,88 @@ testEnvelopeRoundTrip = do
   assertTrue "prefix" (isMndz1Envelope "mndz1.abc")
   assertEq "plaintext not envelope" False (isMndz1Envelope "github_pat_abc")
   assertEq "ghp not envelope" False (isMndz1Envelope "ghp_abc")
-  eEnv <- wrapTokenWith testEnvelopeParams "wrap-pass" "github_pat_secret"
-  envelope <- assertRight "wrap" eEnv
-  assertTrue "starts mndz1." (isMndz1Envelope envelope)
-  assertEq
-    "round-trip"
-    (Right "github_pat_secret")
-    (decodeEnvelope "wrap-pass" envelope)
-  case decodeEnvelope "wrong-pass" envelope of
-    Left err ->
-      assertTrue
-        "wrong password"
-        ("incorrect wrap password" `T.isInfixOf` err)
-    Right _ -> do
-      hPutStrLn stderr "expected wrong-password failure"
-      exitFailure
+  envelope <- wrappedPatToken
+  assertTrue "starts with the settings" ("mndz1.AAAAAwABAAAB" `T.isPrefixOf` envelope)
+  assertEq "round-trip" (Right patToken) (openStored wrapPassword envelope)
+  assertEq "spaces around it" (Right patToken) (openStored wrapPassword ("  " <> envelope <> "\n"))
+
+wrappedPatToken :: IO T.Text
+wrappedPatToken = assertRight "wrap" =<< wrapToken wrapPassword patToken
+
+-- | Check and open an envelope, as a run with a prompt does.
+openStored :: T.Text -> T.Text -> Either T.Text T.Text
+openStored password envelope = openEnvelope password =<< checkEnvelope envelope
+
+damagedMessage :: T.Text -> T.Text
+damagedMessage reason = "github-token in the config file is damaged (" <> reason <> "); run github-token --force to store a fine-grained PAT again"
+
+hiddenDamageMessage :: T.Text
+hiddenDamageMessage = "incorrect wrap password, or github-token in the config file is damaged; try again, or run github-token --force to store a fine-grained PAT again"
+
+settingsReason :: T.Text
+settingsReason = "its encryption settings are not the ones that this program writes"
+
+-- | The program's own characters after @mndz1.@.
+envelopeAlphabet :: String
+envelopeAlphabet = ['A' .. 'Z'] <> ['a' .. 'z'] <> ['0' .. '9'] <> "-_"
+
+-- | Replace the character at an index after @mndz1.@.
+replaceAt :: Int -> Char -> T.Text -> T.Text
+replaceAt index new envelope = before <> T.singleton new <> T.drop 1 after
+  where
+    (before, after) = T.splitAt (T.length "mndz1." + index) envelope
+
+-- | The error holds nothing of the envelopes after @mndz1.@, no password and
+-- no token.
+assertShowsNoSecret :: [T.Text] -> T.Text -> IO ()
+assertShowsNoSecret envelopes message =
+  for_ (patToken : wrapPassword : concatMap parts envelopes) $ \secret ->
+    assertTrue ("shows no secret: " <> T.unpack message) (not (secret `T.isInfixOf` message))
+  where
+    parts = filter ((== 8) . T.length) . map (T.take 8) . T.tails . T.drop (T.length "mndz1.")
+
+testEnvelopeVisibleDamage :: IO ()
+testEnvelopeVisibleDamage = do
+  envelope <- wrappedPatToken
+  let refused label reason damaged = do
+        message <- either pure (const (assertFailure (label <> ": not refused"))) (checkEnvelope damaged)
+        assertEq label (damagedMessage reason) message
+        assertShowsNoSecret [envelope, damaged] message
+      body = T.drop (T.length "mndz1.") envelope
+      wrongSettings =
+        [ (index, new)
+        | (index, right) <- zip [0 ..] (T.unpack (T.take 12 body)),
+          new <- envelopeAlphabet,
+          new /= right
+        ]
+  assertEq "every wrong character" 756 (length wrongSettings)
+  for_ wrongSettings $ \(index, new) ->
+    refused ("settings: " <> show (index, new)) settingsReason (replaceAt index new envelope)
+  for_ [0 .. 64] $ \bytes ->
+    refused ("cut to bytes: " <> show bytes) "it is cut off" ("mndz1." <> T.take ((bytes * 4 + 2) `div` 3) body)
+  -- One more than a multiple of four, and longer than the fixed parts.
+  refused "impossible length" "it is cut off" ("mndz1." <> T.take 109 body)
+  for_ ['+', '=', ' ', 'é'] $ \new ->
+    refused ("invalid character: " <> show new) "it contains invalid characters" (replaceAt 40 new envelope)
+  refused "no prefix" "it does not start with mndz1." body
+
+testEnvelopeHiddenDamage :: IO ()
+testEnvelopeHiddenDamage = do
+  envelope <- wrappedPatToken
+  let refused label password damaged = do
+        checked <- assertRight label (checkEnvelope damaged)
+        message <- assertLeft label (openEnvelope password checked)
+        assertEq label hiddenDamageMessage message
+        assertShowsNoSecret [envelope, damaged] message
+      -- Bytes at a multiple of three start with a whole character.
+      changed byte =
+        let index = byte * 4 `div` 3
+            old = T.index envelope (T.length "mndz1." + index)
+         in replaceAt index (if old == 'A' then 'B' else 'A') envelope
+  refused "wrong password" "wrap horse" envelope
+  for_ [("salt", 12), ("nonce", 30), ("encrypted token", 54), ("tag", 75)] $ \(label, byte) ->
+    refused label wrapPassword (changed byte)
+  refused "last byte missing" wrapPassword (T.dropEnd 1 envelope)
 
 testParseGitHubOrigin :: IO ()
 testParseGitHubOrigin = do
@@ -763,7 +836,7 @@ runTokenSetter existing answers change =
                     spPauseUi = pure (),
                     spResumeUi = pure ()
                   },
-              gtoWrap = wrapTokenWith testEnvelopeParams,
+              gtoWrap = wrapToken,
               gtoOriginUrl = \_ -> pure (Right "git@github.com:alice/overlay-assets.git")
             }
     result <- runGitHubTokenCommand (change ops) configPath (tokenConfig existing) (isJust existing)
@@ -782,6 +855,7 @@ assertNoSecret run =
 
 testGitHubTokenStored :: Bool -> IO ()
 testGitHubTokenStored replaces = do
+  assertEq "the old value is damaged" (Left (damagedMessage "it is cut off")) (void (checkEnvelope "mndz1.old"))
   run <- runTokenSetter (if replaces then Just "mndz1.old" else Nothing) [Right (" " <> patToken <> "\n"), Right wrapPassword, Right wrapPassword] id
   assertEq "config path" (Right (trConfigPath run)) (trResult run)
   assertNoSecret run
@@ -791,7 +865,7 @@ testGitHubTokenStored replaces = do
   envelope <- case stored of
     [line] -> pure (T.dropAround (== '"') (T.drop (T.length "github-token = ") line))
     other -> assertFailure ("token lines: " <> show (length other))
-  assertEq "the password opens the token" (Right patToken) (unwrapToken wrapPassword envelope)
+  assertEq "the password opens the token" (Right patToken) (openStored wrapPassword envelope)
   assertEq "prompts" ["GitHub fine-grained PAT (github_pat_): ", "Wrap password: ", "Confirm wrap password: "] (trPrompts run)
   assertEq
     "the assets repository is asked with the token"
@@ -873,20 +947,19 @@ testGitHubTokenExistingKey = do
 
 testDecryptFakePrompt :: IO ()
 testDecryptFakePrompt = do
-  eEnv <- wrapTokenWith testEnvelopeParams "wrap-pass" "github_pat_secret"
-  envelope <- assertRight "wrap" eEnv
+  envelope <- wrappedPatToken
   cache <- newIORef Nothing
   pauseN <- newIORef (0 :: Int)
   resumeN <- newIORef (0 :: Int)
   let prompt =
         SecretPrompt
           { spControllingTty = pure (Just "/dev/null"),
-            spReadSecret = \_ _ -> pure (Right "wrap-pass"),
+            spReadSecret = \_ _ -> pure (Right wrapPassword),
             spPauseUi = atomicModifyIORef' pauseN (\n -> (n + 1, ())),
             spResumeUi = atomicModifyIORef' resumeN (\n -> (n + 1, ()))
           }
   tok <- assertRight "decrypt" =<< decryptConfigEnvelope prompt cache envelope
-  assertEq "plaintext" "github_pat_secret" tok
+  assertEq "plaintext" patToken tok
   tok2 <- assertRight "cached" =<< decryptConfigEnvelope prompt cache envelope
   assertEq "same" tok tok2
   pauses <- readIORef pauseN
@@ -905,3 +978,44 @@ testDecryptFakePrompt = do
     "outdated skips decrypt"
     Nothing
     (resolveGitHubTokenWith Nothing Nothing (Just envelope))
+
+-- | An envelope with 2 lanes in its encryption settings.
+damagedEnvelope :: T.Text
+damagedEnvelope = "mndz1.AAAAAwABAAAC" <> T.replicate 100 "A"
+
+-- | Fails the test when any part of it is used.
+failingPrompt :: SecretPrompt
+failingPrompt =
+  SecretPrompt
+    { spControllingTty = used "terminal",
+      spReadSecret = \_ _ -> used "password",
+      spPauseUi = used "pause",
+      spResumeUi = used "resume"
+    }
+  where
+    used part = assertFailure ("the prompt was used: " <> part)
+
+testDamagedEnvelopeNoPrompt :: IO ()
+testDamagedEnvelopeNoPrompt = do
+  let noTerminal = failingPrompt {spControllingTty = pure Nothing}
+      damages = [(damagedEnvelope, settingsReason), (T.take 40 damagedEnvelope, "it is cut off"), (damagedEnvelope <> "=", "it contains invalid characters")]
+  for_ [failingPrompt, noTerminal] $ \prompt ->
+    for_ damages $ \(envelope, reason) -> do
+      cache <- newIORef Nothing
+      assertEq "decrypt" (Left (damagedMessage reason)) =<< decryptConfigEnvelope prompt cache envelope
+      assertEq "prepare" (Left (damagedMessage reason)) =<< prepareGitHubToken (tokenConfig (Just envelope)) prompt cache True
+
+testDamagedEnvelopeNotNeeded :: IO ()
+testDamagedEnvelopeNotNeeded = do
+  cached <- newIORef (Just patToken)
+  assertEq "cached token" (Right patToken) =<< decryptConfigEnvelope failingPrompt cached damagedEnvelope
+  cache <- newIORef Nothing
+  assertEq "no api.github.com call" (Right (Nothing, [])) =<< prepareGitHubToken (tokenConfig (Just damagedEnvelope)) failingPrompt cache False
+
+testDamagedEnvelopeEnvTokenIO :: IO ()
+testDamagedEnvelopeEnvTokenIO =
+  withAuthEnv (Just (T.unpack patToken)) Nothing $ do
+    cache <- newIORef Nothing
+    (token, warnings) <- assertRight "prepare" =<< prepareGitHubToken (tokenConfig (Just damagedEnvelope)) failingPrompt cache True
+    assertEq "environment token" (Just patToken) token
+    assertEq "only the warning about the environment" (envTokenWarnings (resolveTokenSource (Just (T.unpack patToken)) Nothing Nothing)) warnings

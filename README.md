@@ -960,6 +960,10 @@ just run github-token
 just run github-token --force
 ```
 
+**Damaged envelope.** `outdated`, `update`, and `rebuild` check the envelope when they need the token from the config. If it is cut off, contains invalid characters, or has encryption settings that the program does not write, they exit `1` with an error that gives the reason, before they ask for the wrap password. Other damage looks the same as a wrong wrap password, so the error after the prompt names both causes. Commands that do not need the token from the config still work, for example `list`, or any command when `GITHUB_TOKEN` or `GH_TOKEN` is set.
+
+To repair it, run `github-token --force` and store the PAT again. GitHub shows a PAT only once, so create a new one if you no longer have it.
+
 Create the PAT on GitHub: **Fine-grained**, resource owner matching the assets repo, **Only select repositories** (that one assets repo), **Contents: write**. GitHub always grants read-only access to public repositories, so `github-token` does **not** fail the probe when you own other public repositories. **Only select repositories** plus Contents: write on the assets origin is operator guidance rather than an extra-repository API check.
 
 ### `eclean`

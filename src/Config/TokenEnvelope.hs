@@ -2,18 +2,15 @@
 
 -- | Password-wrapped @mndz1.@ ciphertext for the on-disk @github-token@ key.
 module Config.TokenEnvelope
-  ( EnvelopeParams (..),
-    defaultEnvelopeParams,
-    testEnvelopeParams,
+  ( Envelope,
     isMndz1Envelope,
-    encodeEnvelope,
-    decodeEnvelope,
+    checkEnvelope,
+    openEnvelope,
     wrapToken,
-    wrapTokenWith,
-    unwrapToken,
   )
 where
 
+import Control.Monad (unless, when)
 import Crypto.Cipher.ChaChaPoly1305
   ( decrypt,
     encrypt,
@@ -25,7 +22,8 @@ import Crypto.Cipher.ChaChaPoly1305
 import Crypto.Error (CryptoFailable (..))
 import Crypto.KDF.Argon2 qualified as Argon2
 import Crypto.Random (getRandomBytes)
-import Data.Bits (shiftL, shiftR, (.|.))
+import Data.Bifunctor (first)
+import Data.Bits (shiftR)
 import Data.ByteArray (constEq, convert)
 import Data.ByteArray.Encoding
   ( Base (Base64URLUnpadded),
@@ -34,6 +32,7 @@ import Data.ByteArray.Encoding
   )
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
@@ -55,7 +54,7 @@ tagLen = 16
 keyLen :: Int
 keyLen = 32
 
--- | Argon2id parameters stored inside each envelope.
+-- | Argon2id parameters, stored at the start of each envelope.
 data EnvelopeParams = EnvelopeParams
   { epIterations :: Word32,
     epMemoryKib :: Word32,
@@ -63,7 +62,8 @@ data EnvelopeParams = EnvelopeParams
   }
   deriving (Eq, Show)
 
--- | Interactive wrap defaults: 64 MiB, 3 iterations, single lane.
+-- | Interactive wrap defaults: 64 MiB, 3 iterations, single lane. The program
+-- has never written other ones, so 'checkEnvelope' accepts no others.
 defaultEnvelopeParams :: EnvelopeParams
 defaultEnvelopeParams =
   EnvelopeParams
@@ -72,14 +72,14 @@ defaultEnvelopeParams =
       epParallelism = 1
     }
 
--- | Fast parameters for unit tests (values are stored in the envelope).
-testEnvelopeParams :: EnvelopeParams
-testEnvelopeParams =
-  EnvelopeParams
-    { epIterations = 1,
-      epMemoryKib = 32,
-      epParallelism = 1
-    }
+-- | An envelope without visible damage. Only 'checkEnvelope' makes one, so its
+-- encryption settings are 'defaultEnvelopeParams'.
+data Envelope = Envelope
+  { envelopeSalt :: ByteString,
+    envelopeNonce :: ByteString,
+    -- | The encrypted token, then its tag.
+    envelopeCiphertext :: ByteString
+  }
 
 -- | True when a stripped config value is a @mndz1.@ envelope (not a live PAT).
 isMndz1Envelope :: Text -> Bool
@@ -102,9 +102,7 @@ encodeEnvelope params salt nonce password plaintext
       key <- deriveKey params password salt
       (ct, tag) <- aeadEncrypt key nonce (encodeUtf8 plaintext)
       let payload =
-            putU32BE (epIterations params)
-              <> putU32BE (epMemoryKib params)
-              <> BS.singleton (fromIntegral (epParallelism params))
+            settingsBytes params
               <> salt
               <> nonce
               <> ct
@@ -112,64 +110,56 @@ encodeEnvelope params salt nonce password plaintext
           b64 = convertToBase Base64URLUnpadded payload :: ByteString
       Right (envelopePrefix <> decodeUtf8 b64)
 
--- | Decrypt a @mndz1.@ envelope with @password@.
-decodeEnvelope :: Text -> Text -> Either Text Text
-decodeEnvelope password envelope = do
-  payload <- parsePayload envelope
-  (params, salt, nonce, ctAndTag) <- splitPayload payload
-  key <- deriveKey params password salt
+-- | Find the damage that shows without the password. Decrypting has to start
+-- here: the numbers for the key derivation come out of the envelope, and wrong
+-- ones make it crash, run for years or use up the memory.
+checkEnvelope :: Text -> Either Text Envelope
+checkEnvelope raw = first damaged $ do
+  encoded <-
+    maybe (Left "it does not start with mndz1.") Right $
+      T.stripPrefix envelopePrefix (T.strip raw)
+  unless (T.all isBase64Url encoded) $
+    Left "it contains invalid characters"
+  -- With only valid characters, the decoder fails on an impossible length.
+  payload <- first (const cutOff) (convertFromBase Base64URLUnpadded (encodeUtf8 encoded))
+  when (BS.length payload < BS.length writtenSettings + saltLen + nonceLen + tagLen) $
+    Left cutOff
+  let (settings, afterSettings) = BS.splitAt (BS.length writtenSettings) payload
+      (salt, afterSalt) = BS.splitAt saltLen afterSettings
+      (nonce, ciphertext) = BS.splitAt nonceLen afterSalt
+  unless (settings == writtenSettings) $
+    Left "its encryption settings are not the ones that this program writes"
+  Right
+    Envelope
+      { envelopeSalt = salt,
+        envelopeNonce = nonce,
+        envelopeCiphertext = ciphertext
+      }
+  where
+    damaged reason = "github-token in the config file is damaged (" <> reason <> "); " <> storeAgain
+    cutOff = "it is cut off"
+    writtenSettings = settingsBytes defaultEnvelopeParams
+    isBase64Url c = isAsciiUpper c || isAsciiLower c || isDigit c || c == '-' || c == '_'
+
+-- | Decrypt a checked envelope with @password@.
+openEnvelope :: Text -> Envelope -> Either Text Text
+openEnvelope password envelope = do
+  key <- deriveKey defaultEnvelopeParams password (envelopeSalt envelope)
   let (ct, tag) = BS.splitAt (BS.length ctAndTag - tagLen) ctAndTag
-  pt <- aeadDecrypt key nonce ct tag
-  Right (decodeUtf8 pt)
+  decodeUtf8 <$> aeadDecrypt key (envelopeNonce envelope) ct tag
+  where
+    ctAndTag = envelopeCiphertext envelope
 
--- | Production wrap: fresh salt and XChaCha nonce from the system CSPRNG.
+-- | The repair that every error about an envelope names.
+storeAgain :: Text
+storeAgain = "run github-token --force to store a fine-grained PAT again"
+
+-- | Wrap with a fresh salt and XChaCha nonce from the system CSPRNG.
 wrapToken :: Text -> Text -> IO (Either Text Text)
-wrapToken = wrapTokenWith defaultEnvelopeParams
-
--- | Wrap with explicit KDF parameters (unit tests use 'testEnvelopeParams').
-wrapTokenWith :: EnvelopeParams -> Text -> Text -> IO (Either Text Text)
-wrapTokenWith params password plaintext = do
+wrapToken password plaintext = do
   salt <- getRandomBytes saltLen
   nonce <- getRandomBytes nonceLen
-  pure (encodeEnvelope params salt nonce password plaintext)
-
--- | Unwrap a stored envelope (alias of 'decodeEnvelope').
-unwrapToken :: Text -> Text -> Either Text Text
-unwrapToken = decodeEnvelope
-
-parsePayload :: Text -> Either Text ByteString
-parsePayload raw =
-  let t = T.strip raw
-   in case T.stripPrefix envelopePrefix t of
-        Nothing -> Left "github-token is not a mndz1. envelope"
-        Just rest
-          | T.null rest -> Left "github-token envelope is empty"
-          | otherwise ->
-              case convertFromBase Base64URLUnpadded (encodeUtf8 rest) of
-                Left _ -> Left "github-token envelope is not valid base64url"
-                Right bs -> Right bs
-
-splitPayload :: ByteString -> Either Text (EnvelopeParams, ByteString, ByteString, ByteString)
-splitPayload bs
-  | BS.length bs < headerLen + tagLen =
-      Left "github-token envelope is truncated"
-  | otherwise =
-      let (iterBs, r0) = BS.splitAt 4 bs
-          (memBs, r1) = BS.splitAt 4 r0
-          (parBs, r2) = BS.splitAt 1 r1
-          (salt, r3) = BS.splitAt saltLen r2
-          (nonce, ctAndTag) = BS.splitAt nonceLen r3
-          params =
-            EnvelopeParams
-              { epIterations = getU32BE iterBs,
-                epMemoryKib = getU32BE memBs,
-                epParallelism = fromIntegral (BS.head parBs)
-              }
-       in if BS.length ctAndTag < tagLen
-            then Left "github-token envelope is truncated"
-            else Right (params, salt, nonce, ctAndTag)
-  where
-    headerLen = 4 + 4 + 1 + saltLen + nonceLen
+  pure (encodeEnvelope defaultEnvelopeParams salt nonce password plaintext)
 
 deriveKey :: EnvelopeParams -> Text -> ByteString -> Either Text ByteString
 deriveKey params password salt =
@@ -213,13 +203,20 @@ aeadDecrypt key nonce ciphertext tag = do
       computed = convert (finalize st2) :: ByteString
   if constEq computed tag
     then Right pt
-    else Left "incorrect wrap password or corrupted github-token envelope"
+    else Left ("incorrect wrap password, or github-token in the config file is damaged; try again, or " <> storeAgain)
 
 crypto :: Text -> CryptoFailable a -> Either Text a
 crypto what = \case
   CryptoPassed a -> Right a
   CryptoFailed err ->
     Left ("wrap " <> what <> " failed: " <> T.pack (show err))
+
+-- | The settings as an envelope starts with them.
+settingsBytes :: EnvelopeParams -> ByteString
+settingsBytes params =
+  putU32BE (epIterations params)
+    <> putU32BE (epMemoryKib params)
+    <> BS.singleton (fromIntegral (epParallelism params))
 
 putU32BE :: Word32 -> ByteString
 putU32BE n =
@@ -229,11 +226,3 @@ putU32BE n =
       fromIntegral (n `shiftR` 8),
       fromIntegral n
     ]
-
-getU32BE :: ByteString -> Word32
-getU32BE bs =
-  let b i = fromIntegral (BS.index bs i) :: Word32
-   in (b 0 `shiftL` 24)
-        .|. (b 1 `shiftL` 16)
-        .|. (b 2 `shiftL` 8)
-        .|. b 3
