@@ -98,6 +98,7 @@ import Update.Go.Plan (isLivePackageVersion)
 import Update.OverlayTree
   ( InTree,
     listEbuildNames,
+    listPackageDirectory,
     readEbuildEither,
     tryEbuild,
   )
@@ -777,18 +778,10 @@ packageKeyIfEbuilds ::
   IO (Either Text (Maybe PackageKey))
 packageKeyIfEbuilds tree overlayRoot cat pkg = do
   let pkgPath = overlayRoot </> cat </> pkg
-  isDir <- doesDirectoryExist pkgPath
-  if not isDir
+      hasEbuild = any (any (\f -> ".ebuild" `T.isSuffixOf` T.pack f))
+  if "." `T.isPrefixOf` T.pack pkg
     then pure (Right Nothing)
-    else do
-      eFiles <- tryEbuild pkgPath (listEbuildNames tree pkgPath)
-      pure $ case eFiles of
-        Left err -> Left err
-        Right files ->
-          Right $
-            if any (\f -> ".ebuild" `T.isSuffixOf` T.pack f) files
-              then Just (mkPackageKey (T.pack cat) (T.pack pkg))
-              else Nothing
+    else fmap (\files -> if hasEbuild files then Just (mkPackageKey (T.pack cat) (T.pack pkg)) else Nothing) <$> tryEbuild pkgPath (listPackageDirectory tree pkgPath)
 
 listNonLiveProviderPVs ::
   InTree ->

@@ -139,7 +139,7 @@ testPhotocraftTargets = do
             pePath = "/overlay/media-gfx/photocraft/photocraft-0.1.1.ebuild"
           }
       key = peKey photo
-      inventory = [photo]
+      inventory = [peKey photo]
   assertEq
     "qualified"
     (Right [key])
@@ -213,7 +213,7 @@ testCraftAppTargets = do
                   T.unpack
                     ("/overlay/" <> cat <> "/" <> pn <> "/" <> pn <> "-" <> pv <> ".ebuild")
               }
-          inventory = [entry]
+          inventory = [peKey entry]
       assertEq
         (T.unpack pn <> " qualified")
         (Right [key])
@@ -243,7 +243,7 @@ testCraftFontsTargets = do
             pePath = "/overlay/media-fonts/craft-fonts/craft-fonts-0.0.0.ebuild"
           }
       key = peKey fonts
-      inventory = [fonts]
+      inventory = [peKey fonts]
   assertEq
     "qualified"
     (Right [key])
@@ -327,7 +327,7 @@ testHardcodedKiro = do
             peLocal = parseEbuildVersion "2.31.1",
             pePath = "/overlay/dev-util/kiro-cli-bin/kiro-cli-bin-2.31.1.ebuild"
           }
-      inventory = [entry]
+      inventory = [peKey entry]
   assertEq
     "qualified"
     (Right [key])
@@ -357,7 +357,7 @@ assertSelectsWithoutVersion key pn pv = do
             peLocal = parseEbuildVersion pv,
             pePath = "/overlay/" <> T.unpack (packageKeyText key) <> "/" <> T.unpack pn <> "-" <> T.unpack pv <> ".ebuild"
           }
-      inventory = [entry]
+      inventory = [peKey entry]
   assertEq "qualified" (Right [key]) (resolveTargets inventory [packageKeyText key])
   assertEq "bare" (Right [key]) (resolveTargets inventory [pn])
   assertEq "version token" (Left [UnknownPackage pv]) (resolveTargets inventory [pv])
@@ -425,7 +425,7 @@ testHardcodedKiroIde = do
             peLocal = parseEbuildVersion "1.4.5",
             pePath = "/overlay/dev-util/kiro-ide-bin/kiro-ide-bin-1.4.5.ebuild"
           }
-      inventory = [entry]
+      inventory = [peKey entry]
   assertEq
     "qualified"
     (Right [key])
@@ -800,7 +800,7 @@ testCodexAsMcpPolicy = do
             peLocal = parseEbuildVersion "2026.2.2.1",
             pePath = "/overlay/dev-util/codex-as-mcp/codex-as-mcp-2026.2.2.1.ebuild"
           }
-      inventory = [entry]
+      inventory = [peKey entry]
   assertEq
     "qualified"
     (Right [key])
@@ -844,7 +844,7 @@ testCmakeLanguageServerPolicy = do
             peLocal = parseEbuildVersion "0.1.10",
             pePath = "/overlay/dev-util/cmake-language-server/cmake-language-server-0.1.10.ebuild"
           }
-      inventory = [entry]
+      inventory = [peKey entry]
   assertEq
     "qualified"
     (Right [key])

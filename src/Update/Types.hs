@@ -16,6 +16,8 @@ module Update.Types
     UpdateStatus (..),
     UpdateReport (..),
     reportNeedsWork,
+    reportFailure,
+    runFailureReason,
     Fetcher,
     Fetched (..),
     fetched,
@@ -38,6 +40,7 @@ module Update.Types
   )
 where
 
+import Data.Containers.ListUtils (nubOrd)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Overlay.Version (EbuildVersion, prettyVersion, renderPV, renderPVNoRev)
@@ -173,10 +176,12 @@ data UpdateStatus
 data UpdateReport = UpdateReport
   { reportKey :: PackageKey,
     reportStatus :: UpdateStatus,
-    -- | Stderr warnings logged alongside the status, one per line: a
-    -- keep-set failure while stdout lines are still emitted, or a release
-    -- channel that is ahead of upstream.
+    -- | Notes logged as warnings beside the status, one per line, such as a
+    -- release channel that is ahead of upstream. They are no failure.
     reportWarnings :: [Text],
+    -- | What the check could not tell although the status has an answer, such
+    -- as which old versions are still needed.
+    reportPartialFailure :: Maybe Text,
     -- | Versions the last step of @update@ would remove, oldest first,
     -- whatever the status is. Printed after the lines of the status.
     reportLeftovers :: [EbuildVersion]
@@ -188,6 +193,25 @@ reportNeedsWork :: UpdateReport -> Bool
 reportNeedsWork report = case reportStatus report of
   Outdated _ -> True
   _ -> not (null (reportLeftovers report))
+
+-- | Why the check failed, in whole or in part.
+reportFailure :: UpdateReport -> Maybe Text
+reportFailure report = case reportStatus report of
+  FetchError err -> Just err
+  _ -> reportPartialFailure report
+
+-- | Why a run failed: what went wrong with the run itself, then how many
+-- packages failed and their names, each once in the given order. 'Nothing'
+-- without either.
+runFailureReason :: [Text] -> [PackageKey] -> Maybe Text
+runFailureReason runErrors failed
+  | null parts = Nothing
+  | otherwise = Just (T.intercalate "\n" parts)
+  where
+    parts = runErrors <> packages
+    packages = case nubOrd (map packageKeyText failed) of
+      [] -> []
+      names -> [T.pack (show (length names)) <> (if length names == 1 then " package" else " packages") <> " failed: " <> T.intercalate ", " names]
 
 -- | One success stdout line after apply/commit.
 data SuccessLine

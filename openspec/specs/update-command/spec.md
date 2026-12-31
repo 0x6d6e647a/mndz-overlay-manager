@@ -22,12 +22,13 @@ The CLI SHALL provide an `update` subcommand that loads configuration, resolves 
 
 ### Requirement: Overlay dirty preflight before update mutate
 
-After the plan phase and before any overlay mutation or materialize `docker build`, `update` SHALL hard-fail with status `1` and SHALL NOT mutate overlay packages or start ensure `docker build` when `git status --porcelain` reports dirty, staged, untracked, or deleted paths under:
+After the plan phase, `update` SHALL hard-fail with status `1`, before any overlay mutation or materialize `docker build`, when `git status --porcelain` reports dirty, staged, untracked, or deleted paths in:
 
-1. each **selected** package’s overlay directory, and
-2. the overlay directory of each package atom this run’s materialize recipe will emerge from the overlay (`dev-lang/bun-bin` when the recipe emerges `dev-lang/bun-bin::mndz`, `dev-lisp/qlot` when the recipe emerges `dev-lisp/qlot::mndz`, `dev-build/node-gyp` when the recipe emerges `dev-build/node-gyp::mndz`), even if that package is not in the `update` selection.
+1. each **selected** package’s directory, unless its plan failed,
+2. the directory of each package atom this run’s materialize recipe will emerge from the overlay (`dev-lang/bun-bin` when the recipe emerges `dev-lang/bun-bin::mndz`, `dev-lisp/qlot` when the recipe emerges `dev-lisp/qlot::mndz`, `dev-build/node-gyp` when the recipe emerges `dev-build/node-gyp::mndz`), even if that package is not selected, and
+3. the directory of `dev-lang/bun-bin`, selected or not, when a selected Bun package needs work.
 
-Unrelated overlay paths outside those directories SHALL NOT fail this preflight. Commands other than `update` SHALL NOT be required to run this preflight. The error SHALL name at least one dirty path or package directory and SHALL tell the operator to restore or finish that tree relative to git HEAD.
+Unrelated overlay paths outside those directories SHALL NOT fail this preflight. Commands other than `update` need not run this preflight. The error SHALL name at least one dirty path or package directory and tell the operator to restore or finish that tree relative to git HEAD.
 
 #### Scenario: Leftover bun-bin rename fails update dolt
 
@@ -54,8 +55,36 @@ Unrelated overlay paths outside those directories SHALL NOT fail this preflight.
 
 #### Scenario: Clean tree proceeds
 
-- **WHEN** selected package dirs and ensure-emerge overlay atoms are clean vs HEAD
+- **WHEN** every directory that this preflight covers is clean vs HEAD
 - **THEN** mutate and ensure are not blocked solely by this preflight
+
+#### Scenario: Damaged package does not stop the others
+
+- **WHEN** an uncommitted edit of a `dev-util/opencode` ebuild makes its planning fail, and `dev-lang/deno-bin` is clean and outdated
+- **THEN** `update` commits and pushes `dev-lang/deno-bin`
+- **AND** `dev-util/opencode` fails, its uncommitted edit stays as it is, and the command exits with status `1`
+
+#### Scenario: Tool that the image keeps
+
+- **WHEN** the run needs the image only for Autolith, the recorded image contains overlay node-gyp, and overlay node-gyp has an uncommitted edit
+- **THEN** the command exits `1` without mutating Autolith, whether or not the image would have to be rebuilt
+- **AND** the error names `dev-build/node-gyp` or a path under that directory
+
+#### Scenario: Tool that the image does not contain
+
+- **WHEN** the run needs the image only for Autolith, there is no recorded image, and overlay bun-bin has an uncommitted edit
+- **THEN** this preflight does not fail
+
+#### Scenario: Uncommitted bun-bin that nothing uses
+
+- **WHEN** the operator runs `update dev-lang/deno-bin`, `dev-lang/deno-bin` is outdated, and overlay bun-bin has an uncommitted edit
+- **THEN** `update` commits and pushes `dev-lang/deno-bin`
+
+#### Scenario: Bun package that needs no image
+
+- **WHEN** `dev-util/opencode` needs work, no selected package needs the image, and overlay bun-bin has an uncommitted edit
+- **THEN** the command exits `1` without mutating any package
+- **AND** the error names `dev-lang/bun-bin` or a path under that directory
 
 ### Requirement: Update plan phase before conditional assets preflight and disk gate
 

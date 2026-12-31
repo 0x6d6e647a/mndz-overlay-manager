@@ -3,15 +3,14 @@
 module Test.Targets (tests) where
 
 import Data.List (sort)
-import Overlay.Version
-  ( parseEbuildVersion,
-  )
+import Data.Text qualified as T
+import Overlay.Discovery (UnreadablePackage (..), packageNames)
+import Overlay.Types (Ebuild (..))
 import System.Exit (exitFailure)
 import System.IO (hPutStrLn, stderr)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
-import Update.Check (PackageEntry (..))
 import Update.Targets
   ( PackageSelection (..),
     TargetError (..),
@@ -31,6 +30,7 @@ tests =
   testGroup
     "Targets"
     [ testCase "Target Resolution" testTargetResolution,
+      testCase "a package whose directory cannot be read is a target" testUnreadableTarget,
       testCase "ExcludeSelection" testExcludeSelection
     ]
 
@@ -38,33 +38,24 @@ tests =
 -- Targets / preflight / apply helpers
 ------------------------------------------------------------------------
 
-sampleEntries :: [PackageEntry]
-sampleEntries =
-  [ PackageEntry
-      { peKey = PackageKey "dev-lang/deno-bin",
-        pePN = "deno-bin",
-        peLocal = parseEbuildVersion "2.9.2",
-        pePath = "/overlay/dev-lang/deno-bin/deno-bin-2.9.2.ebuild"
-      },
-    PackageEntry
-      { peKey = PackageKey "dev-util/grok-build-bin",
-        pePN = "grok-build-bin",
-        peLocal = parseEbuildVersion "1.0",
-        pePath = "/overlay/dev-util/grok-build-bin/grok-build-bin-1.0.ebuild"
-      },
-    PackageEntry
-      { peKey = PackageKey "bar/foo",
-        pePN = "foo",
-        peLocal = parseEbuildVersion "1.0",
-        pePath = "/overlay/bar/foo/foo-1.0.ebuild"
-      },
-    PackageEntry
-      { peKey = PackageKey "baz/foo",
-        pePN = "foo",
-        peLocal = parseEbuildVersion "1.0",
-        pePath = "/overlay/baz/foo/foo-1.0.ebuild"
-      }
-  ]
+inventory :: [PackageKey]
+inventory = map PackageKey ["dev-lang/deno-bin", "dev-util/grok-build-bin", "bar/foo", "baz/foo"]
+
+testUnreadableTarget :: IO ()
+testUnreadableTarget = do
+  let ebuild pn = Ebuild "dev-util" pn "1.0" ("/ov/dev-util/" <> T.unpack pn)
+      opencode = PackageKey "dev-util/opencode"
+      hk = PackageKey "dev-util/hk"
+      keys unreadable = map PackageKey (packageNames (map ebuild ["hk", "hk"]) [UnreadablePackage cat pn "permission denied" | (cat, pn) <- unreadable])
+      one = keys [("dev-util", "opencode")]
+  assertEq "every package once" [hk, opencode] one
+  assertEq "by its full name" (Right [opencode]) (resolveTargets one ["dev-util/opencode"])
+  assertEq "by its bare name" (Right [opencode]) (resolveTargets one ["opencode"])
+  assertEq "excluded" (Right (PackageSelection [hk] [opencode])) (selectExcluding one [] ["opencode"])
+  assertEq
+    "a bare name that a readable package has too"
+    (Left [AmbiguousPackage "hk" [PackageKey "app-misc/hk", hk]])
+    (resolveTargets (keys [("app-misc", "hk")]) ["hk"])
 
 testTargetResolution :: IO ()
 testTargetResolution = do
@@ -72,14 +63,14 @@ testTargetResolution = do
   assertEq
     "full key"
     (Right (PackageKey "dev-lang/deno-bin"))
-    (resolveTargetToken sampleEntries "dev-lang/deno-bin")
+    (resolveTargetToken inventory "dev-lang/deno-bin")
   -- bare package name (unambiguous)
   assertEq
     "bare unique"
     (Right (PackageKey "dev-util/grok-build-bin"))
-    (resolveTargetToken sampleEntries "grok-build-bin")
+    (resolveTargetToken inventory "grok-build-bin")
   -- ambiguous bare name hard-fails
-  case resolveTargetToken sampleEntries "foo" of
+  case resolveTargetToken inventory "foo" of
     Left (AmbiguousPackage "foo" keys) ->
       assertEq
         "ambiguous keys"
@@ -89,7 +80,7 @@ testTargetResolution = do
       hPutStrLn stderr $ "expected ambiguous foo, got " <> show other
       exitFailure
   -- zero tokens = full inventory (outdated/update/gencache)
-  case resolveTargets sampleEntries [] of
+  case resolveTargets inventory [] of
     Right keys -> do
       assertEq "all keys count" 4 (length keys)
       assertEq
@@ -100,35 +91,30 @@ testTargetResolution = do
       hPutStrLn stderr $ "all targets: " <> show e
       exitFailure
   -- cat/pn and bare pn together; selected set only those keys
-  case resolveTargets sampleEntries ["dev-lang/deno-bin", "grok-build-bin"] of
+  case resolveTargets inventory ["dev-lang/deno-bin", "grok-build-bin"] of
     Right keys -> do
       assertEq
         "selected keys"
         (sort (map packageKeyText keys))
         ["dev-lang/deno-bin", "dev-util/grok-build-bin"]
-      let selected = [e | e <- sampleEntries, peKey e `elem` keys]
-      assertEq "filtered entry count" 2 (length selected)
-      assertTrue
-        "unselected packages excluded"
-        (all (\e -> pePN e /= "foo") selected)
     Left e -> do
       hPutStrLn stderr $ "selected targets: " <> show e
       exitFailure
   -- unknown package hard-fails (alone or with valid tokens)
-  case resolveTargets sampleEntries ["missing/pkg"] of
+  case resolveTargets inventory ["missing/pkg"] of
     Left errs ->
       assertTrue "unknown alone" (any isUnknown errs)
     Right _ -> do
       hPutStrLn stderr "expected unknown missing/pkg"
       exitFailure
-  case resolveTargets sampleEntries ["deno-bin", "nope"] of
+  case resolveTargets inventory ["deno-bin", "nope"] of
     Left errs ->
       assertTrue "has unknown" (any isUnknown errs)
     Right _ -> do
       hPutStrLn stderr "expected unknown error"
       exitFailure
   -- ambiguous bare name in multi-token resolve hard-fails
-  case resolveTargets sampleEntries ["foo"] of
+  case resolveTargets inventory ["foo"] of
     Left errs ->
       assertTrue "has ambiguous" (any isAmbiguous errs)
     Right _ -> do
@@ -148,7 +134,7 @@ testExcludeSelection = do
   untargeted <-
     assertRight "untargeted" $
       selectExcluding
-        sampleEntries
+        inventory
         []
         ["baz/foo", "dev-lang/deno-bin", "baz/foo"]
   assertEq
@@ -166,7 +152,7 @@ testExcludeSelection = do
   -- One dropped key leaves the packages before and after it in place.
   oneDrop <-
     assertRight "one drop" $
-      selectExcluding sampleEntries [] ["grok-build-bin"]
+      selectExcluding inventory [] ["grok-build-bin"]
   assertEq
     "one drop selected"
     [ key "dev-lang/deno-bin",
@@ -182,7 +168,7 @@ testExcludeSelection = do
   positional <-
     assertRight "positional" $
       selectExcluding
-        sampleEntries
+        inventory
         ["baz/foo", "dev-util/grok-build-bin", "dev-lang/deno-bin"]
         ["dev-util/grok-build-bin"]
   assertEq
@@ -197,7 +183,7 @@ testExcludeSelection = do
   collapsed <-
     assertRight "duplicates" $
       selectExcluding
-        sampleEntries
+        inventory
         [ "deno-bin",
           "dev-lang/deno-bin",
           "bar/foo",
@@ -218,7 +204,7 @@ testExcludeSelection = do
   errs <-
     assertLeft "bad tokens" $
       selectExcluding
-        sampleEntries
+        inventory
         ["missing/pkg", "foo"]
         ["not-there"]
   assertEq
@@ -229,12 +215,12 @@ testExcludeSelection = do
     ]
     errs
   let commaList = "bar/foo,baz/foo"
-  commaErrors <- assertLeft "comma-separated exclusion" $ selectExcluding sampleEntries [] [commaList]
+  commaErrors <- assertLeft "comma-separated exclusion" $ selectExcluding inventory [] [commaList]
   assertEq "comma-separated exclusion is one unknown package" [UnknownPackage commaList] commaErrors
   -- A PV token is not a package key.
   pvErrs <-
     assertLeft "pv token" $
-      selectExcluding sampleEntries [] ["deno-bin-2.9.2"]
+      selectExcluding inventory [] ["deno-bin-2.9.2"]
   assertEq
     "pv rejected"
     [UnknownPackage "deno-bin-2.9.2"]
@@ -243,7 +229,7 @@ testExcludeSelection = do
   outside <-
     assertRight "outside base" $
       selectExcluding
-        sampleEntries
+        inventory
         ["dev-lang/deno-bin", "bar/foo"]
         ["baz/foo", "dev-lang/deno-bin"]
   assertEq
@@ -263,7 +249,7 @@ testExcludeSelection = do
   emptied <-
     assertRight "emptied" $
       selectExcluding
-        sampleEntries
+        inventory
         ["baz/foo", "bar/foo"]
         ["baz/foo", "bar/foo"]
   assertEq "emptied selected" [] (selectedKeys emptied)
@@ -278,7 +264,7 @@ testExcludeSelection = do
   oneEmpty <-
     assertRight "one empty" $
       selectExcluding
-        sampleEntries
+        inventory
         ["dev-util/grok-build-bin"]
         ["grok-build-bin"]
   assertEq

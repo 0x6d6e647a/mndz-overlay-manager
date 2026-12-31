@@ -45,9 +45,9 @@ A rate-limit class or token-rejected failure SHALL hard-fail the command with ex
 #### Scenario: Non-rate-limit 403 stays per-package
 
 - **WHEN** `api.github.com` returns HTTP 403 for one repository and the remaining header is not `0` and the message is not a rate-limit message
-- **THEN** that package is a fetch-error warning
+- **THEN** that package fails with an error
 - **AND** other packages continue
-- **AND** `outdated` still exits `0` if the spine otherwise succeeds
+- **AND** `outdated` exits with status `1` after it has reported them
 
 #### Scenario: raw.githubusercontent.com 403 does not latch
 

@@ -4,13 +4,15 @@
 module Test.Overlay (tests) where
 
 import Data.Foldable (for_)
-import Data.List (dropWhileEnd, sort)
+import Data.List (dropWhileEnd, isPrefixOf, sort)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Overlay.Discovery
   ( DiscoveryError (..),
-    collectEbuilds,
+    UnreadablePackage (..),
+    collectOverlay,
+    discoveryErrorMessage,
     parseEbuildFileName,
   )
 import Overlay.Types (Ebuild (..), ebuildAtom)
@@ -24,15 +26,16 @@ import Overlay.Version
     renderPVNoRev,
     samePV,
   )
-import System.Directory (createDirectoryIfMissing, makeAbsolute)
+import System.Directory (createDirectoryIfMissing, createDirectoryLink, createFileLink, makeAbsolute, removeDirectoryRecursive, removeFile)
 import System.Exit (exitFailure)
 import System.FilePath ((</>))
 import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
+import System.Posix.Types (FileMode)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
-import Test.Support (referenceRows)
+import Test.Support (collectEbuilds, referenceRows, withMode)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (testCase)
+import Test.Tasty.HUnit (assertFailure, testCase)
 import Test.Tasty.QuickCheck
   ( Arbitrary (..),
     Gen,
@@ -52,6 +55,7 @@ import Test.Tasty.QuickCheck
     (.&&.),
     (===),
   )
+import Update.OverlayTree (listPackageDirectory, withNewTreeLock)
 
 tests :: TestTree
 tests =
@@ -64,6 +68,17 @@ tests =
       testCase "Discovery Bad Name" testDiscoveryBadName,
       testCase "Discovery Package Mismatch" testDiscoveryPackageMismatch,
       testCase "Empty Inventory Is Empty List" testEmptyInventoryIsEmptyList,
+      testGroup
+        "directories that cannot be read"
+        [ testCase "a package directory without permissions" (testUnreadableDirectory 0 "permission denied"),
+          testCase "a package directory that can be listed but not entered" (testUnreadableDirectory 0o644 "cannot enter the directory"),
+          testCase "a link in place of a package directory" testPackageLinks,
+          testCase "the only package of a category" testOnlyPackageUnreadable,
+          testCase "a category" testUnreadableCategory,
+          testCase "the overlay itself" testUnreadableRoot,
+          testCase "files and names with a dot are ignored" testDotNames,
+          testCase "an entry that is gone when it is examined is absent" testRemovedEntry
+        ],
       testCase "Validate Populated" testValidatePopulated,
       testCase "Validate Not A Directory" testValidateNotADirectory,
       testCase "Validate Missing Directory" testValidateMissingDirectory,
@@ -154,6 +169,110 @@ testEmptyInventoryIsEmptyList = do
   root <- makeAbsolute "test/fixtures/empty-valid-overlay"
   ebuilds <- assertRight "empty collect" =<< collectEbuilds root
   assertEq "empty list" [] ebuilds
+
+-- | An overlay with @dev-lang/ghc@ and @dev-lang/haskell@.
+withTwoPackages :: (FilePath -> IO a) -> IO a
+withTwoPackages action =
+  withSystemTempDirectory "om-ov-unreadable" $ \root -> do
+    for_ ["ghc", "haskell"] $ \pn -> do
+      createDirectoryIfMissing True (root </> "dev-lang" </> pn)
+      TIO.writeFile (root </> "dev-lang" </> pn </> pn <> "-1.0.ebuild") "EAPI=8\n"
+    action root
+
+-- | The other package is returned, and haskell's directory is named once with
+-- this reason.
+assertHaskellUnreadable :: String -> T.Text -> FilePath -> IO ()
+assertHaskellUnreadable what reason root = do
+  (ebuilds, unreadable) <- assertRight what =<< collectOverlay root
+  assertEq (what <> ": the other package") ["dev-lang/ghc-1.0"] (map ebuildAtom ebuilds)
+  assertHaskellReason what reason root unreadable
+
+assertHaskellReason :: String -> T.Text -> FilePath -> [UnreadablePackage] -> IO ()
+assertHaskellReason what reason root unreadable = do
+  assertEq (what <> ": unreadable") [("dev-lang", "haskell")] [(upCategory u, upPackage u) | u <- unreadable]
+  for_ unreadable $ \u -> do
+    assertTrue (what <> ": " <> T.unpack (upReason u)) (reason `T.isInfixOf` upReason u)
+    assertEq (what <> ": the directory, once") 1 (T.count (T.pack (root </> "dev-lang" </> "haskell")) (upReason u))
+
+testUnreadableDirectory :: FileMode -> T.Text -> IO ()
+testUnreadableDirectory mode reason =
+  withTwoPackages $ \root ->
+    withMode mode (root </> "dev-lang" </> "haskell") $
+      assertHaskellUnreadable "mode" reason root
+
+testPackageLinks :: IO ()
+testPackageLinks =
+  withTwoPackages $ \root -> do
+    let link = root </> "dev-lang" </> "haskell"
+        elsewhere = root </> "metadata" </> "haskell"
+        linkTo target = removeFile link >> createDirectoryLink target link
+    removeDirectoryRecursive link
+    createDirectoryLink (root </> "gone") link
+    assertHaskellUnreadable "broken link" "broken link" root
+    linkTo "haskell"
+    assertHaskellUnreadable "link to itself" "symbolic links" root
+    createDirectoryIfMissing True elsewhere
+    TIO.writeFile (elsewhere </> "haskell-2.0.ebuild") "EAPI=8\n"
+    linkTo elsewhere
+    (ebuilds, unreadable) <- assertRight "link to a directory" =<< collectOverlay root
+    assertEq "a readable directory behind a link" ["dev-lang/ghc-1.0", "dev-lang/haskell-2.0"] (map ebuildAtom ebuilds)
+    assertEq "nothing is unreadable" [] unreadable
+
+testOnlyPackageUnreadable :: IO ()
+testOnlyPackageUnreadable =
+  withTwoPackages $ \root -> do
+    let link = root </> "dev-lang" </> "haskell"
+    removeDirectoryRecursive (root </> "dev-lang" </> "ghc")
+    removeDirectoryRecursive link
+    createDirectoryLink (root </> "gone") link
+    (ebuilds, unreadable) <- assertRight "only package" =<< collectOverlay root
+    assertEq "no ebuilds" [] ebuilds
+    assertHaskellReason "only package" "broken link" root unreadable
+
+testUnreadableCategory :: IO ()
+testUnreadableCategory =
+  withTwoPackages $ \root -> do
+    let category = root </> "dev-lang"
+        extra = root </> "sec-keys"
+        fails what path = do
+          err <- assertLeft what =<< collectOverlay root
+          case err of
+            UnreadableDirectory reason -> assertEq (what <> ": " <> T.unpack reason) 1 (T.count (T.pack path) reason)
+            other -> assertFailure ("expected UnreadableDirectory, got " <> show other)
+    for_ [0, 0o644] $ \mode -> withMode mode category (fails ("mode " <> show mode) category)
+    createDirectoryLink (root </> "gone") extra
+    fails "broken link" extra
+    removeFile extra
+    createDirectoryLink "sec-keys" extra
+    fails "link to itself" extra
+
+testUnreadableRoot :: IO ()
+testUnreadableRoot =
+  withTwoPackages $ \root ->
+    for_ [0, 0o644] $ \mode -> do
+      err <- withMode mode root (assertLeft "root" =<< collectOverlay root)
+      assertTrue (discoveryErrorMessage err) (("cannot read the overlay: " <> root <> ": ") `isPrefixOf` discoveryErrorMessage err)
+
+testRemovedEntry :: IO ()
+testRemovedEntry =
+  withTwoPackages $ \root -> do
+    let dir = root </> "dev-lang" </> "haskell"
+        entries = withNewTreeLock (`listPackageDirectory` dir)
+    assertEq "listed" (Just ["haskell-1.0.ebuild"]) =<< entries
+    removeDirectoryRecursive dir
+    assertEq "gone" Nothing =<< entries
+
+testDotNames :: IO ()
+testDotNames =
+  withTwoPackages $ \root -> do
+    TIO.writeFile (root </> "dev-lang" </> "metadata.xml") "<x/>\n"
+    TIO.writeFile (root </> "README.md") "read me\n"
+    createFileLink "user@host.1" (root </> "dev-lang" </> ".#metadata.xml")
+    createFileLink "user@host.1" (root </> ".#README.md")
+    createDirectoryLink (root </> "gone") (root </> "profiles")
+    (ebuilds, unreadable) <- assertRight "dot names" =<< collectOverlay root
+    assertEq "both packages" ["dev-lang/ghc-1.0", "dev-lang/haskell-1.0"] (map ebuildAtom ebuilds)
+    assertEq "nothing is unreadable" [] unreadable
 
 testValidatePopulated :: IO ()
 testValidatePopulated = do

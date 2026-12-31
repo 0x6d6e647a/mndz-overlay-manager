@@ -38,6 +38,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import GHC.Clock (getMonotonicTimeNSec)
 import Metrics.Core (Metrics (..), setCount)
+import Overlay.Discovery (UnreadablePackage (..), unreadableName)
 import Overlay.Types (Ebuild)
 import Overlay.Version (renderPVNoRev)
 import Process.Hangup (redirectAfterHangup, sighupIgnored, statusIgnoresHangup)
@@ -66,7 +67,7 @@ import Update.Apply.Plan
     unitPlansFromClassifyResults,
   )
 import Update.Apply.Publish (mkHold)
-import Update.Apply.Rebuild (RebuildSelection, planRebuild, rebuildEntries, rebuildFindingMessage)
+import Update.Apply.Rebuild (RebuildSelection, planRebuild, rebuildFindingMessage)
 import Update.Assets.Release (ReleaseOps (..))
 import Update.Bun.Cache (mkBunCacheOps)
 import Update.Cargo.Crates (craftI18nPinFile, mkCargoOps)
@@ -107,6 +108,7 @@ import Update.Materialize
     emptyFloors,
     floorsIsEmpty,
     fullPathKeysFromClassify,
+    imageOverlayTools,
     neededFloorsFromClassified,
     plannedGitMvVersion,
     plannedNewestVersion,
@@ -114,6 +116,7 @@ import Update.Materialize
     readOverlayBunFloor,
     readOverlayNodeGypFloor,
     readOverlayQlotFloor,
+    unionFloors,
     withoutFailedProviders,
   )
 import Update.Md5Cache (EgencacheRunner)
@@ -216,6 +219,8 @@ data UpdateSpineDeps = UpdateSpineDeps
     usdAssetsPathCfg :: Maybe FilePath,
     usdDistDir :: FilePath,
     usdOverlayRoot :: FilePath,
+    -- | The selected packages whose directory cannot be read.
+    usdUnreadable :: [UnreadablePackage],
     usdSshOps :: SshAgentOps,
     -- | Raw @ssh-identity@ from config. Resolved only when this run will push.
     usdSshIdentity :: Maybe FilePath,
@@ -225,6 +230,9 @@ data UpdateSpineDeps = UpdateSpineDeps
     -- | Ensure the materialize image for these floors (fake in tests).
     usdEnsureNodeGypBootstrap :: Maybe ImageReporter -> TreeLock -> NeededFloors -> IO (Either Text String),
     usdEnsureImage :: Maybe ImageReporter -> TreeLock -> NeededFloors -> IO (Either Text EnsureOutcome),
+    -- | Toolchains of the recorded materialize image, which a rebuild installs
+    -- again.
+    usdRecordedToolchains :: IO NeededFloors,
     -- | After mutate: rmi previous default-tag id if unused, then prune -f.
     usdPruneMaterialize :: IO (),
     -- | Best-effort leftover materialize-session sweep (no-op in tests).
@@ -346,7 +354,7 @@ runUpdatePhases ::
   [PackageEntry] ->
   IO (Either Text UpdateSpineResult)
 runUpdatePhases deps entries allEbuilds selection =
-  runPhases deps entries allEbuilds selected tagFindingMessage $ \depsOps -> do
+  runPhases deps entries allEbuilds tagFindingMessage $ \depsOps -> do
     results <-
       planPackages
         (usdProgress deps)
@@ -373,19 +381,18 @@ runRebuildPhases ::
   RebuildSelection ->
   IO (Either Text UpdateSpineResult)
 runRebuildPhases deps entries allEbuilds selection =
-  runPhases deps entries allEbuilds (rebuildEntries selection) rebuildFindingMessage $ \depsOps ->
+  runPhases deps entries allEbuilds rebuildFindingMessage $ \depsOps ->
     (,Map.empty) <$> planRebuild (usdProgress deps) depsOps (usdNetJobs deps) withNewTreeLock selection
 
 runPhases ::
   UpdateSpineDeps ->
   [PackageEntry] ->
   [Ebuild] ->
-  [PackageEntry] ->
   -- | How this command words what it finds about upstream tags.
   (PackageKey -> TagFinding -> Text) ->
   (DepsPlanOps -> IO ([PackagePlanResult], LeftoverPlan)) ->
   IO (Either Text UpdateSpineResult)
-runPhases deps entries allEbuilds selected findingMessage plan = do
+runPhases deps entries allEbuilds findingMessage plan = do
   let jobs = usdJobs deps
       pcfg = usdProgress deps
       cache = usdCheckCache deps
@@ -395,7 +402,8 @@ runPhases deps entries allEbuilds selected findingMessage plan = do
   -- PLAN
   mEnterPhase (pcMetrics pcfg) "plan"
   planNotes <- newPlanNotes
-  (planResults, leftovers) <- plan (observePlans planNotes (usdDepsPlanOps deps))
+  (planned, leftovers) <- plan (observePlans planNotes (usdDepsPlanOps deps))
+  let planResults = planned <> [PlanHardFail (PackageKey (unreadableName u)) (upReason u) | u <- usdUnreadable deps]
   setCount
     (pcMetrics pcfg)
     "packages.needs_work"
@@ -412,7 +420,7 @@ runPhases deps entries allEbuilds selected findingMessage plan = do
           pins = concat commits
           gitLocks = Set.fromList [k | (k, pin) <- pins, cpGitLock pin]
           languagePins = Set.fromList [k | (k, pin) <- pins, cpLanguagePin pin]
-      runAfterPlan deps entries selected plans leftovers (Map.fromList [(k, cpCommit pin) | (k, pin) <- pins]) gitLocks languagePins cache overlayRoot distDir jobs pcfg
+      runAfterPlan deps entries plans leftovers (Map.fromList [(k, cpCommit pin) | (k, pin) <- pins]) gitLocks languagePins cache overlayRoot distDir jobs pcfg
   case result of
     Left _ -> do
       failing <- usdHostWarnings deps [(key, reason) | PlanHardFail key reason <- planResults]
@@ -503,7 +511,6 @@ checkCargoPlan deps result = case result of
 runAfterPlan ::
   UpdateSpineDeps ->
   [PackageEntry] ->
-  [PackageEntry] ->
   [PackagePlanResult] ->
   LeftoverPlan ->
   Map.Map (PackageKey, Text) Text ->
@@ -515,7 +522,7 @@ runAfterPlan ::
   Int ->
   ProgressConfig ->
   IO (Either Text UpdateSpineResult)
-runAfterPlan deps entries selected planResults leftovers cargoCommits cargoGitLocks craftLanguagePins cache overlayRoot distDir jobs pcfg = do
+runAfterPlan deps entries planResults leftovers cargoCommits cargoGitLocks craftLanguagePins cache overlayRoot distDir jobs pcfg = do
   let kinds = [(planResultKey r, planKind r) | r <- planResults]
       admit = classifyAdmit overlayCeilingProviderForKey kinds
       admittedKeys = asReady admit
@@ -536,13 +543,14 @@ runAfterPlan deps entries selected planResults leftovers cargoCommits cargoGitLo
       recordImageCounter = \case
         EnsureBuilt -> mSetCounter (pcMetrics pcfg) "image" (String "built")
         EnsureSkipped -> mSetCounter (pcMetrics pcfg) "image" (String "reused")
+      dirtyPreflight = runDirtyPreflight pcfg (usdGitOps deps) overlayRoot
+      -- A package whose plan failed is not touched, so its changes cannot end
+      -- up in a commit.
+      plannedKeys = [planResultKey r | r <- planResults, planKind r /= OverlayPlanFail]
+      -- The plans of Bun packages come from the bun-bin ebuilds on disk.
+      planProviders = [p | PlanNeedsWork k _ <- planResults, Just p <- [overlayCeilingProviderForKey k]]
   enterPhase "preflight"
-  eDirty <-
-    runDirtyPreflight
-      pcfg
-      (usdGitOps deps)
-      overlayRoot
-      (nubOrd (map peKey selected ++ [bunBinPackageKey]))
+  eDirty <- dirtyPreflight (nubOrd (plannedKeys <> planProviders))
   case eDirty of
     Left err -> pure (Left err)
     Right () -> do
@@ -605,12 +613,16 @@ runAfterPlan deps entries selected planResults leftovers cargoCommits cargoGitLo
               enterPhase "mutate"
               mSetCounter (pcMetrics pcfg) "image" (String "not-needed")
               t0EnsureOutcome <- newIORef (Nothing :: Maybe (Either Text ()))
+              let willEnsure = not (null t0FullKeys)
+              -- A run without an image does not depend on the image's tools.
               ePrefloors <-
-                withNewTreeLock $ \tree -> do
-                  eBun <- bunFloorForEnsure tree overlayRoot planResults'
-                  eQlot <- qlotFloorForEnsure tree overlayRoot planResults'
-                  eNode <- nodeGypFloorForEnsure tree overlayRoot
-                  pure ((,,) <$> eBun <*> eQlot <*> eNode)
+                if willEnsure
+                  then withNewTreeLock $ \tree -> do
+                    eBun <- bunFloorForEnsure tree overlayRoot planResults'
+                    eQlot <- qlotFloorForEnsure tree overlayRoot planResults'
+                    eNode <- nodeGypFloorForEnsure tree overlayRoot
+                    pure ((,,) <$> eBun <*> eQlot <*> eNode)
+                  else pure (Right (Nothing, Nothing, Nothing))
               case ePrefloors of
                 Left err -> pure (Left err)
                 Right (bunFloor, qlotFloor, nodeGypFloor) -> do
@@ -646,7 +658,6 @@ runAfterPlan deps entries selected planResults leftovers cargoCommits cargoGitLo
                               _ -> False
                           )
                           planResults'
-                      willEnsure = not (null t0FullKeys)
                       delayCommit =
                         if willEnsure && bunNeedsGitMv
                           then Just bunBinPackageKey
@@ -1035,77 +1046,63 @@ runAfterPlan deps entries selected planResults leftovers cargoCommits cargoGitLo
                                           meGateEnsureOnFiles = [],
                                           meRunEnsure = True
                                         }
-                  eDirtyQlot <-
-                    if isJust (nfSbcl t0Floors)
-                      then
-                        runDirtyPreflight
-                          pcfg
-                          (usdGitOps deps)
-                          overlayRoot
-                          [qlotPackageKey]
-                      else pure (Right ())
-                  case eDirtyQlot of
+                  -- A rebuilt image has the tools of this run and those of the
+                  -- recorded image.
+                  imageTools <-
+                    if willEnsure
+                      then imageOverlayTools . (`unionFloors` t0Floors) <$> usdRecordedToolchains deps
+                      else pure []
+                  eDirtyTools <- if null imageTools then pure (Right ()) else dirtyPreflight imageTools
+                  case eDirtyTools of
                     Left err -> pure (Left err)
                     Right () -> do
-                      eDirtyNodeGyp <-
-                        if isJust (nfNodeGyp t0Floors)
+                      -- Any unit with work publishes: SSH for the
+                      -- overlay (and assets) push, then both sync checks,
+                      -- all before the first mutation.
+                      eOutcomes <-
+                        if maySign
                           then
-                            runDirtyPreflight
-                              pcfg
-                              (usdGitOps deps)
-                              overlayRoot
-                              [nodeGypPackageKey]
-                          else pure (Right ())
-                      case eDirtyNodeGyp of
-                        Left err -> pure (Left err)
-                        Right () -> do
-                          -- Any unit with work publishes: SSH for the
-                          -- overlay (and assets) push, then both sync checks,
-                          -- all before the first mutation.
-                          eOutcomes <-
-                            if maySign
-                              then
-                                usdResolveOverlay deps overlayRoot >>= \case
-                                  Left err -> pure (Left err)
-                                  Right target ->
-                                    bracket
-                                      (openPublishSsh deps overlayRoot target mAssetsRoot)
-                                      ( \case
-                                          Left _ -> pure ()
-                                          Right sess -> withShutdownStep (usdShutdown deps) "stopping session agents" (teardownSshSession (usdSshOps deps) sess)
-                                      )
-                                      ( \case
-                                          Left err ->
-                                            pure . Right $
-                                              [ ApplyHardFail
-                                                  (PackageKey "")
-                                                  ("SSH agent setup failed: " <> err)
-                                                  False
-                                                  False
-                                              ]
-                                          Right _sess ->
-                                            syncPreflight deps overlayRoot target mAssetsRoot >>= \case
+                            usdResolveOverlay deps overlayRoot >>= \case
+                              Left err -> pure (Left err)
+                              Right target ->
+                                bracket
+                                  (openPublishSsh deps overlayRoot target mAssetsRoot)
+                                  ( \case
+                                      Left _ -> pure ()
+                                      Right sess -> withShutdownStep (usdShutdown deps) "stopping session agents" (teardownSshSession (usdSshOps deps) sess)
+                                  )
+                                  ( \case
+                                      Left err ->
+                                        pure . Right $
+                                          [ ApplyHardFail
+                                              (PackageKey "")
+                                              ("SSH agent setup failed: " <> err)
+                                              False
+                                              False
+                                          ]
+                                      Right _sess ->
+                                        syncPreflight deps overlayRoot target mAssetsRoot >>= \case
+                                          Left err -> pure (Left err)
+                                          Right () ->
+                                            usdGatePrereqs deps >>= \case
                                               Left err -> pure (Left err)
-                                              Right () ->
-                                                usdGatePrereqs deps >>= \case
-                                                  Left err -> pure (Left err)
-                                                  Right () -> Right <$> runMutate (Just target)
-                                      )
-                              else Right <$> runMutate Nothing
-                          case eOutcomes of
-                            Left err -> pure (Left err)
-                            Right outcomes -> do
-                              when maySign (usdPruneMaterialize deps)
-                              flushCheckCache cache
-                              recordCacheCounters (pcMetrics pcfg) cache
-                              mSummary <- cacheSummaryLine cache
-                              pure $
-                                Right
-                                  UpdateSpineResult
-                                    { usrOutcomes = outcomes,
-                                      usrWarnings = warns,
-                                      usrCacheSummary = mSummary
-                                    }
+                                              Right () -> Right <$> runMutate (Just target)
+                                  )
+                          else Right <$> runMutate Nothing
+                      case eOutcomes of
+                        Left err -> pure (Left err)
+                        Right outcomes -> do
+                          when maySign (usdPruneMaterialize deps)
+                          flushCheckCache cache
+                          recordCacheCounters (pcMetrics pcfg) cache
+                          mSummary <- cacheSummaryLine cache
+                          pure $
+                            Right
+                              UpdateSpineResult
+                                { usrOutcomes = outcomes,
+                                  usrWarnings = warns,
+                                  usrCacheSummary = mSummary
+                                }
 
 -- | Resolve the key, reject an offer mismatch for the overlay push URL and,
 -- when this run publishes assets, the assets push URL, then start or reuse
@@ -1264,7 +1261,7 @@ failNeedsWork err =
         other -> other
     )
 
--- | Spine-level overlay dirty check on selected package dirs plus bun-bin.
+-- | Fail when one of these package directories differs from @HEAD@.
 runDirtyPreflight ::
   ProgressConfig ->
   GitOps ->

@@ -10,14 +10,15 @@ import CLI.Results (reportOutdated)
 import Colog (LogAction (..), Msg (..), Severity (..), usingLoggerT)
 import Config.Types (CheckCacheTtl (..))
 import Control.Concurrent.MVar (modifyMVar_, newMVar)
-import Control.Exception (finally)
-import Control.Monad (void)
+import Control.Exception (finally, throwIO, try)
+import Control.Monad (forM, forM_, void)
 import Data.Aeson (Value (..))
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy.Char8 qualified as LBSC
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -26,14 +27,14 @@ import Logging.Bootstrap (mkLogHold)
 import Network.HTTP.Client (path)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (EbuildVersion, parseEbuildVersion)
-import System.Directory (createDirectoryIfMissing, emptyPermissions, setOwnerReadable, setOwnerSearchable, setOwnerWritable, setPermissions)
+import System.Directory (createDirectoryIfMissing, createDirectoryLink, emptyPermissions, removeFile, renameDirectory, setOwnerReadable, setOwnerSearchable, setOwnerWritable, setPermissions)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.Git (withSignedRepo)
 import Test.HttpFake (fakeResponse)
 import Test.Metrics (spanStarts, withRecorded)
-import Test.Support (dualArchGoCeilings, everyArchitectureStays, fetching, fullyReleased, listTagged, peakFetcher, taggedVersions, withEbuildOf)
+import Test.Support (dualArchGoCeilings, everyArchitectureStays, fetching, fullyReleased, listTagged, peakFetcher, taggedVersions, withEbuildOf, withMode)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply
@@ -47,11 +48,14 @@ import Update.Apply
   )
 import Update.Channels (ChannelLine (..), ChannelPlan (..), ChannelTarget (..))
 import Update.Check
-  ( PackageEntry (..),
+  ( LiveGitHubMode (..),
+    PackageEntry (..),
     checkOverlayWithDepsPlan,
     checkPackage,
     checkPackageDeps,
     groupByPackage,
+    groupNewest,
+    needsLiveGitHubApi,
   )
 import Update.CheckCache (CheckCacheHandle, flushCheckCache, openCheckCache, openCheckCacheAt)
 import Update.Deps.Plan
@@ -81,7 +85,7 @@ import Update.OverlayWaves (bunBinPackageKey, overlayRefuseMessage)
 import Update.Requirement (Requirement (..))
 import Update.Runtime.Ceilings (RuntimeCeilings (..))
 import Update.Targets (resolveTargets)
-import Update.Types (CargoSource (..), EcosystemSpec (..), Fetched (..), OutdatedLine (..), PackageKey (..), UpdateReport (..), UpdateSource (..), UpdateStatus (..), fetched, formatOutdatedLine, mkPackageKey, reportNeedsWork)
+import Update.Types (CargoSource (..), EcosystemSpec (..), Fetched (..), OutdatedLine (..), PackageKey (..), UpdateReport (..), UpdateSource (..), UpdateStatus (..), fetched, formatOutdatedLine, mkPackageKey, packageKeyText, reportFailure, reportNeedsWork)
 import Update.UpstreamFile (UpstreamFile (..))
 
 unitTests :: TestTree
@@ -151,6 +155,15 @@ integrationTests =
         "checkOverlayWithDepsPlan multi-package"
         testCheckOverlayWithDepsPlanMulti,
       testCase "a Gentoo directory that cannot be listed fails only its packages" testUnlistableDirectory,
+      testGroup
+        "unreadable overlay files"
+        [ testCase "a file that is not UTF-8 fails only the packages that need it" testNotUtf8,
+          testCase "a file without read permission fails only its package" testNoReadPermission,
+          testCase "an ebuild that disappears fails only its package" testEbuildDisappears,
+          testCase "a bun-bin directory that cannot be read fails the packages that use Bun" testUnreadableBunDirectory,
+          testCase "an unreadable package needs no GitHub call" testUnreadableNeedsNoGitHub,
+          testCase "an I/O error outside the overlay ends the check" testOtherErrorEndsCheck
+        ],
       testCase "net jobs bound concurrent package checks" testNetJobsBoundChecks,
       testCase "check slot waits use kind net" testCheckSlotWaitKindNet,
       testCase "net jobs bound planning independent of jobs" testNetJobsBoundPlan,
@@ -192,7 +205,8 @@ integrationTests =
           testCase "only latest behind prints one line" testChannelOutdatedLatestOnly,
           testCase "stable catching up prints a removal" testChannelOutdatedCatchUp,
           testCase "one feed returning 503 fails the package" testChannelOutdatedFeed503,
-          testCase "an ahead channel warns without a line" testChannelOutdatedAhead
+          testCase "an ahead channel warns without a line" testChannelOutdatedAhead,
+          testCase "a channel package with an unknown removal fails in part" testChannelOutdatedKeepFailure
         ],
       testGroup
         "channel plan"
@@ -1135,6 +1149,132 @@ testUnlistableDirectory =
         assertTrue (T.unpack err) (("cannot list directory " <> T.pack goDir <> ": ") `T.isInfixOf` err && "ermission denied" `T.isInfixOf` err)
         assertTrue (show status) (isOutdated status)
       other -> assertFailure (show other)
+
+-- | An overlay with packages of every kind of check. Upstream has a newer Deno
+-- and a newer openspec.
+withMixedOverlay :: (FilePath -> [Ebuild] -> IO a) -> IO a
+withMixedOverlay action =
+  withSystemTempDirectory "om-unreadable-" $ \overlay -> do
+    ebuilds <- forM
+      [ ("dev-lang", "bun-bin", "1.1.0"),
+        ("dev-lang", "deno-bin", "2.9.9"),
+        ("dev-lisp", "qlot", "1.8.4"),
+        ("dev-util", "claude-code-bin", "2.1.354"),
+        ("dev-util", "openspec", "0.1.0"),
+        ("dev-util", "ralph-tui", "1.0.0")
+      ]
+      $ \(cat, pn, pv) -> do
+        let pkgDir = overlay </> T.unpack cat </> T.unpack pn
+            file = pkgDir </> T.unpack (pn <> "-" <> pv <> ".ebuild")
+        createDirectoryIfMissing True pkgDir
+        TIO.writeFile file "EAPI=8\nSLOT=\"0\"\nKEYWORDS=\"~amd64 ~arm64\"\n"
+        TIO.writeFile (pkgDir </> "Manifest") "DIST x 1\n"
+        pure (Ebuild cat pn pv file)
+    action overlay ebuilds
+
+mixedOps :: FilePath -> IO DepsPlanOps
+mixedOps overlay =
+  liveBunOps
+    overlay
+    ( \src -> pure . Right . map parseEbuildVersion $ case src of
+        Npm _ -> ["0.2.0", "0.1.0"]
+        _ -> ["1.0.0"]
+    )
+    bunEnginesForDelta
+    >>= \ops -> pure ops {dpoFetchNpmEngines = \_ pv -> pure (Right (EnginesMinimum (if pv == "0.2.0" then "22.0.0" else "20.0.0")))}
+
+mixedFetch :: UpdateSource -> IO (Either T.Text EbuildVersion)
+mixedFetch src = pure . Right . parseEbuildVersion $ case src of
+  GitHub "oven-sh" _ _ -> "1.1.0"
+  GitHub "denoland" _ _ -> "2.9.10"
+  GitHub {} -> "1.8.4"
+  _ -> "2.1.354"
+
+checkMixed :: FilePath -> [Ebuild] -> IO [UpdateReport]
+checkMixed overlay ebuilds = do
+  ops <- mixedOps overlay
+  cache <- disabledCache
+  checkOverlayWithDepsPlan 2 noopMultiHandle (fetching mixedFetch) ops cache ebuilds
+
+-- | Exactly these packages fail, each with an error that names the file once,
+-- and the others are reported as without the damage.
+assertOnlyFail :: [T.Text] -> FilePath -> [UpdateReport] -> [UpdateReport] -> IO ()
+assertOnlyFail failing file intact reports = do
+  let failed = [(packageKeyText (reportKey r), err) | r <- reports, FetchError err <- [reportStatus r]]
+      others = filter ((`notElem` failing) . packageKeyText . reportKey)
+  assertEq (file <> ": failed packages") failing (map fst failed)
+  forM_ failed $ \(key, err) ->
+    assertEq (T.unpack (key <> " names the file once: " <> err)) 1 (T.count (T.pack file) err)
+  assertEq (file <> ": the other packages") (others intact) (others reports)
+
+testNotUtf8 :: IO ()
+testNotUtf8 =
+  withMixedOverlay $ \overlay ebuilds -> do
+    intact <- checkMixed overlay ebuilds
+    assertEq "nothing fails before" [] [err | FetchError err <- map reportStatus intact]
+    assertTrue "the others have something to report" (any (isOutdated . reportStatus) intact)
+    forM_
+      [ ("dev-util/openspec/openspec-0.1.0.ebuild", ["dev-util/openspec"]),
+        ("dev-util/openspec/Manifest", ["dev-util/openspec"]),
+        ("dev-lisp/qlot/qlot-1.8.4.ebuild", ["dev-lisp/qlot"]),
+        ("dev-lisp/qlot/Manifest", ["dev-lisp/qlot"]),
+        ("dev-util/claude-code-bin/claude-code-bin-2.1.354.ebuild", ["dev-util/claude-code-bin"]),
+        ("dev-lang/bun-bin/bun-bin-1.1.0.ebuild", ["dev-lang/bun-bin", "dev-util/ralph-tui"])
+      ]
+      $ \(name, failing) -> do
+        let file = overlay </> name
+        body <- BSC.readFile file
+        BSC.writeFile file (body <> "# \xff\n")
+        assertOnlyFail failing file intact =<< checkMixed overlay ebuilds
+        BSC.writeFile file body
+
+testNoReadPermission :: IO ()
+testNoReadPermission =
+  withMixedOverlay $ \overlay ebuilds -> do
+    intact <- checkMixed overlay ebuilds
+    let file = overlay </> "dev-util" </> "openspec" </> "openspec-0.1.0.ebuild"
+    assertOnlyFail ["dev-util/openspec"] file intact =<< withMode 0 file (checkMixed overlay ebuilds)
+
+-- | It was still there when the overlay was listed.
+testEbuildDisappears :: IO ()
+testEbuildDisappears =
+  withMixedOverlay $ \overlay ebuilds -> do
+    intact <- checkMixed overlay ebuilds
+    let file = overlay </> "dev-lisp" </> "qlot" </> "qlot-1.8.4.ebuild"
+    removeFile file
+    assertOnlyFail ["dev-lisp/qlot"] file intact =<< checkMixed overlay ebuilds
+
+testUnreadableBunDirectory :: IO ()
+testUnreadableBunDirectory =
+  withMixedOverlay $ \overlay ebuilds -> do
+    let dir = overlay </> "dev-lang" </> "bun-bin"
+        others = [e | e <- ebuilds, ebuildPackage e /= "bun-bin"]
+    intact <- checkMixed overlay others
+    let fails = assertOnlyFail ["dev-util/ralph-tui"] dir intact
+    forM_ [0, 0o644] $ \mode -> fails =<< withMode mode dir (checkMixed overlay others)
+    renameDirectory dir (overlay </> "elsewhere")
+    createDirectoryLink "gone" dir
+    fails =<< checkMixed overlay others
+
+testUnreadableNeedsNoGitHub :: IO ()
+testUnreadableNeedsNoGitHub =
+  withMixedOverlay $ \overlay ebuilds -> do
+    BSC.writeFile (overlay </> "dev-lisp" </> "qlot" </> "qlot-1.8.4.ebuild") "# \xff\n"
+    cache <- disabledCache
+    let live mode names =
+          needsLiveGitHubApi everyArchitectureStays mode cache overlay [e | e <- groupNewest ebuilds, pePN e `elem` names] (groupByPackage ebuilds)
+    forM_ [LiveForOutdated, LiveForUpdate] $ \mode -> do
+      assertEq (show mode <> ": the unreadable package") False =<< live mode ["qlot"]
+      assertEq (show mode <> ": a readable one after it") True =<< live mode ["qlot", "ralph-tui"]
+
+testOtherErrorEndsCheck :: IO ()
+testOtherErrorEndsCheck =
+  withMixedOverlay $ \overlay ebuilds -> do
+    ops <- mixedOps overlay
+    cache <- disabledCache
+    let diskFull = userError "disk full"
+    result <- try (checkOverlayWithDepsPlan 2 noopMultiHandle (\_ -> throwIO diskFull) ops cache ebuilds)
+    assertEq "the command ends with the error" (Left diskFull) result
 
 testCheckOverlayWithDepsPlanMulti :: IO ()
 testCheckOverlayWithDepsPlanMulti = withEbuildOf (entry "dev-lang" "deno-bin" "0.1.0") "-* ~amd64 ~arm64" $ \deno -> do
@@ -2796,9 +2936,8 @@ testOutdatedKeepFailure =
         assertTrue
           "no guessed removal"
           (not (any ("-> removed" `T.isInfixOf`) (formattedReport report)))
-        case reportWarnings report of
-          _ : _ -> pure ()
-          [] -> assertFailure "keep failure must be a warning"
+        assertTrue "a partial failure" (isJust (reportFailure report))
+        assertEq "no warning" [] (reportWarnings report)
       other ->
         assertFailure $ "expected gaps plus keep error, got " <> show other
 
@@ -2828,6 +2967,8 @@ data OutdatedRun = OutdatedRun
   { orPrinted :: [T.Text],
     orLogged :: [(Severity, T.Text)],
     orReport :: UpdateReport,
+    -- | Why the command exits with status 1.
+    orFailure :: Maybe T.Text,
     -- | How the row of the package ended.
     orRow :: [T.Text]
   }
@@ -2860,11 +3001,12 @@ outdatedAt root upstream ebuilds = do
   failure <-
     usingLoggerT (LogAction (\m -> add logged (msgSeverity m, msgText m))) $
       reportOutdated (add printed) (\_ -> pure []) latch reports
-  assertEq "outdated does not abort" Nothing failure
   report <- case reports of
     [r] -> pure r
     _ -> assertFailure ("expected one report, got " <> show reports)
-  OutdatedRun <$> readIORef printed <*> readIORef logged <*> pure report <*> readIORef rows
+  run <- OutdatedRun <$> readIORef printed <*> readIORef logged <*> pure report <*> pure failure <*> readIORef rows
+  assertEq "an error is logged when the command fails, and only then" (isJust failure) (Error `elem` map fst (orLogged run))
+  pure run
 
 testLeftoverPinnedStays :: IO ()
 testLeftoverPinnedStays =
@@ -2943,19 +3085,22 @@ testLeftoverUnreadable :: IO ()
 testLeftoverUnreadable =
   withSystemTempDirectory "om-leftover-unreadable" $ \tmp -> do
     let versions = map bunVersion ["1.3.14", "1.5.0"]
-        onlyWarnings label run = do
+        onlyError label run = do
+          assertEq (label <> ": exit reason") (Just "1 package failed: dev-lang/bun-bin") (orFailure run)
           assertTrue (label <> ": no removal line") (not (any ("-> removed" `T.isSuffixOf`) (orPrinted run)))
           assertTrue (label <> ": no leftovers") (null (reportLeftovers (orReport run)))
           case orLogged run of
-            [(Warning, msg)] -> assertTrue (label <> ": names the package") ("dev-lang/bun-bin: " `T.isPrefixOf` msg)
-            other -> assertFailure (label <> ": expected one warning, got " <> show other)
+            [(Error, msg)] -> do
+              assertTrue (label <> ": names the package") ("dev-lang/bun-bin: " `T.isPrefixOf` msg)
+              assertEq (label <> ": row fails with the same reason") [T.drop (T.length "dev-lang/bun-bin: ") msg] (orRow run)
+            other -> assertFailure (label <> ": expected one error, got " <> show other)
     current <- runLeftoverOutdated tmp "1.5.0" versions [unreadableEbuild]
-    onlyWarnings "current" current
+    onlyError "current" current
     case reportStatus (orReport current) of
       FetchError err -> assertEq "row fails" [err] (orRow current)
       other -> assertFailure ("expected an error report, got " <> show other)
     behind <- runLeftoverOutdated tmp "1.5.1" versions [unreadableEbuild]
-    onlyWarnings "behind" behind
+    onlyError "behind" behind
     assertEq "version line stays" ["dev-lang/bun-bin 1.5.0 -> 1.5.1"] (orPrinted behind)
 
 testLeftoverUnorderedVersion :: IO ()
@@ -2965,7 +3110,7 @@ testLeftoverUnorderedVersion =
     assertEq "no line" [] (orPrinted run)
     assertTrue
       "error for the package"
-      ((Warning, "dev-lang/bun-bin: incomparable local version: 1.4.0_beta2") `elem` orLogged run)
+      ((Error, "dev-lang/bun-bin: incomparable local version: 1.4.0_beta2") `elem` orLogged run)
 
 -- | Reading the keep-set of this overlay fails, so it was not read.
 testLeftoverOneVersionReadsNothing :: IO ()
@@ -2986,6 +3131,7 @@ headReport key reports =
         { reportKey = key,
           reportStatus = FetchError "missing report",
           reportWarnings = [],
+          reportPartialFailure = Nothing,
           reportLeftovers = []
         }
 
@@ -3042,8 +3188,13 @@ claudeFeeds latest stable = do
   pure (fetchHttpWithHttp http)
 
 runClaudeOutdated :: [T.Text] -> (Int, String) -> (Int, String) -> IO UpdateReport
-runClaudeOutdated pvs latest stable =
+runClaudeOutdated = runClaudeBeside []
+
+-- | 'runClaudeOutdated' with other ebuilds in the overlay.
+runClaudeBeside :: [(T.Text, T.Text, T.Text, T.Text)] -> [T.Text] -> (Int, String) -> (Int, String) -> IO UpdateReport
+runClaudeBeside others pvs latest stable =
   withSystemTempDirectory "om-claude-channels" $ \tmp -> do
+    mapM_ (writeOverlayEbuild tmp) others
     ebuilds <- writeClaudeOverlay tmp pvs
     fetch <- claudeFeeds latest stable
     ops <- mkDepsPlanOps (listFixed []) unusedGoMod unusedNpm unusedBun unusedCargo (Just tmp)
@@ -3101,6 +3252,15 @@ testChannelOutdatedAhead = do
     "ahead warning"
     ["latest channel is ahead of upstream (2.1.356 > 2.1.355)"]
     (reportWarnings report)
+  assertEq "being ahead is no failure" Nothing (reportFailure report)
+
+-- | The removal of 2.1.340 depends on an ebuild that cannot be parsed.
+testChannelOutdatedKeepFailure :: IO ()
+testChannelOutdatedKeepFailure = do
+  report <- runClaudeBeside [unreadableEbuild] ["2.1.354", "2.1.345", "2.1.340"] (200, "2.1.355") (200, "2.1.345")
+  assertEq "the version line stays" ["dev-util/claude-code-bin 2.1.354 -> 2.1.355 (latest)"] (formattedReport report)
+  assertTrue "a partial failure" (isJust (reportFailure report))
+  assertEq "no warning" [] (reportWarnings report)
 
 ------------------------------------------------------------------------
 -- Unsupported packages
@@ -3241,6 +3401,6 @@ testChannelBareName :: IO ()
 testChannelBareName = do
   let claude = entry "dev-util" "claude-code-bin" "2.1.355"
       acp = entry "dev-util" "claude-agent-acp" "0.119.0"
-      inventory = [acp, claude]
+      inventory = map peKey [acp, claude]
   assertEq "bare" (Right [claudeKey]) (resolveTargets inventory ["claude-code-bin"])
   assertEq "qualified" (Right [claudeKey]) (resolveTargets inventory ["dev-util/claude-code-bin"])

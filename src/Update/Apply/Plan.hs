@@ -141,7 +141,7 @@ import Update.Go.Plan (PlanProgress (..), localNonLivePVs)
 import Update.Hardcoded (lookupArches, lookupPolicy)
 import Update.Leftovers (LeftoverPlan, hasLeftoverRule)
 import Update.Manifest.Dist (exactDistSize)
-import Update.OverlayTree (ObserveOverlay, readEbuild)
+import Update.OverlayTree (ObserveOverlay, orUnreadable, readEbuild)
 import Update.OverlayWaves
   ( OverlayCeilingPlan (..),
     bunBinPackageKey,
@@ -316,10 +316,11 @@ planEach pcfg netJobs keyOf plan selected =
     mapConcurrentlyKind "net" (mhMetrics mh) netJobs (\item -> trackedPlan mh (keyOf item) (plan mh item)) selected
 
 -- | Plan a package in its line of progress, which ends as the plan came out.
+-- A plan that cannot read the overlay fails only its package.
 trackedPlan :: MultiHandle PackageKey -> PackageKey -> IO PackagePlanResult -> IO PackagePlanResult
 trackedPlan mh key plan = do
   mhStart mh key
-  result <- plan
+  result <- orUnreadable (PlanHardFail key) plan
   case result of
     PlanSoftSkip _ reason -> mhSkip mh key reason
     PlanHardFail _ msg -> mhFail mh key msg

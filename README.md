@@ -121,7 +121,7 @@ A package whose upstream files could not be fetched is reported with the URL tha
 raw.githubusercontent.com failed 34 times (last: HTTP 503); 5 packages failed because of it. This is a problem at that host or the connection to it; try again later.
 ```
 
-The cause is then that host or your connection to it, not the packages. Run the command again later. The warning does not change the exit status.
+The cause is then that host or your connection to it, not the packages. Run the command again later. The packages that failed make the command exit with status `1`; the warning itself does not change the status.
 
 The persisted token **must** be a fine-grained PAT (`github_pat_`) limited to the assets GitHub repository with **Contents: write** (Metadata: read comes with that grant). GitHub always includes read-only access to public repositories on a fine-grained PAT, so `github-token` still accepts a PAT when you own other public repositories. **Only select repositories** is operator guidance; the setter does not fail the probe because other owned repositories exist. Store it with `github-token` (see below); do not put a live PAT in the TOML.
 
@@ -288,6 +288,8 @@ Kept items are not logged; the [`sweep` metrics event](#run-metrics) records bot
 
 Inventory every ebuild in the configured overlay. Prints one package atom per line in the form `category/package-version` to standard output. Useful for scripting or a quick check that the overlay path and discovery look right. There are no subcommand-local flags; empty inventory is an error.
 
+When the directory of a package [cannot be read](#outdated), `list` still prints every other ebuild, logs an error for that package and exits `1`.
+
 ```bash
 just run list
 just run --overlay-path /path/to/overlay list
@@ -295,7 +297,18 @@ just run --overlay-path /path/to/overlay list
 
 ### `outdated`
 
-Compare discovered packages to their configured update sources and report packages that have a newer upstream version (or a runtime-lane gap for DepsAndAssets packages). Outdated lines go to standard output; warnings (unmapped packages, fetch failures other than GitHub rate-limit/401, local ahead of remote) go to the log on stderr. Packages whose update technique is `Unsupported` (`media-fonts/craft-fonts`, `sec-keys/openpgp-keys-anthropic-claude-code`) are skipped silently: their source is not fetched, nothing is printed, no warning is logged, and their progress row ends as `unsupported`. `update` soft-skips them with their policy reason and leaves their ebuilds in place. Account packages (category `acct-user` or `acct-group`) need no update source and are skipped the same way. Soft failures do not by themselves force a non-zero exit; spine failures (missing config, invalid overlay, empty inventory, unknown/ambiguous package targets, GitHub health / rate-limit / rejected token) do.
+Compare discovered packages to their configured update sources and report packages that have a newer upstream version (or a runtime-lane gap for DepsAndAssets packages). Outdated lines go to standard output; warnings and errors go to the log on stderr. Packages whose update technique is `Unsupported` (`media-fonts/craft-fonts`, `sec-keys/openpgp-keys-anthropic-claude-code`) are skipped silently: their source is not fetched, nothing is printed, no warning is logged, and their progress row ends as `unsupported`. `update` soft-skips them with their policy reason and leaves their ebuilds in place. Account packages (category `acct-user` or `acct-group`) need no update source and are skipped the same way.
+
+**Exit status.** `outdated` exits with status `0` when every selected package was checked, whether or not updates are available. It exits with status `1` when a selected package failed, and logs an error for each one:
+
+| What happened | Logged as | Status |
+|---------------|-----------|--------|
+| Updates or removals are available | lines on standard output | `0` |
+| A package is ahead of upstream, waits for an architecture, has no update source, has a skipped version or a moved tag | warning | `0` |
+| A package failed: a download failed, an ebuild cannot be read, or the manager cannot tell which old versions are needed | error | `1` |
+| The command cannot run: missing config, invalid overlay, empty inventory, unknown or ambiguous target, GitHub outage, rate limit or rejected token | error | `1` |
+
+A failed package does not stop the others. Their lines are printed all the same, so a script that gets status `1` can still use what is on standard output.
 
 Authenticated live fetch uses `GITHUB_TOKEN`, then `GH_TOKEN`, then a decrypted config `github-token`. `outdated` does not prompt when every `api.github.com` read is a valid check-cache hit, including when a cached plan still needs work. Unattended `outdated` without a controlling TTY must set `GITHUB_TOKEN` or `GH_TOKEN` when a config envelope would otherwise need decrypt. GitHub rate-limit exhaustion and rejected tokens exit `1` after emitting any completed outdated lines.
 
@@ -397,6 +410,28 @@ dev-util/beads: runtime-lane plan failed: cannot read what 1.4.2 in the overlay 
 ```
 
 Without the requirement, the manager cannot tell whether the version still belongs in the overlay, and skipping it would remove an ebuild that works. A failed download is not a skipped version: it always fails the package.
+
+**Overlay files that cannot be read.** When `outdated`, `update` or `rebuild` cannot open a file of your overlay, or an ebuild or `Manifest` is not valid UTF-8, only the packages that need that file fail. The error names the file, every other selected package is still checked or updated, and the command exits with status `1`:
+
+```text
+dev-util/opencode: /path/to/overlay/dev-util/opencode/opencode-2.7.0.ebuild: withBinaryFile: permission denied (Permission denied)
+```
+
+Usually the package of the file is the only one that needs it. An unreadable `dev-lang/bun-bin` ebuild also fails the packages that need Bun, and an old version of a package is not removed while an ebuild that may still require it cannot be read. Repair the permissions or the content of the file, or restore it with `git checkout`, and run the command again.
+
+The same goes for the directory of a package that cannot be listed or entered, or that is a broken link. Such a package keeps its name: you can select it or leave it out with `--exclude`, and it is never treated as removed from the overlay.
+
+```text
+dev-util/opencode: /path/to/overlay/dev-util/opencode: directory: permission denied (cannot enter the directory)
+```
+
+`list` prints the other ebuilds, logs an error for that package and exits `1`. `gencache` and `smoke` exit `1` before any work when such a package is among the selected ones. `gencache` also exits `1` without a commit when it cannot read an ebuild of a selected package.
+
+A **category directory** that cannot be read, such as `sec-keys`, stops every command that reads the overlay, whichever packages you select. Without the names in it, the manager would take its packages for removed and propose wrong changes to others:
+
+```text
+cannot read the overlay: /path/to/overlay/sec-keys: directory: permission denied (cannot enter the directory)
+```
 
 **Moved upstream tags.** An ebuild that downloads a GitHub tag archive has a line `# Upstream commit: <commit>` above `SRC_URI`. When the tag now points to another commit, or no longer exists, `outdated` logs a warning with the version, the tag and the commits:
 
@@ -500,7 +535,17 @@ just run update --exclude dev-util/codex
 just run update --exclude dev-lang/bun-bin
 ```
 
-`update` runs a **plan phase** first (using the check cache when enabled, same needs-work rules as `outdated` / apply; planning runs up to `--net-jobs` packages at once, while `--jobs` bounds the package execution slots used after planning), then an overlay **dirty preflight** on selected package directories and on overlay atoms the materialize image will emerge (`dev-lang/bun-bin` when the image installs overlay bun-bin, `dev-lisp/qlot` when the image installs overlay qlot, `dev-build/node-gyp` when the image installs overlay node-gyp): dirty, staged, untracked, or deleted paths there hard-fail with exit `1` before mutate or `docker build`. Restore or finish that tree relative to git HEAD (unrelated overlay-root files such as `README.md` do not fail this check). Then conditional assets/token checks for packages that need work, reuse vs full classification, materialize-image checks when any unit is full path, the free-space gate, then concurrent mutate/apply. Spine tools (`git`, `gpg`, `docker`), layout / manager-distfiles probes, and the managed Gentoo tree sync run before plan. When at least one package that needs work will attempt `DepsAndAssets`, it also checks that `assets-path` is a git work tree, that `origin` parses as `github.com/{owner}/{repo}` (SSH or HTTPS), and that a GitHub token can be resolved. GitHub Releases and assets `SRC_URI` use that origin `{owner}/{repo}` (not a hardcoded GitHub owner or repository name). Overlay commits are signed; ensure the overlay (and assets) repos have `user.signingkey` configured for GPG.
+`update` runs a **plan phase** first (using the check cache when enabled, same needs-work rules as `outdated` / apply; planning runs up to `--net-jobs` packages at once, while `--jobs` bounds the package execution slots used after planning), then the overlay **dirty preflight** (see below). Then conditional assets/token checks for packages that need work, reuse vs full classification, materialize-image checks when any unit is full path, the free-space gate, then concurrent mutate/apply. Spine tools (`git`, `gpg`, `docker`), layout / manager-distfiles probes, and the managed Gentoo tree sync run before plan. When at least one package that needs work will attempt `DepsAndAssets`, it also checks that `assets-path` is a git work tree, that `origin` parses as `github.com/{owner}/{repo}` (SSH or HTTPS), and that a GitHub token can be resolved. GitHub Releases and assets `SRC_URI` use that origin `{owner}/{repo}` (not a hardcoded GitHub owner or repository name). Overlay commits are signed; ensure the overlay (and assets) repos have `user.signingkey` configured for GPG.
+
+**Dirty preflight.** After planning and before it changes anything or builds an image, `update` looks for uncommitted changes (edited, staged, untracked or deleted files) in these directories of the overlay, and exits `1` naming them when it finds any:
+
+- **Each selected package**, unless its planning failed. A package that failed is not touched in this run, so its uncommitted changes stay as they are and do not stop the others. For example, a damaged ebuild that you are still editing fails only its own package.
+- **The overlay tools of the materialize image**, when the run needs the image: `dev-lang/bun-bin`, `dev-lisp/qlot` and `dev-build/node-gyp`. This covers the tools that this run needs and those that the existing image already contains, because a rebuild installs both again.
+- **`dev-lang/bun-bin`**, when a selected package that uses Bun needs work, even if the run needs no image. The versions and architectures of such a package are chosen from the `dev-lang/bun-bin` ebuilds on disk, and an uncommitted edit would lead to a commit that does not fit the committed ebuilds.
+
+So `update dev-util/opencode` can stop because of `dev-lang/bun-bin`, which you did not select. Commit the change or restore the directory to git `HEAD`, then run the command again. Other files, such as a `README.md` at the root of the overlay, do not stop the run.
+
+An overlay file or package directory that [cannot be read](#outdated) fails only the packages that need it. The others are updated, and `update` exits `1` naming the failed ones. When the run needs the materialize image, an ebuild of one of its overlay tools that cannot be read ends the whole run before any change instead, because the image cannot be built without it.
 
 The `--jobs` limit covers package work and shared smoke setup, even with `--no-progress` and `--no-metrics`. Setup uses one slot at a time to [remove leftover containers](#overlapping-commands-and-leftovers), remove leftover snapshots, prepare each smoke image, create the Gentoo tree snapshot, probe each sandbox and maintain the compile cache when enabled. Each operation queues separately with priority for work that unblocks other steps. Waiting for the cache lock, a slot or setup to finish uses no job. Snapshot creation releases its slot before testing, so a gate can use the snapshot with `--jobs 1`.
 
@@ -621,7 +666,7 @@ While `update` applies packages, Ctrl-C, SIGTERM and a terminal hangup are stop 
 
 1. **First press:** the run stops. Package work is cancelled and its smoke and materialize containers are removed, each unit with uncommitted overlay changes is [held](#held-units) with reason `interrupted`, the session agents stop, `run.jsonl` ends with outcome `interrupted`, and the command exits with status 130.
 2. **Second press:** the cleanup that has not finished is skipped: removing containers and images, and waiting for those removals. Units in flight are still held, and the command still exits with status 130. The next run [removes the containers and images left behind](#overlapping-commands-and-leftovers).
-3. **Third press:** the program quits at once with status 130, even while a shutdown step is stuck. Units not yet held keep their uncommitted overlay changes, and the next `update` stops at its dirty preflight and names those packages. Only this press can leave overlay changes in place.
+3. **Third press:** the program quits at once with status 130, even while a shutdown step is stuck. Units not yet held keep their uncommitted overlay changes. The next `update` that selects such a package names it, leaves its files as they are and exits `1`: at the [dirty preflight](#update), or because planning of the package fails. Only this press can leave overlay changes in place.
 
 Each press prints one line on standard error right away, saying what the run is doing and what another press does:
 
@@ -726,6 +771,8 @@ Everything else works as for [`update`](#update): requirements, free-space check
 Generate or repair Portage **md5-dict** cache under `metadata/md5-cache/` via `egencache` in the [Portage tools container](#portage-tools-container) (eclass checksums come from the managed Gentoo tree), then create **one** GPG-signed overlay commit of changed cache paths (message `metadata: regenerate md5-cache`). No empty commit when nothing changes.
 
 **Targets:** zero or more package arguments as `category/package` or an unambiguous package name. With no arguments, every package that has at least one ebuild is selected. `--exclude 'PACKAGE ...'` accepts a whitespace-separated list of package tokens in that same form, subtracted from the positional targets, or from the whole inventory when none are given. A non-empty removal logs one warning. An empty selection is an error. `--force` regenerates only the packages that remain.
+
+When an ebuild or the directory of a selected package [cannot be read](#outdated), `gencache` exits `1` with an error that names the package and the path, and creates no commit.
 
 **Strict-strict policy:** without `--force`, missing cache is generated (bootstrap), matching packages are skipped, and `_md5_` mismatches hard-fail. With `--force`, every selected package is regenerated.
 

@@ -27,7 +27,7 @@ import CLI.Progress
     withSmokeProgress,
     withStepProgress,
   )
-import CLI.Results (reportOutcomes, reportOutdated)
+import CLI.Results (reportList, reportOutcomes, reportOutdated, reportUnreadable)
 import Colog (LogAction, Message, WithLog, logError, logInfo, logWarning, usingLoggerT)
 import Config.Loader
   ( configErrorMessage,
@@ -46,7 +46,9 @@ import Data.Containers.ListUtils (nubOrd)
 import Data.Either (fromRight)
 import Data.Foldable (for_)
 import Data.IORef (newIORef)
+import Data.List (sortOn)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as T
@@ -54,6 +56,7 @@ import Data.Text.IO qualified as TIO
 import Data.Time (getCurrentTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import GHC.Conc (getNumProcessors)
+import GHC.IO.Encoding (setLocaleEncoding)
 import Logging.Bootstrap (LogHold, mkLogHold, mkLogger)
 import Metrics.Container (productionCgroupRoots)
 import Metrics.Core (Metrics (..), setCount, withSpan, withSpanResult)
@@ -67,8 +70,8 @@ import Metrics.Startup
     metricsGate,
     productionMetricsStartupOps,
   )
-import Overlay.Discovery (collectEbuilds, discoveryErrorMessage)
-import Overlay.Types (Ebuild (..), ebuildAtom)
+import Overlay.Discovery (UnreadablePackage, collectOverlay, discoveryErrorMessage, packageNames, unreadableName)
+import Overlay.Types (Ebuild (..))
 import Overlay.Validation (OverlayError (..), validateOverlay)
 import Process.Owner (currentOwner)
 import Process.Priority (EffectivePriority, PriorityRequest)
@@ -131,7 +134,7 @@ import System.Directory (findExecutable, makeAbsolute, removeDirectoryRecursive)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..), exitWith)
 import System.FilePath ((</>))
-import System.IO (hFlush, stdout)
+import System.IO (hFlush, stdout, utf8)
 import System.Posix.User (getRealUserID)
 import Update.Apply (OutcomeCounts (..), outcomeCounts, productionEbuildRunner)
 import Update.Apply.Rebuild (selectRebuild)
@@ -151,6 +154,7 @@ import Update.Check
     groupNewest,
     needsLiveGitHubApi,
     productionFetcherWithLatch,
+    unreadableReport,
   )
 import Update.CheckCache
   ( cacheSummaryLine,
@@ -198,7 +202,7 @@ import Update.GpgAgent
 import Update.Hardcoded (lookupPolicy)
 import Update.Held (defaultHeldRoot)
 import Update.Http (HttpClient, HttpLbs, hostWarnings, httpLbsEither, newHttpClient)
-import Update.Materialize (EnsureConfig (..), RecipeArch (..), defaultMaterializeSidecarDir, ensureMaterializeImage, ensureNodeGypBootstrap, ensureToolsImage, hostMachineArch, lookupRecipeArch, productionEnsureNow, prunePreviousMaterializeImage, stage3DigestWith)
+import Update.Materialize (EnsureConfig (..), RecipeArch (..), defaultMaterializeSidecarDir, ensureMaterializeImage, ensureNodeGypBootstrap, ensureToolsImage, hostMachineArch, lookupRecipeArch, productionEnsureNow, prunePreviousMaterializeImage, recordedToolchains, stage3DigestWith)
 import Update.Md5Cache
   ( checkLayoutCacheFormats,
     gencachePackages,
@@ -239,8 +243,7 @@ import Update.Targets
     targetErrorMessage,
   )
 import Update.TempWorkspace (newRunId, openRunRootWith, rrPath)
-import Update.Types (PackageKey (..), PackagePolicy (..), UpdateReport (..), mkPackageKey, packageKeyText, reportNeedsWork)
-import Update.Types qualified as U
+import Update.Types (PackageKey (..), PackagePolicy (..), UpdateReport (..), mkPackageKey, packageKeyText, reportFailure, reportNeedsWork)
 import Update.UpstreamStore (defaultUpstreamStoreDir, openUpstreamStore)
 
 -- | Per-invocation state. @c@ is the resolved counts: '()' until the config
@@ -287,6 +290,8 @@ rtHttp = httpLbsEither . rtHttpClient
 
 main :: IO ()
 main = do
+  -- Files, command output and messages are UTF-8, also in the C locale.
+  setLocaleEncoding utf8
   tookGpg <- takeGpgSessionSupervisor
   tookSsh <- takeSshSessionSupervisor
   unless (tookGpg || tookSsh) runProgram
@@ -385,19 +390,20 @@ registerEnvSecrets m =
 
 runList :: (WithLog env Message m, MonadIO m) => BaseRuntime -> m ()
 runList rt = do
-  ebuilds <- loadValidatedEbuilds rt
-  liftIO $ mapM_ (T.putStrLn . ebuildAtom) ebuilds
+  (_, _, _, (ebuilds, unreadable), _) <- loadValidatedOverlay rt
+  reportList T.putStrLn ebuilds unreadable >>= mapM_ failRun
 
 -- | Resolve positionals minus exclusions. Target errors exit before the
 -- warning. An empty selection logs only the empty-selection error.
 resolveCommandSelection ::
   (WithLog env Message m, MonadIO m) =>
-  [PackageEntry] ->
+  -- | The packages of the overlay.
+  [Text] ->
   [Text] ->
   [Text] ->
   m [PackageKey]
-resolveCommandSelection entries positionals excludes =
-  case selectExcluding entries positionals excludes of
+resolveCommandSelection names positionals excludes =
+  case selectExcluding (map PackageKey names) positionals excludes of
     Left errs -> do
       let msgs = map targetErrorMessage errs
       mapM_ logError msgs
@@ -411,6 +417,14 @@ resolveCommandSelection entries positionals excludes =
           for_ (exclusionWarning removedKeys) logWarning
           pure selectedKeys
 
+-- | The selected packages whose directory cannot be read.
+selectedUnreadable :: [PackageKey] -> [UnreadablePackage] -> [UnreadablePackage]
+selectedUnreadable keys = filter ((`elem` keys) . PackageKey . unreadableName)
+
+-- | End the command when the directory of a selected package cannot be read.
+requireReadable :: (WithLog env Message m, MonadIO m) => [PackageKey] -> [UnreadablePackage] -> m ()
+requireReadable keys unreadable = reportUnreadable (selectedUnreadable keys unreadable) >>= mapM_ failRun
+
 runOutdated ::
   (WithLog env Message m, MonadIO m) =>
   BaseRuntime ->
@@ -420,12 +434,12 @@ runOutdated ::
   m ()
 runOutdated rt0 refresh pkgArgs excludeArgs = do
   enterPhase rt0 "config"
-  (rt, cfg, overlayResolved, ebuilds, _priority) <- loadValidatedEbuildsFull rt0
+  (rt, cfg, overlayResolved, (ebuilds, unreadable), _priority) <- loadValidatedOverlay rt0
   let entries = groupNewest ebuilds
       tokens = map T.pack pkgArgs
       excludes = map T.pack excludeArgs
   enterPhase rt "select"
-  resolveCommandSelection entries tokens excludes >>= \keys -> do
+  resolveCommandSelection (packageNames ebuilds unreadable) tokens excludes >>= \keys -> do
     let selectedEntries = [e | e <- entries, peKey e `elem` keys]
         filteredEbuilds =
           filter
@@ -485,7 +499,7 @@ runOutdated rt0 refresh pkgArgs excludeArgs = do
     enterPhase rt "check"
     liftIO (mWorkStarted (rtMetrics rt))
     planNotes <- liftIO newPlanNotes
-    reports <-
+    checked <-
       liftIO $
         withMultiProgress (rtProgress rt) "Checking packages" total $ \mh ->
           checkOverlayWithDepsPlan
@@ -495,12 +509,13 @@ runOutdated rt0 refresh pkgArgs excludeArgs = do
             (observePlans planNotes depsOps {dpoOnSkippedEbuilds = rtOnSkippedEbuilds rt})
             cache
             filteredEbuilds
+    let reports = sortOn reportKey (checked <> map unreadableReport (selectedUnreadable keys unreadable))
     liftIO (flushCheckCache cache)
     liftIO $ do
       recordCacheCounters (rtMetrics rt) cache
-      setCount (rtMetrics rt) "packages.selected" total
+      setCount (rtMetrics rt) "packages.selected" (length keys)
       setCount (rtMetrics rt) "packages.needs_work" (length (filter reportNeedsWork reports))
-      setCount (rtMetrics rt) "packages.failed" (length [() | U.FetchError _ <- map reportStatus reports])
+      setCount (rtMetrics rt) "packages.failed" (length (mapMaybe reportFailure reports))
     mSummary <- liftIO (cacheSummaryLine cache)
     mapM_ logInfo mSummary
     enterPhase rt "report"
@@ -549,12 +564,13 @@ runSpineCommand ::
   m ()
 runSpineCommand rt0 refresh pkgArgs excludeArgs noCompileCache phasesFor = do
   enterPhase rt0 "config"
-  (rt, cfg, overlayPath, ebuilds, priority) <- loadValidatedEbuildsFull rt0
+  (rt, cfg, overlayPath, (ebuilds, unreadable), priority) <- loadValidatedOverlay rt0
   let entries = groupNewest ebuilds
       tokens = map T.pack pkgArgs
       excludes = map T.pack excludeArgs
+      names = packageNames ebuilds unreadable
   enterPhase rt "select"
-  resolveCommandSelection entries tokens excludes >>= \keys -> do
+  resolveCommandSelection names tokens excludes >>= \keys -> do
     let selected = [e | e <- entries, peKey e `elem` keys]
         -- Spine tools only; language/assets tools come after plan.
         spinePf =
@@ -658,7 +674,7 @@ runSpineCommand rt0 refresh pkgArgs excludeArgs noCompileCache phasesFor = do
     -- A second stop press skips removing update's smoke containers and its
     -- tree snapshot; the next run's sweep removes them.
     self <- liftIO currentOwner
-    senv <- liftIO (skippableTeardown rt shutdown <$> mkSmokeEnv rt cfg run overlayAbs tree ebuilds priority (Just latch) token False)
+    senv <- liftIO (skippableTeardown rt shutdown <$> mkSmokeEnv rt cfg run overlayAbs tree names priority (Just latch) token False)
     uname <- liftIO hostMachineArch
     let hostArch = maybe "" raKeywords (lookupRecipeArch uname)
     spineResult <-
@@ -708,6 +724,7 @@ runSpineCommand rt0 refresh pkgArgs excludeArgs noCompileCache phasesFor = do
                           usdAssetsPathCfg = assetsPath cfg,
                           usdDistDir = distDir,
                           usdOverlayRoot = overlayAbs,
+                          usdUnreadable = selectedUnreadable keys unreadable,
                           usdSshOps = productionSshAgentOps (rtMetrics rt),
                           usdSshIdentity = sshIdentity cfg,
                           usdEbuildRunner = productionEbuildRunner tools distDir,
@@ -715,6 +732,7 @@ runSpineCommand rt0 refresh pkgArgs excludeArgs noCompileCache phasesFor = do
                           usdPreflightTools = preflightUpdateTools,
                           usdEnsureNodeGypBootstrap = \report lock -> ensureNodeGypBootstrap lock ensureCfg {ecProgress = report},
                           usdEnsureImage = \report lock -> ensureMaterializeImage lock ensureCfg {ecProgress = report},
+                          usdRecordedToolchains = recordedToolchains ensureCfg,
                           usdPruneMaterialize =
                             prunePreviousMaterializeImage ensureCfg,
                           usdSweepMaterialize =
@@ -763,7 +781,7 @@ runSpineCommand rt0 refresh pkgArgs excludeArgs noCompileCache phasesFor = do
         liftIO $ do
           let counts = outcomeCounts (usrOutcomes res)
               m = rtMetrics rt
-          setCount m "packages.selected" (length selected)
+          setCount m "packages.selected" (length keys)
           setCount m "packages.applied" (ocApplied counts)
           setCount m "packages.skipped" (ocSkipped counts)
           setCount m "packages.failed" (ocFailed counts)
@@ -877,7 +895,7 @@ runSmokeCommand ::
   m ()
 runSmokeCommand rt0 pkgArgs excludeArgs noCompileCache resetCompileCache types resetPrefixImage = do
   enterPhase rt0 "config"
-  (rt, cfg, overlayPath', ebuilds, priority) <- loadValidatedEbuildsFull rt0
+  (rt, cfg, overlayPath', (ebuilds, unreadable), priority) <- loadValidatedOverlay rt0
   let m = rtMetrics rt
       run = timedRunner m productionCommandRunner
   overlay <- liftIO (makeAbsolute overlayPath')
@@ -885,7 +903,9 @@ runSmokeCommand rt0 pkgArgs excludeArgs noCompileCache resetCompileCache types r
   preflight <- liftIO (smokePreflight findExecutable run overlay)
   either (dieError . T.unpack) pure preflight
   enterPhase rt "select"
-  keys <- resolveCommandSelection (groupNewest ebuilds) (map T.pack pkgArgs) (map T.pack excludeArgs)
+  let names = packageNames ebuilds unreadable
+  keys <- resolveCommandSelection names (map T.pack pkgArgs) (map T.pack excludeArgs)
+  requireReadable keys unreadable
   case definitionErrors of
     [] -> pure ()
     errs -> dieError . T.unpack $ "invalid smoke definitions: " <> T.intercalate "; " errs
@@ -920,7 +940,7 @@ runSmokeCommand rt0 pkgArgs excludeArgs noCompileCache resetCompileCache types r
     either (dieError . T.unpack) (const (pure ())) supported
   liftIO (setCount m "packages.selected" (length keys))
   enterPhase rt "smoke"
-  senv <- liftIO (mkSmokeEnv rt cfg run overlay tree ebuilds priority Nothing Nothing resetPrefixImage)
+  senv <- liftIO (mkSmokeEnv rt cfg run overlay tree names priority Nothing Nothing resetPrefixImage)
   let prepareCfg =
         smokePrepareCfg
           senv
@@ -993,14 +1013,15 @@ mkSmokeEnv ::
   CommandRunner ->
   FilePath ->
   GentooTree ->
-  [Ebuild] ->
+  -- | The packages of the overlay.
+  [Text] ->
   EffectivePriority ->
   Maybe GitHubLatch ->
   Maybe T.Text ->
   -- | @--reset-prefix-image@
   Bool ->
   IO SmokeEnv
-mkSmokeEnv rt cfg run overlay tree ebuilds priority mLatch token resetPrefix = do
+mkSmokeEnv rt cfg run overlay tree names priority mLatch token resetPrefix = do
   let m = rtMetrics rt
   cacheDir <- defaultSmokeCacheDir
   let logsRoot = smokeLogsRoot cacheDir
@@ -1024,7 +1045,7 @@ mkSmokeEnv rt cfg run overlay tree ebuilds priority mLatch token resetPrefix = d
               sccTimeDir = if mEnabled m then mTimeDir m else Nothing,
               sccOperatorUid = fromIntegral uid,
               sccJobs = rtMakeJobs rt,
-              sccOverlayNames = nubOrd [ebuildCategory e <> "/" <> ebuildPackage e | e <- ebuilds],
+              sccOverlayNames = names,
               sccCache = CacheOff,
               sccPriority = priority,
               sccType = Native,
@@ -1317,7 +1338,7 @@ runGencache ::
   m ()
 runGencache rt0 pkgArgs force excludeArgs = do
   enterPhase rt0 "config"
-  (rt, cfg, overlayPath, ebuilds, priority) <- loadValidatedEbuildsFull rt0
+  (rt, cfg, overlayPath, (ebuilds, unreadable), priority) <- loadValidatedOverlay rt0
   enterPhase rt "preflight"
   isGit <- liftIO (isGitWorkTree (timedRunner (rtMetrics rt) productionCommandRunner) overlayPath)
   unless isGit $
@@ -1330,11 +1351,11 @@ runGencache rt0 pkgArgs force excludeArgs = do
   case layoutOk of
     Left err -> dieError (T.unpack err)
     Right () -> pure ()
-  let entries = groupNewest ebuilds
-      tokens = map T.pack pkgArgs
+  let tokens = map T.pack pkgArgs
       excludes = map T.pack excludeArgs
   enterPhase rt "select"
-  resolveCommandSelection entries tokens excludes >>= \keys -> do
+  resolveCommandSelection (packageNames ebuilds unreadable) tokens excludes >>= \keys -> do
+    requireReadable keys unreadable
     tree <- resolveTreeOrDie rt cfg
     enterPhase rt "gencache"
     liftIO (setCount (rtMetrics rt) "packages.selected" (length keys))
@@ -1376,22 +1397,15 @@ runGencache rt0 pkgArgs force excludeArgs = do
             <> T.pack (show (length paths))
             <> " cache path(s)"
 
-loadValidatedEbuilds ::
-  (WithLog env Message m, MonadIO m) =>
-  BaseRuntime ->
-  m [Ebuild]
-loadValidatedEbuilds rt = do
-  (_, _, _, ebuilds, _) <- loadValidatedEbuildsFull rt
-  pure ebuilds
-
 -- | Load the config, apply the run's priority, resolve the counts from the
 -- options and config (recording them), then validate the overlay and collect
--- its ebuilds. The returned runtime carries the counts.
-loadValidatedEbuildsFull ::
+-- its ebuilds and the packages whose directory cannot be read. The returned
+-- runtime carries the counts.
+loadValidatedOverlay ::
   (WithLog env Message m, MonadIO m) =>
   BaseRuntime ->
-  m (CountedRuntime, OverlayConfig, FilePath, [Ebuild], EffectivePriority)
-loadValidatedEbuildsFull rt0 = do
+  m (CountedRuntime, OverlayConfig, FilePath, ([Ebuild], [UnreadablePackage]), EffectivePriority)
+loadValidatedOverlay rt0 = do
   let opts = rtOptions rt0
   cfg <- loadConfigOrDie (optConfig opts)
   priority <- applyPriorityOrDie rt0 cfg
@@ -1406,10 +1420,10 @@ loadValidatedEbuildsFull rt0 = do
   liftIO (validateOverlay resolvedOverlay) >>= \case
     Left err -> dieError (overlayErrorMessage err)
     Right () -> pure ()
-  liftIO (collectEbuilds resolvedOverlay) >>= \case
+  liftIO (collectOverlay resolvedOverlay) >>= \case
     Left err -> dieError (discoveryErrorMessage err)
-    Right [] -> dieError ("no ebuilds found in overlay: " <> resolvedOverlay)
-    Right ebuilds -> pure (rt, cfg, resolvedOverlay, ebuilds, priority)
+    Right ([], []) -> dieError ("no ebuilds found in overlay: " <> resolvedOverlay)
+    Right found -> pure (rt, cfg, resolvedOverlay, found, priority)
 
 loadConfigOrDie :: (WithLog env Message m, MonadIO m) => Maybe FilePath -> m OverlayConfig
 loadConfigOrDie override = do

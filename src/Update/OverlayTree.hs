@@ -8,6 +8,8 @@ module Update.OverlayTree
     TreeLock,
     ObserveOverlay,
     ReentrantTreeLock (..),
+    UnreadableOverlay (..),
+    orUnreadable,
     newTreeLock,
     withNewTreeLock,
     withOverlayTree,
@@ -19,6 +21,7 @@ module Update.OverlayTree
     renameEbuild,
     removeEbuild,
     listEbuildNames,
+    listPackageDirectory,
     readGentooEbuild,
     tryEbuild,
     tryReason,
@@ -49,6 +52,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (UnicodeException)
 import GHC.IO.Exception (IOErrorType (..))
+import Overlay.Directory (directoryEntries)
 import System.Directory (listDirectory, removeFile, renameFile)
 import System.IO.Error (ioeGetFileName, mkIOError)
 
@@ -68,14 +72,26 @@ data ReentrantTreeLock = ReentrantTreeLock
 
 instance Exception ReentrantTreeLock
 
+-- | A check or a plan could not read a file of the overlay. Names the path.
+newtype UnreadableOverlay = UnreadableOverlay Text
+  deriving (Eq, Show)
+
+instance Exception UnreadableOverlay
+
+-- | Give this result when the action cannot read a file of the overlay. Every
+-- other exception passes.
+orUnreadable :: (Text -> a) -> IO a -> IO a
+orUnreadable result action = either (\(UnreadableOverlay err) -> result err) id <$> try action
+
 newTreeLock :: IO TreeLock
 newTreeLock = TreeLock <$> newMVar () <*> newIORef Nothing
 
--- | One observation on a fresh lock. Not the apply lock.
+-- | One observation on a fresh lock. Not the apply lock. A failed read raises
+-- 'UnreadableOverlay', which 'orUnreadable' turns into the failure of one package.
 withNewTreeLock :: ObserveOverlay
 withNewTreeLock action = do
   lock <- newTreeLock
-  withOverlayTree lock action
+  withOverlayTreeChecked lock action >>= either (throwIO . UnreadableOverlay) pure
 
 -- | Hold @lock@ for @action@. Same-thread reentry throws 'ReentrantTreeLock'
 -- before 'takeMVar'. The lock is released on success and on exception.
@@ -137,6 +153,11 @@ removeEbuild InTree = removeFile
 listEbuildNames :: InTree -> FilePath -> IO [FilePath]
 listEbuildNames InTree = listDirectory
 
+-- | The names in the directory of a package, or 'Nothing' when there is none.
+-- One that cannot be read raises an 'IOException' that names it.
+listPackageDirectory :: InTree -> FilePath -> IO (Maybe [FilePath])
+listPackageDirectory InTree = directoryEntries
+
 tryEbuild :: FilePath -> IO a -> IO (Either Text a)
 tryEbuild path action = do
   result <- try action
@@ -146,20 +167,23 @@ tryEbuild path action = do
 
 -- | Like 'tryEbuild', but the error does not name the path.
 tryReason :: FilePath -> IO a -> IO (Either Text a)
-tryReason path action = first reason <$> try action
-  where
-    reason :: IOException -> Text
-    reason err = let message = T.pack (show err) in fromMaybe message (T.stripPrefix (T.pack path <> ": ") message)
+tryReason path action = first (exceptionReason path) <$> try action
 
+-- | The path that the exception names, or else the given one, and the reason.
 ebuildExceptionMessage :: FilePath -> IOException -> Text
 ebuildExceptionMessage path err =
-  T.pack path <> ": " <> T.pack (show err)
+  let named = fromMaybe path (ioeGetFileName err)
+   in T.pack named <> ": " <> exceptionReason named err
 
 ioExceptionMessage :: IOException -> Text
 ioExceptionMessage err =
-  case ioeGetFileName err of
-    Just path -> ebuildExceptionMessage path err
-    Nothing -> T.pack (show err)
+  maybe (T.pack (show err)) (`ebuildExceptionMessage` err) (ioeGetFileName err)
+
+-- | The text of an exception without this path in front.
+exceptionReason :: FilePath -> IOException -> Text
+exceptionReason path err =
+  let message = T.pack (show err)
+   in fromMaybe message (T.stripPrefix (T.pack path <> ": ") message)
 
 unicodeFailure :: FilePath -> UnicodeException -> IOError
 unicodeFailure path err =

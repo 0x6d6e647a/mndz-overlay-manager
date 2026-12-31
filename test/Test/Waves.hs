@@ -77,7 +77,7 @@ import System.IO (IOMode (WriteMode), hClose, openFile, withFile)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
 import System.Timeout (timeout)
-import Test.Assert (assertEq, assertTrue)
+import Test.Assert (assertEq, assertLeft, assertTrue)
 import Test.Metrics (Event, evKind, field, footerOf, recordRun, spanStarts, withRecorded)
 import Test.Support (dualArchGoCeilings, everyArchitectureStays, fakeCommit, fakeTagArchive, fetching, fullyReleased, listTagged, mockEgencacheWriteMatching, peakFetcher, sidecarsDirty, taggedVersions, testOverlayTarget, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
@@ -116,7 +116,7 @@ import Update.GpgAgent
     teardownGpgHandle,
   )
 import Update.Held (HeldReason (..))
-import Update.Materialize (EnsureOutcome (..), NeededFloors (..))
+import Update.Materialize (EnsureOutcome (..), NeededFloors (..), emptyFloors)
 import Update.Md5Cache (EgencacheRequest (erAtoms, erJobs))
 import Update.Npm.Cache (NpmEngines (..))
 import Update.OverlayTree (TreeLock, withNewTreeLock)
@@ -307,7 +307,11 @@ integrationTests =
       testCase "node-gyp disk admission recovers after independent cleanup" (testBootstrapDiskAdmission BootstrapRecovery),
       testCase
         "leftover node-gyp dirt fails ralph without ensure"
-        testDirtyNodeGypFailsRalph
+        testDirtyNodeGypFailsRalph,
+      testCase "uncommitted changes of a tool that the recorded image has stop the run" testDirtyRecordedTool,
+      testCase "uncommitted changes of a tool that the image lacks do not matter" testDirtyUnusedTool,
+      testCase "uncommitted bun-bin stops a Bun package that needs no image" testDirtyBunBinWithoutImage,
+      testCase "uncommitted bun-bin does not stop a package that does not use it" testDirtyBunBinUnused
     ]
 
 ------------------------------------------------------------------------
@@ -590,6 +594,7 @@ baseSpine overlay assets dist gitOps releaseOps jobs preflight = do
         usdAssetsPathCfg = Just assets,
         usdDistDir = dist,
         usdOverlayRoot = overlay,
+        usdUnreadable = [],
         usdSshOps = sshOk,
         usdSshIdentity = Just "/tmp/configured-ssh-key",
         usdEbuildRunner = const fakeEbuildRun,
@@ -597,6 +602,7 @@ baseSpine overlay assets dist gitOps releaseOps jobs preflight = do
         usdPreflightTools = preflight,
         usdEnsureNodeGypBootstrap = \_ _ _ -> pure (Left "unexpected node-gyp bootstrap"),
         usdEnsureImage = \_ _ _ -> pure (Right EnsureSkipped),
+        usdRecordedToolchains = pure emptyFloors,
         usdPruneMaterialize = pure (),
         usdSweepMaterialize = pure (),
         usdMaterializeDockerRunner = Nothing,
@@ -2384,10 +2390,17 @@ testDirtyBunBinFailsUpdateDolt =
         releaseMissing
         2
         preflightOk
+    modifyMVar_ (dpoGoCeilingsCache (usdDepsPlanOps deps0)) (\_ -> pure (Just (dualArchGoCeilings (Just "1.26.3") (Just "1.26.5"))))
     let deps =
           deps0
             { usdEnsureImage = const (countingEnsure nEnsure),
-              usdFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "1.0.1")))
+              usdRecordedToolchains = pure emptyFloors {nfBun = Just "1.1.0"},
+              usdFetcher = \_ -> pure (Right (fetched (parseEbuildVersion "1.0.1"))),
+              usdDepsPlanOps =
+                (usdDepsPlanOps deps0)
+                  { dpoListVersions = \src -> pure (Right (taggedVersions src (map parseEbuildVersion ["1.0.1", "1.0.0"]))),
+                    dpoFetchGoMod = \_ -> pure (FileBody "module x\ngo 1.26.3\n")
+                  }
             }
     result <- runUpdatePhases deps entries ebuilds entries
     case result of
@@ -3742,3 +3755,91 @@ testCargoLockPreflight =
         assertEq "Codex package" (PackageKey "dev-util/codex") key
         assertTrue (T.unpack reason) ("classified after provisional lock" `T.isInfixOf` reason)
       other -> assertFailure ("expected Codex to reach classification, got " <> show other)
+
+-- | One update of a package with uncommitted changes in another: the result,
+-- and how often the image step ran.
+updateBeside ::
+  -- | The package with uncommitted changes.
+  T.Text ->
+  -- | Toolchains of the recorded image.
+  NeededFloors ->
+  ReleaseOps ->
+  -- | The ebuild to update, in an overlay that has all three tools.
+  (FilePath -> IO Ebuild) ->
+  IO (Either T.Text UpdateSpineResult, Int)
+updateBeside dirty record releases seed =
+  withSystemTempDirectory "om-wave-dirty-tool" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        assets = tmp </> "assets"
+        dist = tmp </> "dist"
+        fetch src = case src of
+          Http {} -> pure (Right (parseEbuildVersion "0.2.101"))
+          GitHub "subsy" _ _ -> fetchRalphLatest src
+          _ -> fetchAutolithAndQlot src
+    bunPath <- seedBunBin overlay "1.2.0"
+    _ <- seedQlot overlay "1.8.5"
+    _ <- seedNodeGyp overlay "13.0.0"
+    ebuild <- seed overlay
+    initGitDir assets
+    createDirectoryIfMissing True dist
+    nEnsure <- newIORef (0 :: Int)
+    ops <- liveAutolithOps overlay
+    deps <- baseSpine overlay assets dist (dirtyIfPathContains dirty) releases 2 preflightOk
+    before <- BS.readFile (path ebuild)
+    let ebuilds = [Ebuild "dev-lang" "bun-bin" "1.2.0" bunPath, ebuild]
+        entries = groupNewest ebuilds
+        selected = groupNewest [ebuild]
+    result <-
+      runUpdatePhases
+        deps
+          { usdEnsureImage = const (countingEnsure nEnsure),
+            usdRecordedToolchains = pure record,
+            usdFetcher = fetching fetch,
+            usdDepsPlanOps = ops
+          }
+        entries
+        ebuilds
+        selected
+    n <- readIORef nEnsure
+    when (either (const True) (const False) result) $
+      assertEq "a stopped run changes nothing" before =<< BS.readFile (path ebuild)
+    pure (result, n)
+  where
+    path (Ebuild _ _ _ file) = file
+
+autolithIn, ralphIn, grokIn :: FilePath -> IO Ebuild
+autolithIn overlay = Ebuild "dev-util" "autolith" "0.17.2" <$> seedAutolith overlay
+ralphIn overlay = Ebuild "dev-util" "ralph-tui" "1.0.0" <$> seedRalph overlay
+grokIn overlay = Ebuild "dev-util" "grok-build-bin" "0.2.99" <$> seedGrok overlay "0.2.99"
+
+assertStopped :: T.Text -> (Either T.Text UpdateSpineResult, Int) -> IO ()
+assertStopped key (result, n) = do
+  err <- assertLeft (T.unpack key <> " stops the run") (void result)
+  assertTrue ("names " <> T.unpack key <> ": " <> T.unpack err) (key `T.isInfixOf` err && "restore or finish" `T.isInfixOf` err)
+  assertEq (T.unpack key <> ": no image step") 0 n
+
+testDirtyRecordedTool :: IO ()
+testDirtyRecordedTool = do
+  assertStopped "dev-build/node-gyp" =<< updateBeside "node-gyp" emptyFloors {nfNodeGyp = Just "13.0.0"} releaseMissing autolithIn
+  assertStopped "dev-lang/bun-bin" =<< updateBeside "bun-bin" emptyFloors {nfBun = Just "1.2.0"} releaseMissing autolithIn
+  assertStopped "dev-lisp/qlot" =<< updateBeside "qlot" emptyFloors releaseMissing autolithIn
+
+testDirtyUnusedTool :: IO ()
+testDirtyUnusedTool =
+  forM_ ["node-gyp", "bun-bin"] $ \tool -> do
+    (result, n) <- updateBeside tool emptyFloors releaseMissing autolithIn
+    either (assertFailure . T.unpack) (\_ -> pure ()) result
+    assertEq (T.unpack tool <> ": the image step runs") 1 n
+
+testDirtyBunBinWithoutImage :: IO ()
+testDirtyBunBinWithoutImage = do
+  (clean, n) <- updateBeside "README" emptyFloors releaseRalphReuse ralphIn
+  either (assertFailure . T.unpack) (\_ -> pure ()) clean
+  assertEq "no image needed" 0 n
+  assertStopped "dev-lang/bun-bin" =<< updateBeside "bun-bin" emptyFloors releaseRalphReuse ralphIn
+
+testDirtyBunBinUnused :: IO ()
+testDirtyBunBinUnused = do
+  (result, _) <- updateBeside "bun-bin" emptyFloors releaseMissing grokIn
+  outcomes <- either (assertFailure . T.unpack) (pure . usrOutcomes) result
+  assertEq "grok-build-bin is updated" [mkPackageKey "dev-util" "grok-build-bin"] [k | ApplySuccess k _ _ <- outcomes]

@@ -43,7 +43,6 @@ import Control.Concurrent.MVar (MVar, modifyMVar_, newEmptyMVar, newMVar, putMVa
 import Control.Concurrent.STM (atomically, check, modifyTVar', newTVarIO, readTVar)
 import Control.Exception (IOException, SomeAsyncException, SomeException, bracket_, catch, finally, mask, throwIO, try)
 import Control.Monad (filterM, join, replicateM_, unless, void, when)
-import Data.Containers.ListUtils (nubOrd)
 import Data.Either (fromRight, partitionEithers)
 import Data.Foldable (for_, traverse_)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
@@ -115,23 +114,20 @@ import Update.Types
     PackagePolicy (..),
     outcomeIsHardFail,
     packageKeyText,
+    runFailureReason,
   )
 
 foldExitHardFail :: [ApplyOutcome] -> Bool
 foldExitHardFail = any outcomeIsHardFail
 
 -- | Why the run failed: each failure of the whole run (one that names no
--- package) by its message, then how many packages failed and their names,
--- each once in outcome order. 'Nothing' without a failure.
+-- package) by its message, then the failed packages in outcome order.
+-- 'Nothing' without a failure.
 failureReason :: [ApplyOutcome] -> Maybe Text
-failureReason outcomes
-  | foldExitHardFail outcomes = Just (T.intercalate "\n" parts)
-  | otherwise = Nothing
-  where
-    parts = [msg | ApplyHardFail key msg _ _ <- outcomes, isRunLevel key] <> packages
-    packages = case nubOrd [packageKeyText key | ApplyHardFail key _ _ _ <- outcomes, not (isRunLevel key)] of
-      [] -> []
-      names -> [T.pack (show (length names)) <> (if length names == 1 then " package" else " packages") <> " failed: " <> T.intercalate ", " names]
+failureReason outcomes =
+  runFailureReason
+    [msg | ApplyHardFail key msg _ _ <- outcomes, isRunLevel key]
+    [key | ApplyHardFail key _ _ _ <- outcomes, not (isRunLevel key)]
 
 -- | A failure of the whole run carries an empty package name.
 isRunLevel :: PackageKey -> Bool
@@ -274,7 +270,9 @@ applyOverlayFromPlan pool pcfg env overlayRoot entries planResults leftovers pre
           let failedKeys = map fst setupFails
               setupOutcomes =
                 [ ApplyHardFail k msg False False
-                | (k, msg) <- setupFails
+                | (k, msg) <- setupFails,
+                  -- Its plan failure is already carried.
+                  not (packageFailed carried k)
                 ]
               cascadeFails =
                 [ ApplyHardFail c (overlayProviderCascadeMessage p) False False

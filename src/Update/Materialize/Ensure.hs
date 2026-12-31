@@ -29,6 +29,7 @@ module Update.Materialize.Ensure
     readOverlayBunFloor,
     readOverlayQlotFloor,
     readOverlayNodeGypFloor,
+    recordedToolchains,
     ensureMaterializeImage,
     newBuildObserver,
     ensureNodeGypBootstrap,
@@ -45,12 +46,14 @@ import CLI.Jobs (ImageReporter)
 import Control.Applicative ((<|>))
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
 import Control.Exception
-  ( SomeAsyncException,
+  ( IOException,
+    SomeAsyncException,
     SomeException,
     catch,
     displayException,
     fromException,
     throwIO,
+    try,
   )
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
@@ -263,6 +266,14 @@ readOverlayNodeGypFloor :: InTree -> FilePath -> IO (Either Text (Maybe Text))
 readOverlayNodeGypFloor tree overlayRoot = do
   eMetas <- loadNodeGypMetas tree overlayRoot
   pure $ overlayBunFloorFromMetas <$> eMetas
+
+-- | Toolchains of the recorded image, which a rebuild installs again. None
+-- without a usable record, and none for an override image, which is never
+-- rebuilt.
+recordedToolchains :: EnsureConfig -> IO NeededFloors
+recordedToolchains cfg = case ecOverrideTag cfg of
+  Just _ -> pure emptyFloors
+  Nothing -> maybe emptyFloors isSatisfies . fromRight Nothing <$> try @IOException (readSidecar (ecSidecarDir cfg))
 
 -- | Missing package dir (including @-bin@) is an empty meta list, not a fail.
 loadGentooToolchainMetas :: FilePath -> IO (Skipping GentooToolchainMetas)

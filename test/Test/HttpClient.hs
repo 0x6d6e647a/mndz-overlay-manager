@@ -7,7 +7,7 @@ module Test.HttpClient
   )
 where
 
-import CLI.Results (reportOutcomes, reportOutdated)
+import CLI.Results (reportList, reportOutcomes, reportOutdated)
 import Colog (LogAction (..), LoggerT, Message, Msg (..), Severity (..), usingLoggerT)
 import Control.Concurrent.Async (AsyncCancelled (..), cancel, waitCatch, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
@@ -17,7 +17,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust, isNothing)
+import Data.Maybe (isJust, isNothing, listToMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -32,13 +32,15 @@ import Network.HTTP.Client
     responseTimeoutMicro,
   )
 import Network.HTTP.Client.Internal (makeConnection)
+import Overlay.Discovery (UnreadablePackage (..))
+import Overlay.Types (Ebuild (..))
 import Overlay.Version (parseEbuildVersion)
 import System.Timeout (timeout)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse, fakeResponseHeaders)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
-import Update.GitHub (githubGetJson, latchedHttp, newGitHubLatch, peekGitHubLatch)
+import Update.GitHub (githubGetJson, githubLatchAbortedMessage, latchedHttp, newGitHubLatch, peekGitHubLatch)
 import Update.Http
 import Update.Types
 
@@ -65,7 +67,9 @@ tests =
       testCase "Failing Host Warnings" testHostWarnings,
       testCase "Recovered Host Has No Warning" testRecoveredHost,
       testCase "Outdated Result Ignores Host Warnings" testOutdatedReport,
-      testCase "Update Result Ignores Host Warnings" testOutcomeReport
+      testCase "Update Result Ignores Host Warnings" testOutcomeReport,
+      testCase "which results fail outdated" testOutdatedExit,
+      testCase "list prints every atom and names what it cannot read" testListReport
     ]
 
 type Reply = IO (Response LBS.ByteString)
@@ -398,7 +402,9 @@ assertOnlyWarns run expectedFailed = do
   assertEq "standard output" printed printedW
   assertEq "exit reason" reason reasonW
   let warnings = [(Warning, "a.example failed"), (Warning, "b.example failed")]
-      (results, runError) = splitAt (length logged - length [() | (Error, t) <- logged, Just t == reason]) logged
+      -- The packages of the reason have their own log lines.
+      isRunError t = any (\r -> Just t == listToMaybe (T.lines r)) reason
+      (results, runError) = splitAt (length logged - length [() | (Error, t) <- logged, isRunError t]) logged
   assertEq "log" (results <> warnings <> runError) loggedW
   assertEq "asked once" 1 . length =<< readIORef asked
 
@@ -407,8 +413,8 @@ testOutdatedReport = do
   let ver = parseEbuildVersion
       key = PackageKey
       reports =
-        [ UpdateReport (key "c/new") (Outdated [OutdatedLine (ver "1.0") (ver "2.0") Nothing False]) [] [],
-          UpdateReport (key "c/down") (FetchError ("HTTP 503 from " <> fileUrl)) [] []
+        [ UpdateReport (key "c/new") (Outdated [OutdatedLine (ver "1.0") (ver "2.0") Nothing False]) [] Nothing [],
+          UpdateReport (key "c/down") (FetchError ("HTTP 503 from " <> fileUrl)) [] Nothing []
         ]
       run latch expectedFailed warnings = reported $ \putLine ->
         reportOutdated putLine (\failed -> assertEq "failed packages" expectedFailed failed >> warnings) latch reports
@@ -417,15 +423,73 @@ testOutdatedReport = do
   assertOnlyWarns (run latch) failures
   (printed, _, reason) <- run latch failures (pure ["a.example failed"])
   assertEq "one update line" ["c/new 1.0 -> 2.0"] printed
-  assertEq "a failed package does not fail the run" Nothing reason
+  assertEq "a failed package fails the run" (Just "1 package failed: c/down") reason
   -- The run's own error comes last.
   tripped <- newGitHubLatch
   (client, _) <- scripted 0 [pure (fakeResponse 401 "{}")]
   _ <- latchedHttp tripped (httpLbsEither client) (parseRequest_ "https://api.github.com/user")
   assertOnlyWarns (run tripped) failures
   (_, logged, abort) <- run tripped failures (pure ["a.example failed"])
-  assertTrue "the run fails" (isJust abort)
-  assertEq "last line" ((Error,) <$> abort) (Just (last logged))
+  (severity, refusal) <- pure (last logged)
+  assertEq "the refusal is an error" Error severity
+  assertEq "the refusal comes first" (Just (refusal <> "\n1 package failed: c/down")) abort
+
+-- | Which results fail @outdated@, how they are logged and what is printed.
+testOutdatedExit :: IO ()
+testOutdatedExit = do
+  let ver = parseEbuildVersion
+      key = PackageKey
+      new = UpdateReport (key "c/new") (Outdated [OutdatedLine (ver "1.0") (ver "2.0") Nothing False]) [] Nothing []
+      check what reports expected = do
+        latch <- newGitHubLatch
+        got <- reported (\putLine -> reportOutdated putLine (\_ -> pure []) latch reports)
+        assertEq what expected got
+  check "no failure" [new, UpdateReport (key "c/ok") (Ok (ver "1.0")) [] Nothing []] (["c/new 1.0 -> 2.0"], [], Nothing)
+  check
+    "one failed download"
+    [new, UpdateReport (key "c/down") (FetchError "HTTP 503") [] Nothing []]
+    (["c/new 1.0 -> 2.0"], [(Error, "c/down: HTTP 503")], Just "1 package failed: c/down")
+  check
+    "a partial failure"
+    [new {reportPartialFailure = Just "cannot tell which old versions are needed"}]
+    (["c/new 1.0 -> 2.0"], [(Error, "c/new: cannot tell which old versions are needed")], Just "1 package failed: c/new")
+  check
+    "warnings only"
+    [ UpdateReport (key "c/ahead") (Ahead (ver "2.0") (ver "1.0")) [] Nothing [],
+      UpdateReport (key "c/none") Unconfigured [] Nothing [],
+      UpdateReport (key "c/channel") (Ok (ver "2.0")) ["latest channel is ahead of upstream (2.0 > 1.0)"] Nothing []
+    ]
+    ( [],
+      [ (Warning, "c/ahead is ahead of upstream (2.0 > 1.0)"),
+        (Warning, "c/none: no update source configured"),
+        (Warning, "c/channel: latest channel is ahead of upstream (2.0 > 1.0)")
+      ],
+      Nothing
+    )
+  check "a refuse line only" [UpdateReport (key "c/tui") (Outdated [OutdatedNote "update dev-lang/bun-bin too"]) [] Nothing []] (["c/tui: update dev-lang/bun-bin too"], [], Nothing)
+  check
+    "two failed packages"
+    [UpdateReport (key "c/a") (FetchError "down") [] Nothing [], UpdateReport (key "c/b") (FetchError "down") [] Nothing []]
+    ([], [(Error, "c/a: down"), (Error, "c/b: down")], Just "2 packages failed: c/a, c/b")
+  -- What failed only because GitHub refused the run is not counted.
+  tripped <- newGitHubLatch
+  (client, _) <- scripted 0 [pure (fakeResponse 401 "{}")]
+  _ <- latchedHttp tripped (httpLbsEither client) (parseRequest_ "https://api.github.com/user")
+  (_, _, reason) <-
+    reported $ \putLine ->
+      reportOutdated putLine (\_ -> pure []) tripped [UpdateReport (key "c/refused") (FetchError githubLatchAbortedMessage) [] Nothing [], UpdateReport (key "c/down") (FetchError "HTTP 503") [] Nothing []]
+  assertEq "the refusal, then the other failure" (Just ["1 package failed: c/down"]) (drop 1 . T.lines <$> reason)
+
+testListReport :: IO ()
+testListReport = do
+  let ebuilds = [Ebuild "c" pn "1.0" ("/ov/c/" <> T.unpack pn <> "/" <> T.unpack pn <> "-1.0.ebuild") | pn <- ["a", "b"]]
+      gone pn = UnreadablePackage "c" pn ("/ov/c/" <> pn <> ": permission denied")
+      list unreadable = reported (\putLine -> reportList putLine ebuilds unreadable)
+  assertEq "every directory can be read" (["c/a-1.0", "c/b-1.0"], [], Nothing) =<< list []
+  assertEq
+    "two that cannot"
+    (["c/a-1.0", "c/b-1.0"], [(Error, "c/x: /ov/c/x: permission denied"), (Error, "c/y: /ov/c/y: permission denied")], Just "2 packages failed: c/x, c/y")
+    =<< list [gone "x", gone "y"]
 
 testOutcomeReport :: IO ()
 testOutcomeReport = do

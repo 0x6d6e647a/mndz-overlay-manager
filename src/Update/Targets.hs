@@ -17,7 +17,6 @@ import Data.Either (lefts, rights)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import Update.Check (PackageEntry (..))
 import Update.Types (PackageKey (..), packageKeyText, splitPackageKey)
 
 data TargetError
@@ -38,24 +37,24 @@ targetErrorMessage = \case
 -- | Resolve CLI tokens to package keys present in the inventory.
 -- Empty token list means \"all inventory keys\" (caller filters outdated).
 resolveTargets ::
-  [PackageEntry] ->
+  [PackageKey] ->
   [Text] ->
   Either [TargetError] [PackageKey]
-resolveTargets entries tokens =
+resolveTargets inventory tokens =
   case tokens of
-    [] -> Right (map peKey entries)
+    [] -> Right inventory
     _ ->
-      let results = map (resolveTargetToken entries) tokens
+      let results = map (resolveTargetToken inventory) tokens
           errs = lefts results
           keys = nubOrd (rights results)
        in if null errs then Right keys else Left errs
 
 -- | Resolve one @category/package@ or bare @package@ token.
-resolveTargetToken :: [PackageEntry] -> Text -> Either TargetError PackageKey
-resolveTargetToken entries token
+resolveTargetToken :: [PackageKey] -> Text -> Either TargetError PackageKey
+resolveTargetToken inventory token
   | T.isInfixOf "/" token =
       let key = PackageKey token
-       in if key `elem` inventoryKeys
+       in if key `elem` inventory
             then Right key
             else Left (UnknownPackage token)
   | otherwise =
@@ -64,11 +63,10 @@ resolveTargetToken entries token
         [] -> Left (UnknownPackage token)
         ks -> Left (AmbiguousPackage token ks)
   where
-    inventoryKeys = map peKey entries
     matches =
-      [ peKey e
-      | e <- entries,
-        Just (_, pn) <- [splitPackageKey (peKey e)],
+      [ key
+      | key <- inventory,
+        Just (_, pn) <- [splitPackageKey key],
         pn == token
       ]
 
@@ -80,17 +78,18 @@ data PackageSelection = PackageSelection
 
 -- | Base keys minus exclusions.
 --
--- An empty positional list is every inventory key, in entry order. An empty
+-- An empty positional list is every inventory key, in the given order. An empty
 -- exclude list removes nothing (it is not "all keys"). Errors from either
 -- side are returned together and nothing is subtracted. 'selectedKeys' keeps
--- base order. 'removedKeys' is the excluded base keys in entry order.
+-- base order. 'removedKeys' is the excluded base keys in
+-- inventory order.
 selectExcluding ::
-  [PackageEntry] ->
+  [PackageKey] ->
   [Text] ->
   [Text] ->
   Either [TargetError] PackageSelection
-selectExcluding entries positionals excludes =
-  case (resolveTargets entries positionals, resolveExcludeTokens entries excludes) of
+selectExcluding inventory positionals excludes =
+  case (resolveTargets inventory positionals, resolveExcludeTokens excludes) of
     (Left posErrs, Left exErrs) -> Left (posErrs <> exErrs)
     (Left posErrs, Right _) -> Left posErrs
     (Right _, Left exErrs) -> Left exErrs
@@ -103,16 +102,15 @@ selectExcluding entries positionals excludes =
                 removedKeys =
                   nubOrd
                     [ key
-                    | e <- entries,
-                      let key = peKey e,
+                    | key <- inventory,
                       key `Set.member` baseSet,
                       key `Set.member` excludeSet
                     ]
               }
   where
     -- resolveTargets treats [] as every inventory key. Exclusions do not.
-    resolveExcludeTokens _ [] = Right []
-    resolveExcludeTokens inv tokens = resolveTargets inv tokens
+    resolveExcludeTokens [] = Right []
+    resolveExcludeTokens tokens = resolveTargets inventory tokens
 
 -- | One warning for a non-empty removal. One key is @excluding <key>@;
 -- several are @excluding <N> packages: <key>, <key>@ in the given order.

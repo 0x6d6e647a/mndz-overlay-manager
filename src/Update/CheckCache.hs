@@ -114,7 +114,7 @@ import Update.Go.Lanes
     RuntimeLanePlan (..),
   )
 import Update.Go.Plan (isLivePackageVersion)
-import Update.OverlayTree (InTree, listEbuildNames, readEbuildBytes)
+import Update.OverlayTree (InTree, listEbuildNames, readEbuild)
 import Update.Requirement (UnreadableVersion (..))
 import Update.Runtime.Ceilings (KeywordTier (..))
 import Update.Types
@@ -262,22 +262,16 @@ fingerprintWithId tree sourceId ebuilds = do
           | e <- nonLive
           ]
       paths = sort (map ebuildPath nonLive)
-  ebuildBodies <- mapM (readIfPresent tree) paths
-  let pkgDir =
+      pkgDir =
         case ebuilds of
           (e : _) -> takeDirectory (ebuildPath e)
           [] -> "."
-      manPath = pkgDir </> "Manifest"
-  manBody <- do
-    exists <- doesFileExist manPath
-    if exists
-      then Just <$> BS.readFile manPath -- allow-non-ebuild: Manifest
-      else pure Nothing
+  contentHash <- hashPackageContents tree pkgDir paths
   pure
     CacheFingerprint
       { cfLocalPvs = pvs,
         cfSourceId = sourceId,
-        cfContentHash = hashPackageContents ebuildBodies manBody
+        cfContentHash = contentHash
       }
 
 -- | Fingerprint by scanning a package directory for non-live ebuilds + Manifest.
@@ -315,34 +309,25 @@ fingerprintFromDirWithId tree sourceId pkgDir pn = do
         | name <- ebuildNames,
           Just (_pkg, verStr) <- [parseEbuildFileName name]
         ]
-  ebuildBodies <- mapM (\n -> readIfPresent tree (pkgDir </> n)) ebuildNames
-  manBody <- do
-    let manPath = pkgDir </> "Manifest"
-    exists <- doesFileExist manPath
-    if exists
-      then Just <$> BS.readFile manPath -- allow-non-ebuild: Manifest
-      else pure Nothing
+  contentHash <- hashPackageContents tree pkgDir (map (pkgDir </>) ebuildNames)
   pure
     CacheFingerprint
       { cfLocalPvs = pvs,
         cfSourceId = sourceId,
-        cfContentHash = hashPackageContents ebuildBodies manBody
+        cfContentHash = contentHash
       }
 
-readIfPresent :: InTree -> FilePath -> IO BS.ByteString
-readIfPresent tree path = do
-  exists <- doesFileExist path
-  if exists then readEbuildBytes tree path else pure BS.empty
-
-hashPackageContents :: [BS.ByteString] -> Maybe BS.ByteString -> Text
-hashPackageContents ebuildBodies mMan =
-  let ctx0 = hashInit @SHA256
-      ctx1 = foldl' hashUpdate ctx0 ebuildBodies
-      ctx2 = case mMan of
-        Nothing -> ctx1
-        Just man -> hashUpdate ctx1 man
-   in T.toLower . decodeUtf8 $
-        convertToBase Base16 (hashFinalize ctx2)
+-- | Hash these ebuilds and the @Manifest@ of the package. A file that is not
+-- there counts as empty, and one that is not UTF-8 fails like any other read.
+hashPackageContents :: InTree -> FilePath -> [FilePath] -> IO Text
+hashPackageContents tree pkgDir ebuildPaths = do
+  bodies <- mapM readIfPresent (ebuildPaths <> [pkgDir </> "Manifest"])
+  pure . T.toLower . decodeUtf8 . convertToBase Base16 $
+    hashFinalize (foldl' hashUpdate (hashInit @SHA256) bodies)
+  where
+    readIfPresent path = do
+      exists <- doesFileExist path
+      if exists then encodeUtf8 <$> readEbuild tree path else pure BS.empty
 
 ------------------------------------------------------------------------
 -- Document / entries (JSON schema version 1)

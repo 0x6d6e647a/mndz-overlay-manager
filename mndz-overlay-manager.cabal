@@ -102,6 +102,7 @@ library
       , Metrics.Sampler
       , Metrics.Startup
       , Metrics.Writer
+      , Overlay.Directory
       , Overlay.Discovery
       , Overlay.Types
       , Overlay.Validation

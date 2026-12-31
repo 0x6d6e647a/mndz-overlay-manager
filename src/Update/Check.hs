@@ -8,6 +8,7 @@ module Update.Check
     PackageEntry (..),
     checkOverlayWithDepsPlan,
     checkPackage,
+    unreadableReport,
     findLeftovers,
     checkPackageDeps,
     ChannelCheck (..),
@@ -53,8 +54,8 @@ import Data.Maybe (fromMaybe, isJust, isNothing, maybeToList)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.IO qualified as TIO
 import Data.Traversable (for)
+import Overlay.Discovery (UnreadablePackage (..), unreadableName)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion, prettyVersion, renderPVNoRev, samePV)
 import System.Directory (doesDirectoryExist, doesFileExist)
@@ -141,7 +142,7 @@ import Update.Hardcoded (isAccountPackage, lookupArches, lookupPolicy)
 import Update.Http (HttpLbs, fetchAptIndexWithHttp, fetchHttpJsonWithHttp, fetchHttpWithHttp)
 import Update.Leftovers (ascendingPVs, beyondKeep, hasLeftoverRule, newestOfSeveral)
 import Update.Npm (fetchNpmWithHttp)
-import Update.OverlayTree (InTree, ObserveOverlay, readEbuild, readEbuildEither, withNewTreeLock)
+import Update.OverlayTree (InTree, ObserveOverlay, orUnreadable, readEbuild, readEbuildEither, withNewTreeLock)
 import Update.OverlayWaves
   ( OverlayCeilingPlan (..),
     computeOverlayProviderFingerprint,
@@ -176,6 +177,7 @@ import Update.Types
     fetched,
     mkPackageKey,
     packageKeyText,
+    reportFailure,
     splitPackageKey,
   )
 import Update.UpstreamTag (UpstreamTags (..))
@@ -260,7 +262,7 @@ checkOne mh fetch depsOps cache byPkg checkSet entry = do
   let key = peKey entry
   mhStart mh key
   let locals = Map.findWithDefault [] key byPkg
-  report <- case lookupPolicy key of
+  report <- orUnreadable (mkReport key . FetchError) $ case lookupPolicy key of
     _
       | isAccountPackage key ->
           pure (mkReport key (SkippedUnsupported "account package"))
@@ -277,6 +279,7 @@ checkOne mh fetch depsOps cache byPkg checkSet entry = do
       report <- checkPackage (dpoReadEbuildRule depsOps) fetch cache entry locals
       reportWithLeftovers report <$> findLeftovers (dpoOverlayRoot depsOps) key locals
   case reportStatus report of
+    _ | Just err <- reportFailure report -> mhFail mh key err
     Outdated _ -> mhSuccess mh key
     Ok _
       | null (reportWarnings report) -> mhSuccess mh key
@@ -287,6 +290,10 @@ checkOne mh fetch depsOps cache byPkg checkSet entry = do
     SkippedUnsupported _ -> mhSkip mh key "unsupported"
     FetchError err -> mhFail mh key err
   pure report
+
+-- | The report of a package whose directory cannot be read.
+unreadableReport :: UnreadablePackage -> UpdateReport
+unreadableReport u = mkReport (PackageKey (unreadableName u)) (FetchError (upReason u))
 
 -- | The versions of a package that the last step of @update@ would remove,
 -- oldest first. The keep-set is read only when there is more than one
@@ -309,7 +316,7 @@ reportWithLeftovers report = \case
   Right leftovers -> report {reportLeftovers = leftovers}
   Left err
     | Ok _ <- reportStatus report -> report {reportStatus = FetchError err}
-    | otherwise -> report {reportWarnings = reportWarnings report <> [err]}
+    | otherwise -> report {reportPartialFailure = Just err}
 
 -- | The ebuild that @update@ writes for a renamed package.
 data RenameWork = RenameWork
@@ -559,7 +566,7 @@ reportFromChannelCheck key = \case
           ([], Just err) -> mkReport key (FetchError err)
           ([], Nothing) -> (mkReport key (Ok newest)) {reportWarnings = warnings}
           (ls, mErr) ->
-            (mkReport key (Outdated ls)) {reportWarnings = warnings <> maybe [] pure mErr}
+            (mkReport key (Outdated ls)) {reportWarnings = warnings, reportPartialFailure = mErr}
 
 -- | Runtime-lane outdated check for DepsAndAssets packages.
 -- @checkSet@ is this @outdated@ invocation's package keys. A ceiling
@@ -925,17 +932,17 @@ applyRemovalOutcome base outcome mNote =
       gaps = case reportStatus base of
         Outdated ls -> ls
         _ -> []
-      (removals, mWarn) = case outcome of
+      (removals, mErr) = case outcome of
         Right rs -> (rs, Nothing)
         Left err -> ([], Just err)
       notes = case mNote of
         Nothing -> []
         Just t -> [OutdatedNote t]
       lines_ = gaps ++ removals ++ notes
-   in case (lines_, mWarn) of
+   in case (lines_, mErr) of
         ([], Just err) -> mkReport key (FetchError err)
         ([], Nothing) -> base
-        (ls, w) -> (mkReport key (Outdated ls)) {reportWarnings = maybe [] pure w}
+        (ls, _) -> (mkReport key (Outdated ls)) {reportPartialFailure = mErr}
 
 failClosed :: PackageKey -> PackageKey -> UpdateReport
 failClosed key provider =
@@ -947,6 +954,7 @@ mkReport key status =
     { reportKey = key,
       reportStatus = status,
       reportWarnings = [],
+      reportPartialFailure = Nothing,
       reportLeftovers = []
     }
 
@@ -1057,7 +1065,7 @@ assessOverlayContent tree eco key pn locals plan = do
           manExists <- doesFileExist manPath
           mMan <-
             if manExists
-              then Just <$> TIO.readFile manPath -- allow-non-ebuild: Manifest
+              then Just <$> readEbuild tree manPath
               else pure Nothing
           fallbackFloor <- templateFloor mFallback
           facts <- case fallbackFloor of
@@ -1171,7 +1179,8 @@ data LiveGitHubMode
   | LiveForUpdate
   deriving (Eq, Show)
 
--- | True when selected GitHub sources will live-call @api.github.com@.
+-- | True when selected GitHub sources will live-call @api.github.com@. A
+-- package that cannot be read needs no call: its check or plan fails.
 needsLiveGitHubApi ::
   ReadEbuildRule ->
   LiveGitHubMode ->
@@ -1186,7 +1195,7 @@ needsLiveGitHubApi readRule mode cache overlayRoot entries byPkg =
     checkSet = Set.fromList (map peKey entries)
     go [] = pure False
     go (e : es) = do
-      live <- packageNeedsLiveGitHub readRule mode cache overlayRoot byPkg checkSet e
+      live <- orUnreadable (const False) $ packageNeedsLiveGitHub readRule mode cache overlayRoot byPkg checkSet e
       if live then pure True else go es
 
 packageNeedsLiveGitHub ::

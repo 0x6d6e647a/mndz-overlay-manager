@@ -9,6 +9,7 @@ module Update.Materialize.Floors
     maxFloor,
     unionFloors,
     floorsSatisfy,
+    imageOverlayTools,
     neededFloorsFromClassified,
     fullPathKeysFromClassify,
     overlayBunFloorFromMetas,
@@ -45,6 +46,7 @@ import Update.Go.Lanes
     RuntimeLanePlan (..),
   )
 import Update.Go.Version (compareGoVersions)
+import Update.OverlayWaves (bunBinPackageKey, nodeGypPackageKey, qlotPackageKey)
 import Update.Runtime.Ceilings (RuntimeEbuildMeta (..))
 import Update.Types
   ( EcosystemSpec (..),
@@ -177,6 +179,17 @@ floorsSatisfy recorded needed =
         Just LT -> False
         Just _ -> True
         Nothing -> False
+
+-- | Overlay packages that an image with these toolchains installs.
+imageOverlayTools :: NeededFloors -> [PackageKey]
+imageOverlayTools f =
+  [ key
+  | (True, key) <-
+      [ (isJust (nfBun f), bunBinPackageKey),
+        (isJust (nfSbcl f) || isJust (nfQlot f), qlotPackageKey),
+        (isJust (nfNodeGyp f), nodeGypPackageKey)
+      ]
+  ]
 
 -- | Floors from classified full-path units plus overlay bun-bin PV when Bun
 -- is needed, overlay qlot PV when SBCL is needed, and overlay node-gyp PV

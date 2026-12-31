@@ -14,7 +14,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Overlay.Version (EbuildVersion (..), comparePV, renderPVNoRev)
-import System.Directory (createDirectoryIfMissing)
+import System.Directory (createDirectoryIfMissing, createDirectoryLink)
 import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
@@ -127,6 +127,7 @@ integrationTests =
       testCase "a stale entry" testEntryStale,
       testCase "live versions provide nothing" testLive,
       testCase "both repositories are read, once" testReadOnce,
+      testCase "a providing package that cannot be read is not absent" testProviderUnreadable,
       testCase "an overlay package with a stale entry" testProviderStale
     ]
 
@@ -627,6 +628,17 @@ testReadOnce = withSystemTempDirectory "om-arch" $ \tmp -> do
   assertEq "the same later in the run" (Right ["1.0", "1.5.0"]) =<< texts
   absent <- versionsOf versions "dev-lang/bun"
   assertEq "nobody has it" (Right []) absent
+
+-- | Its packages would look absent otherwise, and @outdated@ would propose
+-- flags for that.
+testProviderUnreadable :: IO ()
+testProviderUnreadable = withSystemTempDirectory "om-arch" $ \root -> do
+  let dir = root </> "sec-keys" </> "openpgp-keys-anthropic-claude-code"
+  createDirectoryIfMissing True (root </> "sec-keys")
+  createDirectoryLink "gone" dir
+  versions <- newPackageVersions (root </> "gentoo") (Just root)
+  err <- assertLeft "broken link" =<< versionsOf versions "sec-keys/openpgp-keys-anthropic-claude-code"
+  assertEq (T.unpack err) 1 (T.count (T.pack dir) err)
 
 testProviderStale :: IO ()
 testProviderStale = withSystemTempDirectory "om-arch" $ \root -> do

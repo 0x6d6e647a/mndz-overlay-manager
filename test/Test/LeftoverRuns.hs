@@ -47,11 +47,11 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time.Clock (getCurrentTime)
 import Metrics.Core (Metrics (..), noopMetrics)
-import Overlay.Discovery (collectEbuilds, parseEbuildFileName)
+import Overlay.Discovery (collectOverlay, parseEbuildFileName, unreadableName)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version (parseEbuildVersion, renderPVNoRev)
-import System.Directory (createDirectoryIfMissing, listDirectory)
-import System.FilePath ((</>))
+import System.Directory (createDirectoryIfMissing, createDirectoryLink, listDirectory, removeFile, renameDirectory)
+import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (readProcess)
 import System.Timeout (timeout)
@@ -59,7 +59,7 @@ import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.Git (withSigningRepo)
 import Test.Materialize (opencodeEbuildBody, releaseDepsOnlyOpencode)
 import Test.Metrics (spanStarts, withRecorded)
-import Test.Support (everyArchitectureStays, fakeCommit, fakeTagArchive, printedLines, writeMatchingCachesForPackage)
+import Test.Support (collectEbuilds, everyArchitectureStays, fakeCommit, fakeTagArchive, printedLines, withMode, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Test.Waves (baseSpine, cleanGit, initGitDir, mkWavePlanOps, preflightOk, releaseMissing)
@@ -105,7 +105,18 @@ integrationTests =
       testCase "a renamed ebuild prints no removal" testRenamed,
       testCase "a removal runs in a row of its package" testRemovalRow,
       testCase "an unreadable ebuild fails the removal, not other packages" testUnreadableKeepSet,
-      testCase "the check cache entry survives a removal" testCheckCacheKept
+      testCase "the check cache entry survives a removal" testCheckCacheKept,
+      testGroup
+        "Packages that cannot be read"
+        [ testCase "an ebuild without read permission fails only its package" testUnreadableEbuild,
+          testCase "an uncommitted ebuild that is not UTF-8 fails only its package" testNotUtf8Ebuild,
+          testCase "uncommitted changes of a planned package stop the run" testDirtyPlanned,
+          testCase "an unreadable bun-bin ebuild fails the packages that use Bun" testUnreadableBunBin,
+          testCase "an unreadable node-gyp ebuild matters only to a run with an image" testUnreadableNodeGyp,
+          testCase "a directory that cannot be read fails only its package" testUnreadableDirectory,
+          testCase "a broken link in place of bun-bin fails the packages that use Bun" testBrokenBunBinLink,
+          testCase "bun-bin is not renamed while a package that may pin it cannot be read" testUnreadablePin
+        ]
     ]
 
 ------------------------------------------------------------------------
@@ -249,10 +260,10 @@ update w selection = do
 
 phases :: World -> [T.Text] -> IO (Either T.Text UpdateSpineResult)
 phases w selection = do
-  ebuilds <- either (assertFailure . show) pure =<< collectEbuilds (wOverlay w)
+  (ebuilds, unreadable) <- either (assertFailure . show) pure =<< collectOverlay (wOverlay w)
   let entries = groupNewest ebuilds
-      selected = [e | e <- entries, null selection || packageKeyText (peKey e) `elem` selection]
-  runUpdatePhases (wDeps w) entries ebuilds selected
+      isSelected name = null selection || name `elem` selection
+  runUpdatePhases (wDeps w) {usdUnreadable = filter (isSelected . unreadableName) unreadable} entries ebuilds (filter (isSelected . packageKeyText . peKey) entries)
 
 assertNoFailure :: Done -> IO ()
 assertNoFailure done = do
@@ -540,3 +551,115 @@ testCheckCacheKept =
       reports <- mapM (\entry -> checkPackage everyArchitectureStays fetch cache entry [e | e <- ebuilds, ebuildPackage e == pePN entry]) (groupNewest ebuilds)
       assertEq "current" [Ok (parseEbuildVersion "1.5.0")] (map reportStatus reports)
       assertEq "the stored entry answers" 1 =<< readIORef fetches
+
+------------------------------------------------------------------------
+-- Packages that cannot be read
+------------------------------------------------------------------------
+
+-- | An ebuild of a package in the overlay.
+ebuildFile :: World -> T.Text -> T.Text -> FilePath
+ebuildFile w key pv = wOverlay w </> T.unpack (key <> "/" <> T.drop 1 (T.dropWhile (/= '/') key) <> "-" <> pv <> ".ebuild")
+
+-- | Deno has its new version, and each of these packages has one failure, which
+-- names the path once.
+assertOnlyDeno :: World -> FilePath -> [T.Text] -> Done -> IO ()
+assertOnlyDeno w file failing done = do
+  assertEq "commits" ["dev-lang/deno-bin: 2.9.10"] =<< subjects w
+  assertEq "printed" ["dev-lang/deno-bin 2.9.9 -> 2.9.10"] (dnPrinted done)
+  assertEq "one failure for each" failing (sort [key | ApplyHardFail (PackageKey key) _ _ _ <- dnOutcomes done])
+  forM_ (failures done) $ \err ->
+    assertEq ("names the path once: " <> T.unpack err) 1 (T.count (T.pack file) err)
+
+testUnreadableEbuild :: IO ()
+testUnreadableEbuild =
+  withWorld [bun "1.5.0", deno "2.9.9", opencodePinning "1.0.0" "1.5.0"] $ \w -> do
+    let file = ebuildFile w opencode "1.0.0"
+    done <- withMode 0 file (update w [])
+    assertOnlyDeno w file [opencode] done
+    assertEq "opencode is unchanged" ["1.0.0"] =<< versions w opencode
+
+-- | Append a line that is not UTF-8, without a commit.
+damage :: FilePath -> IO BS.ByteString
+damage file = do
+  BS.appendFile file "# \xff\n"
+  BS.readFile file
+
+testNotUtf8Ebuild :: IO ()
+testNotUtf8Ebuild =
+  withWorld [bun "1.5.0", deno "2.9.9", opencodePinning "1.0.0" "1.5.0"] $ \w -> do
+    let file = ebuildFile w opencode "1.0.0"
+    damaged <- damage file
+    done <- update w []
+    assertOnlyDeno w file [opencode] done
+    assertEq "the edit stays" damaged =<< BS.readFile file
+    assertEq "and is not committed" ["dev-util/opencode/opencode-1.0.0.ebuild"] =<< git' w ["diff", "--name-only", "HEAD"]
+
+testDirtyPlanned :: IO ()
+testDirtyPlanned =
+  withWorld [bun "1.5.0", deno "2.9.9"] $ \w -> do
+    BS.appendFile (ebuildFile w bunBin "1.5.0") "# an edit\n"
+    err <- either pure (\_ -> assertFailure "expected the run to stop") =<< phases w []
+    assertTrue (T.unpack err) ("dev-lang/bun-bin" `T.isInfixOf` err && "restore or finish" `T.isInfixOf` err)
+    assertEq "nothing is committed" [] =<< subjects w
+
+testUnreadableBunBin :: IO ()
+testUnreadableBunBin =
+  withWorld [bun "1.5.0", deno "2.9.9", opencodePinning "1.0.0" "1.5.0"] $ \w -> do
+    let file = ebuildFile w bunBin "1.5.0"
+    _ <- damage file
+    assertOnlyDeno w file [bunBin, opencode] =<< update w []
+
+testUnreadableNodeGyp :: IO ()
+testUnreadableNodeGyp =
+  withWorld [bun "1.5.0", deno "2.9.9", opencodePinning "1.0.0" "1.5.0", (nodeGyp, "13.0.0", "EAPI=8\nSLOT=\"0\"\nKEYWORDS=\"~amd64 ~arm64\"\n")] $ \w -> do
+    let file = ebuildFile w nodeGyp "13.0.0"
+        withImage = w `with` \deps -> deps {usdReleaseOps = releaseMissing, usdMkReleaseOps = \_ -> pure releaseMissing}
+    _ <- damage file
+    err <- either pure (\_ -> assertFailure "expected the run to stop") =<< phases withImage [denoBin, opencode]
+    assertEq ("names the ebuild once: " <> T.unpack err) 1 (T.count (T.pack file) err)
+    assertEq "nothing is committed" [] =<< subjects w
+    assertOnlyDeno w file [nodeGyp] =<< update w [denoBin, nodeGyp]
+  where
+    nodeGyp = "dev-build/node-gyp"
+
+testUnreadableDirectory :: IO ()
+testUnreadableDirectory =
+  forM_ [0, 0o644] $ \mode -> do
+    let run selection check =
+          withWorld [bun "1.5.0", deno "2.9.9", opencodePinning "1.0.0" "1.5.0"] $ \w -> do
+            let dir = wOverlay w </> T.unpack opencode
+            withMode mode dir (update w selection) >>= check w dir
+    run [] $ \w dir -> assertOnlyDeno w dir [opencode]
+    run [opencode] $ \w _ done -> do
+      assertEq "alone" (Just "1 package failed: dev-util/opencode") (dnFailure done)
+      assertEq "nothing is committed" [] =<< subjects w
+    run [denoBin] $ \w _ done -> do
+      assertNoFailure done
+      assertEq "an unselected one changes nothing" ["dev-lang/deno-bin: 2.9.10"] =<< subjects w
+
+testBrokenBunBinLink :: IO ()
+testBrokenBunBinLink =
+  withWorld [bun "1.5.0", deno "2.9.9", opencodePinning "1.0.0" "1.5.0"] $ \w -> do
+    let dir = wOverlay w </> T.unpack bunBin
+    assertOnlyDeno w dir [bunBin, opencode] =<< behindBrokenLink w dir (update w [])
+
+-- | Upstream has Bun 1.5.0, and opencode pins the 1.4.4 of the overlay.
+testUnreadablePin :: IO ()
+testUnreadablePin =
+  forM_ [\_ -> withMode 0, behindBrokenLink] $ \unreadable ->
+    withWorld [bun "1.4.4", deno "2.9.9", opencodePinning "1.0.0" "1.4.4"] $ \w -> do
+      let dir = wOverlay w </> T.unpack opencode
+      done <- unreadable w dir (update w [])
+      assertOnlyDeno w dir [bunBin, opencode] done
+      assertEq "Bun versions" ["1.4.4"] =<< versions w bunBin
+
+-- | Run the action while a broken link takes the place of a directory.
+behindBrokenLink :: World -> FilePath -> IO a -> IO a
+behindBrokenLink w dir action = do
+  let aside = takeDirectory (wOverlay w) </> "aside"
+  renameDirectory dir aside
+  createDirectoryLink "gone" dir
+  result <- action
+  removeFile dir
+  renameDirectory aside dir
+  pure result

@@ -147,7 +147,7 @@ When `update` receives an interrupt or termination signal, or its terminal hangs
 
 - **WHEN** the operator presses Ctrl-C a third time before `dev-util/kiro-cli-bin-3.10.2` has been held
 - **THEN** `dev-util/kiro-cli-bin` keeps its uncommitted overlay changes
-- **AND** the next `update` stops at the dirty preflight and names `dev-util/kiro-cli-bin`
+- **AND** the next `update` that selects `dev-util/kiro-cli-bin` names it, leaves its files as they are, and exits with status `1`
 
 ### Requirement: Held entries are reported
 

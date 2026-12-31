@@ -51,7 +51,8 @@ import Crypto.Hash (Digest, MD5 (..), hash)
 import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import Data.ByteString qualified as BS
 import Data.Containers.ListUtils (nubOrd)
-import Data.Maybe (isNothing, mapMaybe)
+import Data.List (isSuffixOf)
+import Data.Maybe (fromMaybe, isNothing, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8)
@@ -71,9 +72,11 @@ import Update.Git (GitOps (..))
 import Update.Go.Plan (isLivePackageVersion)
 import Update.OverlayTree
   ( InTree,
-    listEbuildNames,
+    listPackageDirectory,
+    newTreeLock,
+    readEbuild,
     readEbuildBytes,
-    withNewTreeLock,
+    withOverlayTreeChecked,
   )
 import Update.Process
   ( CommandRunner,
@@ -244,19 +247,15 @@ cacheFilePath overlayRoot category pn verText =
 -- | Non-live ebuild versions under a package directory: @(version text, path)@.
 listNonLiveEbuildVersions :: InTree -> FilePath -> Text -> IO [(Text, FilePath)]
 listNonLiveEbuildVersions tree pkgDir pn = do
-  exists <- doesDirectoryExist pkgDir
-  if not exists
-    then pure []
-    else do
-      names <- listEbuildNames tree pkgDir
-      pure $
-        [ (T.pack verStr, pkgDir </> name)
-        | name <- names,
-          Just (pkg, verStr) <- [parseEbuildFileName name],
-          T.pack pkg == pn,
-          let v = parseEbuildVersion (T.pack verStr),
-          not (isLivePackageVersion v)
-        ]
+  names <- fromMaybe [] <$> listPackageDirectory tree pkgDir
+  pure
+    [ (T.pack verStr, pkgDir </> name)
+    | name <- names,
+      Just (pkg, verStr) <- [parseEbuildFileName name],
+      T.pack pkg == pn,
+      let v = parseEbuildVersion (T.pack verStr),
+      not (isLivePackageVersion v)
+    ]
 
 classifyVersionCache ::
   InTree ->
@@ -450,7 +449,7 @@ data GencacheAction
     GencacheGenerate
   | -- | Already matching; skip unless force.
     GencacheSkip
-  | -- | Mismatch without force.
+  | -- | Mismatch without force, or an ebuild that cannot be read.
     GencacheError Text
   deriving (Eq, Show)
 
@@ -491,6 +490,7 @@ gencachePackages ::
   IO (Either Text (Maybe [FilePath]))
 gencachePackages runner gitOps overlayRoot keys force mJobs prepare = do
   beforeAll <- listAllMd5CacheRelPaths overlayRoot
+  lock <- newTreeLock
   let go [] = pure (Right ())
       go (key : rest) =
         case splitPackageKey key of
@@ -500,9 +500,10 @@ gencachePackages runner gitOps overlayRoot keys force mJobs prepare = do
               Nothing -> pure (Left ("invalid package key: " <> packageKeyText key))
               Just pkgDir -> do
                 inspected <-
-                  withNewTreeLock $ \tree ->
+                  withOverlayTreeChecked lock $ \tree -> do
+                    readEveryEbuild tree pkgDir
                     inspectPackageCache tree overlayRoot category pn pkgDir
-                case decideGencacheAction force inspected of
+                case either GencacheError (decideGencacheAction force) inspected of
                   GencacheSkip -> go rest
                   GencacheError msg ->
                     pure $
@@ -543,6 +544,14 @@ gencachePackages runner gitOps overlayRoot keys force mJobs prepare = do
                   pure $ case committed of
                     Left err -> Left err
                     Right () -> Right (Just pathspecs)
+
+-- | Read every ebuild of a package. 'inspectPackageCache' reads neither a live
+-- one nor one without an entry, and @egencache@ must not run for a file that
+-- cannot be read.
+readEveryEbuild :: InTree -> FilePath -> IO ()
+readEveryEbuild tree pkgDir = do
+  names <- fromMaybe [] <$> listPackageDirectory tree pkgDir
+  mapM_ (readEbuild tree . (pkgDir </>)) (filter (".ebuild" `isSuffixOf`) names)
 
 -- | All relative paths currently under @metadata/md5-cache/@.
 listAllMd5CacheRelPaths :: FilePath -> IO [FilePath]

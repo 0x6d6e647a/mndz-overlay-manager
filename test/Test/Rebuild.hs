@@ -20,7 +20,7 @@ import Overlay.Types (Ebuild (..))
 import Overlay.Version (EbuildVersion, parseEbuildVersion, renderPV, renderPVNoRev)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory)
 import System.Exit (ExitCode (..))
-import System.FilePath (takeBaseName, takeExtension, (</>))
+import System.FilePath (takeBaseName, takeDirectory, takeExtension, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
 import Test.Assert (assertEq, assertRight, assertTrue)
@@ -62,6 +62,7 @@ integrationTests =
       testCase "a moved tag without a full release fails" testMovedUnreleased,
       testCase "a missing tag fails" testMissingTag,
       testCase "a version that fails does not hold back another" testPartialFailure,
+      testCase "a package that cannot be read does not hold back another" testUnreadablePackage,
       testCase "replaces a moved version and publishes new assets" testRebuildMoved,
       testCase "an unreadable version fails alone" testRebuildUnreadable,
       testCase "a taken release name fails before any change" testReleaseTaken,
@@ -310,6 +311,24 @@ testPartialFailure =
     (revisions, refused, _) <- plannedCrush planned
     assertEq "the released one" [("1.1.0", "-r1")] revisions
     assertEq "the other one fails" ["1.0.0: upstream tag v1.0.0 moved and has no full GitHub release"] refused
+
+testUnreadablePackage :: IO ()
+testUnreadablePackage =
+  withSystemTempDirectory "om-rebuild-plan" $ \overlay -> do
+    crushEbuilds <- seedCrush overlay [("1.0.0", oldCommit)]
+    let file = overlay </> "dev-util" </> "beads" </> "beads-1.0.0.ebuild"
+        ebuilds = Ebuild "dev-util" "beads" "1.0.0" file : crushEbuilds
+    createDirectoryIfMissing True (takeDirectory file)
+    BS.writeFile file "EAPI=8 # \xff\n"
+    ops <- crushPlanOps overlay [("1.0.0", "1.26.3")]
+    pcfg <- disabledProgress
+    selection <- assertRight "selection" (selectRebuild (groupByPackage ebuilds) (groupNewest ebuilds))
+    planRebuild pcfg ops {dpoReleases = releasedExcept []} 2 withNewTreeLock selection >>= \case
+      [PlanHardFail (PackageKey "dev-util/beads") why, planned] -> do
+        assertTrue ("names the ebuild: " <> T.unpack why) ((T.pack file <> ": ") `T.isPrefixOf` why)
+        (revisions, _, _) <- plannedCrush planned
+        assertEq "crush has its plan" ["1.0.0"] (map fst revisions)
+      other -> assertFailure ("expected two plans, got " <> show other)
 
 ------------------------------------------------------------------------
 -- The whole command

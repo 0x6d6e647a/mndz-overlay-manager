@@ -226,7 +226,7 @@ testTargets = do
   let caddy = entry "net-analyzer" "caddy-analyzer" "0.7.4" "/overlay/caddy.ebuild"
       crush = entry "dev-util" "crush" "0.1.0" "/overlay/crush.ebuild"
       twin = entry "app-misc" "caddy-analyzer" "0.1.0" "/overlay/twin.ebuild"
-      inventory = [crush, caddy]
+      inventory = map peKey [crush, caddy]
   assertEq
     "qualified"
     (Right [caddyKey])
@@ -237,7 +237,7 @@ testTargets = do
     (resolveTargets inventory ["caddy-analyzer"])
   assertEq
     "empty keeps every inventory key"
-    (Right (map peKey inventory))
+    (Right inventory)
     (resolveTargets inventory [])
   case resolveTargets inventory ["not-a-package"] of
     Left [UnknownPackage _] -> pure ()
@@ -245,7 +245,7 @@ testTargets = do
   case resolveTargets inventory ["dev-util/missing"] of
     Left [UnknownPackage _] -> pure ()
     other -> assertFailure ("unknown qualified token: " <> show other)
-  case resolveTargets [caddy, twin] ["caddy-analyzer"] of
+  case resolveTargets (map peKey [caddy, twin]) ["caddy-analyzer"] of
     Left [AmbiguousPackage _ _] -> pure ()
     other -> assertFailure ("ambiguous token: " <> show other)
 

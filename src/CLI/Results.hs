@@ -1,10 +1,13 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | What @outdated@, @update@ and @rebuild@ print and log at the end of a run.
+-- | What @list@, @outdated@, @update@ and @rebuild@ print and log at the end
+-- of a run.
 module CLI.Results
   ( HostWarnings,
     reportOutdated,
     reportOutcomes,
+    reportList,
+    reportUnreadable,
   )
 where
 
@@ -13,10 +16,12 @@ import Control.Monad (when)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Foldable (for_)
 import Data.List (partition)
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, maybeToList)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Overlay.Discovery (UnreadablePackage (..), unreadableName)
+import Overlay.Types (Ebuild, ebuildAtom)
 import Overlay.Version (prettyVersion)
 import Update.Apply (failureReason)
 import Update.Check (finishOutdatedReports)
@@ -27,7 +32,8 @@ import Update.Types
 type HostWarnings = [(PackageKey, Text)] -> IO [Text]
 
 -- | Report the packages of @outdated@: update lines through @putLine@, the
--- rest to the log. Returns why the run failed, already logged.
+-- rest to the log. Returns why the run failed: a refusal by GitHub and the
+-- packages that failed for another reason, already logged.
 reportOutdated ::
   (WithLog env Message m, MonadIO m) =>
   (Text -> IO ()) ->
@@ -40,9 +46,9 @@ reportOutdated putLine hostWarnings latch reports = do
   let kept = Set.fromList (map reportKey keep)
       (first, aborted) = partition ((`Set.member` kept) . reportKey) reports
   mapM_ (emitReport putLine) (first <> aborted)
-  logHostWarnings hostWarnings [(reportKey r, err) | r <- reports, FetchError err <- [reportStatus r]]
+  logHostWarnings hostWarnings [(reportKey r, err) | r <- reports, Just err <- [reportFailure r]]
   for_ mAbort logError
-  pure mAbort
+  pure (runFailureReason (maybeToList mAbort) [reportKey r | r <- keep, isJust (reportFailure r)])
 
 -- | Report the outcomes of @update@ or @rebuild@, like 'reportOutdated'.
 reportOutcomes ::
@@ -57,6 +63,20 @@ reportOutcomes putLine hostWarnings outcomes = do
     _ -> mapM_ (emitOutcome putLine) outcomes
   logHostWarnings hostWarnings [(key, msg) | ApplyHardFail key msg _ _ <- outcomes]
   pure (failureReason outcomes)
+
+-- | Print the atom of every ebuild for @list@. Returns the same as
+-- 'reportUnreadable'.
+reportList :: (WithLog env Message m, MonadIO m) => (Text -> IO ()) -> [Ebuild] -> [UnreadablePackage] -> m (Maybe Text)
+reportList putLine ebuilds unreadable = do
+  liftIO (mapM_ (putLine . ebuildAtom) ebuilds)
+  reportUnreadable unreadable
+
+-- | One error for each package whose directory cannot be read. Returns why the
+-- run failed, if there is one.
+reportUnreadable :: (WithLog env Message m) => [UnreadablePackage] -> m (Maybe Text)
+reportUnreadable unreadable = do
+  for_ unreadable $ \u -> logError (unreadableName u <> ": " <> upReason u)
+  pure (runFailureReason [] (map (PackageKey . unreadableName) unreadable))
 
 logHostWarnings :: (WithLog env Message m, MonadIO m) => HostWarnings -> [(PackageKey, Text)] -> m ()
 logHostWarnings hostWarnings failed = liftIO (hostWarnings failed) >>= mapM_ logWarning
@@ -114,17 +134,13 @@ emitReport putLine report = do
       logWarning $
         packageKeyText (reportKey report)
           <> ": no update source configured"
-    FetchError err ->
-      logWarning $
-        packageKeyText (reportKey report)
-          <> ": "
-          <> err
+    FetchError _ -> pure ()
   liftIO $ mapM_ (putLine . formatRemoval (reportKey report)) (reportLeftovers report)
-  for_ (reportWarnings report) $ \err ->
-    logWarning $
-      packageKeyText (reportKey report)
-        <> ": "
-        <> err
+  for_ [err | FetchError err <- [reportStatus report]] (logError . named)
+  for_ (reportPartialFailure report) (logError . named)
+  for_ (reportWarnings report) (logWarning . named)
+  where
+    named message = packageKeyText (reportKey report) <> ": " <> message
 
 formatSuccessLine :: PackageKey -> SuccessLine -> Text
 formatSuccessLine key = \case

@@ -210,9 +210,9 @@ When `outdated` aborts because of a GitHub rate-limit class, token-rejected, or 
 - **AND** the program logs the rate-limit error
 - **AND** it exits with status `1`
 
-### Requirement: Soft warnings on stderr
+### Requirement: Warnings and errors on stderr
 
-The program SHALL log a warning (default log level includes warnings) for each package that is unconfigured (no source), fails fetch or remote version parse for a reason other than an `api.github.com` rate-limit class or HTTP 401 failure specified by `github-api-resilience`, or is ahead of upstream (local PV greater than remote). Soft outcomes SHALL NOT cause a non-zero exit by themselves. GitHub rate-limit class, token-rejected, remaining-zero, and required Statuspage outage failures SHALL follow `github-api-resilience` (command error, exit `1`) instead of this soft-warning path.
+The program SHALL log a warning for each package that is unconfigured (no source) or ahead of upstream (local PV greater than remote). It SHALL log an error for each package whose check failed, whether the cause is upstream or the overlay, and SHALL continue with the remaining packages. GitHub rate-limit class, token-rejected, remaining-zero, and required Statuspage outage failures SHALL follow `github-api-resilience` (command error, exit `1`) instead.
 
 #### Scenario: Unconfigured package
 
@@ -227,21 +227,46 @@ The program SHALL log a warning (default log level includes warnings) for each p
 #### Scenario: Fetch failure
 
 - **WHEN** upstream fetch fails for a package for a reason other than `api.github.com` rate-limit class or HTTP 401
-- **THEN** the program logs a warning describing the failure and continues checking remaining packages
+- **THEN** the program logs an error describing the failure and continues checking remaining packages
 
-### Requirement: Exit zero on successful check
+#### Scenario: Stale metadata cache
 
-When the spine succeeds and the per-package check loop completes without a GitHub health, rate-limit class, or token-rejected hard failure, the program SHALL exit with status `0` even if some packages are outdated, unconfigured, ahead, or soft-failed.
+- **WHEN** an ebuild was edited and its md5-cache entry no longer matches
+- **THEN** the program logs an error for that package that names the `gencache` command to run, and continues checking remaining packages
+
+### Requirement: Outdated exit status
+
+`outdated` SHALL exit with status `1` when the check of at least one selected package failed, also when a part of its result was printed, and otherwise with status `0`. The results of the other packages SHALL be printed in both cases. An available update, a package that is ahead of upstream, unconfigured or unsupported, a skipped upstream version, a moved tag and a provider-refuse line SHALL NOT make it exit non-zero.
 
 #### Scenario: Outdated packages still exit zero
 
-- **WHEN** at least one package is outdated and no hard spine error occurred
+- **WHEN** at least one package is outdated and no package failed
 - **THEN** the program exits with status `0`
 
 #### Scenario: All current exits zero with empty stdout
 
-- **WHEN** every configured package is up to date and there are no soft-failure warnings required beyond silence for ok packages
+- **WHEN** every configured package is up to date and no package failed
 - **THEN** the program exits with status `0` and stdout has no outdated lines
+
+#### Scenario: One package failed
+
+- **WHEN** the download for `dev-db/badger` fails with HTTP 503 and `dev-lang/deno-bin` is outdated
+- **THEN** stdout contains the line of `dev-lang/deno-bin`, and the program exits with status `1`
+
+#### Scenario: Only the removals are unknown
+
+- **WHEN** a package has a newer upstream version, and the program cannot tell which of its old versions are still needed
+- **THEN** stdout contains the version line of the package, an error is logged for it, and the program exits with status `1`
+
+#### Scenario: Warnings only
+
+- **WHEN** one package is ahead of upstream, another has no update source, and no package failed
+- **THEN** the program logs a warning for each and exits with status `0`
+
+#### Scenario: Reason of a recorded run
+
+- **WHEN** two packages fail in a recorded `outdated` run
+- **THEN** `run_end` records outcome `failed` and a `reason` that counts and names the two packages
 
 ### Requirement: Outdated package targets
 
@@ -319,7 +344,7 @@ When activity indicators are enabled, `outdated` SHALL present multi-progress fo
 
 ### Requirement: Deferred outdated report emission
 
-When activity indicators were shown for the check phase, the program SHALL emit `outdated` stdout lines and soft-warning log lines only after the check multi-progress panel is cleared. When indicators are disabled, emission timing MAY remain immediate after each report is known or after the batch completes, but stdout format and warning semantics SHALL be unchanged.
+When activity indicators were shown for the check phase, the program SHALL emit `outdated` stdout lines and the log lines about packages only after the check multi-progress panel is cleared. When indicators are disabled, emission timing MAY remain immediate after each report is known or after the batch completes, but stdout format and log messages SHALL be the same.
 
 #### Scenario: Stdout lines appear after panel clear
 
@@ -401,7 +426,7 @@ When the provider is in the check set and is itself GitMv-outdated, that provide
 - **WHEN** `outdated` checks `dev-util/ralph-tui`, bun-bin is not in the check set, bun-bin's remote latest would change the ceilings, and the hypothetical plan selects a newer ralph-tui PV
 - **THEN** stdout includes the hypothetical ralph-tui lane line
 - **AND** stdout includes exactly one line that starts with `dev-util/ralph-tui:` and is the unselected-provider refuse message for `dev-lang/bun-bin`, including recovery by updating that provider or running untargeted `update`
-- **AND** the command exits `0` when no spine hard failure occurred
+- **AND** the command exits `0` when no package failed
 
 #### Scenario: Left-out plan-delta with nothing to print still refuses
 

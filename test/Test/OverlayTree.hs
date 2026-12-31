@@ -3,8 +3,9 @@
 module Test.OverlayTree (tests) where
 
 import Control.Concurrent.Async (concurrently_)
-import Control.Exception (try)
+import Control.Exception (AsyncException (UserInterrupt), IOException, throwIO, try)
 import Control.Monad (unless)
+import Data.ByteString.Char8 qualified as BSC
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf, isPrefixOf)
@@ -12,14 +13,19 @@ import Data.Text qualified as T
 import System.Directory (doesDirectoryExist, listDirectory)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
+import System.Posix.Files (createSymbolicLink)
 import System.Timeout (timeout)
-import Test.Assert (assertEq, assertTrue)
+import Test.Assert (assertEq, assertLeft, assertTrue)
+import Test.Support (withMode)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.OverlayTree
   ( ReentrantTreeLock (..),
+    listEbuildNames,
     newTreeLock,
+    orUnreadable,
     readEbuild,
+    withNewTreeLock,
     withOverlayTree,
     writeEbuild,
   )
@@ -30,7 +36,9 @@ tests =
     "Overlay tree lock"
     [ testCase "reader sees a complete old or new ebuild body" testCoherentBody,
       testCase "nested withOverlayTree throws ReentrantTreeLock" testReentrant,
-      testCase "apply cannot bypass overlay ebuild IO" testNoPrivateEbuildIO
+      testCase "apply cannot bypass overlay ebuild IO" testNoPrivateEbuildIO,
+      testCase "a file that cannot be read is named once" testUnreadableOverlay,
+      testCase "orUnreadable passes every other exception" testOtherExceptions
     ]
 
 testCoherentBody :: IO ()
@@ -70,6 +78,34 @@ testReentrant = do
     Nothing -> assertFailure "nested withOverlayTree blocked on the same thread"
     Just (Left ReentrantTreeLock) -> pure ()
     Just (Right ()) -> assertFailure "nested withOverlayTree returned"
+
+testUnreadableOverlay :: IO ()
+testUnreadableOverlay =
+  withSystemTempDirectory "om-tree-unreadable-" $ \dir -> do
+    let path = dir </> "pkg-1.0.ebuild"
+        loop = dir </> "loop"
+        failure what reason action = do
+          err <- orUnreadable id (withNewTreeLock action >> assertFailure (what <> " was read"))
+          assertTrue (what <> " is named first: " <> T.unpack err) (T.pack dir `T.isPrefixOf` err)
+          assertEq (what <> " is named once: " <> T.unpack err) 1 (T.count (T.pack dir) err)
+          assertTrue (what <> " has its reason: " <> T.unpack err) (reason `T.isInfixOf` err)
+        unread what reason = failure what reason (`readEbuild` path)
+    unread "a missing file" "does not exist"
+    BSC.writeFile path "KEYWORDS=\"\xff\"\n"
+    unread "a file that is not UTF-8" "Cannot decode byte '\\xff'"
+    BSC.writeFile path "EAPI=8\n"
+    withMode 0 path $ unread "a file without read permission" "ermission denied"
+    createSymbolicLink loop loop
+    failure "a link to itself" "oop" (\tree -> T.pack . unwords <$> listEbuildNames tree loop)
+
+testOtherExceptions :: IO ()
+testOtherExceptions = do
+  let ending = orUnreadable (const "reported as unreadable")
+      diskFull = userError "disk full"
+  assertEq "a result passes" ("read" :: T.Text) =<< ending (pure "read")
+  assertEq "an I/O error" diskFull =<< assertLeft "raised" =<< try @IOException (ending (throwIO diskFull))
+  assertEq "an interrupt" UserInterrupt =<< assertLeft "raised" =<< try @AsyncException (ending (throwIO UserInterrupt))
+  assertEq "a nested lock" ReentrantTreeLock =<< assertLeft "raised" =<< try (ending (throwIO ReentrantTreeLock))
 
 -- | Apply and atom closure must not build a private lock, and overlay ebuild
 -- syscalls stay in Update.OverlayTree except an explicit non-ebuild allowlist.

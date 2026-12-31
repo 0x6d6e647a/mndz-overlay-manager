@@ -20,12 +20,12 @@ import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime (..), addUTCTime, fromGregorian)
 import Network.HTTP.Client (getUri, method, requestHeaders)
 import Overlay.Version (EbuildVersion, parseEbuildVersion)
-import System.Directory (createDirectoryIfMissing, doesFileExist)
+import System.Directory (createDirectoryIfMissing, createDirectoryLink, doesFileExist)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Timeout (timeout)
-import Test.Assert (assertEq, assertRight, assertTrue)
+import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse, fakeResponseHeaders)
 import Test.Support (renameTo)
 import Test.Tasty (TestTree, testGroup)
@@ -96,7 +96,9 @@ import Update.Materialize
     plannedNewestVersion,
     providerFallbackWarning,
     prunePreviousMaterializeImage,
+    readOverlayNodeGypFloor,
     readOverlayQlotFloor,
+    recordedToolchains,
     renderMaterializeDockerfile,
     resolveNeededInstalls,
     resolveToolchain,
@@ -155,6 +157,8 @@ unitTests =
       testCase "SBCL testing floor is one emerge plus ::gentoo ~amd64" testRenderSbclTestingFloor,
       testCase "i686 SBCL recipe uses /usr/lib/sbcl ENV" testRenderSbclX86Libdir,
       testCase "missing sidecar field is a miss" testMissingSidecarField,
+      testCase "the recorded toolchains come from a usable record only" testRecordedToolchains,
+      testCase "a tool directory that cannot be read is not absent" testToolDirectory,
       testCase "skip docker build when satisfies" testSkipWhenSatisfies,
       testCase "recipe reads the managed tree and pins stage3" testRecipeManagedTree,
       testCase "Synced tree leaves a satisfying image" testSyncedTreeNoBuild,
@@ -975,6 +979,32 @@ assertResolved :: String -> Either T.Text ResolvedToolchain -> IO ResolvedToolch
 assertResolved name = \case
   Left err -> assertFailure (name <> ": " <> T.unpack err)
   Right rt -> pure rt
+
+testRecordedToolchains :: IO ()
+testRecordedToolchains =
+  withSystemTempDirectory "mat-recorded" $ \tmp -> do
+    let overlay = tmp </> "ov"
+        sidecar = tmp </> "side"
+        recorded override = do
+          fake <- mkFakeDocker True "sha256:old" =<< newIORef []
+          recordedToolchains =<< mkCfg overlay sidecar fake plentyDisk override
+    assertEq "no record" emptyFloors =<< recorded Nothing
+    writeSidecarGo sidecar "sha256:old" "1.26.5"
+    assertEq "the recorded tools" emptyFloors {nfGo = Just "1.26.5"} =<< recorded Nothing
+    assertEq "an override image is never rebuilt" emptyFloors =<< recorded (Just "custom:tag")
+    BS.writeFile (sidecarImageJsonPath sidecar) "{\"version\":"
+    assertEq "a damaged record" emptyFloors =<< recorded Nothing
+
+testToolDirectory :: IO ()
+testToolDirectory =
+  withSystemTempDirectory "mat-tool-dir" $ \overlay -> do
+    let dir = overlay </> "dev-build" </> "node-gyp"
+        floorOf = withNewTreeLock (`readOverlayNodeGypFloor` overlay)
+    assertEq "absent" (Right Nothing) =<< floorOf
+    createDirectoryIfMissing True (overlay </> "dev-build")
+    createDirectoryLink "gone" dir
+    err <- assertLeft "a broken link is not absent" =<< floorOf
+    assertEq (T.unpack err) 1 (T.count (T.pack dir) err)
 
 testMissingSidecarField :: IO ()
 testMissingSidecarField = do

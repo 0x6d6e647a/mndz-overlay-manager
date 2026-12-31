@@ -72,7 +72,7 @@ import System.FilePath (takeFileName, (</>))
 import Update.EbuildText (ebuildKeywords, inEbuild, parseEbuildSlot)
 import Update.OverlayTree
   ( InTree,
-    listEbuildNames,
+    listPackageDirectory,
     readEbuildEither,
     readGentooEbuild,
     tryEbuild,
@@ -360,24 +360,20 @@ readOverlayMetas ::
   Maybe Text ->
   Maybe (Text -> Either Text Bool) ->
   IO (Either Text [RuntimeEbuildMeta])
-readOverlayMetas tree pkgDir mPrefix mPred = do
-  exists <- doesDirectoryExist pkgDir
-  if not exists
-    then pure $ Left ("directory not found: " <> T.pack pkgDir)
-    else do
-      eNames <- tryEbuild pkgDir (listEbuildNames tree pkgDir)
-      case eNames of
-        Left err -> pure (Left err)
-        Right names -> do
-          let ebuildNames =
-                [ n
-                | n <- names,
-                  ".ebuild" `T.isSuffixOf` T.pack n,
-                  case mPrefix of
-                    Nothing -> True
-                    Just p -> p `T.isPrefixOf` T.pack n
-                ]
-          foldOverlayMetas tree pkgDir mPred [] ebuildNames
+readOverlayMetas tree pkgDir mPrefix mPred =
+  tryEbuild pkgDir (listPackageDirectory tree pkgDir) >>= \case
+    Left err -> pure (Left err)
+    Right Nothing -> pure (Left ("directory not found: " <> T.pack pkgDir))
+    Right (Just names) -> do
+      let ebuildNames =
+            [ n
+            | n <- names,
+              ".ebuild" `T.isSuffixOf` T.pack n,
+              case mPrefix of
+                Nothing -> True
+                Just p -> p `T.isPrefixOf` T.pack n
+            ]
+      foldOverlayMetas tree pkgDir mPred [] ebuildNames
 
 foldOverlayMetas ::
   InTree ->

@@ -53,7 +53,6 @@ import Logging.Bootstrap
   )
 import Metrics.Core (Metrics (..), SpanId (..), noopMetrics)
 import Network.HTTP.Client (path)
-import Overlay.Discovery (collectEbuilds)
 import Overlay.Version
   ( parseEbuildVersion,
   )
@@ -67,7 +66,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
 import Test.Assert (assertEq, assertRight, assertTrue)
 import Test.HttpFake (fakeResponse)
-import Test.Support (crushWork, dualArchGoCeilings, goModNeeds, grokBotFeed, latestIs, mkTestApplyEnv, onlyKeywords, planAndApplyWith, planOne, plentyOfSpace, renameTo, reusedReleases, taggedVersions, unusedReleaseOps, unusedVendorOps, writeMatchingCachesForPackage)
+import Test.Support (collectEbuilds, crushWork, dualArchGoCeilings, goModNeeds, grokBotFeed, latestIs, mkTestApplyEnv, onlyKeywords, planAndApplyWith, planOne, plentyOfSpace, renameTo, reusedReleases, taggedVersions, unusedReleaseOps, unusedVendorOps, writeMatchingCachesForPackage)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Update.Apply

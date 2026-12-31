@@ -12,19 +12,19 @@ import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy qualified as LBS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
 import Network.HTTP.Client (Response, path)
-import Overlay.Discovery (collectEbuilds)
 import Overlay.Version (parseEbuildVersion)
 import System.Directory (doesFileExist, removeFile)
 import System.FilePath ((</>))
 import Test.Assert (assertEq, assertTrue)
 import Test.HttpFake (fakeResponse)
 import Test.LeftoverRuns hiding (integrationTests)
-import Test.Support (architecturesWithout, fakeCommit, fakeTagArchive, grokBotFeed)
+import Test.Support (architecturesWithout, collectEbuilds, fakeCommit, fakeTagArchive, grokBotFeed)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase)
 import Update.Apply.TestSupport (Architectures (..), FlagRule (..))
@@ -74,7 +74,8 @@ outdated w = do
   assertEq "nothing logged" [] logged
   pure printed
 
--- | What @outdated@ prints and logs. The failure of a package does not end it.
+-- | What @outdated@ prints and logs. It exits with status 1 when it logs an
+-- error.
 outdatedWithLog :: World -> IO ([T.Text], [(Severity, T.Text)])
 outdatedWithLog w = do
   ebuilds <- either (assertFailure . show) pure =<< collectEbuilds (wOverlay w)
@@ -84,8 +85,9 @@ outdatedWithLog w = do
   logged <- newIORef []
   reports <- checkOverlayWithDepsPlan 1 noopMultiHandle (usdFetcher deps) (usdDepsPlanOps deps) (usdCheckCache deps) ebuilds
   failure <- usingLoggerT (logTo logged) (reportOutdated (\line -> modifyIORef' printed (<> [line])) (\_ -> pure []) latch reports)
-  assertEq "exit status 0" Nothing failure
-  (,) <$> readIORef printed <*> readIORef logged
+  log' <- readIORef logged
+  assertEq "exit status" (Error `elem` map fst log') (isJust failure)
+  (,log') <$> readIORef printed
 
 logTo :: IORef [(Severity, T.Text)] -> LogAction IO Message
 logTo ref = LogAction (\m -> atomicModifyIORef' ref (\seen -> (seen <> [(msgSeverity m, msgText m)], ())))
@@ -342,7 +344,7 @@ testWaitingFeedFails =
     w <- withFeeds w0 (grokBotFeed "1.17.0" "def456" "x64" "amd64") (fakeResponse 503 "down")
     (printed, logged) <- outdatedWithLog w
     assertEq "nothing printed" [] printed
-    assertTrue ("one warning: " <> show logged) (case logged of [(Warning, text)] -> "dev-util/grok-bot-bin" `T.isInfixOf` text && "HTTP 503" `T.isInfixOf` text; _ -> False)
+    assertTrue ("one error: " <> show logged) (case logged of [(Error, text)] -> "dev-util/grok-bot-bin" `T.isInfixOf` text && "HTTP 503" `T.isInfixOf` text; _ -> False)
     done <- update w []
     assertTrue ("fails: " <> show (failures done)) (case failures done of [text] -> "fetch failed: " `T.isPrefixOf` text && "HTTP 503" `T.isInfixOf` text; _ -> False)
     assertEq "nothing committed" [] =<< subjects w

@@ -21,6 +21,8 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Metrics.Core (noopMetrics)
+import Overlay.Discovery (UnreadablePackage (..), packageNames)
+import Overlay.Types (Ebuild (..))
 import Process.Owner (Owner (..))
 import Smoke.CompileCache
 import Smoke.Type (SmokeType (..))
@@ -216,6 +218,10 @@ testPlanNotInInventory = do
   assertEq "removed" [("dev-util/old", RemovedNotInInventory)] (cpRemoved plan)
   assertEq "applied" ["dev-util/old"] (apRemove (cpApply plan))
   assertEq "prunes kept caches" True (apPrune (cpApply plan))
+  -- A package whose directory cannot be read is still a package.
+  let names = packageNames [Ebuild "dev-util" "crush" "1.0" "/ov/crush-1.0.ebuild"] [UnreadablePackage "dev-util" "codex" "permission denied"]
+      unreadable = planCleanup (input [entry pkg 10 (Just hour) | pkg <- ["dev-util/crush", "dev-util/codex", "dev-util/old"]]) {ciInventory = names}
+  assertEq "an unreadable package keeps its cache" [("dev-util/old", RemovedNotInInventory)] (cpRemoved unreadable)
 
 testPlanIdle :: IO ()
 testPlanIdle = do

@@ -4,7 +4,6 @@
 -- each as a new revision with newly built assets.
 module Update.Apply.Rebuild
   ( RebuildSelection,
-    rebuildEntries,
     selectRebuild,
     planRebuild,
     rebuildFindingMessage,
@@ -70,9 +69,6 @@ data RebuildPackage = RebuildPackage
     rpEco :: EcosystemSpec,
     rpEbuilds :: [Ebuild]
   }
-
-rebuildEntries :: RebuildSelection -> [PackageEntry]
-rebuildEntries (RebuildSelection packages) = map rpEntry packages
 
 -- | 'Left' has a message for every package that cannot be rebuilt.
 selectRebuild :: Map.Map PackageKey [Ebuild] -> [PackageEntry] -> Either [Text] RebuildSelection

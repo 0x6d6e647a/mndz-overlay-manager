@@ -43,6 +43,8 @@ module Test.Support
     renameTo,
     crushWork,
     withEbuildOf,
+    withMode,
+    collectEbuilds,
   )
 where
 
@@ -56,7 +58,7 @@ import Colog (LogAction, Message, usingLoggerT)
 import Config.Types (CheckCacheTtl (..))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (MVar)
-import Control.Exception (IOException, try)
+import Control.Exception (IOException, bracket_, try)
 import Control.Monad (void)
 import Data.Aeson qualified as Aeson
 import Data.ByteString qualified as BS
@@ -71,7 +73,8 @@ import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
 import Metrics.Core (noopMetrics)
-import Overlay.Discovery (collectEbuilds)
+import Overlay.Discovery (DiscoveryError, collectOverlay)
+import Overlay.Types (Ebuild)
 import Overlay.Version
   ( EbuildVersion (..),
     parseEbuildVersion,
@@ -80,6 +83,8 @@ import Overlay.Version
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (createTempDirectory, getCanonicalTemporaryDirectory, withSystemTempDirectory)
+import System.Posix.Files (accessModes, fileMode, getFileStatus, intersectFileModes, setFileMode)
+import System.Posix.Types (FileMode)
 import System.Process (readProcess)
 import Text.Printf (printf)
 import Update.Apply
@@ -171,6 +176,13 @@ reusedReleases lines_ = [release | SuccessLine {slAssetsReused = release} <- lin
 -- | The rows of a table in @test/fixtures/references@, without its header.
 referenceRows :: FilePath -> IO [[T.Text]]
 referenceRows name = map (T.splitOn "\t") . drop 1 . T.lines <$> TIO.readFile ("test/fixtures/references" </> name)
+
+-- | Give a path another mode while the action runs. A mode without read
+-- permission does not stop root.
+withMode :: FileMode -> FilePath -> IO a -> IO a
+withMode mode path action = do
+  before <- intersectFileModes accessModes . fileMode <$> getFileStatus path
+  bracket_ (setFileMode path mode) (setFileMode path before) action
 
 -- | Python slots from the slot, version and keywords of ebuilds.
 pythonSlots :: [(T.Text, T.Text, [T.Text])] -> PythonSlotInventory
@@ -600,3 +612,7 @@ withEbuildOf entry keywords use =
     let path = tmp </> (T.unpack (pePN entry <> "-" <> renderPV (peLocal entry)) <> ".ebuild")
     TIO.writeFile path ("EAPI=8\nKEYWORDS=\"" <> keywords <> "\"\n")
     use entry {pePath = path}
+
+-- | The ebuilds of an overlay whose directories can all be read.
+collectEbuilds :: FilePath -> IO (Either DiscoveryError [Ebuild])
+collectEbuilds = fmap (fmap fst) . collectOverlay

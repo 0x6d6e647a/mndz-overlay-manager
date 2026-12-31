@@ -3,6 +3,7 @@
 module Test.Md5Cache (unitTests, integrationTests) where
 
 import Control.Concurrent.MVar (newMVar)
+import Data.ByteString.Char8 qualified as BSC
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -14,7 +15,7 @@ import System.Exit (exitFailure)
 import System.FilePath ((</>))
 import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
-import Test.Assert (assertEq, assertRight, assertTrue)
+import Test.Assert (assertEq, assertLeft, assertRight, assertTrue)
 import Test.Support
   ( latestIs,
     mkTestApplyEnv,
@@ -22,7 +23,9 @@ import Test.Support
     planAndApplyWith,
     unusedReleaseOps,
     unusedVendorOps,
+    withMode,
     writeMatchingCacheFile,
+    writeMatchingCachesForPackage,
   )
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
@@ -72,7 +75,8 @@ integrationTests =
   testGroup
     "Md5Cache"
     [ testCase "Md5Cache Gate Blocks Git Mv" testMd5CacheGateBlocksGitMv,
-      testCase "Gencache Force And Mismatch" testGencacheForceAndMismatch
+      testCase "Gencache Force And Mismatch" testGencacheForceAndMismatch,
+      testCase "gencache stops at an ebuild that cannot be read" testGencacheUnreadable
     ]
 
 ------------------------------------------------------------------------
@@ -286,6 +290,44 @@ testMd5CacheGateBlocksGitMv =
       other -> do
         hPutStrLn stderr ("expected gate hard-fail, got: " <> show other)
         exitFailure
+
+-- | With and without an entry for the ebuild, and with @--force@.
+testGencacheUnreadable :: IO ()
+testGencacheUnreadable =
+  withSystemTempDirectory "mndz-gencache-unreadable" $ \overlay -> do
+    let pkgDir = overlay </> "dev-build" </> "node-gyp"
+        file = pkgDir </> "node-gyp-13.0.0.ebuild"
+        live = pkgDir </> "node-gyp-9999.ebuild"
+    createDirectoryIfMissing True pkgDir
+    TIO.writeFile file "EAPI=8\n"
+    events <- newIORef ([] :: [T.Text])
+    let note event = atomicModifyIORef' events (\es -> (es <> [event], ()))
+        gitOps =
+          GitOps
+            { goIsWorkTree = \_ -> pure True,
+              goPathsDirty = \_ _ -> pure (Right True),
+              goAddAndCommit = \_ _ _ -> Right () <$ note "commit",
+              goPush = \_ -> pure (Right ()),
+              goRevParseHead = \_ -> pure (Right "test-head"),
+              goLastCommit = \_ _ -> pure (Right "test-head"),
+              goCandidate = Nothing
+            }
+        stops what bad force = do
+          result <- gencachePackages (\req -> note "egencache" >> mockEgencacheWriteMatching req) gitOps overlay [mkPackageKey "dev-build" "node-gyp"] force Nothing (Right () <$ note "signing")
+          err <- assertLeft what result
+          assertTrue (what <> ": " <> T.unpack err) (("dev-build/node-gyp: " <> T.pack bad <> ": ") `T.isPrefixOf` err)
+          assertEq (what <> ": nothing ran") [] =<< readIORef events
+        notUtf8 path = BSC.writeFile path "EAPI=8 # \xff\n"
+    withMode 0 file $ stops "no permission, no entry" file False
+    writeMatchingCachesForPackage overlay "dev-build" "node-gyp" pkgDir
+    withMode 0 file $ stops "no permission" file False
+    withMode 0 file $ stops "no permission with --force" file True
+    notUtf8 live
+    stops "a live ebuild" live False
+    TIO.writeFile live "EAPI=8\n"
+    notUtf8 file
+    writeMatchingCachesForPackage overlay "dev-build" "node-gyp" pkgDir
+    stops "not UTF-8 with a matching entry" file False
 
 testGencacheForceAndMismatch :: IO ()
 testGencacheForceAndMismatch =

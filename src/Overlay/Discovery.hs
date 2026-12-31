@@ -1,23 +1,35 @@
+{-# LANGUAGE OverloadedStrings #-}
+
 module Overlay.Discovery
   ( DiscoveryError (..),
     discoveryErrorMessage,
-    collectEbuilds,
+    UnreadablePackage (..),
+    unreadableName,
+    packageNames,
+    collectOverlay,
     parseEbuildFileName,
   )
 where
 
-import Control.Monad (filterM)
+import Control.Monad.IO.Class (liftIO)
+import Control.Monad.Trans.Except (ExceptT (..), except, runExceptT, withExceptT)
+import Data.Bifunctor (bimap)
 import Data.Char (isDigit)
-import Data.List (isSuffixOf, sort)
-import Data.Maybe (listToMaybe)
+import Data.List (isPrefixOf, isSuffixOf, sort)
+import Data.Maybe (fromMaybe, listToMaybe)
+import Data.Set qualified as Set
+import Data.Text (Text)
 import Data.Text qualified as T
+import Overlay.Directory (directoryEntries)
 import Overlay.Types (Ebuild (..))
-import System.Directory (doesDirectoryExist, listDirectory)
 import System.FilePath (takeFileName, (</>))
+import System.IO.Error (tryIOError)
 
 data DiscoveryError
   = MalformedEbuildName FilePath
   | PackageNameMismatch FilePath String String
+  | -- | The overlay itself or a category. The text names the directory.
+    UnreadableDirectory Text
   deriving (Eq, Show)
 
 discoveryErrorMessage :: DiscoveryError -> String
@@ -31,6 +43,7 @@ discoveryErrorMessage = \case
       <> expected
       <> " but filename has package "
       <> got
+  UnreadableDirectory reason -> "cannot read the overlay: " <> T.unpack reason
 
 -- | Split @package-version.ebuild@ into package and version.
 -- Version starts at the last @-@ followed by a digit.
@@ -60,62 +73,63 @@ splitPkgVer s = do
         isDigit (s !! (i + 1))
       ]
 
-collectEbuilds :: FilePath -> IO (Either DiscoveryError [Ebuild])
-collectEbuilds root = do
-  entries <- listDirectory root
-  categories <- filterM (isCategory root) (sort entries)
-  goCategories categories []
+-- | A package whose directory cannot be read.
+data UnreadablePackage = UnreadablePackage
+  { upCategory :: Text,
+    upPackage :: Text,
+    -- | Names the directory.
+    upReason :: Text
+  }
+  deriving (Eq, Show)
+
+-- | @category/package@.
+unreadableName :: UnreadablePackage -> Text
+unreadableName u = upCategory u <> "/" <> upPackage u
+
+-- | @category/package@ of every package that 'collectOverlay' found, readable
+-- or not.
+packageNames :: [Ebuild] -> [UnreadablePackage] -> [Text]
+packageNames ebuilds unreadable =
+  Set.toAscList (Set.fromList ([ebuildCategory e <> "/" <> ebuildPackage e | e <- ebuilds] <> map unreadableName unreadable))
+
+-- | The ebuilds of the overlay, and the packages whose directory cannot be
+-- read. A category that cannot be read is an error, since its packages are
+-- unknown.
+collectOverlay :: FilePath -> IO (Either DiscoveryError ([Ebuild], [UnreadablePackage]))
+collectOverlay root = runExceptT $ do
+  entries <- readOrFail root
+  mconcat <$> mapM (collectCategory root) (sort (filter (not . skipped) entries))
   where
-    goCategories [] acc = pure (Right (concat (reverse acc)))
-    goCategories (cat : rest) acc = do
-      result <- collectCategory root cat
-      case result of
-        Left err -> pure (Left err)
-        Right es -> goCategories rest (es : acc)
+    skipped name = hidden name || name `elem` ["eclass", "licenses", "metadata", "profiles"]
 
-isCategory :: FilePath -> FilePath -> IO Bool
-isCategory root name = do
-  let path = root </> name
-  isDir <- doesDirectoryExist path
-  if not isDir
-    then pure False
-    else do
-      children <- listDirectory path
-      anyM (packageDirHasEbuild path) children
+-- | Editors create broken links with such names as lock files.
+hidden :: FilePath -> Bool
+hidden = ("." `isPrefixOf`)
 
-packageDirHasEbuild :: FilePath -> FilePath -> IO Bool
-packageDirHasEbuild catPath child = do
-  let path = catPath </> child
-  isDir <- doesDirectoryExist path
-  if not isDir
-    then pure False
-    else do
-      files <- listDirectory path
-      pure (any (".ebuild" `isSuffixOf`) files)
-
-collectCategory :: FilePath -> FilePath -> IO (Either DiscoveryError [Ebuild])
+-- | A directory without any package directory is not a category.
+collectCategory :: FilePath -> FilePath -> ExceptT DiscoveryError IO ([Ebuild], [UnreadablePackage])
 collectCategory root cat = do
-  let catPath = root </> cat
-  children <- sort <$> listDirectory catPath
-  packageDirs <- filterM (doesDirectoryExist . (catPath </>)) children
-  goPackages packageDirs []
+  children <- sort . filter (not . hidden) <$> readOrFail (root </> cat)
+  packages <- mapM (\pkg -> (pkg,) <$> liftIO (readDirectory (root </> cat </> pkg))) children
+  if any (either (const True) (any isEbuild) . snd) packages
+    then mconcat <$> mapM package packages
+    else pure mempty
   where
-    goPackages [] acc = pure (Right (concat (reverse acc)))
-    goPackages (pkg : rest) acc = do
-      result <- collectPackage root cat pkg
-      case result of
-        Left err -> pure (Left err)
-        Right es -> goPackages rest (es : acc)
+    isEbuild = (".ebuild" `isSuffixOf`)
+    package (pkg, contents) = case contents of
+      Left reason -> pure ([], [UnreadablePackage (T.pack cat) (T.pack pkg) reason])
+      Right files -> (,[]) <$> except (mapM (toEbuild cat pkg (root </> cat </> pkg)) (sort (filter isEbuild files)))
 
-collectPackage :: FilePath -> FilePath -> FilePath -> IO (Either DiscoveryError [Ebuild])
-collectPackage root cat pkg = do
-  let pkgPath = root </> cat </> pkg
-  files <- sort <$> listDirectory pkgPath
-  let ebuildFiles = filter (".ebuild" `isSuffixOf`) files
-  pure $ mapM (toEbuild root cat pkg pkgPath) ebuildFiles
+readOrFail :: FilePath -> ExceptT DiscoveryError IO [FilePath]
+readOrFail = withExceptT UnreadableDirectory . ExceptT . readDirectory
 
-toEbuild :: FilePath -> FilePath -> FilePath -> FilePath -> FilePath -> Either DiscoveryError Ebuild
-toEbuild _root cat pkg pkgPath file =
+-- | The names in a directory, none when there is no such directory, or why it
+-- cannot be read.
+readDirectory :: FilePath -> IO (Either Text [FilePath])
+readDirectory path = bimap (T.pack . show) (fromMaybe []) <$> tryIOError (directoryEntries path)
+
+toEbuild :: FilePath -> FilePath -> FilePath -> FilePath -> Either DiscoveryError Ebuild
+toEbuild cat pkg pkgPath file =
   let full = pkgPath </> file
    in case parseEbuildFileName (takeFileName file) of
         Nothing -> Left (MalformedEbuildName full)
@@ -129,9 +143,3 @@ toEbuild _root cat pkg pkgPath file =
                     ebuildVersion = T.pack ver,
                     ebuildPath = full
                   }
-
-anyM :: (Monad m) => (a -> m Bool) -> [a] -> m Bool
-anyM _ [] = pure False
-anyM p (x : xs) = do
-  b <- p x
-  if b then pure True else anyM p xs
