@@ -4,7 +4,7 @@
 -- in a temporary directory, with coverage files that the tests write.
 module Test.CoverageGate (environmentTests, tests) where
 
-import Control.Exception (bracket, finally, try)
+import Control.Exception (try)
 import Control.Monad (forM_, void)
 import CoverageGate
 import Data.Aeson (Value, eitherDecodeFileStrict, object, (.=))
@@ -12,14 +12,13 @@ import Data.List (isInfixOf, isPrefixOf)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Time (UTCTime (..), fromGregorian)
-import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile)
 import System.Environment (withArgs)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (</>))
-import System.IO (IOMode (WriteMode), hClose, hFlush, readFile', stderr, withFile)
+import System.IO (IOMode (WriteMode), readFile', withFile)
 import System.IO.Temp (withSystemTempDirectory)
-import Test.Assert (assertEq, assertRight, assertTrue)
+import Test.Assert (assertEq, assertRight, assertTrue, withStderr)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
 import Trace.Hpc.Mix (BoxLabel (..), CondBox (..), Mix (..), mixCreate)
@@ -239,14 +238,9 @@ testUnscored = do
 ------------------------------------------------------------------------
 
 testMain :: IO ()
-testMain = withSystemTempDirectory "coverage-gate" $ \dir -> do
-  let path = dir </> "stderr"
-  result <- withFile path WriteMode $ \file ->
-    bracket (hFlush stderr *> hDuplicate stderr) hClose $ \saved -> do
-      hDuplicateTo file stderr
-      try (withArgs ["nonsense"] main) `finally` (hFlush stderr *> hDuplicateTo saved stderr)
+testMain = do
+  (result, err) <- withStderr (try (withArgs ["nonsense"] main))
   assertEq "exit status" (Left (ExitFailure 1)) result
-  err <- readFile' path
   assertTrue ("prints the usage: " <> err) ("error: usage: scripts/CoverageGate.hs (hpc-filters | check)" `isPrefixOf` err)
 
 testCounts :: IO ()

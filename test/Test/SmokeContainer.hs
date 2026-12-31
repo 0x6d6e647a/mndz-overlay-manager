@@ -808,7 +808,6 @@ scriptedSession respond = do
       session =
         SmokeSession
           { ssRecording = False,
-            ssName = "c",
             ssExec = exec,
             ssSetup = exec AsRoot,
             ssNetwork = \_ -> pure (Right ()),

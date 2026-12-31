@@ -1,0 +1,117 @@
+file	first_line	last_line	name	uses
+src/CLI/Progress.hs	521	521	CLI.Progress:multiHandle	
+src/CLI/Progress.hs	710	710	CLI.Progress:renderMulti	CLI.Progress:renderReadyMulti
+src/CLI/Progress.hs	713	714	CLI.Progress:renderReadyMulti	
+src/Config/TokenEnvelope.hs	77	82	Config.TokenEnvelope:testEnvelopeParams	
+src/Config/Types.hs	194	194	Config.Types:noCountSettings	
+src/Metrics/Core.hs	191	193	Metrics.Core:redactArgs	
+src/Process/Priority.hs	67	67	Process.Priority:noPriorityRequest	
+src/Smoke/CompileCache.hs	561	561	Smoke.CompileCache:newCacheState	
+src/Smoke/CompileCache/Plan.hs	140	140	Smoke.CompileCache.Plan:cpRemoved	
+src/Smoke/CompileCache/Plan.hs	143	143	Smoke.CompileCache.Plan:planCleanup	
+src/Smoke/Container.hs	457	457	Smoke.Container:runSetupScript	
+src/Smoke/Plan.hs	402	405	Smoke.Plan:itemAtom	
+src/Smoke/Prefix/Data.hs	188	190	Smoke.Prefix.Data:bootstrapIdentityKey	
+src/Smoke/Run.hs	112	112	Smoke.Run:noopSmokeProgress	
+src/Smoke/Type.hs	36	38	Smoke.Type:testsArm64OnAmd64	
+src/Update/Apply.hs	184	211	Update.Apply:applyOverlay	Update.Apply:applyPackagePhase1Tracked
+src/Update/Apply.hs	1042	1068	Update.Apply:applyPackagePhase1Tracked	Update.Apply:applyPackagePhase1
+src/Update/Apply.hs	1075	1093	Update.Apply:applyPackagePhase1	Update.Apply.GitMv:applyChannels Update.Apply.GitMv:applyGitMv Update.Apply.Materialize:applyDepsAndAssets
+src/Update/Apply/Commit.hs	57	59	Update.Apply.Commit:signedOverlayCommit	
+src/Update/Apply/GitMv.hs	166	186	Update.Apply.GitMv:applyGitMv	
+src/Update/Apply/GitMv.hs	518	531	Update.Apply.GitMv:applyChannels	Update.Apply.GitMv:packageEbuilds
+src/Update/Apply/GitMv.hs	535	544	Update.Apply.GitMv:packageEbuilds	
+src/Update/Apply/Materialize.hs	264	360	Update.Apply.Materialize:applyDepsAndAssets	Update.Apply.Materialize:depsApplyPlanProgress Update.Apply.Materialize:listLocalNonLivePVs Update.Apply.Materialize:npmPlanDonor
+src/Update/Apply/Materialize.hs	523	559	Update.Apply.Materialize:depsApplyPlanProgress	
+src/Update/Apply/Materialize.hs	562	572	Update.Apply.Materialize:listLocalNonLivePVs	
+src/Update/Apply/Materialize.hs	583	598	Update.Apply.Materialize:contentFixFromAssessment	
+src/Update/Apply/Materialize.hs	623	624	Update.Apply.Materialize:contentFixNeededEnv	Update.Apply.Materialize:contentFixFromAssessment
+src/Update/Apply/Materialize.hs	699	706	Update.Apply.Materialize:contentFixNeeded	Update.Apply.Materialize:contentFixNeededEnv
+src/Update/Apply/Materialize.hs	814	826	Update.Apply.Materialize:materializePlan	
+src/Update/Apply/Materialize.hs	943	958	Update.Apply.Materialize:npmPlanDonor	
+src/Update/Apply/Materialize.hs	1185	1194	Update.Apply.Materialize:goPublishAndOverlay	Update.Go.Lanes:planFromTargets
+src/Update/Apply/Plan.hs	247	249	Update.Apply.Plan:needsWorkCargo	
+src/Update/Apply/Plan.hs	1056	1056	Update.Apply.Plan:estimateReuseTempNeed	
+src/Update/Apply/Plan.hs	1059	1059	Update.Apply.Plan:estimateFullTempNeed	
+src/Update/Apply/TestSupport.hs	144	144	Update.Apply.TestSupport:reusedTail	
+src/Update/Assets/Layout.hs	87	87	Update.Assets.Layout:vendorTarballName	
+src/Update/Assets/Layout.hs	91	91	Update.Assets.Layout:depsTarballName	
+src/Update/Assets/Layout.hs	95	95	Update.Assets.Layout:cratesTarballName	
+src/Update/Assets/Layout.hs	99	100	Update.Assets.Layout:modelsDistfileName	
+src/Update/Assets/Release.hs	477	485	Update.Assets.Release:lookupNamedAsset	
+src/Update/AtomClosure.hs	327	328	Update.AtomClosure:extrasBeyondKeep	
+src/Update/Auth.hs	60	65	Update.Auth:resolveGitHubToken	
+src/Update/Auth.hs	74	84	Update.Auth:resolveGitHubTokenWith	
+src/Update/Bun/Cache.hs	126	126	Update.Bun.Cache:minimumBunProbe	
+src/Update/Bun/Cache.hs	172	172	Update.Bun.Cache:productionBunCacheOps	
+src/Update/Bun/Cache.hs	228	228	Update.Bun.Cache:parseEnginesBunFromPackageJson	
+src/Update/Cargo/Crates.hs	256	256	Update.Cargo.Crates:productionCargoOps	
+src/Update/Cargo/Crates.hs	715	716	Update.Cargo.Crates:packCratesTarball	Update.Cargo.Crates:packCratesTarballWith
+src/Update/Cargo/Crates.hs	760	761	Update.Cargo.Crates:packCratesTarballWith	
+src/Update/Cargo/Msrv.hs	106	106	Update.Cargo.Msrv:parseRustVersionField	
+src/Update/Cargo/Msrv.hs	172	173	Update.Cargo.Msrv:orderedCargoTomlProbePaths	
+src/Update/Cargo/Msrv.hs	183	196	Update.Cargo.Msrv:probeDirectTagFloor	Update.Cargo.Msrv:orderedCargoTomlProbePaths
+src/Update/Cargo/Msrv.hs	224	224	Update.Cargo.Msrv:combineMsrv	
+src/Update/Channels.hs	246	247	Update.Channels:channelNeedsWork	
+src/Update/Deps/Plan.hs	237	240	Update.Deps.Plan:productionDepsPlanOps	
+src/Update/Deps/Plan.hs	317	318	Update.Deps.Plan:planDepsPackageWithProgress	Update.Deps.Plan:planDepsPackageWithProgressFor
+src/Update/Deps/Plan.hs	329	330	Update.Deps.Plan:planDepsPackageWithProgressFor	
+src/Update/DiskSpace.hs	516	516	Update.DiskSpace:unitPlan	
+src/Update/EbuildEdit.hs	191	191	Update.EbuildEdit:assetsOwnedTagCollision	
+src/Update/EbuildEdit.hs	222	222	Update.EbuildEdit:assetsSrcUriParameterized	
+src/Update/EbuildEdit.hs	251	251	Update.EbuildEdit:parameterizeAssetsSrcUri	
+src/Update/EbuildEdit.hs	377	380	Update.EbuildEdit:parseManifestVendorSHA512	
+src/Update/EbuildEdit.hs	384	384	Update.EbuildEdit:manifestHasVendorDist	
+src/Update/EbuildEdit.hs	393	393	Update.EbuildEdit:ebuildNeedsContentFix	
+src/Update/EbuildEdit.hs	410	410	Update.EbuildEdit:ebuildNeedsContentFixAtom	
+src/Update/EbuildEdit.hs	425	425	Update.EbuildEdit:ebuildNeedsCargoBodyFix	
+src/Update/EbuildEdit.hs	457	463	Update.EbuildEdit:ebuildNeedsCargoContentFix	Update.EbuildEdit:ebuildNeedsCargoBodyFix
+src/Update/EbuildEdit.hs	494	494	Update.EbuildEdit:cargoCratesSrcUriLine	
+src/Update/EbuildEdit.hs	536	537	Update.EbuildEdit:ensureCargoAssetsSrcUriFor	
+src/Update/EbuildEdit.hs	641	641	Update.EbuildEdit:ensureCargoAssetsSrcUri	
+src/Update/EbuildEdit.hs	1101	1101	Update.EbuildEdit:ensureCodexV8Overlay	
+src/Update/EbuildEdit.hs	1181	1181	Update.EbuildEdit:nodejsBdependMatches	
+src/Update/EbuildEdit.hs	1184	1184	Update.EbuildEdit:sbclBdependMatches	
+src/Update/EbuildEdit.hs	1196	1196	Update.EbuildEdit:ensureBunBdepend	
+src/Update/Gate/Staging.hs	26	26	Update.Gate.Staging:buildStagingDir	
+src/Update/GitHub.hs	131	133	Update.GitHub:fetchGitHubWithHttpLbs	
+src/Update/GitHub.hs	281	283	Update.GitHub:listGitHubVersionsWithHttpLbs	
+src/Update/Go/Lanes.hs	147	147	Update.Go.Lanes:laneLabel	
+src/Update/Go/Lanes.hs	282	282	Update.Go.Lanes:assembleKeywords	
+src/Update/Go/Lanes.hs	298	298	Update.Go.Lanes:collapsePlannedEbuilds	
+src/Update/Go/Lanes.hs	320	320	Update.Go.Lanes:planFromTargets	Update.Go.Lanes:planFromTargetsWithAtom
+src/Update/Go/Lanes.hs	323	323	Update.Go.Lanes:planFromTargetsWithAtom	
+src/Update/Go/Lanes.hs	487	487	Update.Go.Lanes:zeroPlannedPVsError	
+src/Update/Go/Plan.hs	98	109	Update.Go.Plan:noopPlanProgress	
+src/Update/Go/Plan.hs	182	201	Update.Go.Plan:discoverCeilingsCached	
+src/Update/Go/Plan.hs	209	209	Update.Go.Plan:planGoPackage	Update.Go.Plan:noopPlanProgress Update.Go.Plan:planGoPackageWithProgress
+src/Update/Go/Plan.hs	217	220	Update.Go.Plan:planGoPackageWithProgress	Update.Go.Plan:planGoPackageWithLocalsProgress
+src/Update/Go/Plan.hs	232	283	Update.Go.Plan:planGoPackageWithLocalsProgress	Update.Go.Lanes:planFromTargetsWithAtom Update.Go.Plan:buildVersionCandidatesWithProgress Update.Go.Plan:discoverCeilingsCached
+src/Update/Go/Plan.hs	296	301	Update.Go.Plan:allCeilingedLanesFilled	
+src/Update/Go/Plan.hs	319	355	Update.Go.Plan:buildVersionCandidatesWithProgress	Update.Go.Plan:allCeilingedLanesFilled
+src/Update/Go/Vendor.hs	78	86	Update.Go.Vendor:noopVendorProgress	
+src/Update/GpgAgent.hs	167	167	Update.GpgAgent:noopSupervisor	
+src/Update/Materialize/Ensure.hs	175	175	Update.Materialize.Ensure:ensuringMaterializeImageStatus	
+src/Update/Materialize/Ensure.hs	239	239	Update.Materialize.Ensure:imageDiskInsufficientMessage	
+src/Update/Npm/Cache.hs	101	101	Update.Npm.Cache:productionNpmCacheOps	
+src/Update/Pdm/Deps.hs	131	131	Update.Pdm.Deps:productionPdmDepsOps	
+src/Update/Preflight.hs	67	67	Update.Preflight:assetsRequiredTools	
+src/Update/Preflight.hs	70	70	Update.Preflight:goRequiredTools	
+src/Update/Preflight.hs	73	73	Update.Preflight:npmRequiredTools	
+src/Update/Preflight.hs	76	76	Update.Preflight:bunRequiredTools	
+src/Update/Preflight.hs	81	81	Update.Preflight:cargoRequiredTools	
+src/Update/Preflight.hs	87	87	Update.Preflight:cargoFetcherTools	
+src/Update/Preflight.hs	92	93	Update.Preflight:cargoFetcherAria2Advisory	
+src/Update/Preflight.hs	101	101	Update.Preflight:cargoFetcherAdvisories	
+src/Update/Preflight.hs	105	105	Update.Preflight:goAssetsRequiredTools	Update.Preflight:assetsRequiredTools Update.Preflight:goRequiredTools
+src/Update/Process/Docker.hs	770	783	Update.Process.Docker:inspectMaterializeImage	Update.Process.Docker:missingImageMessage
+src/Update/Process/Docker.hs	786	793	Update.Process.Docker:missingImageMessage	
+src/Update/Sbcl/Deps.hs	94	94	Update.Sbcl.Deps:productionSbclDepsOps	
+src/Update/SshAgent.hs	254	254	Update.SshAgent:guardSshIdentityOffered	
+src/Update/TempWorkspace.hs	122	122	Update.TempWorkspace:openRunRootAt	
+src/Update/Types.hs	286	287	Update.Types:ecosystemIsSbcl	
+src/Update/Types.hs	290	291	Update.Types:ecosystemIsUv	
+src/Update/Types.hs	294	295	Update.Types:ecosystemIsPdm	
+src/Update/Uv/Deps.hs	147	147	Update.Uv.Deps:productionUvDepsOps	
+src/Update/Uv/Python.hs	237	237	Update.Uv.Python:plainCeilingSlot	
+src/Update/Uv/Python.hs	240	240	Update.Uv.Python:tildeCeilingSlot	

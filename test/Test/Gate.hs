@@ -792,7 +792,6 @@ testHeldDiagnostic =
         session =
           SmokeSession
             { ssRecording = False,
-              ssName = "fixture",
               ssSetup = const (pure ok),
               ssNetwork = const (pure (Right ())),
               ssRunning = pure True,

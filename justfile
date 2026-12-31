@@ -115,9 +115,9 @@ hlint:
 stan: build-release
     hk check -S stan --all
 
-# Weeder on release-flavor HIE. Builds that flavor first.
+# Weeder and the limit on test-only code, on release-flavor HIE. Builds that flavor first.
 weeder: build-release
-    hk check -S weeder --all
+    hk check -S weeder -S test-only-code --all
 
 # Install project-local quality tools, then git hooks. Does not build the manager.
 init: init-tools init-hooks

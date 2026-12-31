@@ -19,11 +19,11 @@ local toolPins = List("scripts/install-dev-tools", "cabal.project")
 // regardless of which files each selected.
 local hsCacheInputs = List("**/*.hs") + toolPins
 local hlintConfig = ".config/hlint.yaml"
-// Workspace steps (build, coverage, stan, weeder) share one list so stan and
-// weeder rerun whenever the build does. Keep the top-level directories in step
-// with the .cabal file's hs-source-dirs and data/ usage; a source directory
-// missing here can reuse a stale pass. openspec/, top-level Markdown, and the
-// justfile are deliberately left out.
+// Workspace steps (build, coverage, stan, weeder, test-only-code) share one
+// list so the steps that read HIE rerun whenever the build does. Keep the
+// top-level directories in step with the .cabal file's hs-source-dirs and data/
+// usage; a source directory missing here can reuse a stale pass. openspec/,
+// top-level Markdown, and the justfile are deliberately left out.
 //
 // These steps must not have a `workspace_indicator` or a `glob`: hk would skip
 // them when no file differs from the last commit, and `just check` would pass
@@ -66,7 +66,7 @@ local linters = new Mapping<String, Step> {
     cache_inputs = workspaceCacheInputs
     exclusive = true
     // Non-coverage release build. scripts/with-flavor collects HIE into
-    // dist/release/hie/{lib,exe,test}/ for stan/weeder.
+    // dist/release/hie/{lib,exe,test}/ for stan, weeder and test-only-code.
     check = "scripts/with-flavor release -- build all"
   }
   ["coverage"] {
@@ -98,6 +98,14 @@ local linters = new Mapping<String, Step> {
     exclusive = true
     // Separate component dirs so app and test Main.hie do not clobber each other.
     check = "\(weeder) --config=.config/weeder.toml --hie-directory=dist/release/hie/lib --hie-directory=dist/release/hie/exe --hie-directory=dist/release/hie/test"
+  }
+  ["test-only-code"] {
+    cache = true
+    cache_inputs = workspaceCacheInputs
+    exclusive = true
+    // Weeder again, without the tests' HIE, and a limit on what it reports:
+    // library code that only tests reach.
+    check = "scripts/TestOnlyCode.hs"
   }
 }
 

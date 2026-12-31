@@ -152,7 +152,6 @@ planned scene = command scene $ \ops cache -> do
           { peFetcher = noFeeds,
             peDepsPlanOps = ops,
             peCheckCache = cache,
-            peNetJobs = 1,
             peMulti = noopMultiHandle,
             peSelectedKeys = map peKey entries,
             peObserveTree = withNewTreeLock

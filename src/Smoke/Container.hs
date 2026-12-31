@@ -723,8 +723,7 @@ data ExecUser = AsRoot | AsCheckUser | AsPrefixOwner
   deriving (Eq, Show)
 
 data SmokeSession = SmokeSession
-  { ssName :: String,
-    ssRecording :: Bool,
+  { ssRecording :: Bool,
     -- | Run a workload request in the container at the effective priority.
     ssExec :: ExecUser -> ProcessRequest -> IO ProcessResult,
     -- | Run the root setup script, without the priority prelude (the
@@ -817,8 +816,7 @@ withSmokeContainer m roots run cfg smokeRun k = do
               else pure Nothing
           let session =
                 SmokeSession
-                  { ssName = name,
-                    ssRecording = mEnabled m,
+                  { ssRecording = mEnabled m,
                     ssExec = execIn (sccPriority cfg) name,
                     ssSetup = execIn defaultEffectivePriority name AsRoot,
                     ssNetwork = network name,

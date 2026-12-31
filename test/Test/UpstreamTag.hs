@@ -795,7 +795,6 @@ updateCrush _ ops cache ebuilds =
         { peFetcher = \_ -> pure (Left "not a GitMv package"),
           peDepsPlanOps = ops,
           peCheckCache = cache,
-          peNetJobs = 1,
           peMulti = noopMultiHandle,
           peSelectedKeys = map peKey (groupNewest ebuilds),
           peObserveTree = withNewTreeLock

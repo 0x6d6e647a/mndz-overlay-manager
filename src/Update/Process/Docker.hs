@@ -28,8 +28,6 @@ module Update.Process.Docker
     inspectRunning,
     tryDocker,
     removeContainer,
-    inspectMaterializeImage,
-    missingImageMessage,
 
     -- * Leftover sweep
     SweepKind (..),
@@ -765,32 +763,6 @@ reportSweep m warn = mapM_ $ \item -> do
             "process "
               <> T.pack (show (ownerPid owner))
               <> (if swVerdict item == OwnerPidReused then " is now another program" else " is not running")
-
-inspectMaterializeImage :: CommandRunner -> String -> IO (Either Text ())
-inspectMaterializeImage run image = do
-  res <-
-    run
-      ProcessRequest
-        { prMode = ExecCmd "docker" ["image", "inspect", image],
-          prCwd = Nothing,
-          prEnv = Nothing,
-          prStdin = "",
-          prMeasure = Timed
-        }
-  pure $
-    if prExitCode res == ExitSuccess
-      then Right ()
-      else Left (missingImageMessage image)
-
-missingImageMessage :: String -> Text
-missingImageMessage image =
-  "materialize image is not usable: "
-    <> T.pack image
-    <> " (update ensures the default tag "
-    <> T.pack defaultMaterializeImage
-    <> " when full-path work needs it; set "
-    <> T.pack materializeImageEnvVar
-    <> " only to an existing inspect-only override; see README)"
 
 trim :: String -> String
 trim = T.unpack . T.strip . T.pack

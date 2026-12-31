@@ -722,7 +722,6 @@ testPolicyClassification = do
           { peFetcher = \_ -> pure (Left "craft-fonts fetch unused"),
             peDepsPlanOps = depsOps,
             peCheckCache = cache,
-            peNetJobs = 1,
             peMulti = noopMultiHandle,
             peSelectedKeys = [fontsKey],
             peObserveTree = withNewTreeLock

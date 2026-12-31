@@ -74,6 +74,7 @@ import Test.Tasty (DependencyType (AllFinish), TestTree, Timeout (..), adjustOpt
 import Test.Tasty.Options (IsOption (defaultValue))
 import Test.Tasty.QuickCheck (QuickCheckReplay (..), QuickCheckTests (..))
 import Test.TempWorkspace qualified as TempWorkspace
+import Test.TestOnlyCode qualified as TestOnlyCode
 import Test.ToolsContainer qualified as ToolsContainer
 import Test.UpstreamFile qualified as UpstreamFile
 import Test.UpstreamStore qualified as UpstreamStore
@@ -136,7 +137,7 @@ withDefaultCases cases
 environmentGroup :: TestTree
 environmentGroup =
   inOrderTestGroup "Environment" $
-    Config.environmentTests <> Assets.environmentTests <> CLI.environmentTests <> CoverageGate.environmentTests
+    Config.environmentTests <> Assets.environmentTests <> CLI.environmentTests <> CoverageGate.environmentTests <> TestOnlyCode.environmentTests
 
 -- Wait for 'environmentGroup', whether its tests pass or fail. A @-p@ pattern
 -- that leaves that group out removes the wait too.
@@ -226,6 +227,7 @@ main = do
                   SmokeDefinitions.tests,
                   SmokePrefix.tests,
                   CoverageGate.tests,
+                  TestOnlyCode.tests,
                   Engines.tests
                 ],
               afterEnvironment . testGroup "Integration" $

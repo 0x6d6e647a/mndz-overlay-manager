@@ -397,7 +397,6 @@ planOne fetch env overlayRoot entry = do
         { peFetcher = fetch,
           peDepsPlanOps = (aeDepsPlanOps env) {dpoOverlayRoot = Just overlayRoot},
           peCheckCache = aeCheckCache env,
-          peNetJobs = aeJobs env,
           peMulti = aeMulti env,
           peSelectedKeys = key : maybeToList (overlayCeilingProviderForKey key),
           peObserveTree = withNewTreeLock

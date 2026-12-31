@@ -129,9 +129,7 @@ import Update.Process
   )
 import Update.Process.Docker
   ( defaultMaterializeImage,
-    inspectMaterializeImage,
     materializeImageEnvVar,
-    missingImageMessage,
   )
 import Update.Runtime.Ceilings (RuntimeEbuildMeta (..), discoverBunBinMetas)
 import Update.Types
@@ -228,7 +226,6 @@ unitTests =
       testCase "bundled snapshotter does not dump containerd" testBundledSnapshotterNoDump,
       testCase "resolve miss does not invoke docker build" testResolveMissNoBuild,
       testCase "prune rmi unused previous id then image prune -f" testPruneRmiThenPruneF,
-      testCase "inspect missing image uses ensure copy not Dockerfile recipe" testInspectMissingMessage,
       testCase "default sidecar path under HOME" testDefaultSidecarPath
     ]
 
@@ -2712,34 +2709,6 @@ testPruneRmiThenPruneF =
     assertTrue
       "not builder prune"
       (not (any ("builder" `elem`) calls))
-
-testInspectMissingMessage :: IO ()
-testInspectMissingMessage = do
-  let tag = "mndz-overlay-manager/materialize:local"
-      fake req = case prMode req of
-        ExecCmd "docker" ("image" : "inspect" : _) ->
-          pure
-            ProcessResult
-              { prExitCode = ExitFailure 1,
-                prStdout = "",
-                prStderr = "No such image"
-              }
-        _ ->
-          pure
-            ProcessResult
-              { prExitCode = ExitFailure 127,
-                prStdout = "",
-                prStderr = "unexpected"
-              }
-  got <- inspectMaterializeImage fake tag
-  case got of
-    Left msg -> do
-      assertEq "inspect uses missingImageMessage" (missingImageMessage tag) msg
-      assertTrue
-        "no in-repo Dockerfile recipe"
-        (not ("docker/materialize/Dockerfile" `T.isInfixOf` msg))
-      assertTrue "mentions ensure" ("ensures the default tag" `T.isInfixOf` msg)
-    Right () -> assertFailure "expected inspect miss"
 
 ------------------------------------------------------------------------
 -- Image-store layout parse (pure)

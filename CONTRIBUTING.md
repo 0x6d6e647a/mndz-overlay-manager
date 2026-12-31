@@ -19,6 +19,7 @@ AI coding agents should also read **[AGENTS.md](AGENTS.md)**.
 10. Prefer fixing code over broadening `.config/stan.toml` / `.config/weeder.toml` without justification. Do not leave scaffold or unused exports that weeder will flag without updating `.config/weeder.toml` deliberately.
 11. **Fix compiler warnings, do not suppress them.** See [Compiler warnings](#compiler-warnings).
 12. **Meet the coverage floors with tests.** Do not loosen them without an explicit decision. See [Coverage floors](#coverage-floors).
+13. **Test the code that the program runs.** Library code that only tests reach is limited. See [Code that only tests reach](#code-that-only-tests-reach).
 
 ### Tool pins
 
@@ -45,6 +46,7 @@ Current pins (verified on GHC 9.10.3): ormolu `0.8.1.1`, hlint `3.10`, stan `0.2
 | `.config/hlint.yaml` | Rejects per-file compiler options; hlint's default hints stay on |
 | `.config/coverage.floors` | [Coverage floors](#coverage-floors), and the modules they do not apply to |
 | `scripts/coverage`, `scripts/CoverageGate.hs` | Coverage runs and reports, and the checks on them |
+| `scripts/TestOnlyCode.hs` | The limit on [code that only tests reach](#code-that-only-tests-reach), and the check. Uses the roots in `.config/weeder.toml` |
 | `mndz-overlay-manager.cabal` | Components; the enabled warnings and `-fwrite-ide-info` in `common warnings` |
 
 ### Multi-core Cabal builds
@@ -70,7 +72,7 @@ Each flavor has its own build directory, so switching flavors does not rebuild t
 | coverage-dev | `dist/coverage-dev` | Dev flags plus coverage instrumentation | `just coverage`, and the coverage step of `just check` |
 | coverage-release | `dist/coverage-release` | Release optimization plus coverage instrumentation | `just coverage-release` (not part of the gate) |
 
-Stan and weeder read HIE collected from the release build into `dist/release/hie/{lib,exe,test}/`. Coverage builds do not write that tree. There is no `-O2` flavor and no per-command recipe for work commands (`outdated`, `update`, and the others are arguments to `just run`).
+Stan, weeder and the test-only code check read HIE collected from the release build into `dist/release/hie/{lib,exe,test}/`. Coverage builds do not write that tree. There is no `-O2` flavor and no per-command recipe for work commands (`outdated`, `update`, and the others are arguments to `just run`).
 
 ### Compiler warnings
 
@@ -182,8 +184,9 @@ Same order as `.config/hk.pkl` / pre-commit:
 | 4 | Lint | `.tools/bin/hlint --hint=.config/hlint.yaml` on `*.hs`: the default hints, plus no `OPTIONS_GHC` pragmas |
 | 5 | Stan | `.tools/bin/stan --config-file=.config/stan.toml --hiedir=dist/release/hie/lib` |
 | 6 | Weeder | `.tools/bin/weeder --config=.config/weeder.toml --hie-directory=dist/release/hie/lib --hie-directory=dist/release/hie/exe --hie-directory=dist/release/hie/test` |
+| 7 | Test-only code | `scripts/TestOnlyCode.hs` — runs weeder on the library and the executable alone, and limits the [code that only tests reach](#code-that-only-tests-reach) |
 
-Coverage is the **blocking test gate**, and that gate builds the **coverage-dev** flavor (unoptimized, with debug info and stack provenance). There is no separate uninstrumented `cabal test all` in the hook path. Stan and weeder always consume HIE from the release build (step 2), not from a coverage build. `just coverage-release` is not a pipeline step.
+Coverage is the **blocking test gate**, and that gate builds the **coverage-dev** flavor (unoptimized, with debug info and stack provenance). There is no separate uninstrumented `cabal test all` in the hook path. Stan, weeder and the test-only code check always consume HIE from the release build (step 2), not from a coverage build. `just coverage-release` is not a pipeline step.
 
 A failure of that gate is the `coverage-dev` binary. Rerun one test on the same flavor with `just coverage <pattern>`. For a runtime stack dump, pass `+RTS -xc` to that flavor:
 
@@ -203,7 +206,7 @@ Every step except the preflight uses hk's step result cache. A step whose inputs
 |-------|--------------------|
 | ormolu | every `**/*.hs` file, plus the tool pins `scripts/install-dev-tools` and `cabal.project` |
 | hlint | the same files, plus `.config/hlint.yaml` |
-| build, coverage, stan, weeder | every file under `app/`, `src/`, `test/`, `data/`, `scripts/`, `.config/`, plus `*.cabal` and `cabal.project` |
+| build, coverage, stan, weeder, test-only code | every file under `app/`, `src/`, `test/`, `data/`, `scripts/`, `.config/`, plus `*.cabal` and `cabal.project` |
 
 Edits under `openspec/`, top-level Markdown, and the `justfile` don't invalidate anything. Git-ignored files (`.tools/`, `dist/`, build outputs) are never inputs. When you add a top-level source directory, add it to `workspaceCacheInputs` in `.config/hk.pkl` too, or changes there can reuse a stale pass.
 
@@ -218,7 +221,7 @@ HK_CACHE=0 just check          # rerun every step without reading or recording r
 
 #### Clean tree
 
-The build, coverage, stan and weeder steps don't depend on which files changed. `just check` runs or reuses them on a clean tree too, and so does a commit with nothing staged (`git commit --allow-empty`). After a pull, `just check` therefore tests the new commit unless its content already passed.
+The build, coverage, stan, weeder and test-only code steps don't depend on which files changed. `just check` runs or reuses them on a clean tree too, and so does a commit with nothing staged (`git commit --allow-empty`). After a pull, `just check` therefore tests the new commit unless its content already passed.
 
 ormolu and hlint look only at files that differ from the last commit, so on a clean tree they have nothing to check. To check every Haskell file, use `--all`:
 
@@ -250,7 +253,7 @@ just check     # full gate (runs hk check; same steps as pre-commit, check-orien
 just format    # preflight + ormolu inplace only (does not git add)
 ```
 
-Do not run stan or weeder without a recent successful release build (`just build-release`, or step 2 of `just check`). They read `dist/release/hie/`. Coverage builds must not be treated as the HIE source for analyzers.
+Do not run stan, weeder or the test-only code check without a recent successful release build (`just build-release`, or step 2 of `just check`). They read `dist/release/hie/`. Coverage builds must not be treated as the HIE source for analyzers.
 
 ### Day-to-day commands
 
@@ -387,12 +390,41 @@ One run reports every failure. It also lists the modules whose coverage changed 
 - **Loosening needs an explicit decision**: lowering a floor, adding an entry, or relaxing a rule in `scripts/CoverageGate.hs`, such as the 1.0 point limit.
 - **Merge conflict on a floor**: keep the higher value and rerun `just coverage`.
 
+### Code that only tests reach
+
+A test of library code that the program never runs says nothing about the program, but it looks like cover for it. The weeder step does not see this, because it counts the tests as users. The `test-only-code` step therefore runs weeder again without the tests' HIE files. It fails when a group of definitions that only tests reach has more than **20 lines** in total.
+
+- **Group.** Definitions that refer to each other, directly or through other definitions that only tests reach, are one group. The direction of a reference does not matter. A definition without such references is a group of its own. So a long path does not pass because it is split into small functions, and unrelated small helpers do not add up.
+- **Length.** The lines from the first equation to the last line of the definition. Further equations, `where` clauses, and comments and blank lines inside it count. The type signature and the documentation above it do not.
+
+A failure lists every group over the limit with its definitions and the test files that use it. There are three ways out:
+
+| Situation | What to do |
+|-----------|------------|
+| The program does the same job with other code | Move the tests to that code, and delete the group |
+| Nothing needs the code anymore | Delete the group together with its tests |
+| The code only helps tests | Move it to `test/`. Write a new test helper there from the start, not under `src/` |
+
+Code written ahead of its first use fails too. Connect it to the program in the same change.
+
+- **Calling the code from the program only to pass the check is not a fix.**
+- **Loosening needs an explicit decision**: raising the limit in `scripts/TestOnlyCode.hs`, or exempting code. There is no list of exceptions.
+
+`just weeder` runs the weeder step and then this one. A pass prints the size of the largest group.
+
+The check cannot see everything:
+
+- Code that a class instance uses. Weeder treats every instance as used.
+- Data types, pattern synonyms, and record fields that nothing reads.
+- Code whose result goes into a value that the program never looks at.
+- Many unrelated definitions below the limit, because each one counts alone.
+
 ### Edit → verify loop
 
 1. Implement the change (prefer OpenSpec change tasks when one is active).
 2. Format: `just format` or `.tools/bin/ormolu --mode inplace …` (`just format` does not `git add`; stage files yourself when you want them in a commit).
 3. Tests: `just coverage` (or full `just check`). For a quick uninstrumented smoke: `just test`.
-4. Fix hlint/stan/weeder findings; do not weaken configs without intent.
+4. Fix hlint, stan, weeder and test-only code findings; do not weaken configs without intent.
 5. Re-run `just check` until green.
 6. Mark OpenSpec tasks complete only when the relevant gate is green.
 
@@ -413,6 +445,7 @@ One run reports every failure. It also lists the modules whose coverage changed 
 | hlint hints | Apply suggestions or adjust code; default hlint must be clean. For `Avoid restricted flags`, delete the `OPTIONS_GHC` pragma and fix the warning |
 | stan observations | Fix code; update `.config/stan.toml` only with intent (baseline excludes are deliberate) |
 | weeder weeds (exit 228) | Remove dead code or adjust `.config/weeder.toml` `roots` / `root-modules` with justification |
+| `tests reach this library code, but the program never does` | Move the tests to the code that the program runs, or delete the group with its tests. Move a test helper to `test/`. `just weeder` reproduces the failure. See [Code that only tests reach](#code-that-only-tests-reach) |
 | weeder GHC/HIE mismatch | Rebuild with project GHC: `just build-release`; reinstall weeder via `./scripts/install-dev-tools` if the tool was built with the wrong GHC |
 | Stale HIE after deleting modules | `just clean release && just build-release` |
 
@@ -486,6 +519,7 @@ scripts/with-flavor  Cabal flavor flags and build directories
 scripts/install-dev-tools
 scripts/coverage     HPC coverage entrypoint (coverage-dev by default)
 scripts/CoverageGate.hs  coverage checks and summary; also compiled into the test suite
+scripts/TestOnlyCode.hs  limit on library code that only tests reach; also compiled into the test suite
 scripts/bump-prefix-bootstrap  prefix bootstrap pin bump harness
 data/prefix/         prefix bootstrap pin, patches, mirrors (embedded at compile time)
 coverage/            generated reports (gitignored)
@@ -506,7 +540,7 @@ AGENTS.md            guidance for AI coding agents
 |------|---------|
 | `.tools/` | Installed tool binaries + install temp dir |
 | `dist/` | Flavor build trees (`dist/dev`, `dist/release`, `dist/coverage-dev`, `dist/coverage-release`) |
-| `dist/release/hie/` | HIE collected from the release build for stan/weeder |
+| `dist/release/hie/` | HIE collected from the release build for stan, weeder and the test-only code check |
 | `.hie/` | Legacy HIE tree; still ignored. Analysis reads `dist/release/hie/` |
 | `dist-newstyle/` | Previous Cabal build tree; still ignored. Flavor builds do not use it |
 

@@ -258,7 +258,6 @@ data PlanEnv = PlanEnv
   { peFetcher :: Fetcher,
     peDepsPlanOps :: DepsPlanOps,
     peCheckCache :: CheckCacheHandle,
-    peNetJobs :: Int,
     peMulti :: MultiHandle PackageKey,
     -- | Full @update@ selection (for unselected-provider plan-delta).
     peSelectedKeys :: [PackageKey],
@@ -285,7 +284,6 @@ planPackages pcfg fetch depsOps cache netJobs observe selected byPkg =
         { peFetcher = fetch,
           peDepsPlanOps = depsOps,
           peCheckCache = cache,
-          peNetJobs = netJobs,
           peMulti = mh,
           peSelectedKeys = map peKey selected,
           peObserveTree = observe
