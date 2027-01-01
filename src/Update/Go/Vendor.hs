@@ -7,8 +7,6 @@ module Update.Go.Vendor
     mkVendorOps,
     noopVendorProgress,
     buildVendorTarball,
-    githubCloneUrl,
-    versionTag,
   )
 where
 
@@ -26,6 +24,7 @@ import Update.DiskSpace
     checkPostCloneForClass,
     getFreeBytes,
   )
+import Update.GitHub (githubCloneUrl, versionTag)
 import Update.Go.Version
   ( enrichGoModDownloadError,
     goVersionTooOldMessage,
@@ -99,13 +98,6 @@ mkVendorOps threads slot run =
       voTarXz = tarXzGoMod threads slot run,
       voFreeBytes = getFreeBytes
     }
-
-githubCloneUrl :: Text -> Text -> Text
-githubCloneUrl owner repo =
-  "https://github.com/" <> owner <> "/" <> repo <> ".git"
-
-versionTag :: Text -> Text -> Text
-versionTag prefix pv = prefix <> pv
 
 -- | Clone upstream at tag, gate on host Go vs go.mod, run go mod download,
 -- produce vendor tarball in @outDir@ as @tarballName@.

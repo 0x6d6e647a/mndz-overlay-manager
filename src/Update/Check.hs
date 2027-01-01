@@ -102,6 +102,7 @@ import Update.CheckCache
   )
 import Update.Deps.Plan
   ( DepsPlanOps (..),
+    PlanProgress (..),
     planDepsPackageWithCeilingsFor,
     planDepsPackageWithProgressDonor,
     readNpmDonorBody,
@@ -110,6 +111,7 @@ import Update.EbuildEdit (defaultAssetsHost, nextRevisionVersion, writeVersionFo
 import Update.EbuildSelection
   ( InventoryFile (..),
     inventoryFromEbuild,
+    localNonLivePVs,
     selectCanonicalSamePV,
     selectHighestNonLive,
   )
@@ -122,21 +124,6 @@ import Update.GitHub
     gitHubAbortLog,
     githubLatchAbortedMessage,
     peekGitHubLatch,
-  )
-import Update.Go.Lanes
-  ( GapLine (..),
-    PlannedEbuild (..),
-    RuntimeLanePlan (..),
-    buildGapLines,
-    extrasToDelete,
-    lookupUvRawTag,
-    missingTargets,
-    planErrorMessage,
-    planNeedsWork,
-  )
-import Update.Go.Plan
-  ( PlanProgress (..),
-    localNonLivePVs,
   )
 import Update.Hardcoded (isAccountPackage, lookupArches, lookupPolicy)
 import Update.Http (HttpLbs, fetchAptIndexWithHttp, fetchHttpJsonWithHttp, fetchHttpWithHttp)
@@ -160,6 +147,17 @@ import Update.Runtime.Ceilings
   ( RuntimeCeilings,
     RuntimeEbuildMeta,
     discoverBunBinMetas,
+  )
+import Update.Runtime.Lanes
+  ( GapLine (..),
+    PlannedEbuild (..),
+    RuntimeLanePlan (..),
+    buildGapLines,
+    extrasToDelete,
+    lookupUvRawTag,
+    missingTargets,
+    planErrorMessage,
+    planNeedsWork,
   )
 import Update.Types
   ( ArchitectureChange (..),
@@ -603,9 +601,9 @@ checkPackageDeps mh fetch depsOps cache entry locals src eco checkSet = do
     Just plan
       | cachedDepsPlanUsable eco src plan -> do
           recordHit cache
-          mapM_ (dpoOnUpstreamTags depsOps key True) (glpUpstreamTags plan)
-          mapM_ (dpoOnCachedTags depsOps src . utKnown) (glpUpstreamTags plan)
-          mapM_ (dpoOnUnreadable depsOps key True) (glpUnreadable plan)
+          mapM_ (dpoOnUpstreamTags depsOps key True) (rlpUpstreamTags plan)
+          mapM_ (dpoOnCachedTags depsOps src . utKnown) (rlpUpstreamTags plan)
+          mapM_ (dpoOnUnreadable depsOps key True) (rlpUnreadable plan)
           reportFromDepsPlan mh fetch depsOps cache eco src entry locals localPVs plan checkSet
     _ -> do
       recordFetch cache
@@ -850,9 +848,9 @@ previewHypothetical mh depsOps eco src entry locals localPVs onDiskPlan onDiskNe
         Right (hypoPlan, gaps, hypoNeed) ->
           if not
             ( planDeltaHolds
-                (glpUniquePVs onDiskPlan)
+                (rlpUniquePVs onDiskPlan)
                 onDiskNeed
-                (glpUniquePVs hypoPlan)
+                (rlpUniquePVs hypoPlan)
                 hypoNeed
             )
             then attachDisplayed depsOps localPVs onDiskPlan Nothing base
@@ -902,7 +900,7 @@ removalOutcome depsOps key localPVs plan =
    in if null extras
         then pure (Right [])
         else do
-          eKeep <- readKeepPVs (dpoOverlayRoot depsOps) key (glpUniquePVs plan)
+          eKeep <- readKeepPVs (dpoOverlayRoot depsOps) key (rlpUniquePVs plan)
           pure $ case eKeep of
             Left err -> Left err
             Right keep ->
@@ -1054,7 +1052,7 @@ assessOverlayContent tree eco key pn locals plan = do
   case selectHighestNonLive inv of
     Left err -> pure (Left err)
     Right mFallback ->
-      case mapM (\pe -> selectCanonicalSamePV (pePV pe) inv) (glpEbuilds plan) of
+      case mapM (\pe -> selectCanonicalSamePV (pePV pe) inv) (rlpEbuilds plan) of
         Left err -> pure (Left err)
         Right sameSels -> do
           let pkgDir =
@@ -1070,10 +1068,10 @@ assessOverlayContent tree eco key pn locals plan = do
           fallbackFloor <- templateFloor mFallback
           facts <- case fallbackFloor of
             Left err -> pure (Left err)
-            Right mFloor -> sequence <$> mapM (mkFacts mMan mFloor) (zip (glpEbuilds plan) sameSels)
+            Right mFloor -> sequence <$> mapM (mkFacts mMan mFloor) (zip (rlpEbuilds plan) sameSels)
           let samePaths =
                 [ (pePV pe, invPath f)
-                | (pe, Just f) <- zip (glpEbuilds plan) sameSels
+                | (pe, Just f) <- zip (rlpEbuilds plan) sameSels
                 ]
           case facts >>= assessPlannedFacts key eco pn of
             Left err -> pure (Left err)

@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE PatternSynonyms #-}
 
 -- | Unit tests for check-cache path naming, JSON round-trip, TTL, fingerprint,
 -- disable, and atomic replace.
@@ -11,9 +12,11 @@ import Control.Exception (IOException, bracket, try)
 import Control.Monad (forM)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
+import Data.Char (isDigit)
 import Data.Foldable (for_)
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (isJust, isNothing)
+import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, addUTCTime, getCurrentTime)
@@ -72,14 +75,18 @@ import Update.FileLock
     withFileLock,
   )
 import Update.GitHub (newGitHubLatch)
-import Update.Go.Lanes
+import Update.OverlayTree (withNewTreeLock)
+import Update.Requirement (UnreadableVersion (..))
+import Update.Runtime.Lanes
   ( CargoFloorCoverage (..),
     CargoPathProvenance (..),
     CargoTagFloorSnapshot (..),
+    LaneTarget (..),
     RuntimeLanePlan (..),
+    planFromTargets,
+    pattern LaneAmd64Plain,
+    pattern LaneArm64Tilde,
   )
-import Update.OverlayTree (withNewTreeLock)
-import Update.Requirement (UnreadableVersion (..))
 import Update.TagGuard (tagFindings)
 import Update.Types (CargoSource (..), EcosystemSpec (..), Feed (..), OutdatedLine (..), PackageKey (..), ReleaseChannel (..), UpdateReport (..), UpdateSource (..), UpdateStatus (..), fetched)
 import Update.UpstreamTag (FindingLevel (..), SkippedVersion (..), TagFinding (..), UpstreamTags (..), UpstreamVersion (..))
@@ -101,7 +108,9 @@ tests =
       testCase "Shared lock holder blocks exclusive taker" testSharedBlocksExclusive,
       testCase "Released lock is free while a copy of its descriptor is open" testReleaseWithOpenCopy,
       testCase "Corrupt is empty" testCorruptEmpty,
-      testCase "A document of version 1 is ignored and written again" testOldVersionIgnored,
+      testGroup
+        "A document of another version is ignored and written again"
+        [testCase ("version " <> show other) (testOtherVersionIgnored other) | other <- [1, 2, 4]],
       testCase "Bun-bin tree change misses ralph deps" testOverlayProviderMiss,
       testCase "GitMv latest ignores overlay provider field" testLatestNoProviderField,
       testCase "Tree commit change misses deps entry" testTreeCommitMissesDeps,
@@ -110,6 +119,7 @@ tests =
       testCase "Old Cargo plan without snapshots is unusable" testOldCargoPlanUnusable,
       testCase "Upstream tags survive the file" testUpstreamTagsRoundTrip,
       testCase "GitHub plan without upstream tags is unusable" testPlanWithoutTagsUnusable,
+      testCase "A lane's requirement survives the file" testLaneRequirementRoundTrip,
       testCase "Unreadable versions survive the file" testUnreadableRoundTrip,
       testCase "Plan without unreadable versions is unusable" testPlanWithoutUnreadableUnusable,
       testCase "A cached skip becomes a warning after 24 hours" testCachedSkipAges,
@@ -356,9 +366,9 @@ testCorruptEmpty =
     st <- cacheStats h
     assertEq "no packages loaded as hits" 0 (csHits st)
 
--- | Version 1 can hold plans that compared @major.minor@ only.
-testOldVersionIgnored :: IO ()
-testOldVersionIgnored =
+-- | A document of an earlier or a later build is not used.
+testOtherVersionIgnored :: Int -> IO ()
+testOtherVersionIgnored other =
   withSystemTempDirectory "om-cc-old" $ \tmp -> do
     let overlay = tmp </> "ov"
         cacheDir = tmp </> "check-cache"
@@ -378,26 +388,32 @@ testOldVersionIgnored =
           pure (warn, found)
     assertEq "new cache" (Nothing, Nothing) =<< store
     written <- TIO.readFile path
-    assertTrue "version 2 is written" ("\"version\":2" `T.isInfixOf` written)
     assertEq "and used" (Nothing, Just remote) =<< store
-    TIO.writeFile path (T.replace "\"version\":2" "\"version\":1" written)
+    let (before, field) = T.breakOn versionKey written
+        after = T.dropWhile isDigit (T.drop (T.length versionKey) field)
+        otherVersion = T.pack (show other)
+    assertTrue "names its version" (not (T.null field))
+    TIO.writeFile path (before <> versionKey <> otherVersion <> after)
     (warn, found) <- store
-    assertTrue "says so" (maybe False ("unsupported check-cache version: 1" `T.isInfixOf`) warn)
+    assertTrue "names the file" (maybe False (T.pack path `T.isInfixOf`) warn)
+    assertTrue "names the version" (maybe False (("unsupported check-cache version: " <> otherVersion) `T.isInfixOf`) warn)
     assertEq "not used" Nothing found
     assertEq "written again" written =<< TIO.readFile path
+  where
+    versionKey = "\"version\":"
 
 emptyDepsPlan :: RuntimeLanePlan
 emptyDepsPlan =
   RuntimeLanePlan
-    { glpLanes = [],
-      glpEbuilds = [],
-      glpUniquePVs = [],
-      glpRuntimeAtom = "dev-lang/bun-bin",
-      glpDirectTagFloors = [],
-      glpFloorPolicy = Nothing,
-      glpUvTags = [],
-      glpUpstreamTags = Just (UpstreamTags [] [] Nothing),
-      glpUnreadable = Just []
+    { rlpLanes = [],
+      rlpEbuilds = [],
+      rlpUniquePVs = [],
+      rlpRuntimeAtom = "dev-lang/bun-bin",
+      rlpDirectTagFloors = [],
+      rlpFloorPolicy = Nothing,
+      rlpUvTags = [],
+      rlpUpstreamTags = Just (UpstreamTags [] [] Nothing),
+      rlpUnreadable = Just []
     }
 
 setupBunBin :: FilePath -> IO FilePath
@@ -564,10 +580,10 @@ cargoV2Snapshot =
 cargoV2Plan :: RuntimeLanePlan
 cargoV2Plan =
   emptyDepsPlan
-    { glpUniquePVs = [parseEbuildVersion "0.50.0"],
-      glpRuntimeAtom = "dev-lang/rust|rust-bin",
-      glpDirectTagFloors = [cargoV2Snapshot],
-      glpFloorPolicy = Just (cargoFloorPolicyKey "v" (Just "cli") Nothing)
+    { rlpUniquePVs = [parseEbuildVersion "0.50.0"],
+      rlpRuntimeAtom = "dev-lang/rust|rust-bin",
+      rlpDirectTagFloors = [cargoV2Snapshot],
+      rlpFloorPolicy = Just (cargoFloorPolicyKey "v" (Just "cli") Nothing)
     }
 
 testCargoV2SnapshotRoundTrip :: IO ()
@@ -596,7 +612,7 @@ testCargoV2SnapshotRoundTrip =
       (cachedDepsPlanUsable eco src cargoV2Plan)
     let noCov =
           cargoV2Plan
-            { glpDirectTagFloors =
+            { rlpDirectTagFloors =
                 [cargoV2Snapshot {ctfsCoverage = Nothing}]
             }
     assertEq
@@ -610,7 +626,7 @@ testCargoOldPolicyMisses = do
         cachedDepsPlanUsable
           (Cargo Nothing (Just "cli") CargoGitTag)
           (GitHub "jdx" "usage" "v")
-          cargoV2Plan {glpFloorPolicy = Just (version <> "|prefix=v|pkg=cli|lock=")}
+          cargoV2Plan {rlpFloorPolicy = Just (version <> "|prefix=v|pkg=cli|lock=")}
   assertEq "policy versions 1, 3 and 4" [False, False, True] (map usable ["1", "3", "4"])
 
 testCargoPolicyKeyInvalidation :: IO ()
@@ -831,11 +847,15 @@ testChannelsFetchFailureStoresNothing =
     assertEq "nothing stored" Nothing =<< lookupChannelTargets h2 (PackageKey "dev-util/claude-code-bin") fp
 
 reloadTags :: UTCTime -> Maybe UpstreamTags -> IO (Maybe RuntimeLanePlan)
-reloadTags now tags = reloadPlan now emptyDepsPlan {glpUpstreamTags = tags}
+reloadTags now tags = reloadPlan now emptyDepsPlan {rlpUpstreamTags = tags}
 
 -- | Store a plan, then read it back through the file.
 reloadPlan :: UTCTime -> RuntimeLanePlan -> IO (Maybe RuntimeLanePlan)
-reloadPlan now plan =
+reloadPlan now plan = snd <$> storedPlan now plan
+
+-- | The file that a stored plan leaves, and the plan read back from it.
+storedPlan :: UTCTime -> RuntimeLanePlan -> IO (Text, Maybe RuntimeLanePlan)
+storedPlan now plan =
   withSystemTempDirectory "om-cc-tags" $ \tmp -> do
     let overlay = tmp </> "ov"
         cacheDir = tmp </> "check-cache"
@@ -845,8 +865,9 @@ reloadPlan now plan =
     fp <- withNewTreeLock $ \tree -> computeFingerprintFromDir tree (GitHub "o" "r" "v") pkgDir "foo"
     storeDeps h key fp Nothing plan
     flushCheckCache h
+    written <- TIO.readFile . (cacheDir </>) . checkCacheFileName =<< makeAbsolute overlay
     (reopened, _) <- openAt (pure now) cacheDir (CacheTtl (5 * 60)) False overlay
-    lookupDeps reopened key fp Nothing
+    (written,) <$> lookupDeps reopened key fp Nothing
 
 skipAt :: Maybe UTCTime -> SkippedVersion
 skipAt = SkippedVersion (parseEbuildVersion "2.0.0") "v2.0.0"
@@ -857,16 +878,35 @@ testUpstreamTagsRoundTrip = do
   let known = UpstreamVersion (parseEbuildVersion "1.0.0") (Just "v1.0.0")
       tags = UpstreamTags [skipAt (Just now), skipAt Nothing] [known (Just (T.replicate 40 "a")), known Nothing] (Just (addUTCTime (-60) now))
   got <- reloadTags now (Just tags)
-  assertEq "same tags" (Just (Just tags)) (glpUpstreamTags <$> got)
+  assertEq "same tags" (Just (Just tags)) (rlpUpstreamTags <$> got)
 
 testPlanWithoutTagsUnusable :: IO ()
 testPlanWithoutTagsUnusable = do
   now <- getCurrentTime
   got <- reloadTags now Nothing
   let usable src = maybe False (cachedDepsPlanUsable (Go Nothing) src) got
-  assertEq "read without the field" (Just Nothing) (glpUpstreamTags <$> got)
+  assertEq "read without the field" (Just Nothing) (rlpUpstreamTags <$> got)
   assertTrue "a GitHub source is planned again" (not (usable (GitHub "o" "r" "v")))
   assertTrue "npm has no tags to miss" (usable (Npm "foo"))
+
+-- | The reader takes the requirement as optional, so a key that the writer
+-- does not use would lose it without an error.
+testLaneRequirementRoundTrip :: IO ()
+testLaneRequirementRoundTrip = do
+  now <- getCurrentTime
+  let plan =
+        planFromTargets
+          [ LaneTarget
+              { ltLane = LaneAmd64Plain,
+                ltCeiling = Just (parseEbuildVersion "1.26.5"),
+                ltPackagePV = Just (parseEbuildVersion "2.0.0"),
+                ltRuntimeReq = Just "1.26.0"
+              },
+            LaneTarget {ltLane = LaneArm64Tilde, ltCeiling = Nothing, ltPackagePV = Nothing, ltRuntimeReq = Nothing}
+          ]
+  (written, got) <- storedPlan now plan
+  assertTrue "under its key" ("\"runtime_req\":\"1.26.0\"" `T.isInfixOf` written)
+  assertEq "same plan" (Just plan) got
 
 testUnreadableRoundTrip :: IO ()
 testUnreadableRoundTrip = do
@@ -876,8 +916,8 @@ testUnreadableRoundTrip = do
           UnreadableVersion (parseEbuildVersion "2.0.0") "go.mod has no readable go version"
         ]
   for_ [[], two] $ \versions -> do
-    got <- reloadPlan now emptyDepsPlan {glpUnreadable = Just versions}
-    assertEq "same versions" (Just (Just versions)) (glpUnreadable <$> got)
+    got <- reloadPlan now emptyDepsPlan {rlpUnreadable = Just versions}
+    assertEq "same versions" (Just (Just versions)) (rlpUnreadable <$> got)
     assertEq "usable" (Just True) (cachedDepsPlanUsable (Go Nothing) (GitHub "o" "r" "v") <$> got)
 
 -- | An entry of an older build is planned again in every ecosystem.
@@ -886,15 +926,15 @@ testPlanWithoutUnreadableUnusable = do
   now <- getCurrentTime
   for_
     [ ("Go", Go Nothing, GitHub "o" "r" "v", emptyDepsPlan),
-      ("Npm", NpmEco, Npm "foo", emptyDepsPlan {glpUpstreamTags = Nothing}),
+      ("Npm", NpmEco, Npm "foo", emptyDepsPlan {rlpUpstreamTags = Nothing}),
       ("Cargo", Cargo Nothing (Just "cli") CargoGitTag, GitHub "jdx" "usage" "v", cargoV2Plan)
     ]
     $ \(name, eco, src, plan) -> do
       let usable = fmap (cachedDepsPlanUsable eco src)
       new <- reloadPlan now plan
-      old <- reloadPlan now plan {glpUnreadable = Nothing}
+      old <- reloadPlan now plan {rlpUnreadable = Nothing}
       assertEq (name <> " with the field") (Just True) (usable new)
-      assertEq (name <> " without it") (Just Nothing) (glpUnreadable <$> old)
+      assertEq (name <> " without it") (Just Nothing) (rlpUnreadable <$> old)
       assertEq (name <> " is planned again") (Just False) (usable old)
 
 testCachedSkipAges :: IO ()
@@ -902,7 +942,7 @@ testCachedSkipAges = do
   stored <- getCurrentTime
   let committed = addUTCTime (60 - 24 * 3600) stored
   got <- reloadTags stored (Just (UpstreamTags [skipAt (Just committed)] [] Nothing))
-  tags <- maybe (fail "no cached tags") pure (got >>= glpUpstreamTags)
+  tags <- maybe (fail "no cached tags") pure (got >>= rlpUpstreamTags)
   let levelAt later = map tfLevel (tagFindings True (addUTCTime later stored) tags "foo" [])
   assertEq "still young" [FindingInfo] (levelAt 0)
   assertEq "two minutes later" [FindingWarning] (levelAt 120)

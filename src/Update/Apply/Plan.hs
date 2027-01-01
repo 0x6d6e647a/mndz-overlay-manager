@@ -109,6 +109,7 @@ import Update.CheckCache
   )
 import Update.Deps.Plan
   ( DepsPlanOps (..),
+    PlanProgress (..),
     planDepsPackageWithCeilingsFor,
     planDepsPackageWithProgressDonor,
     readNpmDonorBody,
@@ -130,14 +131,7 @@ import Update.DiskSpace
     readMd5CacheSrcUri,
     safetyMarginBytes,
   )
-import Update.Go.Lanes
-  ( PlanError (..),
-    RuntimeLanePlan (..),
-    missingTargets,
-    planErrorMessage,
-    planNeedsWork,
-  )
-import Update.Go.Plan (PlanProgress (..), localNonLivePVs)
+import Update.EbuildSelection (localNonLivePVs)
 import Update.Hardcoded (lookupArches, lookupPolicy)
 import Update.Leftovers (LeftoverPlan, hasLeftoverRule)
 import Update.Manifest.Dist (exactDistSize)
@@ -157,6 +151,13 @@ import Update.OverlayWaves
   )
 import Update.Runtime.Ceilings
   ( discoverBunBinMetas,
+  )
+import Update.Runtime.Lanes
+  ( PlanError (..),
+    RuntimeLanePlan (..),
+    missingTargets,
+    planErrorMessage,
+    planNeedsWork,
   )
 import Update.Types
   ( ApplyOutcome (..),
@@ -451,9 +452,9 @@ planDeps env entry locals src eco = do
       planResult <- case mCached of
         Just plan -> do
           recordHit cache
-          mapM_ (dpoOnUpstreamTags depsOps key True) (glpUpstreamTags plan)
-          mapM_ (dpoOnCachedTags depsOps src . utKnown) (glpUpstreamTags plan)
-          mapM_ (dpoOnUnreadable depsOps key True) (glpUnreadable plan)
+          mapM_ (dpoOnUpstreamTags depsOps key True) (rlpUpstreamTags plan)
+          mapM_ (dpoOnCachedTags depsOps src . utKnown) (rlpUpstreamTags plan)
+          mapM_ (dpoOnUnreadable depsOps key True) (rlpUnreadable plan)
           pure (Right plan)
         Nothing -> do
           recordFetch cache
@@ -772,9 +773,9 @@ refuseUnselectedProvider env entry eco src localPVs locals onDiskPlan onDiskNeed
                             Left _ -> Just (overlayFailClosedMessage provider)
                             Right (hypoPlan, (contentFix, _, _))
                               | planDeltaHolds
-                                  (glpUniquePVs onDiskPlan)
+                                  (rlpUniquePVs onDiskPlan)
                                   onDiskNeed
-                                  (glpUniquePVs hypoPlan)
+                                  (rlpUniquePVs hypoPlan)
                                   (planNeedsWork localPVs contentFix hypoPlan) ->
                                   Just (overlayRefuseMessage provider)
                               | otherwise -> Nothing

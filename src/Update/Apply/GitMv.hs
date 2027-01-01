@@ -23,7 +23,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Overlay.Discovery (parseEbuildFileName)
-import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion, renderPV, renderPVNoRev, samePV)
+import Overlay.Version (EbuildVersion (..), comparePV, isLivePackageVersion, parseEbuildVersion, renderPV, renderPVNoRev, samePV)
 import System.Directory (doesFileExist)
 import System.FilePath (takeDirectory, takeFileName, (</>))
 import Update.Apply.Commit
@@ -80,7 +80,6 @@ import Update.EbuildSelection (compareInventory)
 import Update.EbuildText (inEbuild, replaceVariable, setSlotField)
 import Update.Gate (GateIdentity (..))
 import Update.Git (CandidateOps (..), GitOps (..), relativeOverlayPath)
-import Update.Go.Plan (isLivePackageVersion)
 import Update.Http (resolveGrokBotCommit)
 import Update.Md5Cache (inspectPackageCache)
 import Update.OverlayTree

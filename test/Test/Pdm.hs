@@ -27,16 +27,6 @@ import Test.Tasty.QuickCheck
     (===),
   )
 import Update.EbuildEdit (ensurePythonSlot, ensureUvArchiveTag)
-import Update.Go.Lanes
-  ( GapLine (..),
-    LaneId (..),
-    LaneTarget (..),
-    PlanError (..),
-    PlannedEbuild (..),
-    RuntimeLanePlan (..),
-    buildGapLines,
-    lookupUvRawTag,
-  )
 import Update.Pdm.Lock
   ( PdmFile (..),
     PdmLock (..),
@@ -55,6 +45,16 @@ import Update.Pdm.Pack
     pdmUseArgs,
   )
 import Update.Runtime.Ceilings (KeywordTier (..))
+import Update.Runtime.Lanes
+  ( GapLine (..),
+    LaneId (..),
+    LaneTarget (..),
+    PlanError (..),
+    PlannedEbuild (..),
+    RuntimeLanePlan (..),
+    buildGapLines,
+    lookupUvRawTag,
+  )
 import Update.Uv.Lock (parsePyprojectRequiresPython)
 import Update.Uv.Python
   ( PyVer,
@@ -158,12 +158,12 @@ testRecordedSlot = do
   assertEq "3.13 head" (Set.singleton "3.13") (pdmRecordedSync pdmInv (Just wide))
   old <- mustPlan [cand "0.1.10" "v0.1.10" narrow]
   assertTrue "plain lanes selected" (not (null (selectedPlain old)))
-  assertTrue "plain records 3.12" (all ((== Just "3.12") . ltGoReq) (selectedPlain old))
-  assertTrue "tilde records 3.12" (all ((== Just "3.12") . ltGoReq) (selected old))
+  assertTrue "plain records 3.12" (all ((== Just "3.12") . ltRuntimeReq) (selectedPlain old))
+  assertTrue "tilde records 3.12" (all ((== Just "3.12") . ltRuntimeReq) (selected old))
   new <- mustPlan [cand "0.1.11" "v0.1.11" wide]
   assertTrue
     "plain lane is 3.13"
-    (all ((== Just "3.13") . ltGoReq) (selectedPlain new))
+    (all ((== Just "3.13") . ltRuntimeReq) (selectedPlain new))
   excluded <-
     assertLeft "excluded" $
       planOf [cand "0.1.10" "v0.1.10" ">=3.20"]
@@ -176,9 +176,9 @@ testCollapse = do
       [ cand "0.1.10" "v0.1.10" ">=3.8,<3.13",
         cand "0.1.11" "v0.1.11" ">=3.8,<3.14"
       ]
-  assertEq "newer pv" [parseEbuildVersion "0.1.11"] (glpUniquePVs plan)
-  assertTrue "plain is 3.13" (all ((== Just "3.13") . ltGoReq) (selectedPlain plan))
-  assertTrue "tilde is 3.13" (all ((== Just "3.13") . ltGoReq) (selectedTilde plan))
+  assertEq "newer pv" [parseEbuildVersion "0.1.11"] (rlpUniquePVs plan)
+  assertTrue "plain is 3.13" (all ((== Just "3.13") . ltRuntimeReq) (selectedPlain plan))
+  assertTrue "tilde is 3.13" (all ((== Just "3.13") . ltRuntimeReq) (selectedTilde plan))
   assertEq
     "raw tag"
     (Just "v0.1.11")
@@ -191,20 +191,20 @@ testDisagreement = do
       [ cand "0.1.10" "v0.1.10" ">=3.8,<3.14",
         cand "0.1.11" "v0.1.11" ">=3.14"
       ]
-  assertEq "two pvs" 2 (length (glpEbuilds plan))
+  assertEq "two pvs" 2 (length (rlpEbuilds plan))
   mapM_ (assertTildeOnly plan) ["0.1.10", "0.1.11"]
 
 testSlot312Keywords :: IO ()
 testSlot312Keywords = do
   plan <- mustPlan [cand "0.1.10" "v0.1.10" ">=3.8,<3.13"]
-  eb <- case glpEbuilds plan of
+  eb <- case rlpEbuilds plan of
     [one] -> pure one
     other -> fail ("ebuild count " <> show (length other))
   assertTrue "~amd64" ("~amd64" `elem` peKeywords eb)
   assertTrue "~arm64" ("~arm64" `elem` peKeywords eb)
   assertTrue "no bare amd64" ("amd64" `notElem` peKeywords eb)
   assertTrue "no mask" ("-*" `notElem` peKeywords eb)
-  let labels = map glLabel (buildGapLines [] (glpUniquePVs plan) plan)
+  let labels = map glLabel (buildGapLines [] (rlpUniquePVs plan) plan)
   assertTrue
     "plain label"
     ("(dev-lang/python:3.12 amd64)" `elem` labels)
@@ -234,14 +234,14 @@ testExcludedCeiling = do
     assertRight "plan" $
       planUvFromCandidates inv [] [ucPV one] [one]
   assertTrue "plain selected" (not (null (selectedPlain got)))
-  assertTrue "plain is 3.13" (all ((== Just "3.13") . ltGoReq) (selectedPlain got))
-  assertTrue "tilde is 3.13" (all ((== Just "3.13") . ltGoReq) (selectedTilde got))
+  assertTrue "plain is 3.13" (all ((== Just "3.13") . ltRuntimeReq) (selectedPlain got))
+  assertTrue "tilde is 3.13" (all ((== Just "3.13") . ltRuntimeReq) (selectedTilde got))
 
 testTildeOnlyLabel :: IO ()
 testTildeOnlyLabel = do
   plan <- mustPlan [cand "0.1.12" "v0.1.12" ">=3.15"]
   assertTrue "no plain target" (all ((== Nothing) . ltPackagePV) (plainLanes plan))
-  let labels = map glLabel (buildGapLines [] (glpUniquePVs plan) plan)
+  let labels = map glLabel (buildGapLines [] (rlpUniquePVs plan) plan)
   assertTrue
     "tilde label"
     (any (\l -> "dev-lang/python:3.15" `T.isInfixOf` l && "~amd64" `T.isInfixOf` l) labels)
@@ -556,21 +556,21 @@ mustPlan :: [UvCandidate] -> IO RuntimeLanePlan
 mustPlan cands = assertRight "plan" (planOf cands)
 
 plainLanes :: RuntimeLanePlan -> [LaneTarget]
-plainLanes plan = [t | t <- glpLanes plan, liTier (ltLane t) == Plain]
+plainLanes plan = [t | t <- rlpLanes plan, liTier (ltLane t) == Plain]
 
 selected :: RuntimeLanePlan -> [LaneTarget]
-selected plan = [t | t <- glpLanes plan, isJust (ltPackagePV t)]
+selected plan = [t | t <- rlpLanes plan, isJust (ltPackagePV t)]
 
 selectedPlain :: RuntimeLanePlan -> [LaneTarget]
 selectedPlain plan = [t | t <- plainLanes plan, isJust (ltPackagePV t)]
 
 selectedTilde :: RuntimeLanePlan -> [LaneTarget]
 selectedTilde plan =
-  [t | t <- glpLanes plan, liTier (ltLane t) == Tilde, isJust (ltPackagePV t)]
+  [t | t <- rlpLanes plan, liTier (ltLane t) == Tilde, isJust (ltPackagePV t)]
 
 assertTildeOnly :: RuntimeLanePlan -> T.Text -> IO ()
 assertTildeOnly plan pv = do
-  eb <- case [e | e <- glpEbuilds plan, samePV (pePV e) (parseEbuildVersion pv)] of
+  eb <- case [e | e <- rlpEbuilds plan, samePV (pePV e) (parseEbuildVersion pv)] of
     [e] -> pure e
     other -> fail (T.unpack pv <> " count " <> show (length other))
   assertTrue (T.unpack pv <> " tilde") (all ("~" `T.isPrefixOf`) (peKeywords eb))

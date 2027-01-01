@@ -73,11 +73,7 @@ import Update.DiskSpace
     checkPostCloneForClass,
     getFreeBytes,
   )
-import Update.Go.Vendor (githubCloneUrl, versionTag)
-import Update.Go.Version
-  ( compareGoVersions,
-    parseGoVersionToken,
-  )
+import Update.GitHub (githubCloneUrl, versionTag)
 import Update.Hardcoded (isInstallTreePackage)
 import Update.Pack.XzTar (packTarXz)
 import Update.Process
@@ -88,6 +84,7 @@ import Update.Process
     ProcessResult (..),
     productionCommandRunner,
   )
+import Update.Runtime.Version (compareRuntimeVersions, parseRuntimeVersion)
 import Update.Types (PackageKey)
 
 -- | How the Bun deps tarball is packaged for Portage. @folder@ is what is
@@ -202,13 +199,13 @@ parseBunVersionOutput out =
     tok w =
       let t = if "v" `T.isPrefixOf` w then T.drop 1 w else w
           core = T.takeWhile (\c -> c == '.' || isDigit c) t
-       in case parseGoVersionToken core of
+       in case parseRuntimeVersion core of
             Just _ -> Just core
             Nothing -> Nothing
 
 hostMeetsBunRequirement :: Text -> Text -> Maybe Bool
 hostMeetsBunRequirement host required =
-  case compareGoVersions host required of
+  case compareRuntimeVersions host required of
     Just LT -> Just False
     Just _ -> Just True
     Nothing -> Nothing

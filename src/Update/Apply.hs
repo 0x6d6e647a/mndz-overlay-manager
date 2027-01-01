@@ -90,7 +90,6 @@ import Update.DiskSpace (AdmissionNode (..), copyWithDiskAdmission, diskBlockedO
 import Update.Gate (GateHandle (..), GateIdentity (..), md5CacheDependencies, md5CacheEntryPath)
 import Update.Gate.Staging (copyStagingFile)
 import Update.Git (GitOps (..))
-import Update.Go.Lanes (RuntimeLanePlan (..))
 import Update.Hardcoded (lookupPolicy)
 import Update.Leftovers (LeftoverPlan, leftoverWork, newestOfSeveral)
 import Update.Materialize (waitingOnMaterializeImage)
@@ -106,6 +105,7 @@ import Update.OverlayWaves
     overlayProviderCascadeMessage,
   )
 import Update.Process.Docker (MaterializeDockerCfg (mdcImage))
+import Update.Runtime.Lanes (RuntimeLanePlan (..))
 import Update.Shutdown (beginStep, endStep, stoppingHeader, waitingText, withPressListener, withShutdownStep, withWaitReporter)
 import Update.TempWorkspace (cleanupRunSuccess)
 import Update.Types
@@ -438,7 +438,7 @@ mkApplyAtomClosureSession tree overlayRoot byEntry planByKey selectedKeys = do
       PlannedGitMv work -> Right (rwTarget work)
       -- A rebuild adds and removes no version.
       PlannedDeps DepsWork {pdAssets = AssetsPlan {aplRebuild = True}, pdLocalPVs = locals} -> Left locals
-      PlannedDeps DepsWork {pdPlan = plan} -> Left (glpUniquePVs plan)
+      PlannedDeps DepsWork {pdPlan = plan} -> Left (rlpUniquePVs plan)
       PlannedChannels ChannelsWork {pchPlan = plan, pchUnits = units, pchLocalPVs = locals} -> Left (channelRemaining plan units locals)
 
 data AdmissionWork

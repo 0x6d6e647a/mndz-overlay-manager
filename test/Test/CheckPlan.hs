@@ -62,6 +62,7 @@ import Update.Deps.Plan
   ( BunProbe,
     DepsPlanOps (..),
     minimumBunProbe,
+    noopPlanProgress,
     planDepsPackageWithProgress,
     planDepsPackageWithProgressDonor,
     readNpmDonorBody,
@@ -69,21 +70,20 @@ import Update.Deps.Plan
   )
 import Update.EbuildEdit (ensureNodejsBdepend, nodejsBdependMatches)
 import Update.GitHub (newGitHubLatch)
-import Update.Go.Lanes
-  ( CargoTagFloorSnapshot (..),
-    LaneTarget (..),
-    PlanError (..),
-    RuntimeLanePlan (..),
-    planErrorMessage,
-  )
 import Update.Go.ModFetch (GoModKey (..))
-import Update.Go.Plan (noopPlanProgress)
 import Update.Http (fetchHttpWithHttp)
 import Update.Npm.Cache (NpmEngines (..))
 import Update.OverlayTree (withNewTreeLock)
 import Update.OverlayWaves (bunBinPackageKey, overlayRefuseMessage)
 import Update.Requirement (Requirement (..))
 import Update.Runtime.Ceilings (RuntimeCeilings (..))
+import Update.Runtime.Lanes
+  ( CargoTagFloorSnapshot (..),
+    LaneTarget (..),
+    PlanError (..),
+    RuntimeLanePlan (..),
+    planErrorMessage,
+  )
 import Update.Targets (resolveTargets)
 import Update.Types (CargoSource (..), EcosystemSpec (..), Fetched (..), OutdatedLine (..), PackageKey (..), UpdateReport (..), UpdateSource (..), UpdateStatus (..), fetched, formatOutdatedLine, mkPackageKey, packageKeyText, reportFailure, reportNeedsWork)
 import Update.UpstreamFile (UpstreamFile (..))
@@ -541,10 +541,10 @@ testPlanGoSuccess = do
         (Go Nothing)
         (GitHub "o" "r" "v")
         [parseEbuildVersion "0.80.0"]
-  assertEq "unique count" 2 (length (glpUniquePVs plan))
-  assertTrue "has 0.82" (parseEbuildVersion "0.82.0" `elem` glpUniquePVs plan)
-  assertTrue "has 0.84" (parseEbuildVersion "0.84.0" `elem` glpUniquePVs plan)
-  assertEq "atom" "dev-lang/go" (glpRuntimeAtom plan)
+  assertEq "unique count" 2 (length (rlpUniquePVs plan))
+  assertTrue "has 0.82" (parseEbuildVersion "0.82.0" `elem` rlpUniquePVs plan)
+  assertTrue "has 0.84" (parseEbuildVersion "0.84.0" `elem` rlpUniquePVs plan)
+  assertEq "atom" "dev-lang/go" (rlpRuntimeAtom plan)
 
 testPlanNpmSuccess :: IO ()
 testPlanNpmSuccess = do
@@ -572,8 +572,8 @@ testPlanNpmSuccess = do
         NpmEco
         (Npm "@scope/pkg")
         [parseEbuildVersion "1.0.0"]
-  assertTrue "planned non-empty" (not (null (glpUniquePVs plan)))
-  assertEq "nodejs atom" "net-libs/nodejs" (glpRuntimeAtom plan)
+  assertTrue "planned non-empty" (not (null (rlpUniquePVs plan)))
+  assertEq "nodejs atom" "net-libs/nodejs" (rlpRuntimeAtom plan)
 
 testPlanBunSuccess :: IO ()
 testPlanBunSuccess = do
@@ -602,8 +602,8 @@ testPlanBunSuccess = do
         Bun
         (GitHub "subsy" "ralph-tui" "v")
         [parseEbuildVersion "1.0.0"]
-  assertTrue "planned non-empty" (not (null (glpUniquePVs plan)))
-  assertEq "bun atom" "dev-lang/bun-bin" (glpRuntimeAtom plan)
+  assertTrue "planned non-empty" (not (null (rlpUniquePVs plan)))
+  assertEq "bun atom" "dev-lang/bun-bin" (rlpRuntimeAtom plan)
 
 testPlanCargoSuccess :: IO ()
 testPlanCargoSuccess = do
@@ -631,8 +631,8 @@ testPlanCargoSuccess = do
         (Cargo Nothing Nothing CargoGitTag)
         (GitHub "jdx" "hk" "v")
         [parseEbuildVersion "0.40.0"]
-  assertTrue "planned non-empty" (not (null (glpUniquePVs plan)))
-  assertEq "rust atom" "dev-lang/rust|rust-bin" (glpRuntimeAtom plan)
+  assertTrue "planned non-empty" (not (null (rlpUniquePVs plan)))
+  assertEq "rust atom" "dev-lang/rust|rust-bin" (rlpRuntimeAtom plan)
 
 testPlanCargoNamespacedFeatures :: IO ()
 testPlanCargoNamespacedFeatures = do
@@ -679,7 +679,7 @@ testPlanCargoNamespacedFeatures = do
         [parseEbuildVersion "0.40.0"]
   assertTrue
     "mise-style features still plan"
-    (parseEbuildVersion "0.50.0" `elem` glpUniquePVs plan)
+    (parseEbuildVersion "0.50.0" `elem` rlpUniquePVs plan)
 
 testPlanCargoIncompleteSkipped :: IO ()
 testPlanCargoIncompleteSkipped = do
@@ -710,13 +710,13 @@ testPlanCargoIncompleteSkipped = do
         [parseEbuildVersion "0.40.0"]
   assertTrue
     "older complete selected"
-    (parseEbuildVersion "0.40.0" `elem` glpUniquePVs plan)
+    (parseEbuildVersion "0.40.0" `elem` rlpUniquePVs plan)
   assertTrue
     "incomplete newest not selected"
-    (parseEbuildVersion "0.50.0" `notElem` glpUniquePVs plan)
+    (parseEbuildVersion "0.50.0" `notElem` rlpUniquePVs plan)
   assertTrue
     "no 0.0.0 lane req"
-    (not (any (\lt -> ltGoReq lt == Just "0.0.0") (glpLanes plan)))
+    (not (any (\lt -> ltRuntimeReq lt == Just "0.0.0") (rlpLanes plan)))
 
 testPlanCargoCompleteAbsence :: IO ()
 testPlanCargoCompleteAbsence = do
@@ -744,11 +744,11 @@ testPlanCargoCompleteAbsence = do
         [parseEbuildVersion "0.40.0"]
   assertTrue
     "selects complete empty"
-    (parseEbuildVersion "0.50.0" `elem` glpUniquePVs plan)
+    (parseEbuildVersion "0.50.0" `elem` rlpUniquePVs plan)
   assertTrue
     "selection-only 0.0.0"
-    (any (\lt -> ltGoReq lt == Just "0.0.0") (glpLanes plan))
-  case glpDirectTagFloors plan of
+    (any (\lt -> ltRuntimeReq lt == Just "0.0.0") (rlpLanes plan))
+  case rlpDirectTagFloors plan of
     (s : _) -> assertEq "stored absence" Nothing (ctfsFloor s)
     [] -> assertFailure "expected snapshot for selected PV"
 
@@ -1000,9 +1000,9 @@ testPlanNpmAbsentEnginesUsesDonor = do
         (Just donor)
   let reqs =
         [ req
-        | lane <- glpLanes plan,
+        | lane <- rlpLanes plan,
           ltPackagePV lane == Just (parseEbuildVersion "2.0.0"),
-          Just req <- [ltGoReq lane]
+          Just req <- [ltRuntimeReq lane]
         ]
   assertTrue "planned some lane" (not (null reqs))
   assertTrue "planned node requirement is donor" (all (== "22") reqs)
@@ -2197,7 +2197,7 @@ testSelectedBunBinHypoWorkingPlan =
         assertEq "ralph key" ralphKey k
         assertTrue
           "hypo unique PVs include 1.5.0"
-          (parseEbuildVersion "1.5.0" `elem` glpUniquePVs plan)
+          (parseEbuildVersion "1.5.0" `elem` rlpUniquePVs plan)
         case hypo of
           Just (prov, pv) -> do
             assertEq "provider" bunBinPackageKey prov

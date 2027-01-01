@@ -18,7 +18,6 @@ import Update.Apply
   )
 import Update.Assets.Layout (localAssets)
 import Update.DiskSpace (MaterializeClass (..))
-import Update.Go.Lanes (RuntimeLanePlan (..), planFromTargets)
 import Update.Preflight
   ( AssetsPreflight (..),
     assetsPreflightFromPlan,
@@ -37,6 +36,7 @@ import Update.Preflight
     updateRequiredTools,
     validateAssetsPathWith,
   )
+import Update.Runtime.Lanes (RuntimeLanePlan (..), planFromTargets)
 import Update.TextUtil (stripSurroundingQuotes)
 import Update.Types
   ( CargoSource (..),

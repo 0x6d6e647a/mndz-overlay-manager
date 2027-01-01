@@ -8,6 +8,8 @@ module Overlay.Version
     renderPVNoRev,
     comparePV,
     samePV,
+    isLivePackageVersion,
+    newestFirst,
   )
 where
 
@@ -105,6 +107,20 @@ samePV :: EbuildVersion -> EbuildVersion -> Bool
 samePV a b = case comparePV a b of
   Just EQ -> True
   _ -> False
+
+isLivePackageVersion :: EbuildVersion -> Bool
+isLivePackageVersion (Numeric [9999] _) = True
+isLivePackageVersion (Raw t) = T.strip t == "9999"
+isLivePackageVersion _ = False
+
+-- | Order versions from newest to oldest.
+newestFirst :: EbuildVersion -> EbuildVersion -> Ordering
+newestFirst a b =
+  case comparePV a b of
+    Just LT -> GT
+    Just GT -> LT
+    Just EQ -> EQ
+    Nothing -> compare (show b) (show a)
 
 compareComponents :: [Word] -> [Word] -> Ordering
 compareComponents = go

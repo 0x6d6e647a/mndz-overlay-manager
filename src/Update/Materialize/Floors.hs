@@ -41,14 +41,14 @@ import Update.Apply.Plan
 import Update.Channels (ChannelPlan (..))
 import Update.Check (RenameWork (..))
 import Update.DiskSpace (MaterializeClass (..))
-import Update.Go.Lanes
+import Update.OverlayWaves (bunBinPackageKey, nodeGypPackageKey, qlotPackageKey)
+import Update.Runtime.Ceilings (Arch, RuntimeEbuildMeta (..), keywordsHasTildeOrBare)
+import Update.Runtime.Lanes
   ( CargoTagFloorSnapshot (..),
     LaneTarget (..),
     RuntimeLanePlan (..),
   )
-import Update.Go.Version (compareGoVersions)
-import Update.OverlayWaves (bunBinPackageKey, nodeGypPackageKey, qlotPackageKey)
-import Update.Runtime.Ceilings (Arch, RuntimeEbuildMeta (..), keywordsHasTildeOrBare)
+import Update.Runtime.Version (compareRuntimeVersions)
 import Update.Types
   ( EcosystemSpec (..),
     PackageKey,
@@ -138,7 +138,7 @@ maxFloor :: Maybe Text -> Maybe Text -> Maybe Text
 maxFloor Nothing x = x
 maxFloor x Nothing = x
 maxFloor (Just a) (Just b) =
-  case compareGoVersions a b of
+  case compareRuntimeVersions a b of
     Just LT -> Just b
     Just _ -> Just a
     Nothing -> Just a
@@ -176,7 +176,7 @@ floorsSatisfy recorded needed =
     fieldOk _ Nothing = True
     fieldOk Nothing (Just _) = False
     fieldOk (Just recV) (Just needV) =
-      case compareGoVersions recV needV of
+      case compareRuntimeVersions recV needV of
         Just LT -> False
         Just _ -> True
         Nothing -> False
@@ -275,7 +275,7 @@ plannedNewestVersion key planResults =
   where
     newest = \case
       PlannedGitMv work -> Just (renderPVNoRev (rwTarget work))
-      PlannedDeps DepsWork {pdPlan = plan} -> newestOf (glpUniquePVs plan)
+      PlannedDeps DepsWork {pdPlan = plan} -> newestOf (rlpUniquePVs plan)
       PlannedChannels ChannelsWork {pchPlan = plan} -> newestOf (cpPlanned plan)
     newestOf = \case
       [] -> Nothing
@@ -338,9 +338,9 @@ floorsForFullUnit plansByKey u =
 
 reqForPv :: RuntimeLanePlan -> EbuildVersion -> Maybe Text
 reqForPv plan pv =
-  case glpDirectTagFloors plan of
+  case rlpDirectTagFloors plan of
     [] ->
-      case [ltGoReq lt | lt <- glpLanes plan, ltPackagePV lt == Just pv] of
+      case [ltRuntimeReq lt | lt <- rlpLanes plan, ltPackagePV lt == Just pv] of
         (r : _) -> r
         [] -> Nothing
     floors ->

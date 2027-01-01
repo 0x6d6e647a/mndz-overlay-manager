@@ -49,10 +49,6 @@ import System.Directory
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (</>))
 import Update.Engines (parseEnginesMinimum)
-import Update.Go.Version
-  ( compareGoVersions,
-    parseGoVersionToken,
-  )
 import Update.Http (HttpLbs, httpErrorText)
 import Update.Pack.XzTar (packTarXz)
 import Update.Process
@@ -64,6 +60,7 @@ import Update.Process
     productionCommandRunner,
   )
 import Update.Requirement (Requirement (..))
+import Update.Runtime.Version (compareRuntimeVersions, parseRuntimeVersion)
 
 -- | Injectable process steps for npm cache construction.
 data NpmCacheOps = NpmCacheOps
@@ -131,13 +128,13 @@ parseNodeVersionOutput out =
     stripV w =
       let t = if "v" `T.isPrefixOf` w then T.drop 1 w else w
           core = T.takeWhile (\c -> c == '.' || isDigit c) t
-       in case parseGoVersionToken core of
+       in case parseRuntimeVersion core of
             Just _ -> Just core
             Nothing -> Nothing
 
 hostMeetsNodeRequirement :: Text -> Text -> Maybe Bool
 hostMeetsNodeRequirement host required =
-  case compareGoVersions host required of
+  case compareRuntimeVersions host required of
     Just LT -> Just False
     Just _ -> Just True
     Nothing -> Nothing

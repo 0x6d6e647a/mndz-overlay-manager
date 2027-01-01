@@ -47,8 +47,8 @@ import Update.Check (checkOverlayWithDepsPlan, finishOutdatedReports, groupNewes
 import Update.CheckCache (CheckCacheHandle, flushCheckCache, openCheckCacheAt)
 import Update.Deps.Plan
 import Update.GitHub (GitHubLatch, newGitHubLatch)
-import Update.Go.Lanes (PlanError, RuntimeLanePlan (..))
 import Update.Http (HttpClient, httpLbsEither)
+import Update.Runtime.Lanes (PlanError, RuntimeLanePlan (..))
 import Update.Spine (UpdateSpineDeps (..), UpdateSpineResult (..), runUpdatePhases)
 import Update.Types (ApplyOutcome (..), UpdateReport (..), UpdateSource (..), UpdateStatus (..), mkPackageKey)
 import Update.UpstreamStore (openUpstreamStore)

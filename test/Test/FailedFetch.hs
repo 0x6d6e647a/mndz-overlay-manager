@@ -44,11 +44,10 @@ import Update.CheckCache (flushCheckCache, openCheckCacheAt)
 import Update.Deps.Plan
 import Update.Git (GitOps (..))
 import Update.GitHub (newGitHubLatch)
-import Update.Go.Lanes (PlanError (..), RuntimeLanePlan (..))
-import Update.Go.Plan (noopPlanProgress)
 import Update.Http (HttpClient, hostWarnings, httpLbsEither, requestUrl)
 import Update.Requirement (UnreadableVersion (..))
 import Update.Runtime.Ceilings (RuntimeCeilings (..))
+import Update.Runtime.Lanes (PlanError (..), RuntimeLanePlan (..))
 import Update.Spine (UpdateSpineDeps (..), UpdateSpineResult (..), runUpdatePhases)
 import Update.Types (ApplyOutcome (..), CargoSource (..), EcosystemSpec (..), PackageKey, UpdateSource (..), fetched, mkPackageKey)
 import Update.UpstreamFile (UpstreamFile (..), fetchFileAtTag)
@@ -233,9 +232,9 @@ testUnreadableMovesOn :: PlanCase -> Maybe T.Text -> T.Text -> IO ()
 testUnreadableMovesOn c body reason = do
   (result, urls) <- runCase c (maybe id (Map.insert (pcFailing c) . (200,)) body (siteOf c))
   plan <- assertRight "plan" result
-  assertEq "the older version" [parseEbuildVersion "1.0.4"] (glpUniquePVs plan)
+  assertEq "the older version" [parseEbuildVersion "1.0.4"] (rlpUniquePVs plan)
   assertTrue "the newest version was tried" (pcFailing c `elem` urls)
-  assertEq "the newest one, and why" (Just [UnreadableVersion (parseEbuildVersion "1.4.2") reason]) (glpUnreadable plan)
+  assertEq "the newest one, and why" (Just [UnreadableVersion (parseEbuildVersion "1.4.2") reason]) (rlpUnreadable plan)
 
 -- | uv and PDM need the lock itself, so its absence is not skipped.
 testMissingLock :: PlanCase -> IO ()
@@ -251,7 +250,7 @@ testToolchainFile = do
   (failed, _) <- runCase cargoCase (Map.insert toolchain (503, "") site)
   assertEq "failed" (Left (PlanProbeFailed ("HTTP 503 from " <> toolchain <> " after 6 attempts (tag v1.4.2)"))) (void failed)
   (absent, _) <- runCase cargoCase site
-  assertEq "absent" [parseEbuildVersion "1.4.2"] . glpUniquePVs =<< assertRight "plan" absent
+  assertEq "absent" [parseEbuildVersion "1.4.2"] . rlpUniquePVs =<< assertRight "plan" absent
 
 ------------------------------------------------------------------------
 -- update

@@ -62,11 +62,33 @@ import Update.Check
     selectCanonicalSamePV,
     selectHighestNonLive,
   )
-import Update.Deps.Plan (DepsPlanOps (..), planDepsPackageWithProgress)
+import Update.Deps.Plan (DepsPlanOps (..), PlanProgress (..), noopPlanProgress, planDepsPackageWithProgress)
 import Update.EbuildEdit (ebuildKeywords, ebuildRustMinVer)
 import Update.Engines (parseEnginesMinimum)
 import Update.GitHub (stripAndParse)
-import Update.Go.Lanes
+import Update.Go.ModFetch (GoModKey (..))
+import Update.Hardcoded (lookupArches)
+import Update.OverlayTree (withNewTreeLock)
+import Update.PlanReport (newSkippedEbuildReport)
+import Update.Runtime.Ceilings
+  ( ArchCeilings (..),
+    RuntimeCeilings (..),
+    RuntimeEbuildMeta (..),
+    computeCeilings,
+    discoverBunBinCeilings,
+    discoverGoCeilingsWith,
+    discoverNodejsCeilingsWith,
+    discoverRustUnionCeilingsWith,
+    discoverSbclCeilingsWith,
+    emptyCeilings,
+    isLiveRuntimeVersion,
+    keywordsHasBare,
+    keywordsHasTildeOrBare,
+    mergeCeilingsMax,
+    normalizeArchToken,
+    parseRuntimeEbuildMeta,
+  )
+import Update.Runtime.Lanes
   ( GapLine (..),
     LaneId (..),
     LaneTarget (..),
@@ -95,32 +117,6 @@ import Update.Go.Lanes
     pattern LaneAmd64Tilde,
     pattern LaneArm64Plain,
     pattern LaneArm64Tilde,
-  )
-import Update.Go.ModFetch (GoModKey (..))
-import Update.Go.Plan
-  ( PlanProgress (..),
-    noopPlanProgress,
-  )
-import Update.Hardcoded (lookupArches)
-import Update.OverlayTree (withNewTreeLock)
-import Update.PlanReport (newSkippedEbuildReport)
-import Update.Runtime.Ceilings
-  ( ArchCeilings (..),
-    RuntimeCeilings (..),
-    RuntimeEbuildMeta (..),
-    computeCeilings,
-    discoverBunBinCeilings,
-    discoverGoCeilingsWith,
-    discoverNodejsCeilingsWith,
-    discoverRustUnionCeilingsWith,
-    discoverSbclCeilingsWith,
-    emptyCeilings,
-    isLiveRuntimeVersion,
-    keywordsHasBare,
-    keywordsHasTildeOrBare,
-    mergeCeilingsMax,
-    normalizeArchToken,
-    parseRuntimeEbuildMeta,
   )
 import Update.Types
   ( EcosystemSpec (..),
@@ -1435,8 +1431,8 @@ testClaudeAgentAcpLanes = do
       ceilings = base {rcByArch = Map.insert "riscv" (ArchCeilings node node) (rcByArch base)}
       plan = planFromTargetsWithAtomFor arches "net-libs/nodejs" (selectAllLaneTargetsFor arches ceilings [VersionCandidate (parseEbuildVersion "0.120.1") (Just "22")])
   assertTrue "nodejs has riscv" (any ((== "riscv") . liArch . ltLane) (selectAllLaneTargets ceilings []))
-  assertEq "lanes" (Set.fromList ["amd64", "arm64"]) (Set.fromList (map (liArch . ltLane) (glpLanes plan)))
-  assertEq "keywords" [["-*", "~amd64", "~arm64"]] (map peKeywords (glpEbuilds plan))
+  assertEq "lanes" (Set.fromList ["amd64", "arm64"]) (Set.fromList (map (liArch . ltLane) (rlpLanes plan)))
+  assertEq "keywords" [["-*", "~amd64", "~arm64"]] (map peKeywords (rlpEbuilds plan))
 
 testLaneArchAllowlist :: IO ()
 testLaneArchAllowlist = do
@@ -1460,11 +1456,11 @@ testLaneArchAllowlist = do
   -- Codex: amd64-only, KEYWORDS -* ~amd64, no arm64 lanes.
   let codexTargets = selectAllLaneTargetsFor ["amd64"] rustCeilings lowCandidates
       codexPlan = planFromTargetsWithAtomFor ["amd64"] "dev-lang/rust|rust-bin" codexTargets
-  assertEq "codex unique" 1 (length (glpUniquePVs codexPlan))
+  assertEq "codex unique" 1 (length (rlpUniquePVs codexPlan))
   assertTrue
     "no arm64 lane"
-    (not (any (\t -> liArch (ltLane t) == "arm64") (glpLanes codexPlan)))
-  case glpEbuilds codexPlan of
+    (not (any (\t -> liArch (ltLane t) == "arm64") (rlpLanes codexPlan)))
+  case rlpEbuilds codexPlan of
     [pe] -> assertEq "codex keywords" ["-*", "~amd64"] (peKeywords pe)
     other -> assertFailure ("codex ebuilds: " <> show other)
   assertEq
@@ -1495,8 +1491,8 @@ testLaneArchAllowlist = do
       hkPlan = planFromTargetsWithAtomFor [] "dev-lang/rust|rust-bin" hkTargets
   assertTrue
     "hk has arm64"
-    (any (\t -> liArch (ltLane t) == "arm64") (glpLanes hkPlan))
-  case glpEbuilds hkPlan of
+    (any (\t -> liArch (ltLane t) == "arm64") (rlpLanes hkPlan))
+  case rlpEbuilds hkPlan of
     [pe] -> do
       assertTrue "hk has ~amd64" ("~amd64" `elem` peKeywords pe)
       assertTrue "hk has ~arm64" ("~arm64" `elem` peKeywords pe)
@@ -1523,7 +1519,7 @@ testGoLaneSelection = do
     (maxVersionUnder (parseEbuildVersion "1.26.5") candidates)
   let targets = selectAllLaneTargets ceilings candidates
       plan = planFromTargets targets
-  assertEq "two unique PVs" 2 (length (glpUniquePVs plan))
+  assertEq "two unique PVs" 2 (length (rlpUniquePVs plan))
   case [ltPackagePV t | t <- targets, ltLane t == LaneAmd64Plain] of
     [Just pv] -> assertEq "plain lane" (parseEbuildVersion "0.82.0") pv
     other -> do
@@ -1786,8 +1782,8 @@ testGoPlanFromTree =
     assertEq
       "versions and KEYWORDS"
       [(version "0.82.0", ["~amd64", "~arm64"]), (version "0.84.0", ["~amd64", "~arm64"])]
-      [(pePV ebuild, peKeywords ebuild) | ebuild <- glpEbuilds plan]
-    assertEq "planned versions" (map version ["0.82.0", "0.84.0"]) (glpUniquePVs plan)
+      [(pePV ebuild, peKeywords ebuild) | ebuild <- rlpEbuilds plan]
+    assertEq "planned versions" (map version ["0.82.0", "0.84.0"]) (rlpUniquePVs plan)
     cached <- readMVar ceilings
     assertEq
       "kept ceilings"
@@ -1825,7 +1821,7 @@ testGoPlanSteps = do
 
 lanePV :: RuntimeLanePlan -> LaneId -> Maybe EbuildVersion
 lanePV plan lid =
-  case [ltPackagePV t | t <- glpLanes plan, ltLane t == lid] of
+  case [ltPackagePV t | t <- rlpLanes plan, ltLane t == lid] of
     (m : _) -> m
     [] -> Nothing
 

@@ -89,6 +89,7 @@ import Overlay.Discovery (parseEbuildFileName)
 import Overlay.Types (Ebuild (..))
 import Overlay.Version
   ( EbuildVersion,
+    isLivePackageVersion,
     parseEbuildVersion,
     renderPV,
     samePV,
@@ -104,7 +105,10 @@ import System.Environment (lookupEnv)
 import System.FilePath (takeBaseName, takeDirectory, (</>))
 import Update.Cargo.Msrv (cargoFloorPolicyKey)
 import Update.FileLock (LockMode (..), withFileLock)
-import Update.Go.Lanes
+import Update.OverlayTree (InTree, listEbuildNames, readEbuild)
+import Update.Requirement (UnreadableVersion (..))
+import Update.Runtime.Ceilings (KeywordTier (..))
+import Update.Runtime.Lanes
   ( CargoFloorCoverage (..),
     CargoPathProvenance (..),
     CargoTagFloorSnapshot (..),
@@ -113,10 +117,6 @@ import Update.Go.Lanes
     PlannedEbuild (..),
     RuntimeLanePlan (..),
   )
-import Update.Go.Plan (isLivePackageVersion)
-import Update.OverlayTree (InTree, listEbuildNames, readEbuild)
-import Update.Requirement (UnreadableVersion (..))
-import Update.Runtime.Ceilings (KeywordTier (..))
 import Update.Types
   ( EcosystemSpec (..),
     Feed (..),
@@ -330,7 +330,7 @@ hashPackageContents tree pkgDir ebuildPaths = do
       if exists then encodeUtf8 <$> readEbuild tree path else pure BS.empty
 
 ------------------------------------------------------------------------
--- Document / entries (JSON schema version 1)
+-- Document / entries (JSON)
 ------------------------------------------------------------------------
 
 data CachePayload
@@ -354,10 +354,11 @@ data CacheEntry = CacheEntry
   deriving (Eq, Show)
 
 -- | Version of the stored document. Raise it when plans made by the old rules
--- must not be used: 2 compares whole Python versions and reads three more
--- forms of Cargo conditions.
+-- must not be used, or when a key changes: 2 compares whole Python versions and
+-- reads three more forms of Cargo conditions, and 3 stores what a lane requires
+-- as @runtime_req@ instead of @go_req@.
 checkCacheVersion :: Int
-checkCacheVersion = 2
+checkCacheVersion = 3
 
 data CheckCacheDoc = CheckCacheDoc
   { ccdVersion :: Int,
@@ -474,15 +475,15 @@ decodeCheckCacheDoc bs = do
 planToJSON :: RuntimeLanePlan -> Value
 planToJSON plan =
   object $
-    [ "lanes" .= map laneTargetToJSON (glpLanes plan),
-      "ebuilds" .= map plannedEbuildToJSON (glpEbuilds plan),
-      "unique_pvs" .= map renderPV (glpUniquePVs plan),
-      "runtime_atom" .= glpRuntimeAtom plan
+    [ "lanes" .= map laneTargetToJSON (rlpLanes plan),
+      "ebuilds" .= map plannedEbuildToJSON (rlpEbuilds plan),
+      "unique_pvs" .= map renderPV (rlpUniquePVs plan),
+      "runtime_atom" .= rlpRuntimeAtom plan
     ]
       <> cargoPlanFields plan
       <> uvPlanFields plan
-      <> ["upstream_tags" .= upstreamTagsToJSON tags | Just tags <- [glpUpstreamTags plan]]
-      <> ["unreadable_versions" .= map unreadableToJSON versions | Just versions <- [glpUnreadable plan]]
+      <> ["upstream_tags" .= upstreamTagsToJSON tags | Just tags <- [rlpUpstreamTags plan]]
+      <> ["unreadable_versions" .= map unreadableToJSON versions | Just versions <- [rlpUnreadable plan]]
 
 unreadableToJSON :: UnreadableVersion -> Value
 unreadableToJSON version =
@@ -539,8 +540,8 @@ upstreamTagsFromJSON = withObject "upstream_tags" $ \o ->
 
 uvPlanFields :: RuntimeLanePlan -> [Pair]
 uvPlanFields plan
-  | null (glpUvTags plan) = []
-  | otherwise = ["uv_tags" .= map uvTagToJSON (glpUvTags plan)]
+  | null (rlpUvTags plan) = []
+  | otherwise = ["uv_tags" .= map uvTagToJSON (rlpUvTags plan)]
 
 uvTagToJSON :: (EbuildVersion, Text) -> Value
 uvTagToJSON (pv, tag) =
@@ -557,10 +558,10 @@ uvTagFromJSON = withObject "uv_tag" $ \o -> do
 
 cargoPlanFields :: RuntimeLanePlan -> [Pair]
 cargoPlanFields plan =
-  case glpFloorPolicy plan of
+  case rlpFloorPolicy plan of
     Nothing -> []
     Just pol ->
-      [ "direct_tag_floors" .= map tagFloorToJSON (glpDirectTagFloors plan),
+      [ "direct_tag_floors" .= map tagFloorToJSON (rlpDirectTagFloors plan),
         "cargo_floor_policy" .= pol
       ]
 
@@ -604,15 +605,15 @@ planFromJSON = withObject "RuntimeLanePlan" $ \o -> do
   unreadable <- o .:? "unreadable_versions" >>= traverse (mapM unreadableFromJSON)
   pure
     RuntimeLanePlan
-      { glpLanes = lanes,
-        glpEbuilds = ebuilds,
-        glpUniquePVs = map parseEbuildVersion uniqueTxt,
-        glpRuntimeAtom = atom,
-        glpDirectTagFloors = floors,
-        glpFloorPolicy = mPolicy,
-        glpUvTags = uvTags,
-        glpUpstreamTags = upstreamTags,
-        glpUnreadable = unreadable
+      { rlpLanes = lanes,
+        rlpEbuilds = ebuilds,
+        rlpUniquePVs = map parseEbuildVersion uniqueTxt,
+        rlpRuntimeAtom = atom,
+        rlpDirectTagFloors = floors,
+        rlpFloorPolicy = mPolicy,
+        rlpUvTags = uvTags,
+        rlpUpstreamTags = upstreamTags,
+        rlpUnreadable = unreadable
       }
 
 tagFloorFromJSON :: Value -> Parser CargoTagFloorSnapshot
@@ -655,7 +656,7 @@ laneTargetToJSON lt =
     [ "lane" .= laneIdToJSON (ltLane lt),
       "ceiling" .= fmap renderPV (ltCeiling lt),
       "package_pv" .= fmap renderPV (ltPackagePV lt),
-      "go_req" .= ltGoReq lt
+      "runtime_req" .= ltRuntimeReq lt
     ]
 
 laneTargetFromJSON :: Value -> Parser LaneTarget
@@ -663,13 +664,13 @@ laneTargetFromJSON = withObject "LaneTarget" $ \o -> do
   lane <- o .: "lane" >>= laneIdFromJSON
   mCeil <- o .:? "ceiling"
   mPkg <- o .:? "package_pv"
-  goReq <- o .:? "go_req"
+  runtimeReq <- o .:? "runtime_req"
   pure
     LaneTarget
       { ltLane = lane,
         ltCeiling = parseEbuildVersion <$> mCeil,
         ltPackagePV = parseEbuildVersion <$> mPkg,
-        ltGoReq = goReq
+        ltRuntimeReq = runtimeReq
       }
 
 plannedEbuildToJSON :: PlannedEbuild -> Value
@@ -912,11 +913,11 @@ lookupChannelTargets h key fp = do
 -- say which versions were unreadable are misses.
 cachedDepsPlanUsable :: EcosystemSpec -> UpdateSource -> RuntimeLanePlan -> Bool
 cachedDepsPlanUsable eco src plan =
-  hasUpstreamTags && isJust (glpUnreadable plan) && case (eco, src) of
+  hasUpstreamTags && isJust (rlpUnreadable plan) && case (eco, src) of
     (Cargo mLock mPkg _, GitHub _ _ prefix) ->
-      glpFloorPolicy plan == Just (cargoFloorPolicyKey prefix mPkg mLock)
-        && snapshotsCover (glpUniquePVs plan) (glpDirectTagFloors plan)
-        && all (isJust . ctfsCoverage) (glpDirectTagFloors plan)
+      rlpFloorPolicy plan == Just (cargoFloorPolicyKey prefix mPkg mLock)
+        && snapshotsCover (rlpUniquePVs plan) (rlpDirectTagFloors plan)
+        && all (isJust . ctfsCoverage) (rlpDirectTagFloors plan)
     (Cargo {}, _) -> False
     (Uv _, _) -> True
     (Pdm _, _) -> True
@@ -926,7 +927,7 @@ cachedDepsPlanUsable eco src plan =
     (Sbcl, _) -> True
   where
     hasUpstreamTags = case src of
-      GitHub {} -> isJust (glpUpstreamTags plan)
+      GitHub {} -> isJust (rlpUpstreamTags plan)
       _ -> True
     snapshotsCover uniquePVs floors =
       all (\pv -> any (\s -> samePV (ctfsPV s) pv) floors) uniquePVs

@@ -58,7 +58,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8)
 import Data.Text.IO qualified as TIO
 import Overlay.Discovery (parseEbuildFileName)
-import Overlay.Version (parseEbuildVersion)
+import Overlay.Version (isLivePackageVersion, parseEbuildVersion)
 import System.Directory
   ( doesDirectoryExist,
     doesFileExist,
@@ -69,7 +69,6 @@ import System.Directory
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import Update.Git (GitOps (..))
-import Update.Go.Plan (isLivePackageVersion)
 import Update.OverlayTree
   ( InTree,
     listPackageDirectory,

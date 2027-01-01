@@ -47,7 +47,9 @@ import Update.Check (PackageEntry (..), checkOverlayWithDepsPlan, groupByPackage
 import Update.CheckCache (CheckCacheHandle, flushCheckCache, openCheckCacheAt)
 import Update.Deps.Plan
   ( DepsPlanOps (..),
+    PlanProgress (..),
     listUpstreamVersions,
+    noopPlanProgress,
     planDepsPackageWithProgressDonor,
     productionDepsPlanOps,
   )
@@ -58,22 +60,18 @@ import Update.GitHub
     newGitHubLatch,
     peekGitHubLatch,
   )
-import Update.Go.Lanes
+import Update.Go.ModFetch (GoModKey (..))
+import Update.OverlayTree (withNewTreeLock)
+import Update.PlanReport (newPlanNotes, noteFindings, noteUnreadable, noteUpstreamTags, observePlans, reportPlans)
+import Update.Requirement (UnreadableVersion (..))
+import Update.Runtime.Ceilings (KeywordTier (..))
+import Update.Runtime.Lanes
   ( LaneId (..),
     LaneTarget (..),
     PlanError (..),
     RuntimeLanePlan (..),
     filterCandidateVersions,
   )
-import Update.Go.ModFetch (GoModKey (..))
-import Update.Go.Plan
-  ( PlanProgress (..),
-    noopPlanProgress,
-  )
-import Update.OverlayTree (withNewTreeLock)
-import Update.PlanReport (newPlanNotes, noteFindings, noteUnreadable, noteUpstreamTags, observePlans, reportPlans)
-import Update.Requirement (UnreadableVersion (..))
-import Update.Runtime.Ceilings (KeywordTier (..))
 import Update.SourceArchive (parseArchiveCommit, readArchiveCommit)
 import Update.TagGuard (collectUpstreamTags, tagFindingMessage, tagFindings)
 import Update.Types (EcosystemSpec (..), PackageKey (..), UpdateReport (..), UpdateSource (..), UpdateStatus (..))
@@ -374,9 +372,9 @@ testSkipUnreleased :: Walk -> IO ()
 testSkipUnreleased walk = do
   run <- runWalk walk ["2.6.7", "2.6.6", "2.5.1"] ["2.5.1"] (Right . (/= "v2.6.7"))
   plan <- assertRight "plan" (wrResult run)
-  assertEq "next released version" [ver "2.6.6"] (glpUniquePVs plan)
+  assertEq "next released version" [ver "2.6.6"] (rlpUniquePVs plan)
   assertEq "newest first" ["v2.6.7", "v2.6.6"] (wrLookups run)
-  tags <- maybe (fail "the plan has no upstream tags") pure (glpUpstreamTags plan)
+  tags <- maybe (fail "the plan has no upstream tags") pure (rlpUpstreamTags plan)
   assertEq "skipped" [SkippedVersion (ver "2.6.7") "v2.6.7" (Just commitDate)] (utSkipped tags)
   assertEq "date of the local version" (Just localDate) (utLocalDate tags)
   assertEq "commit of the planned tag" (Just (fakeCommit (ver "2.6.6"))) (lookupTagCommit tags "v2.6.6")
@@ -388,14 +386,14 @@ testLocalNotLookedUp :: Walk -> IO ()
 testLocalNotLookedUp walk = do
   run <- runWalk walk ["2.6.8", "2.6.7", "2.5.1"] ["2.6.7", "2.5.1"] (const (Right False))
   plan <- assertRight "plan" (wrResult run)
-  assertEq "local version without a release stays" [ver "2.6.7"] (glpUniquePVs plan)
+  assertEq "local version without a release stays" [ver "2.6.7"] (rlpUniquePVs plan)
   assertEq "only the newer version" ["v2.6.8"] (wrLookups run)
 
 testNothingNewer :: Walk -> IO ()
 testNothingNewer walk = do
   run <- runWalk walk ["2.6.7", "2.5.1"] ["2.6.7"] (const (Left "must not be asked"))
   plan <- assertRight "plan" (wrResult run)
-  assertEq "local version" [ver "2.6.7"] (glpUniquePVs plan)
+  assertEq "local version" [ver "2.6.7"] (rlpUniquePVs plan)
   assertEq "no lookup" [] (wrLookups run)
   assertEq "no date" [] (wrDates run)
 
@@ -409,9 +407,9 @@ testOneLookup :: Walk -> IO ()
 testOneLookup walk = do
   run <- runWalk walk ["2.6.8", "2.6.7", "2.6.6", "2.5.1"] ["2.5.1"] (const (Right True))
   plan <- assertRight "plan" (wrResult run)
-  assertEq "newest" [ver "2.6.8"] (glpUniquePVs plan)
+  assertEq "newest" [ver "2.6.8"] (rlpUniquePVs plan)
   assertEq "one lookup" ["v2.6.8"] (wrLookups run)
-  assertEq "nothing skipped" (Just []) (utSkipped <$> glpUpstreamTags plan)
+  assertEq "nothing skipped" (Just []) (utSkipped <$> rlpUpstreamTags plan)
 
 testLookupError :: Walk -> IO ()
 testLookupError walk = do
@@ -436,8 +434,8 @@ testPassedOver :: (T.Text -> T.Text) -> Walk -> IO ()
 testPassedOver reason walk = for_ examples $ \(label, listed, planned, skipped) -> do
   run <- runNeeds walk listed ["2.5.1"]
   plan <- assertRight label (wrResult run)
-  assertEq (label <> ": planned") (map ver planned) (glpUniquePVs plan)
-  assertEq (label <> ": in the plan") (Just (unreadVersions reason skipped)) (glpUnreadable plan)
+  assertEq (label <> ": planned") (map ver planned) (rlpUniquePVs plan)
+  assertEq (label <> ": in the plan") (Just (unreadVersions reason skipped)) (rlpUnreadable plan)
   assertEq (label <> ": hook, once") [unreadVersions reason skipped] (wrUnreadable run)
   where
     examples =
@@ -468,7 +466,7 @@ testUnneededLocal :: Walk -> IO ()
 testUnneededLocal walk = do
   run <- runNeeds walk [("2.8.0", Any), ("2.7.0", Unread)] ["2.7.0"]
   plan <- assertRight "plan" (wrResult run)
-  assertEq "newest" [ver "2.8.0"] (glpUniquePVs plan)
+  assertEq "newest" [ver "2.8.0"] (rlpUniquePVs plan)
   assertEq "only the newest is read" ["v2.8.0"] (wrRead run)
   assertEq "nothing passed over" [[]] (wrUnreadable run)
 
@@ -492,7 +490,7 @@ propStopEarly walk = checkCoverage . forAllShrink generate reduce $ \(newer, old
         . ioProperty
         $ do
           run <- runNeeds walk listed ["1.1.0"]
-          let lanes plan = nubOrd [(liTier (ltLane lane), ltPackagePV lane) | lane <- glpLanes plan]
+          let lanes plan = nubOrd [(liTier (ltLane lane), ltPackagePV lane) | lane <- rlpLanes plan]
           pure $
             (lanes <$> wrResult run, wrRead run)
               === (if isNothing testing then Left PlanZeroPlannedPVs else Right [(Plain, stable), (Tilde, testing)], wanted)

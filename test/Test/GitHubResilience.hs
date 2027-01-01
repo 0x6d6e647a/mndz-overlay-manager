@@ -80,11 +80,11 @@ import Update.GitHubHealth
     runGitHubHealthPreflight,
     runGitOperationsHealth,
   )
-import Update.Go.Lanes (RuntimeLanePlan (..))
 import Update.Http (HttpLbs)
 import Update.Md5Cache (gencachePackages)
 import Update.OverlayTree (withNewTreeLock)
 import Update.OverlayWaves (computeOverlayProviderFingerprint)
+import Update.Runtime.Lanes (RuntimeLanePlan (..))
 import Update.Types
   ( EcosystemSpec (..),
     UpdateReport (..),
@@ -761,15 +761,15 @@ entryFor eb =
 lanePlan :: [T.Text] -> RuntimeLanePlan
 lanePlan pvs =
   RuntimeLanePlan
-    { glpLanes = [],
-      glpEbuilds = [],
-      glpUniquePVs = map parseEbuildVersion pvs,
-      glpRuntimeAtom = "dev-lang/go",
-      glpDirectTagFloors = [],
-      glpFloorPolicy = Nothing,
-      glpUvTags = [],
-      glpUpstreamTags = Just (UpstreamTags [] [] Nothing),
-      glpUnreadable = Just []
+    { rlpLanes = [],
+      rlpEbuilds = [],
+      rlpUniquePVs = map parseEbuildVersion pvs,
+      rlpRuntimeAtom = "dev-lang/go",
+      rlpDirectTagFloors = [],
+      rlpFloorPolicy = Nothing,
+      rlpUvTags = [],
+      rlpUpstreamTags = Just (UpstreamTags [] [] Nothing),
+      rlpUnreadable = Just []
     }
 
 openLiveCache :: FilePath -> FilePath -> Bool -> IO CheckCacheHandle

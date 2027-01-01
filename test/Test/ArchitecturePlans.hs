@@ -30,9 +30,9 @@ import Update.Architectures.Plan (newReadEbuildRule, withArchitectures)
 import Update.Check (PackageEntry (..), checkOverlayWithDepsPlan, groupByPackage, groupNewest)
 import Update.CheckCache (CheckCacheHandle, flushCheckCache, openCheckCacheAt)
 import Update.Deps.Plan (DepsPlanOps (..))
-import Update.Go.Lanes (LaneId (..), LaneTarget (..), PlannedEbuild (..), RuntimeLanePlan (..), planFromTargets)
 import Update.OverlayTree (withNewTreeLock)
 import Update.Runtime.Ceilings (KeywordTier (..))
+import Update.Runtime.Lanes (LaneId (..), LaneTarget (..), PlannedEbuild (..), RuntimeLanePlan (..), planFromTargets)
 import Update.Types (Fetcher, PackageKey (..), UpdateReport (..), UpdateSource (..), UpdateStatus (..), formatOutdatedLine)
 import Update.UpstreamFile (UpstreamFile (..))
 
@@ -57,14 +57,14 @@ ver = parseEbuildVersion
 
 testDroppedVersion :: IO ()
 testDroppedVersion = do
-  let lane arch tier pv = LaneTarget {ltLane = LaneId arch tier, ltCeiling = Just (ver "1.26.3"), ltPackagePV = Just (ver pv), ltGoReq = Just "1.26.3"}
+  let lane arch tier pv = LaneTarget {ltLane = LaneId arch tier, ltCeiling = Just (ver "1.26.3"), ltPackagePV = Just (ver pv), ltRuntimeReq = Just "1.26.3"}
       plan = planFromTargets [lane arch tier pv | (arch, pv) <- [("amd64", "0.84.0"), ("s390", "0.82.0")], tier <- [Plain, Tilde]]
       ruled gone = withArchitectures (architecturesWithout gone) (PackageKey "dev-util/crush") "crush-9999.ebuild" [] plan
-  assertEq "as planned" [ver "0.84.0", ver "0.82.0"] (glpUniquePVs plan)
+  assertEq "as planned" [ver "0.84.0", ver "0.82.0"] (rlpUniquePVs plan)
   result <- assertRight "one is left" =<< ruled ["s390"]
-  assertEq "one version" [ver "0.84.0"] (glpUniquePVs result)
-  assertEq "its keywords" [(ver "0.84.0", ["~amd64"])] [(pePV pe, peKeywords pe) | pe <- glpEbuilds result]
-  assertEq "its lanes" (Set.singleton "amd64") (Set.fromList (map (liArch . ltLane) (glpLanes result)))
+  assertEq "one version" [ver "0.84.0"] (rlpUniquePVs result)
+  assertEq "its keywords" [(ver "0.84.0", ["~amd64"])] [(pePV pe, peKeywords pe) | pe <- rlpEbuilds result]
+  assertEq "its lanes" (Set.singleton "amd64") (Set.fromList (map (liArch . ltLane) (rlpLanes result)))
   err <- assertLeft "none is left" =<< ruled ["amd64", "s390"]
   assertEq "names what is missing" "no architecture has every dependency; missing: a/b" err
 
@@ -162,7 +162,7 @@ planned scene = command scene $ \ops cache -> do
     versionsIn = \case
       PlanHardFail _ err -> Left err
       PlanSoftSkip _ _ -> Right []
-      PlanNeedsWork _ (PlannedDeps work) -> Right (map renderPV (glpUniquePVs (pdPlan work)))
+      PlanNeedsWork _ (PlannedDeps work) -> Right (map renderPV (rlpUniquePVs (pdPlan work)))
       PlanNeedsWork _ other -> Left (T.pack (show other))
 
 testDroppedLane :: IO ()

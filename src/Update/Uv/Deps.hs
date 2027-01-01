@@ -47,7 +47,7 @@ import Update.DiskSpace
     checkPostCloneForClass,
     getFreeBytes,
   )
-import Update.Go.Vendor (githubCloneUrl)
+import Update.GitHub (githubCloneUrl)
 import Update.Pack.XzTar (packTarXz)
 import Update.Process
   ( CommandRunner,

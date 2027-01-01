@@ -50,12 +50,12 @@ import Update.EbuildEdit
     sbclBdependAtom,
   )
 import Update.EbuildText (ebuildAssetsRev, ebuildRustMinVer, inEbuild, pythonCompatSlots)
-import Update.Go.Lanes
+import Update.Manifest.Dist (manifestHasExactDist)
+import Update.Runtime.Lanes
   ( CargoTagFloorSnapshot (..),
     LaneTarget (..),
     RuntimeLanePlan (..),
   )
-import Update.Manifest.Dist (manifestHasExactDist)
 import Update.Types (EcosystemSpec (..), PackageKey (..))
 
 -- | Shared assessment sets consumed by outdated, update planning, and apply.
@@ -107,13 +107,13 @@ requiredAssetBasenames _key eco pn assetPv =
 
 lookupDirectTagFloor :: RuntimeLanePlan -> EbuildVersion -> Maybe (Maybe Text)
 lookupDirectTagFloor plan pv =
-  case [ctfsFloor s | s <- glpDirectTagFloors plan, samePV (ctfsPV s) pv] of
+  case [ctfsFloor s | s <- rlpDirectTagFloors plan, samePV (ctfsPV s) pv] of
     (f : _) -> Just f
     [] -> Nothing
 
 plannedRuntimeReq :: RuntimeLanePlan -> EbuildVersion -> Maybe Text
 plannedRuntimeReq plan pv =
-  case [ltGoReq lt | lt <- glpLanes plan, ltPackagePV lt == Just pv] of
+  case [ltRuntimeReq lt | lt <- rlpLanes plan, ltPackagePV lt == Just pv] of
     (r : _) -> r
     [] -> Nothing
 

@@ -52,13 +52,6 @@ import Update.DiskSpace
   ( DiskSpaceProbe (..),
     MaterializeClass (..),
   )
-import Update.Go.Lanes
-  ( CargoFloorCoverage (..),
-    CargoTagFloorSnapshot (..),
-    LaneTarget (..),
-    RuntimeLanePlan (..),
-    pattern LaneAmd64Plain,
-  )
 import Update.Materialize
   ( DockerInfoFacts (..),
     EnsureConfig (..),
@@ -132,6 +125,13 @@ import Update.Process.Docker
     materializeImageEnvVar,
   )
 import Update.Runtime.Ceilings (RuntimeEbuildMeta (..), discoverBunBinMetas)
+import Update.Runtime.Lanes
+  ( CargoFloorCoverage (..),
+    CargoTagFloorSnapshot (..),
+    LaneTarget (..),
+    RuntimeLanePlan (..),
+    pattern LaneAmd64Plain,
+  )
 import Update.Types
   ( CargoSource (..),
     EcosystemSpec (..),
@@ -1064,39 +1064,39 @@ epoch = UTCTime (fromGregorian 2026 1 1) 0
 bunPlan :: T.Text -> RuntimeLanePlan
 bunPlan req =
   RuntimeLanePlan
-    { glpLanes =
+    { rlpLanes =
         [ LaneTarget
             { ltLane = LaneAmd64Plain,
               ltCeiling = Just (parseEbuildVersion "1.3.0"),
               ltPackagePV = Just (parseEbuildVersion "1.0.0"),
-              ltGoReq = Just req
+              ltRuntimeReq = Just req
             }
         ],
-      glpEbuilds = [],
-      glpUniquePVs = [parseEbuildVersion "1.0.0"],
-      glpRuntimeAtom = "dev-lang/bun-bin",
-      glpDirectTagFloors = [],
-      glpFloorPolicy = Nothing,
-      glpUvTags = [],
-      glpUpstreamTags = Nothing,
-      glpUnreadable = Just []
+      rlpEbuilds = [],
+      rlpUniquePVs = [parseEbuildVersion "1.0.0"],
+      rlpRuntimeAtom = "dev-lang/bun-bin",
+      rlpDirectTagFloors = [],
+      rlpFloorPolicy = Nothing,
+      rlpUvTags = [],
+      rlpUpstreamTags = Nothing,
+      rlpUnreadable = Just []
     }
 
 cargoPlan :: EbuildVersion -> Maybe T.Text -> T.Text -> RuntimeLanePlan
 cargoPlan pv mFloor laneReq =
   RuntimeLanePlan
-    { glpLanes =
+    { rlpLanes =
         [ LaneTarget
             { ltLane = LaneAmd64Plain,
               ltCeiling = Just (parseEbuildVersion "1.92.0"),
               ltPackagePV = Just pv,
-              ltGoReq = Just laneReq
+              ltRuntimeReq = Just laneReq
             }
         ],
-      glpEbuilds = [],
-      glpUniquePVs = [pv],
-      glpRuntimeAtom = "dev-lang/rust|rust-bin",
-      glpDirectTagFloors =
+      rlpEbuilds = [],
+      rlpUniquePVs = [pv],
+      rlpRuntimeAtom = "dev-lang/rust|rust-bin",
+      rlpDirectTagFloors =
         [ CargoTagFloorSnapshot
             { ctfsPV = pv,
               ctfsFloor = mFloor,
@@ -1105,10 +1105,10 @@ cargoPlan pv mFloor laneReq =
               ctfsProvenance = []
             }
         ],
-      glpFloorPolicy = Just "2|prefix=v|pkg=|lock=",
-      glpUvTags = [],
-      glpUpstreamTags = Nothing,
-      glpUnreadable = Just []
+      rlpFloorPolicy = Just "2|prefix=v|pkg=|lock=",
+      rlpUvTags = [],
+      rlpUpstreamTags = Nothing,
+      rlpUnreadable = Just []
     }
 
 fullUnit :: PackageKey -> T.Text -> T.Text -> EcosystemSpec -> MaterializeClass -> ClassifyPackageResult
@@ -1232,23 +1232,23 @@ testProviderFallbackWarning = do
 goPlan :: [(EbuildVersion, T.Text)] -> RuntimeLanePlan
 goPlan rows =
   RuntimeLanePlan
-    { glpLanes =
+    { rlpLanes =
         [ LaneTarget
             { ltLane = LaneAmd64Plain,
               ltCeiling = Just (parseEbuildVersion "1.26.5"),
               ltPackagePV = Just pv,
-              ltGoReq = Just req
+              ltRuntimeReq = Just req
             }
         | (pv, req) <- rows
         ],
-      glpEbuilds = [],
-      glpUniquePVs = [pv | (pv, _) <- rows],
-      glpRuntimeAtom = "dev-lang/go",
-      glpDirectTagFloors = [],
-      glpFloorPolicy = Nothing,
-      glpUvTags = [],
-      glpUpstreamTags = Nothing,
-      glpUnreadable = Just []
+      rlpEbuilds = [],
+      rlpUniquePVs = [pv | (pv, _) <- rows],
+      rlpRuntimeAtom = "dev-lang/go",
+      rlpDirectTagFloors = [],
+      rlpFloorPolicy = Nothing,
+      rlpUvTags = [],
+      rlpUpstreamTags = Nothing,
+      rlpUnreadable = Just []
     }
 
 testDefaultSidecarPath :: IO ()
@@ -2249,22 +2249,22 @@ testUvRecipePythonAndUv = do
         ]
       lanePlan =
         RuntimeLanePlan
-          { glpLanes =
+          { rlpLanes =
               [ LaneTarget
                   { ltLane = LaneAmd64Plain,
                     ltCeiling = Just (parseEbuildVersion "3.14"),
                     ltPackagePV = Just pv,
-                    ltGoReq = Just "3.14"
+                    ltRuntimeReq = Just "3.14"
                   }
               ],
-            glpEbuilds = [],
-            glpUniquePVs = [pv],
-            glpRuntimeAtom = "dev-lang/python",
-            glpDirectTagFloors = [],
-            glpFloorPolicy = Nothing,
-            glpUvTags = [(pv, "2026.2.2.1")],
-            glpUpstreamTags = Nothing,
-            glpUnreadable = Just []
+            rlpEbuilds = [],
+            rlpUniquePVs = [pv],
+            rlpRuntimeAtom = "dev-lang/python",
+            rlpDirectTagFloors = [],
+            rlpFloorPolicy = Nothing,
+            rlpUvTags = [(pv, "2026.2.2.1")],
+            rlpUpstreamTags = Nothing,
+            rlpUnreadable = Just []
           }
       plan =
         [ PlanNeedsWork key $
@@ -2354,22 +2354,22 @@ testPdmRecipePythonAndPdm = do
         ]
       lanePlan =
         RuntimeLanePlan
-          { glpLanes =
+          { rlpLanes =
               [ LaneTarget
                   { ltLane = LaneAmd64Plain,
                     ltCeiling = Just (parseEbuildVersion "3.13"),
                     ltPackagePV = Just pv,
-                    ltGoReq = Just "3.12"
+                    ltRuntimeReq = Just "3.12"
                   }
               ],
-            glpEbuilds = [],
-            glpUniquePVs = [pv],
-            glpRuntimeAtom = "dev-lang/python",
-            glpDirectTagFloors = [],
-            glpFloorPolicy = Nothing,
-            glpUvTags = [(pv, "v0.1.10")],
-            glpUpstreamTags = Nothing,
-            glpUnreadable = Just []
+            rlpEbuilds = [],
+            rlpUniquePVs = [pv],
+            rlpRuntimeAtom = "dev-lang/python",
+            rlpDirectTagFloors = [],
+            rlpFloorPolicy = Nothing,
+            rlpUvTags = [(pv, "v0.1.10")],
+            rlpUpstreamTags = Nothing,
+            rlpUnreadable = Just []
           }
       plan =
         [ PlanNeedsWork key $

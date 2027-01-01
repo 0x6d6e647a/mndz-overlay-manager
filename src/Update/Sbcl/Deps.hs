@@ -39,7 +39,7 @@ import Update.DiskSpace
     checkPostCloneForClass,
     getFreeBytes,
   )
-import Update.Go.Vendor (githubCloneUrl, versionTag)
+import Update.GitHub (githubCloneUrl, versionTag)
 import Update.Pack.XzTar (packTarXz)
 import Update.Process
   ( CommandRunner,

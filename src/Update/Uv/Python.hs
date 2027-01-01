@@ -60,14 +60,6 @@ import System.Exit (ExitCode (..))
 import System.FilePath (takeFileName)
 import Text.Read (readMaybe)
 import Update.EbuildText (ebuildKeywords, inEbuild, parseEbuildSlot, readVariable)
-import Update.Go.Lanes
-  ( LaneId (..),
-    LaneTarget (..),
-    PlanError (..),
-    PlannedEbuild (..),
-    RuntimeLanePlan (..),
-    filterCandidateVersions,
-  )
 import Update.Runtime.Ceilings
   ( Arch,
     KeywordTier (..),
@@ -77,6 +69,14 @@ import Update.Runtime.Ceilings
     keywordsHasTildeOrBare,
     pythonPackageDir,
     readGentooEbuilds,
+  )
+import Update.Runtime.Lanes
+  ( LaneId (..),
+    LaneTarget (..),
+    PlanError (..),
+    PlannedEbuild (..),
+    RuntimeLanePlan (..),
+    filterCandidateVersions,
   )
 
 pythonRuntimeAtom :: Text
@@ -460,19 +460,19 @@ planUvFromCandidates inv allowlist locals candidates =
             else
               Right
                 RuntimeLanePlan
-                  { glpLanes = targets,
-                    glpEbuilds = ebuilds,
-                    glpUniquePVs = map pePV ebuilds,
-                    glpRuntimeAtom = pythonRuntimeAtom,
-                    glpDirectTagFloors = [],
-                    glpFloorPolicy = Nothing,
-                    glpUvTags =
+                  { rlpLanes = targets,
+                    rlpEbuilds = ebuilds,
+                    rlpUniquePVs = map pePV ebuilds,
+                    rlpRuntimeAtom = pythonRuntimeAtom,
+                    rlpDirectTagFloors = [],
+                    rlpFloorPolicy = Nothing,
+                    rlpUvTags =
                       [ (ucPV c, ucTag c)
                       | c <- usable,
                         not (T.null (ucTag c))
                       ],
-                    glpUpstreamTags = Nothing,
-                    glpUnreadable = Nothing
+                    rlpUpstreamTags = Nothing,
+                    rlpUnreadable = Nothing
                   }
 
 inventoryLanes :: [Arch] -> PythonSlotInventory -> [LaneId]
@@ -522,7 +522,7 @@ selectLane inv candidates lid =
         { ltLane = lid,
           ltCeiling = parseEbuildVersion <$> mCeil,
           ltPackagePV = ucPV <$> best,
-          ltGoReq = chosen
+          ltRuntimeReq = chosen
         }
   where
     candidateClauses c = ucRequires c >>= eitherToMaybe . parseRequiresPython
@@ -571,7 +571,7 @@ oneEbuild ::
   PlannedEbuild
 oneEbuild inv allowlist targets pv =
   let lanes = [t | t <- targets, maybe False (`samePV` pv) (ltPackagePV t)]
-      slot = case [s | t <- lanes, Just s <- [ltGoReq t]] of
+      slot = case [s | t <- lanes, Just s <- [ltRuntimeReq t]] of
         (s : _) -> s
         [] -> ""
       slotArches = case [s | s <- psiSlots inv, psSlot s == slot] of

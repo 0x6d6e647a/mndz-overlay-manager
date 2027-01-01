@@ -114,10 +114,6 @@ import Update.EbuildEdit
   )
 import Update.Gate (GateFailure (..), GateHandle (..), GateRequest (..), GateResult (..))
 import Update.Git (GitOps (..))
-import Update.Go.Lanes
-  ( PlannedEbuild (..),
-    RuntimeLanePlan (..),
-  )
 import Update.Go.Vendor
   ( VendorOps (..),
     VendorProgress (..),
@@ -135,6 +131,10 @@ import Update.Process
 import Update.Process.Docker
   ( MaterializeDockerCfg (..),
     defaultMaterializeImage,
+  )
+import Update.Runtime.Lanes
+  ( PlannedEbuild (..),
+    RuntimeLanePlan (..),
   )
 import Update.Types (ApplyOutcome (..), Fetcher, PackageKey (..), SuccessLine (..), UpdateSource (..), fetched, mkPackageKey)
 import Update.UpstreamFile (UpstreamFile (..))
@@ -1287,19 +1287,19 @@ testGoMultiPvSequentialCommits =
             }
         plan =
           RuntimeLanePlan
-            { glpLanes = [],
-              glpEbuilds =
+            { rlpLanes = [],
+              rlpEbuilds =
                 [ PlannedEbuild {pePV = pv1, peKeywords = ["~amd64"], peLanes = [], peArchitectures = Nothing},
                   PlannedEbuild {pePV = pv2, peKeywords = ["~amd64"], peLanes = [], peArchitectures = Nothing}
                 ],
               -- Include tip so prune does not add a third commit in this test.
-              glpUniquePVs = [tip, pv1, pv2],
-              glpRuntimeAtom = "dev-lang/go",
-              glpDirectTagFloors = [],
-              glpFloorPolicy = Nothing,
-              glpUvTags = [],
-              glpUpstreamTags = Nothing,
-              glpUnreadable = Just []
+              rlpUniquePVs = [tip, pv1, pv2],
+              rlpRuntimeAtom = "dev-lang/go",
+              rlpDirectTagFloors = [],
+              rlpFloorPolicy = Nothing,
+              rlpUvTags = [],
+              rlpUpstreamTags = Nothing,
+              rlpUnreadable = Just []
             }
         assetBytes = encodeUtf8 "vendor-bytes-multi-pv"
         digests0 = hashBytes assetBytes
@@ -1439,19 +1439,19 @@ testGoMultiPvStopOnHardFail =
             }
         plan =
           RuntimeLanePlan
-            { glpLanes = [],
-              glpEbuilds =
+            { rlpLanes = [],
+              rlpEbuilds =
                 [ PlannedEbuild {pePV = pv1, peKeywords = ["~amd64"], peLanes = [], peArchitectures = Nothing},
                   PlannedEbuild {pePV = pv2, peKeywords = ["~amd64"], peLanes = [], peArchitectures = Nothing},
                   PlannedEbuild {pePV = pv3, peKeywords = ["~amd64"], peLanes = [], peArchitectures = Nothing}
                 ],
-              glpUniquePVs = [pv1, pv2, pv3],
-              glpRuntimeAtom = "dev-lang/go",
-              glpDirectTagFloors = [],
-              glpFloorPolicy = Nothing,
-              glpUvTags = [],
-              glpUpstreamTags = Nothing,
-              glpUnreadable = Just []
+              rlpUniquePVs = [pv1, pv2, pv3],
+              rlpRuntimeAtom = "dev-lang/go",
+              rlpDirectTagFloors = [],
+              rlpFloorPolicy = Nothing,
+              rlpUvTags = [],
+              rlpUpstreamTags = Nothing,
+              rlpUnreadable = Just []
             }
         assetBytes = encodeUtf8 "vendor-bytes-fail-test"
         digests0 = hashBytes assetBytes

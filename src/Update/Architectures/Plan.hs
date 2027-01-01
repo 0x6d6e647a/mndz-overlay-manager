@@ -30,9 +30,9 @@ import Update.Architectures
 import Update.Architectures.Rule (architecturesOf, neededPackages, withoutDownload)
 import Update.CacheEntry (PackageVersions, newPackageVersions, readCacheEntry, versionsOf)
 import Update.EbuildSelection (InventoryFile (..), inventoryFromEbuild, selectCanonicalSamePV, selectHighestNonLive)
-import Update.Go.Lanes (LaneId (..), LaneTarget (..), PlannedEbuild (..), RuntimeLanePlan (..))
 import Update.OverlayTree (withNewTreeLock)
 import Update.Runtime.Ceilings (Arch, normalizeArchToken)
+import Update.Runtime.Lanes (LaneId (..), LaneTarget (..), PlannedEbuild (..), RuntimeLanePlan (..))
 import Update.Types (PackageKey)
 
 -- | The rule with the dependencies and downloads of one ebuild filled in.
@@ -69,15 +69,15 @@ readEbuildRule overlayRoot versions key path = runExceptT $ do
 ruledPlan :: ReadEbuildRule -> PackageKey -> FilePath -> [Ebuild] -> RuntimeLanePlan -> IO (Either Text (RuntimeLanePlan, [(EbuildVersion, Architectures)]))
 ruledPlan readRule key onlyPath locals plan = runExceptT $ do
   template <- except (maybe onlyPath invPath <$> selectHighestNonLive inventory)
-  ruled <- traverse (ruledEbuild template) (glpEbuilds plan)
+  ruled <- traverse (ruledEbuild template) (rlpEbuilds plan)
   let (kept, without) = partition (not . Set.null . arStaying . snd) ruled
       missingFor pv = Set.unions [Map.keysSet (arMissing result) | (pe, result) <- ruled, pePV pe == pv]
       stays lane = all (Set.notMember (liArch (ltLane lane)) . missingFor) (ltPackagePV lane)
   pure
     ( plan
-        { glpLanes = filter stays (glpLanes plan),
-          glpEbuilds = map fst kept,
-          glpUniquePVs = filter (`notElem` map (pePV . fst) without) (glpUniquePVs plan)
+        { rlpLanes = filter stays (rlpLanes plan),
+          rlpEbuilds = map fst kept,
+          rlpUniquePVs = filter (`notElem` map (pePV . fst) without) (rlpUniquePVs plan)
         },
       map (first pePV) without
     )
@@ -102,7 +102,7 @@ withArchitectures :: ReadEbuildRule -> PackageKey -> FilePath -> [Ebuild] -> Run
 withArchitectures readRule key onlyPath locals plan = (>>= checked) <$> ruledPlan readRule key onlyPath locals plan
   where
     checked (ruled, without)
-      | null (glpEbuilds ruled), not (null without) = Left (noArchitectureError (map snd without))
+      | null (rlpEbuilds ruled), not (null without) = Left (noArchitectureError (map snd without))
       | otherwise = Right ruled
 
 -- | What an ebuild has to say about the architectures that its policy lists.

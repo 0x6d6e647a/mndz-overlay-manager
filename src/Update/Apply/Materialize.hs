@@ -39,6 +39,7 @@ import Overlay.Types (Ebuild (..))
 import Overlay.Version
   ( EbuildVersion (..),
     comparePV,
+    isLivePackageVersion,
     parseEbuildVersion,
     renderPV,
     renderPVNoRev,
@@ -146,29 +147,14 @@ import Update.EbuildEdit
 import Update.EbuildText (ebuildRustMinVer, inEbuild, readVariable)
 import Update.Gastown.Gates (gateFiles, isGastownKey)
 import Update.Git (GitOps (..))
-import Update.Go.Lanes
-  ( GapLine (..),
-    LaneTarget (..),
-    PlannedEbuild (..),
-    RuntimeLanePlan (..),
-    buildGapLines,
-    lookupUvRawTag,
-    missingTargets,
-    planFromTargets,
-    planNeedsWork,
-    plannedArchitectures,
-  )
+import Update.GitHub (versionTag)
 import Update.Go.ModFetch (GoModKey (..), fetchGoReq)
-import Update.Go.Plan
-  ( isLivePackageVersion,
-  )
 import Update.Go.Vendor
   ( VendorOps (..),
     VendorProgress (..),
     VendorResult (..),
     buildVendorTarball,
     mkVendorOps,
-    versionTag,
   )
 import Update.Hardcoded (isStorytoldCraftApp)
 import Update.Held (ReleaseRecord (..))
@@ -201,6 +187,18 @@ import Update.Process.Docker
   )
 import Update.Requirement (Requirement (..))
 import Update.Runtime.Ceilings (discoverBunBinMetas)
+import Update.Runtime.Lanes
+  ( GapLine (..),
+    LaneTarget (..),
+    PlannedEbuild (..),
+    RuntimeLanePlan (..),
+    buildGapLines,
+    lookupUvRawTag,
+    missingTargets,
+    planFromTargets,
+    planNeedsWork,
+    plannedArchitectures,
+  )
 import Update.Sbcl.Deps
   ( SbclDepsOps (..),
     SbclDepsProgress (..),
@@ -488,7 +486,7 @@ materializeDepsPlan env overlayRoot entry src eco plan localPVs contentFix chang
           ( missingTargets localPVs plan
               <> contentFix
           )
-      planned = [pe | pe <- glpEbuilds plan, any (samePV (pePV pe)) needPVs]
+      planned = [pe | pe <- rlpEbuilds plan, any (samePV (pePV pe)) needPVs]
       -- Missing PVs before pure content-fix; ascending PV within each group.
       sortedPlanned = orderNeedPlannedUnits localPVs planned
       nPVs = length sortedPlanned
@@ -508,7 +506,7 @@ materializeDepsPlan env overlayRoot entry src eco plan localPVs contentFix chang
           overlayRoot
           entry
           (depsTechniqueText eco)
-          (glpUniquePVs plan)
+          (rlpUniquePVs plan)
       pure $ case mPrune of
         Nothing | null successes -> [ApplySoftSkip key "already matches runtime-lane plan"]
         _ -> maybe id addPruneOutcome mPrune successes
@@ -634,7 +632,7 @@ localTagChange ::
   EbuildVersion ->
   IO (Either Text (Maybe TagChange))
 localTagChange env entry localPVs plan targetVer
-  | Just tags <- glpUpstreamTags plan,
+  | Just tags <- rlpUpstreamTags plan,
     any (samePV targetVer) localPVs = do
       donor <- readDonorEbuild env (takeDirectory (pePath entry)) (pePN entry) targetVer (pePath entry)
       pure $ case donor of
@@ -648,7 +646,7 @@ writeSource :: RuntimeLanePlan -> AssetsPlan -> EbuildVersion -> WriteSource
 writeSource plan assets ver =
   WriteSource
     { wsPythonTag = lookupUvRawTag plan ver,
-      wsUpstreamTags = glpUpstreamTags plan,
+      wsUpstreamTags = rlpUpstreamTags plan,
       wsAssets = assets
     }
 
@@ -896,7 +894,7 @@ goPublishAndOverlay mTags env overlayRoot entry owner repo prefix mSub =
     entry
     (GitHub owner repo prefix)
     (Go mSub)
-    (planFromTargets []) {glpUpstreamTags = mTags}
+    (planFromTargets []) {rlpUpstreamTags = mTags}
     False
     (localAssets [])
 
@@ -1458,7 +1456,7 @@ harvestVsLaneCeiling plan pv tagFloor harvest =
   where
     bindingCeilings =
       [ c
-      | lt <- glpLanes plan,
+      | lt <- rlpLanes plan,
         Just lpv <- [ltPackagePV lt],
         samePV lpv pv,
         Just c <- [ltCeiling lt],

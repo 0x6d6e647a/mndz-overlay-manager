@@ -2,7 +2,7 @@
 {-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE StrictData #-}
 
-module Update.Go.Lanes
+module Update.Runtime.Lanes
   ( LaneId (..),
     pattern LaneAmd64Plain,
     pattern LaneAmd64Tilde,
@@ -36,7 +36,7 @@ module Update.Go.Lanes
     extrasToDelete,
     missingTargets,
     buildGapLines,
-    goReqMeetsCeiling,
+    runtimeReqMeetsCeiling,
     maxVersionUnder,
     filterCandidateVersions,
     PlanError (..),
@@ -56,7 +56,6 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion, samePV)
 import Update.Architectures (Architectures (..), EbuildArchitectures (..))
-import Update.Go.Version (compareGoVersions)
 import Update.Requirement (UnreadableVersion)
 import Update.Runtime.Ceilings
   ( Arch,
@@ -66,6 +65,7 @@ import Update.Runtime.Ceilings
     allCeilingLanes,
     ceilingFor,
   )
+import Update.Runtime.Version (compareRuntimeVersions)
 import Update.UpstreamTag (UpstreamTags)
 
 -- | Structured failures from runtime-lane / deps planning.
@@ -105,7 +105,7 @@ data LaneId = LaneId
   }
   deriving (Eq, Ord, Show)
 
--- | Pattern synonyms for dual-arch Go tests and fixtures.
+-- | The four lanes of amd64 and arm64, for 'allLaneIds' and the tests.
 pattern LaneAmd64Plain :: LaneId
 pattern LaneAmd64Plain = LaneId "amd64" Plain
 
@@ -159,7 +159,7 @@ data LaneTarget = LaneTarget
   { ltLane :: LaneId,
     ltCeiling :: Maybe EbuildVersion,
     ltPackagePV :: Maybe EbuildVersion,
-    ltGoReq :: Maybe Text
+    ltRuntimeReq :: Maybe Text
   }
   deriving (Eq, Show)
 
@@ -181,26 +181,26 @@ plannedArchitectures pe =
 
 -- | Full plan for one DepsAndAssets package (runtime lanes).
 data RuntimeLanePlan = RuntimeLanePlan
-  { glpLanes :: [LaneTarget],
-    glpEbuilds :: [PlannedEbuild],
-    glpUniquePVs :: [EbuildVersion],
+  { rlpLanes :: [LaneTarget],
+    rlpEbuilds :: [PlannedEbuild],
+    rlpUniquePVs :: [EbuildVersion],
     -- | Runtime package atom for labels (e.g. @dev-lang/go@).
-    glpRuntimeAtom :: Text,
+    rlpRuntimeAtom :: Text,
     -- | Selected-PV tag-floor snapshots (Cargo). Empty for non-Cargo plans.
-    glpDirectTagFloors :: [CargoTagFloorSnapshot],
+    rlpDirectTagFloors :: [CargoTagFloorSnapshot],
     -- | Cargo floor-policy key; 'Nothing' for non-Cargo plans and old cache
     -- entries that lack snapshots.
-    glpFloorPolicy :: Maybe Text,
+    rlpFloorPolicy :: Maybe Text,
     -- | Raw git tag that parsed to each probed PV. Empty for non-Uv plans
     -- and for cache entries written before Uv tags were stored.
-    glpUvTags :: [(EbuildVersion, Text)],
+    rlpUvTags :: [(EbuildVersion, Text)],
     -- | Skipped versions and tag commits of a GitHub source. 'Nothing' for
     -- other sources and for cache entries written before these were stored.
-    glpUpstreamTags :: Maybe UpstreamTags,
+    rlpUpstreamTags :: Maybe UpstreamTags,
     -- | Versions passed over because their runtime requirement cannot be read,
     -- newest first. 'Nothing' for cache entries written before these were
     -- stored.
-    glpUnreadable :: Maybe [UnreadableVersion]
+    rlpUnreadable :: Maybe [UnreadableVersion]
   }
   deriving (Eq, Show)
 
@@ -215,15 +215,15 @@ data GapLine = GapLine
 -- | Upstream version with optional runtime req (Nothing = unparseable / skip for selection).
 data VersionCandidate = VersionCandidate
   { vcPV :: EbuildVersion,
-    vcGoReq :: Maybe Text
+    vcRuntimeReq :: Maybe Text
   }
   deriving (Eq, Show)
 
 -- | Whether package runtime req is ≤ ceiling (same rules as host gate).
-goReqMeetsCeiling :: Text -> EbuildVersion -> Maybe Bool
-goReqMeetsCeiling goReq ceilingPV =
+runtimeReqMeetsCeiling :: Text -> EbuildVersion -> Maybe Bool
+runtimeReqMeetsCeiling runtimeReq ceilingPV =
   let ceilingTok = renderRuntimeCeiling ceilingPV
-   in case compareGoVersions goReq ceilingTok of
+   in case compareRuntimeVersions runtimeReq ceilingTok of
         Just GT -> Just False
         Just _ -> Just True
         Nothing -> Nothing
@@ -235,12 +235,12 @@ renderRuntimeCeiling (Raw t) = t
 
 -- | Max package PV among candidates with parseable req ≤ ceiling.
 maxVersionUnder :: EbuildVersion -> [VersionCandidate] -> Maybe (EbuildVersion, Text)
-maxVersionUnder goCeiling candidates =
+maxVersionUnder ceilingPV candidates =
   let eligible =
         [ (vcPV c, req)
         | c <- candidates,
-          Just req <- [vcGoReq c],
-          goReqMeetsCeiling req goCeiling == Just True
+          Just req <- [vcRuntimeReq c],
+          runtimeReqMeetsCeiling req ceilingPV == Just True
         ]
    in case eligible of
         [] -> Nothing
@@ -262,7 +262,7 @@ selectLaneTarget ceilings candidates lid =
         { ltLane = lid,
           ltCeiling = mCeiling,
           ltPackagePV = fst <$> mPick,
-          ltGoReq = snd <$> mPick
+          ltRuntimeReq = snd <$> mPick
         }
 
 selectAllLaneTargets :: RuntimeCeilings -> [VersionCandidate] -> [LaneTarget]
@@ -323,15 +323,15 @@ planFromTargetsWithAtomFor :: [Arch] -> Text -> [LaneTarget] -> RuntimeLanePlan
 planFromTargetsWithAtomFor allowlist atom targets =
   let ebuilds = collapsePlannedEbuildsFor allowlist targets
    in RuntimeLanePlan
-        { glpLanes = targets,
-          glpEbuilds = ebuilds,
-          glpUniquePVs = map pePV ebuilds,
-          glpRuntimeAtom = atom,
-          glpDirectTagFloors = [],
-          glpFloorPolicy = Nothing,
-          glpUvTags = [],
-          glpUpstreamTags = Nothing,
-          glpUnreadable = Nothing
+        { rlpLanes = targets,
+          rlpEbuilds = ebuilds,
+          rlpUniquePVs = map pePV ebuilds,
+          rlpRuntimeAtom = atom,
+          rlpDirectTagFloors = [],
+          rlpFloorPolicy = Nothing,
+          rlpUvTags = [],
+          rlpUpstreamTags = Nothing,
+          rlpUnreadable = Nothing
         }
 
 -- | Coverage recorded with a selected Cargo tag-floor snapshot.
@@ -366,8 +366,8 @@ withCargoTagFloors ::
   RuntimeLanePlan
 withCargoTagFloors snaps policy plan =
   plan
-    { glpDirectTagFloors = snaps,
-      glpFloorPolicy = Just policy
+    { rlpDirectTagFloors = snaps,
+      rlpFloorPolicy = Just policy
     }
 
 -- | True when local set differs from planned unique PVs or content needs work.
@@ -384,7 +384,7 @@ planNeedsWork localPVs contentFixPVs plan =
 missingTargets :: [EbuildVersion] -> RuntimeLanePlan -> [EbuildVersion]
 missingTargets localPVs plan =
   [ pv
-  | pv <- glpUniquePVs plan,
+  | pv <- rlpUniquePVs plan,
     not (any (samePV pv) localPVs)
   ]
 
@@ -392,7 +392,7 @@ extrasToDelete :: [EbuildVersion] -> RuntimeLanePlan -> [EbuildVersion]
 extrasToDelete localPVs plan =
   [ loc
   | loc <- localPVs,
-    not (any (samePV loc) (glpUniquePVs plan))
+    not (any (samePV loc) (rlpUniquePVs plan))
   ]
 
 buildGapLines ::
@@ -403,11 +403,11 @@ buildGapLines ::
 buildGapLines localPVs needsWorkPVs plan =
   let unsatisfied =
         [ t
-        | t <- glpLanes plan,
+        | t <- rlpLanes plan,
           Just pv <- [ltPackagePV t],
           any (samePV pv) needsWorkPVs
         ]
-      newSet = glpUniquePVs plan
+      newSet = rlpUniquePVs plan
       removed =
         [ loc
         | loc <- localPVs,
@@ -418,7 +418,7 @@ buildGapLines localPVs needsWorkPVs plan =
           then localPVs
           else removed
       sortedPool = sortPVs fromPool
-      atom = glpRuntimeAtom plan
+      atom = rlpRuntimeAtom plan
    in zipWith (mkLine atom sortedPool) [0 ..] unsatisfied
   where
     mkLine atom pool idx t =
@@ -433,7 +433,7 @@ buildGapLines localPVs needsWorkPVs plan =
                 Just ne -> ne NE.!! (idx `mod` NE.length ne)
           labelAtom =
             if atom == "dev-lang/python"
-              then atom <> ":" <> fromMaybe "" (ltGoReq t)
+              then atom <> ":" <> fromMaybe "" (ltRuntimeReq t)
               else atom
        in GapLine
             { glFrom = stripRev fromPV,
@@ -485,6 +485,6 @@ zeroPlannedPVsError = planErrorMessage PlanZeroPlannedPVs
 -- | Raw git tag stored for a Uv PV. 'Nothing' when the plan has no tag for it.
 lookupUvRawTag :: RuntimeLanePlan -> EbuildVersion -> Maybe Text
 lookupUvRawTag plan pv =
-  case [tag | (p, tag) <- glpUvTags plan, samePV p pv || p == pv] of
+  case [tag | (p, tag) <- rlpUvTags plan, samePV p pv || p == pv] of
     (tag : _) -> Just tag
     [] -> Nothing

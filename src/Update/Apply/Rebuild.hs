@@ -34,14 +34,13 @@ import Update.Architectures (noArchitectureError)
 import Update.Architectures.Plan (ruledPlan)
 import Update.Assets.Layout (AssetsPlan (..))
 import Update.Check (PackageEntry (..))
-import Update.Deps.Plan (DepsPlanOps (..), planDepsPackageWithProgressDonor)
+import Update.Deps.Plan (DepsPlanOps (..), PlanProgress (..), planDepsPackageWithProgressDonor)
 import Update.EbuildEdit (TagArchive (..), ebuildTagArchive, writeVersionForPlannedPV)
-import Update.EbuildSelection (InventoryFile (..), inventoryFromEbuild, selectCanonicalSamePV)
+import Update.EbuildSelection (InventoryFile (..), inventoryFromEbuild, localNonLivePVs, selectCanonicalSamePV)
 import Update.EbuildText (ebuildAssetsRev)
-import Update.Go.Lanes (PlanError (..), RuntimeLanePlan (..), planErrorMessage)
-import Update.Go.Plan (PlanProgress (..), localNonLivePVs)
 import Update.Hardcoded (lookupArches, lookupPolicy)
 import Update.OverlayTree (ObserveOverlay, readEbuild)
+import Update.Runtime.Lanes (PlanError (..), RuntimeLanePlan (..), planErrorMessage)
 import Update.TagGuard (TagChange (..), collectUpstreamTags, ebuildTagChange, tagFindingMessage)
 import Update.Types
   ( EcosystemSpec,
@@ -229,7 +228,7 @@ planOne depsOps observe mh RebuildPackage {rpEntry = entry, rpSource = src, rpEc
         Right lanePlan -> do
           (ruled, without) <- ExceptT (ruledPlan (dpoReadEbuildRule depsOps) key (pePath entry) ebuilds lanePlan)
           let refusalOf ver
-                | any (samePV ver) (glpUniquePVs ruled) = Nothing
+                | any (samePV ver) (rlpUniquePVs ruled) = Nothing
                 | lost : _ <- [left | (pv, left) <- without, samePV pv ver] = Just (ver, noArchitectureError [lost])
                 | otherwise = Just (noLane ver)
           pure (Just (lanePlan, ruled), mapMaybe refusalOf wanted)

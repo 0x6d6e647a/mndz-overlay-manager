@@ -3,8 +3,6 @@
 module Update.Go.Version
   ( parseGoModGoDirective,
     parseGoVersionOutput,
-    parseGoVersionToken,
-    compareGoVersions,
     hostMeetsGoRequirement,
     goVersionTooOldMessage,
     looksLikeToolchainError,
@@ -15,6 +13,7 @@ where
 import Data.Char (isDigit)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Update.Runtime.Version (compareRuntimeVersions, parseRuntimeVersion)
 
 -- | Extract the top-level @go X.Y@ / @go X.Y.Z@ directive from go.mod content.
 -- Returns the version token as written (e.g. @"1.26.5"@). Ignores @toolchain@
@@ -38,37 +37,9 @@ parseGoModGoDirective content =
 -- | True when the token looks like a Go language version (@1.22@, @1.26.5@).
 isGoVersionToken :: Text -> Bool
 isGoVersionToken t =
-  case parseGoVersionToken t of
+  case parseRuntimeVersion t of
     Just _ -> True
     Nothing -> False
-
--- | Parse a version token into numeric components (missing patch = 0 for compare).
--- Also accepts a leading @go@ prefix (@go1.26.4@).
-parseGoVersionToken :: Text -> Maybe [Int]
-parseGoVersionToken raw =
-  let t0 = T.strip raw
-      t1 =
-        if "go" `T.isPrefixOf` t0 && T.length t0 > 2 && isDigit (T.index t0 2)
-          then T.drop 2 t0
-          else t0
-      -- Strip distro/experiment suffixes: 1.26.4-X:nodwarf5 → 1.26.4
-      core = T.takeWhile (\c -> isDigit c || c == '.') t1
-   in if T.null core
-        then Nothing
-        else
-          let parts = T.splitOn "." core
-           in case traverse readInt parts of
-                Just comps@(_ : _) -> Just (pad3 comps)
-                _ -> Nothing
-  where
-    readInt s
-      | T.null s = Nothing
-      | T.all isDigit s = Just (read (T.unpack s) :: Int)
-      | otherwise = Nothing
-    pad3 [a] = [a, 0, 0]
-    pad3 [a, b] = [a, b, 0]
-    pad3 (a : b : c : _) = [a, b, c]
-    pad3 [] = [0, 0, 0]
 
 -- | Parse @go version@ command output (e.g. @go version go1.26.4 linux\/amd64@).
 parseGoVersionOutput :: Text -> Maybe Text
@@ -82,7 +53,7 @@ parseGoVersionOutput out =
       | "go" `T.isPrefixOf` w
           && T.length w > 2
           && isDigit (T.index w 2) =
-          case parseGoVersionToken w of
+          case parseRuntimeVersion w of
             Just comps -> Just (formatComps comps w)
             Nothing -> Nothing
       | otherwise = Nothing
@@ -91,17 +62,10 @@ parseGoVersionOutput out =
       let core = T.takeWhile (\c -> isDigit c || c == '.') (T.drop 2 w)
        in if T.null core then T.intercalate "." (map (T.pack . show) comps) else core
 
--- | Compare two version tokens. @LT@ means left is older than right.
-compareGoVersions :: Text -> Text -> Maybe Ordering
-compareGoVersions a b = do
-  ca <- parseGoVersionToken a
-  cb <- parseGoVersionToken b
-  pure (compare ca cb)
-
 -- | Whether host version meets the go.mod requirement (host >= required).
 hostMeetsGoRequirement :: Text -> Text -> Maybe Bool
 hostMeetsGoRequirement host required =
-  case compareGoVersions host required of
+  case compareRuntimeVersions host required of
     Just LT -> Just False
     Just _ -> Just True
     Nothing -> Nothing

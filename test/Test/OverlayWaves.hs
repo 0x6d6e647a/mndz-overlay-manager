@@ -9,7 +9,6 @@ import Overlay.Version (EbuildVersion, parseEbuildVersion)
 import Test.Assert (assertEq, assertTrue)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase)
-import Update.Go.Lanes (RuntimeLanePlan (..))
 import Update.OverlayWaves
   ( AdmitSets (..),
     OverlayCeilingPlan (..),
@@ -33,6 +32,7 @@ import Update.Runtime.Ceilings
     ceilingFor,
     computeCeilings,
   )
+import Update.Runtime.Lanes (RuntimeLanePlan (..))
 import Update.Types
   ( CargoSource (..),
     EcosystemSpec (..),
@@ -261,21 +261,21 @@ testPlanDelta = do
   assertTrue "unique PVs differ" (planDeltaHolds [v1] False [v2] False)
   assertTrue "needs-work differs" (planDeltaHolds [v1] False [v1] True)
   assertTrue "identical is not delta" (not (planDeltaHolds [v1] True [v1] True))
-  assertEq "plans carry unique PVs" [v1] (glpUniquePVs p1)
-  assertEq "hypo plan unique" [v2] (glpUniquePVs p2)
+  assertEq "plans carry unique PVs" [v1] (rlpUniquePVs p1)
+  assertEq "hypo plan unique" [v2] (rlpUniquePVs p2)
 
 emptyPlan :: [EbuildVersion] -> RuntimeLanePlan
 emptyPlan pvs =
   RuntimeLanePlan
-    { glpLanes = [],
-      glpEbuilds = [],
-      glpUniquePVs = pvs,
-      glpRuntimeAtom = bunBinRuntimeAtom,
-      glpDirectTagFloors = [],
-      glpFloorPolicy = Nothing,
-      glpUvTags = [],
-      glpUpstreamTags = Nothing,
-      glpUnreadable = Just []
+    { rlpLanes = [],
+      rlpEbuilds = [],
+      rlpUniquePVs = pvs,
+      rlpRuntimeAtom = bunBinRuntimeAtom,
+      rlpDirectTagFloors = [],
+      rlpFloorPolicy = Nothing,
+      rlpUvTags = [],
+      rlpUpstreamTags = Nothing,
+      rlpUnreadable = Just []
     }
 
 testDirtyPreflightMessage :: IO ()

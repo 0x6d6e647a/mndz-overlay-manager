@@ -131,7 +131,7 @@ import Update.DiskSpace
   )
 import Update.EbuildEdit (gitCratesConflict, isStorytoldCraftApp, stripWindowsOnlyGitCrates)
 import Update.EbuildText (ebuildRustMinVer, inEbuild)
-import Update.Go.Vendor (githubCloneUrl, versionTag)
+import Update.GitHub (githubCloneUrl, versionTag)
 import Update.Pack.XzTar (packTarXzAtomic)
 import Update.Process
   ( CommandRunner,

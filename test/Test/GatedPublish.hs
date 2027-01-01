@@ -75,11 +75,11 @@ import Update.Distfiles (seedManagerDistfiles)
 import Update.Gate (GateFailure (..), GateHandle (..), GateRequest (..), GateResult (..), passThroughGate)
 import Update.Git (GitOps (..), gitRevParseHead, overlayRecoveryCommand)
 import Update.GitHub (newGitHubLatch)
-import Update.Go.Lanes (PlannedEbuild (..), RuntimeLanePlan (..), planFromTargets)
 import Update.Go.Vendor (VendorOps (..))
 import Update.Held (AssetRecord (..), GateRunRecord (..), HeldReason (..), ReleaseRecord (..), renderHeldReason)
 import Update.Http (httpLbsEither)
 import Update.Process (productionCommandRunner)
+import Update.Runtime.Lanes (PlannedEbuild (..), RuntimeLanePlan (..), planFromTargets)
 import Update.SourceArchive (managerSourceArchives)
 import Update.Types (ApplyOutcome (..), PackageKey, SuccessLine (..), mkPackageKey, packageKeyText)
 import Update.UpstreamTag (UpstreamTags (..), UpstreamVersion (..))
@@ -782,10 +782,10 @@ runSourceFix srcUri mRecorded mPlanned mCached served = withFullPath $ \overlayR
       ver = parseEbuildVersion "0.84.0"
       plan =
         (planFromTargets [])
-          { glpEbuilds = [PlannedEbuild {pePV = ver, peKeywords = ["~amd64"], peLanes = [], peArchitectures = Nothing}],
-            glpUniquePVs = [ver],
-            glpUpstreamTags = Just (UpstreamTags [] [UpstreamVersion ver (Just "v0.84.0") (Just c) | c <- maybe [] pure mPlanned] Nothing),
-            glpUnreadable = Just []
+          { rlpEbuilds = [PlannedEbuild {pePV = ver, peKeywords = ["~amd64"], peLanes = [], peArchitectures = Nothing}],
+            rlpUniquePVs = [ver],
+            rlpUpstreamTags = Just (UpstreamTags [] [UpstreamVersion ver (Just "v0.84.0") (Just c) | c <- maybe [] pure mPlanned] Nothing),
+            rlpUnreadable = Just []
           }
   body <- TIO.readFile (pePath entry)
   TIO.writeFile (pePath entry) $

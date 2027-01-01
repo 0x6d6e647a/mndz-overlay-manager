@@ -95,7 +95,6 @@ import Update.Check (PackageEntry (..))
 import Update.Deps.Plan (BunProbe (..), DepsPlanOps (..), minimumBunProbe)
 import Update.Gate (GateFailure (..), GateHandle (..), GateIdentity (..), GateRequest (..), GateResult (..), passThroughGate)
 import Update.Git (GitOps (..), OverlayCandidate (..))
-import Update.Go.Lanes (PlannedEbuild (..), RuntimeLanePlan (..), planFromTargets)
 import Update.Go.ModFetch (GoModKey (..))
 import Update.Go.Vendor (VendorOps (..))
 import Update.Held (GateRunRecord (..), HeldReason (..), ReleaseRecord (..))
@@ -103,6 +102,7 @@ import Update.Npm.Cache (NpmCacheOps (..), NpmEngines (..))
 import Update.Process (productionCommandRunner)
 import Update.Requirement (Requirement (..))
 import Update.Runtime.Ceilings (RuntimeCeilings (..))
+import Update.Runtime.Lanes (PlannedEbuild (..), RuntimeLanePlan (..), planFromTargets)
 import Update.Types (ApplyOutcome (..), ArchitectureChange (..), EcosystemSpec (..), PackageKey, SuccessLine (..), UpdateSource (..), mkPackageKey)
 import Update.UpstreamFile (UpstreamFile (..))
 
@@ -1267,8 +1267,8 @@ testUnreadableNotBuilt =
                 DepsWork
                   { pdEco = eco,
                     pdSource = src,
-                    pdPlan = (planFromTargets []) {glpEbuilds = [planned next], glpUniquePVs = [next]},
-                    pdLanePlan = (planFromTargets []) {glpEbuilds = [planned next], glpUniquePVs = [next]},
+                    pdPlan = (planFromTargets []) {rlpEbuilds = [planned next], rlpUniquePVs = [next]},
+                    pdLanePlan = (planFromTargets []) {rlpEbuilds = [planned next], rlpUniquePVs = [next]},
                     pdLocalPVs = [local],
                     pdContentFix = [],
                     pdArchitectureChanges = [],

@@ -39,11 +39,11 @@ import Update.CheckCache (flushCheckCache, openCheckCacheAt)
 import Update.Deps.Plan (DepsPlanOps (..))
 import Update.EbuildEdit (ebuildAssetsRev)
 import Update.Git (GitOps (..))
-import Update.Go.Lanes (PlannedEbuild (..), RuntimeLanePlan (..))
 import Update.Go.ModFetch (GoModKey (..))
 import Update.Manifest.Dist (removeDistRecords)
 import Update.OverlayTree (withNewTreeLock)
 import Update.Process (ProcessMode (..), ProcessRequest (..), ProcessResult (..))
+import Update.Runtime.Lanes (PlannedEbuild (..), RuntimeLanePlan (..))
 import Update.Spine (UpdateSpineDeps (..), UpdateSpineResult (..), runRebuildPhases)
 import Update.Types (ApplyOutcome (..), PackageKey (..), UpdateSource (..))
 import Update.UpstreamFile (UpstreamFile (..))
@@ -232,7 +232,7 @@ plannedCrush planned = case planned of
     pure
       ( sort [(renderPV pv, rev) | (pv, rev) <- aplRevisions assets],
         map snd (pdRefused work),
-        sort (map renderPV (glpUniquePVs (pdPlan work)))
+        sort (map renderPV (rlpUniquePVs (pdPlan work)))
       )
   PlanHardFail _ why -> assertFailure ("plan failed: " <> T.unpack why)
   _ -> assertFailure "expected planned dependency assets"
@@ -288,7 +288,7 @@ testNoArchitecture = do
     assertEq "says why" ["1.0.0: no architecture has every dependency; missing: a/b"] refused
     assertEq "lanes" ["1.1.0"] lanes
     case planned of
-      PlanNeedsWork _ (PlannedDeps work) -> assertEq "keywords" [["~amd64"]] (map peKeywords (glpEbuilds (pdPlan work)))
+      PlanNeedsWork _ (PlannedDeps work) -> assertEq "keywords" [["~amd64"]] (map peKeywords (rlpEbuilds (pdPlan work)))
       _ -> assertFailure "expected planned dependency assets"
   alone <- planBoth [("1.0.0", oldCommit)] (take 1 upstream) (releasedExcept []) planFailure
   assertEq "alone" "1.0.0: no architecture has every dependency; missing: a/b" alone

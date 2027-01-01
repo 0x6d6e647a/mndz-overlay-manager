@@ -63,13 +63,6 @@ import Update.EbuildEdit
     writeVersionForPlannedPV,
   )
 import Update.EbuildEdit qualified as Edit
-import Update.Go.Lanes
-  ( assembleKeywords,
-    pattern LaneAmd64Plain,
-    pattern LaneAmd64Tilde,
-    pattern LaneArm64Plain,
-    pattern LaneArm64Tilde,
-  )
 import Update.Go.Vendor
   ( VendorOps (..),
     VendorResult (..),
@@ -77,16 +70,22 @@ import Update.Go.Vendor
     noopVendorProgress,
   )
 import Update.Go.Version
-  ( compareGoVersions,
-    enrichGoModDownloadError,
+  ( enrichGoModDownloadError,
     goVersionTooOldMessage,
     hostMeetsGoRequirement,
     looksLikeToolchainError,
     parseGoModGoDirective,
     parseGoVersionOutput,
-    parseGoVersionToken,
   )
 import Update.Hardcoded (hardcodedPolicies)
+import Update.Runtime.Lanes
+  ( assembleKeywords,
+    pattern LaneAmd64Plain,
+    pattern LaneAmd64Tilde,
+    pattern LaneArm64Plain,
+    pattern LaneArm64Tilde,
+  )
+import Update.Runtime.Version (compareRuntimeVersions, parseRuntimeVersion)
 import Update.Types
   ( CargoSource (..),
     EcosystemSpec (..),
@@ -297,20 +296,20 @@ testGoVersionParse = do
     (parseGoVersionOutput "go version go1.26.4-X:nodwarf5 linux/amd64\n")
   assertEq
     "1.26 pads like 1.26.0"
-    (parseGoVersionToken "1.26")
-    (parseGoVersionToken "1.26.0")
+    (parseRuntimeVersion "1.26")
+    (parseRuntimeVersion "1.26.0")
   assertEq
     "host older"
     (Just LT)
-    (compareGoVersions "1.26.4" "1.26.5")
+    (compareRuntimeVersions "1.26.4" "1.26.5")
   assertEq
     "host equal"
     (Just EQ)
-    (compareGoVersions "1.26.5" "1.26.5")
+    (compareRuntimeVersions "1.26.5" "1.26.5")
   assertEq
     "host newer"
     (Just GT)
-    (compareGoVersions "1.27.0" "1.26.5")
+    (compareRuntimeVersions "1.27.0" "1.26.5")
   assertEq
     "meets requirement"
     (Just True)

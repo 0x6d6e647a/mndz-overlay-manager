@@ -9,16 +9,17 @@ module Update.EbuildSelection
     selectCanonicalSamePV,
     selectHighestNonLive,
     compareInventory,
+    localNonLivePVs,
   )
 where
 
 import Control.Monad (foldM)
 import Data.Text (Text)
-import Data.Text qualified as T
 import Overlay.Types (Ebuild (..))
 import Overlay.Version
   ( EbuildVersion (..),
     comparePV,
+    isLivePackageVersion,
     parseEbuildVersion,
     renderPV,
     samePV,
@@ -38,12 +39,6 @@ inventoryFromEbuild e =
       invPath = ebuildPath e
     }
 
--- | Live ebuilds (9999) never participate as donors or templates.
-isLiveInventory :: EbuildVersion -> Bool
-isLiveInventory (Numeric [9999] _) = True
-isLiveInventory (Raw t) = T.strip t == "9999"
-isLiveInventory _ = False
-
 -- | Highest numeric Gentoo revision among non-live same-PV files.
 -- Bare PV is revision zero. Unrelated PVs are ignored. Incomparable
 -- same-PV candidates fail closed.
@@ -55,7 +50,7 @@ selectCanonicalSamePV target files =
   selectBest
     [ f
     | f <- files,
-      not (isLiveInventory (invVersion f)),
+      not (isLivePackageVersion (invVersion f)),
       samePV (invVersion f) target
     ]
 
@@ -63,7 +58,7 @@ selectCanonicalSamePV target files =
 -- template fallback from the plan's initial inventory.
 selectHighestNonLive :: [InventoryFile] -> Either Text (Maybe InventoryFile)
 selectHighestNonLive files =
-  selectBest [f | f <- files, not (isLiveInventory (invVersion f))]
+  selectBest [f | f <- files, not (isLivePackageVersion (invVersion f))]
 
 selectBest :: [InventoryFile] -> Either Text (Maybe InventoryFile)
 selectBest [] = Right Nothing
@@ -97,3 +92,12 @@ compareRevision a b = compare (renderPV a) (renderPV b)
 revRank :: Maybe Word -> Word
 revRank Nothing = 0
 revRank (Just r) = r
+
+-- | Non-live numeric (or raw non-9999) PVs from package ebuilds.
+localNonLivePVs :: [Ebuild] -> [EbuildVersion]
+localNonLivePVs es =
+  [ parseEbuildVersion (ebuildVersion e)
+  | e <- es,
+    let v = parseEbuildVersion (ebuildVersion e),
+    not (isLivePackageVersion v)
+  ]

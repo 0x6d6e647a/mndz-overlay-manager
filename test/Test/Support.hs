@@ -120,7 +120,6 @@ import Update.Gate (passThroughGate)
 import Update.Gate.Staging (copyStagingFile)
 import Update.Git (GitOps (..), OverlayTarget (..))
 import Update.GitHub (newGitHubLatch)
-import Update.Go.Lanes (RuntimeLanePlan)
 import Update.Go.Vendor
   ( VendorOps (..),
   )
@@ -140,6 +139,7 @@ import Update.Runtime.Ceilings
     ArchCeilings (..),
     RuntimeCeilings (..),
   )
+import Update.Runtime.Lanes (RuntimeLanePlan)
 import Update.Sbcl.Deps (SbclDepsOps (..), productionSbclDepsOps)
 import Update.Shutdown (newShutdown)
 import Update.SourceArchive (SourceArchiveOps (..))

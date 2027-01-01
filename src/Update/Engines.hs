@@ -8,7 +8,7 @@ where
 import Data.Char (isDigit)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Update.Go.Version (compareGoVersions)
+import Update.Runtime.Version (compareRuntimeVersions)
 
 -- | Parse a minimum engines version from:
 --
@@ -56,6 +56,6 @@ parseEnginesMinimum raw =
        in not (null parts)
             && all (\p -> not (T.null p) && T.all isDigit p) parts
             && length parts <= 3
-    minVer a b = case compareGoVersions a b of
+    minVer a b = case compareRuntimeVersions a b of
       Just GT -> b
       _ -> a

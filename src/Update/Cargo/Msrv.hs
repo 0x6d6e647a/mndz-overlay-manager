@@ -59,7 +59,7 @@ import Toml.Semantics.Types
     pattern Table,
     pattern Text,
   )
-import Update.Go.Version (compareGoVersions, parseGoVersionToken)
+import Update.Runtime.Version (compareRuntimeVersions, parseRuntimeVersion)
 import Update.UpstreamFile (UpstreamFile (..))
 
 -- | Floor-policy/parser version stored with Cargo deps-plan snapshots.
@@ -81,7 +81,7 @@ cargoFloorPolicyKey prefix mPkg mLock =
 -- (@1.91@ → @1.91.0@). Returns 'Nothing' when the token is not a version.
 normalizeRustVersion :: Text -> Maybe Text
 normalizeRustVersion raw =
-  case parseGoVersionToken (T.strip raw) of
+  case parseRuntimeVersion (T.strip raw) of
     Just [a, b, c] ->
       Just $
         T.intercalate
@@ -200,7 +200,7 @@ maxRustVersion :: Text -> Text -> Maybe Text
 maxRustVersion a b =
   case (normalizeRustVersion a, normalizeRustVersion b) of
     (Just a', Just b') ->
-      case compareGoVersions a' b' of
+      case compareRuntimeVersions a' b' of
         Just LT -> Just b'
         Just _ -> Just a'
         Nothing -> Nothing
@@ -228,7 +228,7 @@ rustMinVerTooLow :: Text -> Text -> Bool
 rustMinVerTooLow written needed =
   case (normalizeRustVersion written, normalizeRustVersion needed) of
     (Just a, Just b) ->
-      case compareGoVersions a b of
+      case compareRuntimeVersions a b of
         Just LT -> True
         Just _ -> False
         Nothing -> True
@@ -739,7 +739,7 @@ watchedRaise watched active =
        in case activeMax of
             Nothing -> Just (watchedErr wpath wfloor "absent")
             Just a ->
-              case compareGoVersions wfloor a of
+              case compareRuntimeVersions wfloor a of
                 Just GT -> Just (watchedErr wpath wfloor a)
                 _ -> Nothing
   where

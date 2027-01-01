@@ -98,7 +98,7 @@ import Update.DiskSpace
     unitPlan,
     withDiskUnit,
   )
-import Update.Go.Lanes
+import Update.Runtime.Lanes
   ( PlannedEbuild (..),
     RuntimeLanePlan (..),
   )
@@ -1308,8 +1308,8 @@ mkDepsWorkWith assets forced eco needPVs =
   where
     plan =
       RuntimeLanePlan
-        { glpLanes = [],
-          glpEbuilds =
+        { rlpLanes = [],
+          rlpEbuilds =
             [ PlannedEbuild
                 { pePV = pv,
                   peKeywords = [],
@@ -1318,13 +1318,13 @@ mkDepsWorkWith assets forced eco needPVs =
                 }
             | pv <- needPVs
             ],
-          glpUniquePVs = needPVs,
-          glpRuntimeAtom = "dev-lang/go",
-          glpDirectTagFloors = [],
-          glpFloorPolicy = Nothing,
-          glpUvTags = [],
-          glpUpstreamTags = Nothing,
-          glpUnreadable = Just []
+          rlpUniquePVs = needPVs,
+          rlpRuntimeAtom = "dev-lang/go",
+          rlpDirectTagFloors = [],
+          rlpFloorPolicy = Nothing,
+          rlpUvTags = [],
+          rlpUpstreamTags = Nothing,
+          rlpUnreadable = Just []
         }
 
 testClassifyReuseWithSize :: IO ()

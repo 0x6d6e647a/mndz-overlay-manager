@@ -14,6 +14,8 @@ module Update.Deps.Plan
     listUpstreamVersions,
     discoverPythonSlots,
     withListVersionsSuccessCache,
+    PlanProgress (..),
+    noopPlanProgress,
   )
 where
 
@@ -31,7 +33,7 @@ import Data.Text (Text)
 import Metrics.Core (Metrics, noopMetrics)
 import Metrics.Process (timedRunner)
 import Overlay.Types (Ebuild)
-import Overlay.Version (EbuildVersion (..), renderPV, renderPVNoRev, samePV)
+import Overlay.Version (EbuildVersion (..), newestFirst, renderPV, renderPVNoRev, samePV)
 import System.Directory (doesFileExist)
 import System.FilePath ((</>))
 import Update.Architectures.Plan (ReadEbuildRule)
@@ -57,8 +59,35 @@ import Update.GitHub
     githubReleaseLookup,
     listGitHubVersionsWithHttpLbsOn,
     newGitHubLatch,
+    versionTag,
   )
-import Update.Go.Lanes
+import Update.Go.ModFetch
+  ( GoModFetcher,
+    GoModKey (..),
+    fetchGoModAtTag,
+    fetchGoReq,
+  )
+import Update.Http (HttpLbs, httpLbsEither, newHttpClient)
+import Update.Npm.Cache
+  ( NpmEngines,
+    fetchNpmEnginesNodeHttpLbs,
+    listNpmVersionsHttpLbs,
+    resolveNpmNodeRequirement,
+  )
+import Update.OverlayTree (withNewTreeLock)
+import Update.Pdm.Lock (parsePdmLock, pdmLockRequiresPython)
+import Update.Process (productionCommandRunner)
+import Update.Requirement (Requirement (..), UnreadableVersion (..))
+import Update.Runtime.Ceilings
+  ( RuntimeCeilings (..),
+    Skipping,
+    discoverBunBinCeilings,
+    discoverGoCeilingsWith,
+    discoverNodejsCeilingsWith,
+    discoverRustUnionCeilingsWith,
+    discoverSbclCeilingsWith,
+  )
+import Update.Runtime.Lanes
   ( CargoFloorCoverage (..),
     CargoPathProvenance (..),
     CargoTagFloorSnapshot (..),
@@ -72,48 +101,14 @@ import Update.Go.Lanes
     selectAllLaneTargets,
     withCargoTagFloors,
   )
-import Update.Go.ModFetch
-  ( GoModFetcher,
-    GoModKey (..),
-    fetchGoModAtTag,
-    fetchGoReq,
-  )
-import Update.Go.Plan
-  ( PassedOver,
-    PlanProgress (..),
-    finishPlan,
-    newestFirst,
-    passUnreadable,
-    passUnreleased,
-  )
-import Update.Go.Vendor (versionTag)
-import Update.Http (HttpLbs, httpLbsEither, newHttpClient)
-import Update.Npm.Cache
-  ( NpmEngines,
-    fetchNpmEnginesNodeHttpLbs,
-    listNpmVersionsHttpLbs,
-    resolveNpmNodeRequirement,
-  )
-import Update.OverlayTree (withNewTreeLock)
-import Update.Pdm.Lock (parsePdmLock, pdmLockRequiresPython)
-import Update.Process (productionCommandRunner)
-import Update.Requirement (Requirement (..), UnreadableVersion)
-import Update.Runtime.Ceilings
-  ( RuntimeCeilings (..),
-    Skipping,
-    discoverBunBinCeilings,
-    discoverGoCeilingsWith,
-    discoverNodejsCeilingsWith,
-    discoverRustUnionCeilingsWith,
-    discoverSbclCeilingsWith,
-  )
 import Update.Sbcl.Deps (sbclRequirement)
-import Update.TagGuard (VersionGate (..), gateVersion)
+import Update.TagGuard (VersionGate (..), collectUpstreamTags, gateVersion, newestLocalDate)
 import Update.Types (EcosystemSpec (..), PackageKey, UpdateSource (..))
 import Update.UpstreamFile (UpstreamFile (..), fetchFileAtTag, newUpstreamFiles, noteCachedTags, noteListedTags)
 import Update.UpstreamStore (UpstreamStore)
 import Update.UpstreamTag
   ( ReleaseLookup (..),
+    SkippedVersion,
     UpstreamTags,
     UpstreamVersion (..),
     untaggedVersion,
@@ -191,6 +186,42 @@ data DepsPlanOps = DepsPlanOps
       [Text] ->
       IO (Either Text (Set Text))
   }
+
+-- | Progress hooks for planning a @DepsAndAssets@ package.
+data PlanProgress = PlanProgress
+  { ppOnCeilingsStart :: IO (),
+    ppOnCeilingsDone :: IO (),
+    ppOnListStart :: IO (),
+    -- | Called with the number of listed versions once listing succeeded.
+    ppOnListDone :: Int -> IO (),
+    ppOnProbeStart :: IO (),
+    -- | Called once when the walk over the versions' requirements succeeded,
+    -- also when it stopped early.
+    ppOnProbeDone :: IO (),
+    -- | Called once for a GitHub source after its tags were listed, also when
+    -- planning then fails and there is no plan to carry them.
+    ppOnUpstreamTags :: UpstreamTags -> IO (),
+    -- | Called once with the versions passed over because their requirement
+    -- cannot be read, newest first, also when planning then fails.
+    ppOnUnreadable :: [UnreadableVersion] -> IO (),
+    -- | Called for each probed version with what it needs, such as
+    -- @dev-lang\/go 1.26.5@, or 'Nothing' when that could not be read.
+    ppOnRequirement :: EbuildVersion -> Maybe Text -> IO ()
+  }
+
+noopPlanProgress :: PlanProgress
+noopPlanProgress =
+  PlanProgress
+    { ppOnCeilingsStart = pure (),
+      ppOnCeilingsDone = pure (),
+      ppOnListStart = pure (),
+      ppOnListDone = \_ -> pure (),
+      ppOnProbeStart = pure (),
+      ppOnProbeDone = pure (),
+      ppOnUpstreamTags = \_ -> pure (),
+      ppOnUnreadable = \_ -> pure (),
+      ppOnRequirement = \_ _ -> pure ()
+    }
 
 -- | Process-lifetime memo of successful version lists. Failures are not stored.
 --
@@ -560,7 +591,7 @@ planCargo ops progress src mLockSub mPkgSub locals allowlist =
         Left err -> pure (Left err)
         Right plan -> do
           snaps <- readMVar snapsVar
-          let selected = mapMaybe (`lookupSnap` snaps) (glpUniquePVs plan)
+          let selected = mapMaybe (`lookupSnap` snaps) (rlpUniquePVs plan)
               policy = cargoFloorPolicyKey prefix mPkgSub mLockSub
           pure (Right (withCargoTagFloors selected policy plan))
     _ -> pure (Left (PlanFailed "DepsAndAssets Cargo requires a GitHub update source"))
@@ -644,6 +675,61 @@ planUv ops progress src mSub =
         Right slots@(_ : _) -> dpoProbeUvSync ops owner repo tag mSub slots
         _ -> pure (Right Set.empty)
 
+-- | Versions a walk did not plan, newest first.
+data PassedOver = PassedOver
+  { psUnreleased :: [SkippedVersion],
+    psUnreadable :: [UnreadableVersion]
+  }
+
+instance Semigroup PassedOver where
+  PassedOver a b <> PassedOver c d = PassedOver (a <> c) (b <> d)
+
+instance Monoid PassedOver where
+  mempty = PassedOver [] []
+
+passUnreleased :: SkippedVersion -> PassedOver
+passUnreleased skip = mempty {psUnreleased = [skip]}
+
+-- | What a walk does with a version whose requirement cannot be read, and why
+-- it cannot: pass over a new version, but fail on one in the overlay, since
+-- planning without it would remove its ebuild.
+passUnreadable ::
+  -- | Whether an unreadable local version fails the plan.
+  Bool ->
+  -- | Local non-live versions.
+  [EbuildVersion] ->
+  EbuildVersion ->
+  Text ->
+  Either PlanError PassedOver
+passUnreadable localFails locals pv reason
+  | localFails, any (\local -> local == pv || samePV local pv) locals = Left (PlanProbeFailed ("cannot read what " <> renderPVNoRev pv <> " in the overlay needs: " <> reason))
+  | otherwise = Right mempty {psUnreadable = [UnreadableVersion {urVersion = pv, urReason = reason}]}
+
+-- | Finish planning a source whose versions were listed: report the versions
+-- that were passed over and what was learned about its tags, and store both in
+-- the plan. Sources other than GitHub have no tags.
+finishPlan ::
+  ReleaseLookup ->
+  PlanProgress ->
+  UpdateSource ->
+  -- | Local non-live versions.
+  [EbuildVersion] ->
+  [UpstreamVersion] ->
+  (PassedOver, Either PlanError RuntimeLanePlan) ->
+  IO (Either PlanError RuntimeLanePlan)
+finishPlan releases progress src locals listed (passed, result) = do
+  mTags <- case src of
+    GitHub {} -> do
+      let skipped = psUnreleased passed
+          planned = either (const []) rlpUniquePVs result
+      localDate <- if null skipped then pure Nothing else newestLocalDate releases src locals listed
+      let tags = collectUpstreamTags (locals <> planned) listed skipped localDate
+      ppOnUpstreamTags progress tags
+      pure (Just tags)
+    _ -> pure Nothing
+  ppOnUnreadable progress (psUnreadable passed)
+  pure (fmap (\plan -> plan {rlpUpstreamTags = mTags, rlpUnreadable = Just (psUnreadable passed)}) result)
+
 -- | Newest-first walk over a Python source's raw tags, shared by Uv and Pdm.
 planPythonTags ::
   DepsPlanOps ->
@@ -708,7 +794,7 @@ planPythonTags ops progress src ecoName probeOne locals allowlist =
               let acc' = cand : acc
               case planSoFar inv acc' of
                 Right plan
-                  | all (isJust . ltPackagePV) (glpLanes plan) ->
+                  | all (isJust . ltPackagePV) (rlpLanes plan) ->
                       pure (passed, Right plan)
                 _ -> walk inv owner repo listed passed acc' rest
 
@@ -850,7 +936,7 @@ planWith ops progress src locals allowlist discoverCeilings fetchReq = do
                         allowlist
                         (rcAtom ceilings)
                         targets
-                if null (glpUniquePVs plan)
+                if null (rlpUniquePVs plan)
                   then Left PlanZeroPlannedPVs
                   else Right plan
 
@@ -923,7 +1009,7 @@ buildCandidates ops progress ceilings gate locals versions fetchReq = do
                   case passUnreadable (dpoUnreadableLocalFails ops) locals pv reason of
                     Left err -> pure (passed, Left err)
                     Right more -> walk (passed <> more) (candidate pv Nothing : acc) rest
-    candidate pv mReq = VersionCandidate {vcPV = stripRev pv, vcGoReq = mReq}
+    candidate pv mReq = VersionCandidate {vcPV = stripRev pv, vcRuntimeReq = mReq}
 
 allCeilingedLanesFilled :: RuntimeCeilings -> [VersionCandidate] -> Bool
 allCeilingedLanesFilled ceilings candidates =

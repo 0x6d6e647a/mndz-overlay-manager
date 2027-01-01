@@ -33,6 +33,8 @@ module Update.GitHub
     classifyAssetsPushUrl,
     gitRemoteOriginUrl,
     gitRemotePushUrl,
+    githubCloneUrl,
+    versionTag,
   )
 where
 
@@ -43,6 +45,7 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Containers.ListUtils (nubOrd)
 import Data.Foldable (toList)
+import Data.Function (on)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (sortBy)
 import Data.Maybe (mapMaybe)
@@ -60,7 +63,7 @@ import Network.HTTP.Client
   )
 import Network.HTTP.Types (RequestHeaders, urlEncode)
 import Network.HTTP.Types.Status (statusCode)
-import Overlay.Version (EbuildVersion (..), comparePV, parseEbuildVersion, renderPV, samePV)
+import Overlay.Version (EbuildVersion (..), newestFirst, parseEbuildVersion, renderPV, samePV)
 import System.Exit (ExitCode (..))
 import Update.Cargo.Lock (isGitCommit)
 import Update.Http (GitHubHttpError (..), HttpLbs, formatGitHubHttpError, httpErrorFromResponse)
@@ -298,22 +301,24 @@ listGitHubVersionsWithHttpLbsOn latch http mToken = \case
   other ->
     pure (Left ("Update.GitHub: not a GitHub source: " <> T.pack (show other)))
 
+githubCloneUrl :: Text -> Text -> Text
+githubCloneUrl owner repo =
+  "https://github.com/" <> owner <> "/" <> repo <> ".git"
+
+versionTag :: Text -> Text -> Text
+versionTag prefix pv = prefix <> pv
+
 -- | Tag names and their commits as versions, newest first. Tags that are not
 -- numeric after the prefix are dropped.
 versionsFromTags :: Text -> [(Text, Maybe Text)] -> [UpstreamVersion]
 versionsFromTags prefix tags =
-  sortBy newestFirst (nubOrd (mapMaybe version tags))
+  sortBy (newestFirst `on` upVersion) (nubOrd (mapMaybe version tags))
   where
     version (tag, commit) =
       case stripAndParse prefix tag of
         Right ver@(Numeric {}) ->
           Just UpstreamVersion {upVersion = ver, upTag = Just tag, upCommit = commit}
         _ -> Nothing
-    newestFirst a b =
-      case comparePV (upVersion a) (upVersion b) of
-        Just LT -> GT
-        Just GT -> LT
-        _ -> EQ
 
 -- | Pair each version with its raw tag. Two raw tags that parse to one PV
 -- fail, and the message names both tags.

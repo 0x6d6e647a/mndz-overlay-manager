@@ -83,6 +83,7 @@ import Overlay.Discovery (parseEbuildFileName)
 import Overlay.Version
   ( EbuildVersion (..),
     comparePV,
+    isLivePackageVersion,
     parseEbuildVersion,
     renderPV,
     samePV,
@@ -94,7 +95,6 @@ import System.IO.Error (tryIOError)
 import Update.DependText (AtomParts (..), Depend (..), atomParts, dependTree, expandDependFamily)
 import Update.EbuildText (inEbuild, parseEbuildSlot)
 import Update.Git (OverlayCandidate (..), gitRevParseHead)
-import Update.Go.Plan (isLivePackageVersion)
 import Update.OverlayTree
   ( InTree,
     listEbuildNames,

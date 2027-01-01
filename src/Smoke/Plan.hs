@@ -48,7 +48,6 @@ import System.Directory (listDirectory)
 import System.FilePath ((</>))
 import Update.AtomClosure (DepNeed (..), OverlayAtom (..), VersionOp (..), parseConsumerNeeds, prettyOverlayAtom)
 import Update.EbuildText (ebuildKeywords, hasCraftLangs, inEbuild)
-import Update.Go.Lanes (LaneId (..), laneLabelWith)
 import Update.Hardcoded (isAccountPackage, lookupPolicy)
 import Update.Runtime.Ceilings
   ( ArchCeilings (..),
@@ -62,6 +61,7 @@ import Update.Runtime.Ceilings
     rustUnionRuntimeAtom,
     sbclRuntimeAtom,
   )
+import Update.Runtime.Lanes (LaneId (..), laneLabelWith)
 import Update.Types (EcosystemSpec (..), PackageKey (..), PackagePolicy (..), UpdateTechnique (..), packageKeyText, splitPackageKey)
 
 -- | Runtime a lane-gated ecosystem is capped on. One per ecosystem.

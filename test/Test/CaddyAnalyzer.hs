@@ -41,6 +41,7 @@ import Update.Assets.Release
 import Update.Check (PackageEntry (..))
 import Update.Deps.Plan
   ( DepsPlanOps (..),
+    noopPlanProgress,
     planDepsPackageWithProgressDonor,
     productionDepsPlanOps,
   )
@@ -49,7 +50,20 @@ import Update.GitHub
   ( fetchGitHubWithHttpLbs,
     listGitHubVersionsWithHttpLbs,
   )
-import Update.Go.Lanes
+import Update.Go.ModFetch
+  ( GoModKey (..),
+    fetchGoModAtTag,
+    fetchGoReq,
+    parseGoReqFromMod,
+  )
+import Update.Go.Vendor (VendorOps (..))
+import Update.Hardcoded (lookupArches, lookupPolicy)
+import Update.Md5Cache (cacheFilePath)
+import Update.Process (ProcessRequest (..), ProcessResult (..), plainTeardown)
+import Update.Process.Docker (MaterializeDockerCfg (..), defaultMaterializeImage)
+import Update.Requirement (Requirement (..))
+import Update.Runtime.Ceilings (ArchCeilings (..), KeywordTier (..), RuntimeCeilings (..))
+import Update.Runtime.Lanes
   ( LaneId (..),
     LaneTarget (..),
     PlanError (..),
@@ -58,20 +72,6 @@ import Update.Go.Lanes
     assembleKeywordsFor,
     planErrorMessage,
   )
-import Update.Go.ModFetch
-  ( GoModKey (..),
-    fetchGoModAtTag,
-    fetchGoReq,
-    parseGoReqFromMod,
-  )
-import Update.Go.Plan (noopPlanProgress)
-import Update.Go.Vendor (VendorOps (..))
-import Update.Hardcoded (lookupArches, lookupPolicy)
-import Update.Md5Cache (cacheFilePath)
-import Update.Process (ProcessRequest (..), ProcessResult (..), plainTeardown)
-import Update.Process.Docker (MaterializeDockerCfg (..), defaultMaterializeImage)
-import Update.Requirement (Requirement (..))
-import Update.Runtime.Ceilings (ArchCeilings (..), KeywordTier (..), RuntimeCeilings (..))
 import Update.Targets (TargetError (..), resolveTargets)
 import Update.Types
   ( ApplyOutcome (..),
@@ -287,11 +287,11 @@ testLanes = do
       versions
       [parseEbuildVersion "0.7.4"]
       goFor
-  assertEq "selected pv" [parseEbuildVersion "0.8.0"] (glpUniquePVs plan)
+  assertEq "selected pv" [parseEbuildVersion "0.8.0"] (rlpUniquePVs plan)
   assertTrue
     "riscv excluded"
-    (not (any (\t -> liArch (ltLane t) == "riscv") (glpLanes plan)))
-  case glpEbuilds plan of
+    (not (any (\t -> liArch (ltLane t) == "riscv") (rlpLanes plan)))
+  case rlpEbuilds plan of
     [pe] ->
       assertEq
         "keywords"
@@ -317,7 +317,7 @@ testLanes = do
       versions
       [parseEbuildVersion "0.7.4"]
       goFor
-  case glpEbuilds narrowed of
+  case rlpEbuilds narrowed of
     [pe] ->
       assertEq
         "arm omitted when it has no target"
@@ -459,7 +459,7 @@ testProbeFailures = do
               else FileBody "module x\n\ngo 1.25.13\n"
       )
   plan <- assertRight "older candidate remains" malformed
-  assertEq "does not admit the broken tag" [parseEbuildVersion "0.7.4"] (glpUniquePVs plan)
+  assertEq "does not admit the broken tag" [parseEbuildVersion "0.7.4"] (rlpUniquePVs plan)
   fetchFail <-
     planEither
       (\_ -> pure (Right [parseEbuildVersion "0.8.0"]))

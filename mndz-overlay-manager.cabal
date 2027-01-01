@@ -158,9 +158,7 @@ library
       , Update.GitHubHealth
       , Update.GitHubToken
       , Update.GentooTree
-      , Update.Go.Lanes
       , Update.Go.ModFetch
-      , Update.Go.Plan
       , Update.Go.Vendor
       , Update.Go.Version
       , Update.GpgAgent
@@ -182,6 +180,8 @@ library
       , Update.Requirement
       , Update.Resolve
       , Update.Runtime.Ceilings
+      , Update.Runtime.Lanes
+      , Update.Runtime.Version
       , Update.Shutdown
       , Update.Sbcl.Deps
       , Update.Pdm.Deps

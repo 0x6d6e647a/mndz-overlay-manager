@@ -53,10 +53,6 @@ import Update.GitHub
     stripAndParse,
     versionsFromTags,
   )
-import Update.Go.Lanes
-  ( VersionCandidate (..),
-    maxVersionUnder,
-  )
 import Update.Go.ModFetch
   ( GoModKey (..),
     fetchGoModAtTag,
@@ -73,6 +69,10 @@ import Update.Npm.Cache
 import Update.OverlayTree (withNewTreeLock)
 import Update.Requirement (Requirement (..))
 import Update.Resolve (resolveSource)
+import Update.Runtime.Lanes
+  ( VersionCandidate (..),
+    maxVersionUnder,
+  )
 import Update.Targets (TargetError (..), resolveTargets)
 import Update.Types (CargoSource (..), EcosystemSpec (..), Feed (..), Fetched (..), OutdatedLine (..), PackageKey (..), PackagePolicy (..), ReleaseChannel (..), UpdateReport (..), UpdateSource (..), UpdateStatus (..), UpdateTechnique (..), ecosystemIsBun, ecosystemIsCargo, ecosystemIsGo, ecosystemIsNpm, ecosystemIsPdm, ecosystemIsSbcl, ecosystemIsUv, fetched, mkPackageKey, packageKeyText, splitPackageKey, techniqueNeedsAssets)
 import Update.UpstreamFile (UpstreamFile (..))
@@ -1593,7 +1593,7 @@ testNpmEnginesDonorFallback = do
   let cand =
         VersionCandidate
           { vcPV = parseEbuildVersion "1.13.1",
-            vcGoReq = Just ver
+            vcRuntimeReq = Just ver
           }
   assertEq
     "eligible under ceiling 22"

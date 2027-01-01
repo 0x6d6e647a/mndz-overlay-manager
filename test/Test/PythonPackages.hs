@@ -33,11 +33,10 @@ import Update.Assets.Layout (localAssets)
 import Update.Assets.Release (ReleaseMeta (..), ReleaseOps (..))
 import Update.Check (PackageEntry (..), checkPackageDeps)
 import Update.CheckCache (openCheckCache)
-import Update.Deps.Plan (DepsPlanOps (..), planDepsPackageWithProgressDonor)
+import Update.Deps.Plan (DepsPlanOps (..), noopPlanProgress, planDepsPackageWithProgressDonor)
 import Update.EbuildEdit (ebuildKeywords)
-import Update.Go.Lanes (LaneTarget (..), PlanError (..), RuntimeLanePlan (..))
-import Update.Go.Plan (noopPlanProgress)
 import Update.Pdm.Deps (PdmDepsOps (..), mkPdmDepsOps)
+import Update.Runtime.Lanes (LaneTarget (..), PlanError (..), RuntimeLanePlan (..))
 import Update.Types (ApplyOutcome (..), EcosystemSpec (..), OutdatedLine (..), SuccessLine (..), UpdateReport (..), UpdateSource (..), UpdateStatus (..), mkPackageKey)
 import Update.UpstreamFile (UpstreamFile (..))
 import Update.UpstreamTag (UpstreamVersion (..))
@@ -177,7 +176,7 @@ testPlanSubdirectory :: Python -> IO ()
 testPlanSubdirectory python = do
   planned <- plan python upstream (Just "server") (if pyLock python == "uv.lock" then "version = 1\n" else "[metadata]\n")
   result <- assertRight "plan" (pnResult planned)
-  assertEq "version" [newVersion] (glpUniquePVs result)
+  assertEq "version" [newVersion] (rlpUniquePVs result)
   assertEq
     "both files come from the subdirectory of the raw tag"
     [("release-0.1.11", "server/" <> pyLock python), ("release-0.1.11", "server/pyproject.toml")]
@@ -189,8 +188,8 @@ testPlanLocks python =
   for_ (pyLocks python) $ \path -> do
     planned <- plan python upstream Nothing =<< fixture path
     result <- assertRight path (pnResult planned)
-    assertEq path [newVersion] (glpUniquePVs result)
-    assertEq "raw tag" [(newVersion, "release-0.1.11")] (glpUvTags result)
+    assertEq path [newVersion] (rlpUniquePVs result)
+    assertEq "raw tag" [(newVersion, "release-0.1.11")] (rlpUvTags result)
 
 testPlanUnreadable :: Python -> IO ()
 testPlanUnreadable python = do
@@ -456,7 +455,7 @@ testDispatchErrors python =
     githubSource = GitHub (pyOwner python) (pyPackage python) "v"
     name = pyName python
     cases =
-      [ (\p -> p {glpLanes = [lane {ltGoReq = Nothing} | lane <- glpLanes p]}, githubSource, name <> " plan is missing the python slot for this PV"),
-        (\p -> p {glpUvTags = []}, githubSource, name <> " plan is missing the raw git tag for this PV"),
+      [ (\p -> p {rlpLanes = [lane {ltRuntimeReq = Nothing} | lane <- rlpLanes p]}, githubSource, name <> " plan is missing the python slot for this PV"),
+        (\p -> p {rlpUvTags = []}, githubSource, name <> " plan is missing the raw git tag for this PV"),
         (id, Npm "package", "DepsAndAssets " <> name <> " requires a GitHub update source")
       ]

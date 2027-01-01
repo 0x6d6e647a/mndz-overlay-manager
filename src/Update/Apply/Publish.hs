@@ -36,7 +36,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (getCurrentTime)
 import Overlay.Discovery (parseEbuildFileName)
-import Overlay.Version (parseEbuildVersion)
+import Overlay.Version (isLivePackageVersion, parseEbuildVersion)
 import System.Directory (doesDirectoryExist, doesFileExist, listDirectory, removePathForcibly, renamePath)
 import System.FilePath ((</>))
 import Update.Apply.Commit (CommitOutcome (..), GatedCheck (..), SmokedCandidate (..), checkGatedCandidate, commitAndPushOverlay, prepareOverlayCandidate, refreshOverlayCandidate, rejectOverlayCandidate)
@@ -47,7 +47,6 @@ import Update.AtomClosure (ObservableSet (..))
 import Update.DiskSpace (diskUnitStaged)
 import Update.Gate (GateFailure (..), GateHandle (..), GateIdentity (..), GateRequest (..), GateResult (..))
 import Update.Git (OverlayCandidate (..), captureOverlayCandidate, gitRevParseHead, restoreOverlayCandidate)
-import Update.Go.Plan (isLivePackageVersion)
 import Update.Held
   ( AssetRecord (..),
     GateRunRecord,
